@@ -2,7 +2,13 @@
 
 All notable changes to `oxirush-gtp-u` are recorded here.
 
-## Unreleased
+## 0.3.1 - 2026-12-05
+
+### Changed
+
+- `FastPath::shortcut` returns `Ok` when the N3 interface cannot get
+  `decap`: the downlink through that interface stays in userspace, a
+  warning says so, and the next short-cut through it tries again.
 
 ### Fixed
 
