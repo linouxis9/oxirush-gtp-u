@@ -117,6 +117,33 @@ fn ingress_programs(interface: &str) -> usize {
     programs(interface, TcAttachType::Ingress)
 }
 
+/// Wait until `interface` has `count` ingress programs: a fast path attaches
+/// `decap` on a thread of its own.
+fn decap_on(interface: &str, count: usize) {
+    let start = std::time::Instant::now();
+    while ingress_programs(interface) < count {
+        assert!(
+            start.elapsed() < SECOND,
+            "{interface} did not get its program"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// The interface that Linux routes the packets from `local` to `peer`
+/// through.
+fn route_interface(local: Ipv4Addr, peer: std::net::IpAddr) -> String {
+    let output = std::process::Command::new("ip")
+        .args(["-o", "route", "get", &peer.to_string()])
+        .args(["from", &local.to_string()])
+        .output()
+        .unwrap();
+    let route = String::from_utf8(output.stdout).unwrap();
+    let mut words = route.split_whitespace();
+    words.find(|word| *word == "dev");
+    words.next().expect("a route to the peer").to_owned()
+}
+
 async fn ping(args: &[&str]) {
     let child = Command::new("ping")
         .args(["-n", "-c", "1", "-W", "3"])
@@ -159,7 +186,8 @@ fn ue_tun(fast_path: &FastPath) -> TunPort {
 }
 
 /// Short-cut the tunnel of RAN UE `ran_id` and session `session_id`
-/// through `tun`, with the remote end and QFI that `install` gave it.
+/// through `tun`, with the remote end and QFI that `install` gave it, and
+/// wait until its N3 interface has a `decap` program.
 fn shortcut(
     fast_path: &FastPath,
     endpoint: &Endpoint,
@@ -172,11 +200,13 @@ fn shortcut(
         panic!("an IPv4 endpoint");
     };
     let teid = endpoint.local_teid(ran_id, session_id).unwrap();
-    fast_path.shortcut(tun, local, teid, remote, qfi)
+    fast_path.shortcut(tun, local, teid, remote, qfi)?;
+    decap_on(&route_interface(*local.ip(), remote.address.ip()), 1);
+    Ok(())
 }
 
-/// Attaching a program blocks for milliseconds: the N3 interface gets its
-/// program with the first short-cut through it, and only then.
+/// The N3 interface gets its program with the first short-cut through it,
+/// and only then.
 #[tokio::test]
 #[ignore = "needs root"]
 async fn the_first_short_cut_through_an_n3_interface_attaches_its_program() {
@@ -923,6 +953,7 @@ async fn two_fast_paths_share_an_n3_interface() {
         let application = UdpSocket::bind((address, 4000)).await.unwrap();
         applications.push((gnb, port, teid, address, application));
     }
+    decap_on("lo", 2);
     let server = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 9);
     let mut datagram = vec![0; 2048];
     for (gnb, _, teid, address, application) in &applications {

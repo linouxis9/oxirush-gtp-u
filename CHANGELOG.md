@@ -2,6 +2,16 @@
 
 All notable changes to `oxirush-gtp-u` are recorded here.
 
+## Unreleased
+
+### Fixed
+
+- `FastPath::shortcut` and `FastPath::end_shortcut` wait for no program being
+  attached. `add_tun` no longer holds their lock while it attaches `uplink`,
+  and the first short-cut through an N3 interface has `decap` attached on a
+  thread of its own: until it is there, the downlink through that interface
+  goes through userspace.
+
 ## 0.3.0 - 2026-11-16
 
 ### Added

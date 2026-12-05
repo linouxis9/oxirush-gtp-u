@@ -72,9 +72,12 @@
 //!
 //! The N3 interface of a tunnel is the one Linux routes it through, from the
 //! endpoint's address to the peer's: the loopback interface for a peer on the
-//! same host. The first `shortcut` through an interface attaches `decap` to
-//! it, which blocks for milliseconds; `add_tun` attaches `uplink` to its TUN
-//! likewise.
+//! same host. The first `shortcut` through an interface has `decap` attached
+//! to it on a thread of its own, which blocks for milliseconds: until it is
+//! there, the downlink through that interface goes through userspace.
+//! `add_tun` attaches `uplink` to its TUN, in the caller's thread. Neither
+//! attach holds what `shortcut` and `end_shortcut` wait for, so a task that
+//! short-cuts tunnels never waits for a program being attached.
 //!
 //! The programs leave to userspace: other messages than G-PDUs, unknown
 //! TEIDs, extension headers other than one PDU Session Container, fragments,
@@ -188,6 +191,9 @@ pub struct FastPath {
 }
 
 struct Inner {
+    /// The programs and their links, which go before the stage. An attach
+    /// holds this lock alone; whoever takes both takes it first.
+    programs: Mutex<Ebpf>,
     state: Mutex<State>,
     /// Tells the thread that follows the MTU of the N3 interfaces to end.
     stop: Arc<AtomicBool>,
@@ -244,14 +250,12 @@ fn with_mtu(entries: &HashMap<u32, Uplink>, n3: u32, mtu: u32) -> Vec<(u32, Upli
 }
 
 struct State {
-    /// The programs and their links, which go before the stage.
-    ebpf: Ebpf,
     /// Shared with the thread that follows the MTU of the N3 interfaces,
     /// which takes this lock alone. Whoever takes both takes `state` first.
     uplinks: Arc<Mutex<Uplinks>>,
     downlinks: Map<MapData, DownlinkKey, u32>,
     stats: PerCpuArray<MapData, u64>,
-    /// The N3 interfaces that have the `decap` program.
+    /// The N3 interfaces that have the `decap` program, or are getting it.
     n3s: HashSet<u32>,
     /// The TUN interfaces with the `uplink` program.
     tuns: HashMap<u32, Tun>,
@@ -371,7 +375,6 @@ impl FastPath {
             .name("gtp-u fast path".into())
             .spawn(follow)?;
         let state = State {
-            ebpf,
             uplinks,
             downlinks: Map::try_from(downlinks).map_err(io::Error::other)?,
             stats: PerCpuArray::try_from(stats).map_err(io::Error::other)?,
@@ -382,6 +385,7 @@ impl FastPath {
         };
         Ok(Self {
             inner: Arc::new(Inner {
+                programs: Mutex::new(ebpf),
                 state: Mutex::new(state),
                 stop,
                 mtus,
@@ -423,18 +427,23 @@ impl FastPath {
     /// [`Endpoint::attach_tun`](crate::Endpoint::attach_tun) returns): the
     /// programs carry its packets once [`shortcut`](Self::shortcut) gives it
     /// a tunnel. Attaching its program blocks for milliseconds: call it once,
-    /// when the TUN is created.
+    /// when the TUN is created. The short-cuts of other TUNs do not wait for
+    /// it.
     pub fn add_tun(&self, tun: u32) -> io::Result<()> {
-        let mut state = lock(&self.inner.state);
-        if state.tuns.contains_key(&tun) {
+        let mut programs = lock(&self.inner.programs);
+        if lock(&self.inner.state).tuns.contains_key(&tun) {
             return Ok(());
         }
         let name = name_of(tun)?;
-        let uplink = attach(&mut state.ebpf, "uplink", &name, TcAttachType::Egress)?;
-        if state.steering {
+        let uplink = attach(&mut programs, "uplink", &name, TcAttachType::Egress)?;
+        let steering = {
+            let mut state = lock(&self.inner.state);
+            state.tuns.insert(tun, Tun { uplink, key: None });
+            state.steering
+        };
+        if steering {
             steer(&name);
         }
-        state.tuns.insert(tun, Tun { uplink, key: None });
         Ok(())
     }
 
@@ -442,10 +451,14 @@ impl FastPath {
     /// short-cut. Call it before the TUN is closed, whose index another
     /// interface may then get.
     pub fn remove_tun(&self, tun: u32) {
-        let mut state = lock(&self.inner.state);
-        state.end_shortcut(tun);
-        if let Some(removed) = state.tuns.remove(&tun)
-            && let Ok(program) = program(&mut state.ebpf, "uplink")
+        let mut programs = lock(&self.inner.programs);
+        let removed = {
+            let mut state = lock(&self.inner.state);
+            state.end_shortcut(tun);
+            state.tuns.remove(&tun)
+        };
+        if let Some(removed) = removed
+            && let Ok(program) = program(&mut programs, "uplink")
         {
             let _ = program.detach(removed.uplink);
         }
@@ -456,8 +469,12 @@ impl FastPath {
     /// S1-U), through TUN interface `tun`, which [`add_tun`](Self::add_tun)
     /// put on the fast path. It replaces the TUN's former tunnel, and the
     /// tunnel's former TUN, if any. It asks Linux for the route to the peer
-    /// and writes two map entries; the first short-cut through an N3
-    /// interface attaches `decap` to it, which blocks for milliseconds.
+    /// and writes two map entries, and waits for no program being attached:
+    /// the first short-cut through an N3 interface has `decap` attached to
+    /// it on a thread of its own, and the downlink through that interface
+    /// goes through userspace until it is there. If that attach fails, a
+    /// warning says so, and the next short-cut through the interface tries
+    /// again.
     ///
     /// Call it again after an `install` that changes the tunnel's remote end
     /// or QFI, and [`end_shortcut`](Self::end_shortcut) before the endpoint
@@ -471,8 +488,8 @@ impl FastPath {
     /// - [`Unsupported`](io::ErrorKind::Unsupported): `local` or the peer is
     ///   not on the GTP-U port, or the peer is not IPv4.
     /// - [`NotFound`](io::ErrorKind::NotFound): `tun` is not on the fast path.
-    /// - Another error: the route lookup or a map write failed, or the N3
-    ///   interface could not get its program.
+    /// - Another error: the route lookup or a map write failed, or the thread
+    ///   that attaches `decap` could not start.
     pub fn shortcut(
         &self,
         tun: u32,
@@ -482,11 +499,45 @@ impl FastPath {
         qfi: Option<u8>,
     ) -> io::Result<()> {
         let mut state = lock(&self.inner.state);
-        let result = state.shortcut(tun, local, local_teid, remote, qfi);
+        let result = state
+            .shortcut(tun, local, local_teid, remote, qfi)
+            .and_then(|n3| {
+                if !state.n3s.insert(n3) {
+                    return Ok(());
+                }
+                self.attach_decap(n3).inspect_err(|_| {
+                    state.n3s.remove(&n3);
+                })
+            });
         if result.is_err() {
             state.end_shortcut(tun);
         }
         result
+    }
+
+    /// Attach `decap` to N3 interface `n3` on a thread of its own, which
+    /// takes the programs' lock alone. If the attach fails, the interface
+    /// is left to the next short-cut through it.
+    fn attach_decap(&self, n3: u32) -> io::Result<()> {
+        let inner = self.inner.clone();
+        let attach_it = move || {
+            let attached = name_of(n3).and_then(|name| {
+                attach(
+                    &mut lock(&inner.programs),
+                    "decap",
+                    &name,
+                    TcAttachType::Ingress,
+                )
+            });
+            if let Err(error) = attached {
+                tracing::warn!("the downlink through interface {n3} stays in userspace: {error}");
+                lock(&inner.state).n3s.remove(&n3);
+            }
+        };
+        std::thread::Builder::new()
+            .name("gtp-u fast path attach".into())
+            .spawn(attach_it)
+            .map(drop)
     }
 
     /// Leave the tunnel of TUN interface `tun` to userspace again, until its
@@ -506,8 +557,7 @@ impl fmt::Debug for FastPath {
 }
 
 impl State {
-    /// A route lookup and two map entries, once the N3 interface has its
-    /// program.
+    /// A route lookup and two map entries: the N3 interface of the tunnel.
     fn shortcut(
         &mut self,
         tun: u32,
@@ -515,7 +565,7 @@ impl State {
         local_teid: u32,
         remote: RemoteTunnel,
         qfi: Option<u8>,
-    ) -> io::Result<()> {
+    ) -> io::Result<u32> {
         if local.port() != crate::PORT {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -529,13 +579,9 @@ impl State {
                 format!("interface {tun} is not on the fast path"),
             ));
         }
-        if !self.n3s.contains(&n3) {
-            let name = name_of(n3)?;
-            attach(&mut self.ebpf, "decap", &name, TcAttachType::Ingress)?;
-            self.n3s.insert(n3);
-        }
         let key = key(*local.ip(), local_teid);
-        self.write(tun, key, peer, remote.teid, n3, qfi)
+        self.write(tun, key, peer, remote.teid, n3, qfi)?;
+        Ok(n3)
     }
 
     /// The peer of a tunnel and its N3 interface, the one Linux routes the
@@ -759,6 +805,8 @@ fn attach(
     interface: &str,
     direction: TcAttachType,
 ) -> io::Result<SchedClassifierLinkId> {
+    #[cfg(test)]
+    tests::ATTACHES.pass();
     program(ebpf, name)?
         .attach_with_options(
             interface,
@@ -971,6 +1019,135 @@ mod tests {
             let stop = fast_path.inner.stop.clone();
             drop(fast_path);
             assert!(stop.load(Ordering::Relaxed));
+        });
+    }
+
+    /// Where every attach waits while a test holds them.
+    pub(super) static ATTACHES: Gate = Gate {
+        state: Mutex::new((false, 0)),
+        changed: std::sync::Condvar::new(),
+    };
+
+    /// Whether it is closed, and the attaches that wait at it.
+    pub(super) struct Gate {
+        state: Mutex<(bool, usize)>,
+        changed: std::sync::Condvar,
+    }
+
+    impl Gate {
+        /// Wait while the gate is closed.
+        pub(super) fn pass(&self) {
+            let mut state = lock(&self.state);
+            state.1 += 1;
+            self.changed.notify_all();
+            while state.0 {
+                state = self.changed.wait(state).unwrap();
+            }
+            state.1 -= 1;
+        }
+
+        fn close(&self) {
+            lock(&self.state).0 = true;
+        }
+
+        fn open(&self) {
+            lock(&self.state).0 = false;
+            self.changed.notify_all();
+        }
+
+        /// Wait until an attach waits at the gate.
+        fn held(&self) {
+            let mut state = lock(&self.state);
+            while state.1 == 0 {
+                state = self.changed.wait(state).unwrap();
+            }
+        }
+    }
+
+    /// A short-cut and the end of a short-cut wait for no attach: not for
+    /// the `uplink` program of a TUN that another thread puts on the fast
+    /// path meanwhile, nor, for the first short-cut through an N3 interface,
+    /// for the `decap` program of that interface, which it gets all the same.
+    #[test]
+    #[ignore = "needs root"]
+    fn a_short_cut_waits_for_no_attach() {
+        crate::bounded(|| {
+            isolate();
+            for args in [
+                "link set lo up",
+                "link add n3 type veth peer name n3-peer",
+                "address add 192.0.2.1/24 dev n3",
+                "link set n3 up",
+                "link set n3-peer up",
+            ] {
+                let status = std::process::Command::new("ip")
+                    .args(args.split(' '))
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "ip {args}");
+            }
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .build()
+                .unwrap();
+            let _runtime = runtime.enter();
+            let tun = |name: &str, ue_address| {
+                let routing = crate::tun::Routing::Upf { ue_address };
+                crate::tun::TunPort::create(crate::tun::TunConfig::new(name, routing)).unwrap()
+            };
+            let decap = |n3| {
+                SchedClassifier::query_tcx(n3, TcAttachType::Ingress)
+                    .unwrap()
+                    .1
+                    .len()
+            };
+            // A short-cut of `tun` from `local` to `peer`, and its end, on
+            // another thread: what they return.
+            let shortcut = |fast_path: &FastPath, tun: u32, local: &str, peer: &str| {
+                let (fast_path, (done, finished)) = (fast_path.clone(), std::sync::mpsc::channel());
+                let local = local.parse().unwrap();
+                let remote = RemoteTunnel::new(peer.parse().unwrap(), 0x1001);
+                std::thread::spawn(move || {
+                    let result = fast_path.shortcut(tun, local, 1, remote, Some(9));
+                    fast_path.end_shortcut(tun);
+                    let _ = done.send(result);
+                });
+                finished.recv_timeout(std::time::Duration::from_secs(2))
+            };
+            let fast_path = FastPath::load().unwrap();
+            let first = tun("oxu1", Ipv4Addr::new(198, 18, 0, 2));
+            fast_path.add_tun(first.index()).unwrap();
+            let (lo, n3) = (
+                ("127.0.0.1:2152", "127.0.0.8:2152"),
+                ("192.0.2.1:2152", "192.0.2.8:2152"),
+            );
+            shortcut(&fast_path, first.index(), lo.0, lo.1)
+                .unwrap()
+                .unwrap();
+            while decap("lo") == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+
+            ATTACHES.close();
+            let second = tun("oxu2", Ipv4Addr::new(198, 18, 0, 3));
+            let adding = {
+                let (fast_path, index) = (fast_path.clone(), second.index());
+                std::thread::spawn(move || fast_path.add_tun(index))
+            };
+            ATTACHES.held();
+            let through_lo = shortcut(&fast_path, first.index(), lo.0, lo.1);
+            let through_n3 = shortcut(&fast_path, first.index(), n3.0, n3.1);
+            ATTACHES.open();
+            through_lo
+                .expect("a short-cut waited for another TUN's attach")
+                .unwrap();
+            through_n3
+                .expect("the first short-cut through an interface waited for its attach")
+                .unwrap();
+            adding.join().unwrap().unwrap();
+            while decap("n3") == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
         });
     }
 
