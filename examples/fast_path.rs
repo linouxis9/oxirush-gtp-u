@@ -45,7 +45,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         socket.recv_from(&mut [0; 16]).await?;
     }
     // What the programs carried: the Echo Replies of the echo service are
-    // left to userspace.
+    // left to userspace, and so is the downlink of the first round trips
+    // while `decap` is being attached to N3.
     println!("{:?}", fast_path.stats());
     Ok(())
 }
