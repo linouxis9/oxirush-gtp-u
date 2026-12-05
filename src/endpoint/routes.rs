@@ -1,7 +1,7 @@
 //! The indexes of the endpoint's tunnel registry, and the tunnels' TUNs.
 
-use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
+use std::collections::{BTreeSet, HashMap};
 use std::hash::BuildHasher;
 use std::io;
 use std::net::IpAddr;
@@ -72,6 +72,8 @@ fn remote_key(remote: &RemoteTunnel) -> RemoteKey {
 struct Routes {
     by_session: HashMap<SessionKey, Route>,
     by_teid: HashMap<u32, SessionKey>,
+    /// The tunnels to each far end, as an Error Indication names it.
+    by_remote: HashMap<RemoteKey, BTreeSet<SessionKey>>,
     teids: Teids,
     /// The TUNs of the tunnels that have one.
     tuns: HashMap<SessionKey, TunAttachment>,
@@ -116,6 +118,13 @@ impl Routes {
     fn remove(&mut self, key: SessionKey) -> Option<Route> {
         let route = self.by_session.remove(&key)?;
         self.by_teid.remove(&route.local_teid);
+        let remote = remote_key(&route.remote);
+        if let Some(tunnels) = self.by_remote.get_mut(&remote) {
+            tunnels.remove(&key);
+            if tunnels.is_empty() {
+                self.by_remote.remove(&remote);
+            }
+        }
         Some(route)
     }
 
@@ -123,6 +132,9 @@ impl Routes {
         self.remove(key);
         self.by_session.insert(key, route);
         self.by_teid.insert(route.local_teid, key);
+        (self.by_remote.entry(remote_key(&route.remote)))
+            .or_default()
+            .insert(key);
     }
 
     /// Whether tunnel `key` can get a TUN.
@@ -152,25 +164,19 @@ pub(super) fn no_tunnel((ran_id, session_id): SessionKey) -> io::Error {
 impl RouteTable {
     pub(super) fn install(&self, key: SessionKey, remote: RemoteTunnel, qfi: Option<u8>) -> u32 {
         let routes = &mut *lock(&self.routes);
-        match routes.by_session.get_mut(&key) {
-            Some(route) => {
-                route.remote = remote;
-                route.qfi = qfi;
-                route.local_teid
-            }
-            None => {
-                let local_teid = routes.allocate_teid();
-                routes.insert(
-                    key,
-                    Route {
-                        local_teid,
-                        remote,
-                        qfi,
-                    },
-                );
-                local_teid
-            }
-        }
+        let local_teid = match routes.by_session.get(&key) {
+            Some(route) => route.local_teid,
+            None => routes.allocate_teid(),
+        };
+        routes.insert(
+            key,
+            Route {
+                local_teid,
+                remote,
+                qfi,
+            },
+        );
+        local_teid
     }
 
     pub(super) fn install_with_teid(
@@ -307,11 +313,9 @@ impl RouteTable {
         })?;
         let remote = (teid, peer.to_canonical());
         lock(&self.routes)
-            .by_session
-            .iter()
-            .filter(|(_, route)| remote_key(&route.remote) == remote)
-            .map(|(key, _)| *key)
-            .min()
+            .by_remote
+            .get(&remote)
+            .and_then(|tunnels| tunnels.first().copied())
     }
 }
 
@@ -409,13 +413,16 @@ mod tests {
         table.error_indication_session(&indication)
     }
 
-    /// Both maps have every tunnel, and nothing else.
+    /// The three maps have every tunnel, and nothing else.
     fn assert_indexed(table: &RouteTable, tunnels: usize) {
         let routes = lock(&table.routes);
         assert_eq!(routes.by_session.len(), tunnels);
         assert_eq!(routes.by_teid.len(), tunnels);
+        let by_remote: usize = routes.by_remote.values().map(BTreeSet::len).sum();
+        assert_eq!(by_remote, tunnels);
         for (key, route) in &routes.by_session {
             assert_eq!(routes.by_teid.get(&route.local_teid), Some(key));
+            assert!(routes.by_remote[&remote_key(&route.remote)].contains(key));
         }
     }
 
@@ -487,6 +494,26 @@ mod tests {
             assert_eq!(table.remove((1, 5)), None);
             assert_indexed(&table, 1);
         });
+    }
+
+    /// The receive task finds the tunnel of an Error Indication with the
+    /// routes locked, which installs and removals wait for: it reads the
+    /// tunnels to the far end that the indication names, not every tunnel.
+    #[test]
+    fn an_error_indication_reads_the_tunnels_of_its_far_end_alone() {
+        let table = RouteTable::default();
+        for ran in 0..100_000 {
+            table.install((ran, 1), remote("192.0.2.1:2152", ran), Some(9));
+        }
+        let start = std::time::Instant::now();
+        for teid in 0..1000 {
+            assert_eq!(indicated(&table, teid, "192.0.2.2"), None);
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "1000 Error Indications among 100,000 tunnels took {elapsed:?}"
+        );
     }
 
     #[test]

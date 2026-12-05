@@ -14,6 +14,9 @@ All notable changes to `oxirush-gtp-u` are recorded here.
 - An Echo Response from another address than its request's peer is
   discarded. It took the request with it, and `Endpoint::echo` ended with
   `BrokenPipe`.
+- The endpoint finds the tunnel of an Error Indication by its far end, in an
+  index of its own. It read every tunnel, in the receive task and with the
+  tunnels locked, which installs and removals waited for.
 
 ## 0.3.0 - 2026-11-16
 
