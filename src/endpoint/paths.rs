@@ -295,19 +295,18 @@ impl Paths {
     }
 
     /// An Echo Response from `from`: false if it answers no outstanding
-    /// request, a duplicate.
+    /// request to `from`, a duplicate or another peer's.
     pub(super) fn echo_response(&self, packet: &Packet<&[u8]>, from: SocketAddr) -> bool {
         let Some(sequence) = packet.sequence else {
             return false;
         };
         let peer = from.ip().to_canonical();
         let mut state = lock(&self.state);
-        let Some(request) = state
-            .outstanding
-            .remove(&sequence)
-            .filter(|request| request.peer == peer)
-        else {
-            return false;
+        let request = match state.outstanding.entry(sequence) {
+            std::collections::hash_map::Entry::Occupied(request) if request.get().peer == peer => {
+                request.remove()
+            }
+            _ => return false,
         };
         let round_trip = request.sent.elapsed();
         let _ = request.waiter.send(round_trip);

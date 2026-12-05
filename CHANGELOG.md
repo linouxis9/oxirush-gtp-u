@@ -11,6 +11,9 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   and the first short-cut through an N3 interface has `decap` attached on a
   thread of its own: until it is there, the downlink through that interface
   goes through userspace.
+- An Echo Response from another address than its request's peer is
+  discarded. It took the request with it, and `Endpoint::echo` ended with
+  `BrokenPipe`.
 
 ## 0.3.0 - 2026-11-16
 
