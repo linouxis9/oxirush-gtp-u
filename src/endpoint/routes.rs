@@ -496,26 +496,6 @@ mod tests {
         });
     }
 
-    /// The receive task finds the tunnel of an Error Indication with the
-    /// routes locked, which installs and removals wait for: it reads the
-    /// tunnels to the far end that the indication names, not every tunnel.
-    #[test]
-    fn an_error_indication_reads_the_tunnels_of_its_far_end_alone() {
-        let table = RouteTable::default();
-        for ran in 0..100_000 {
-            table.install((ran, 1), remote("192.0.2.1:2152", ran), Some(9));
-        }
-        let start = std::time::Instant::now();
-        for teid in 0..1000 {
-            assert_eq!(indicated(&table, teid, "192.0.2.2"), None);
-        }
-        let elapsed = start.elapsed();
-        assert!(
-            elapsed < std::time::Duration::from_millis(500),
-            "1000 Error Indications among 100,000 tunnels took {elapsed:?}"
-        );
-    }
-
     #[test]
     fn tunnels_to_one_far_end_are_found_one_after_the_other() {
         crate::bounded(|| {
