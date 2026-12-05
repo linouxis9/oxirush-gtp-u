@@ -806,7 +806,7 @@ fn attach(
     direction: TcAttachType,
 ) -> io::Result<SchedClassifierLinkId> {
     #[cfg(test)]
-    tests::ATTACHES.pass();
+    tests::ATTACHES.pass(interface)?;
     program(ebpf, name)?
         .attach_with_options(
             interface,
@@ -1022,46 +1022,91 @@ mod tests {
         });
     }
 
-    /// Where every attach waits while a test holds them.
+    /// Where every attach passes, by the name of its interface: a test
+    /// holds the attaches to an interface, or fails the next one. The tests
+    /// run in parallel, each in a namespace of its own, so each names
+    /// interfaces that no other test holds or fails.
     pub(super) static ATTACHES: Gate = Gate {
-        state: Mutex::new((false, 0)),
+        state: Mutex::new(GateState {
+            closed: BTreeSet::new(),
+            failing: BTreeSet::new(),
+            waiting: Vec::new(),
+        }),
         changed: std::sync::Condvar::new(),
     };
 
-    /// Whether it is closed, and the attaches that wait at it.
     pub(super) struct Gate {
-        state: Mutex<(bool, usize)>,
+        state: Mutex<GateState>,
         changed: std::sync::Condvar,
     }
 
+    /// The interfaces whose attaches wait, those whose next attach fails,
+    /// and the interfaces of the attaches that wait.
+    struct GateState {
+        closed: BTreeSet<String>,
+        failing: BTreeSet<String>,
+        waiting: Vec<String>,
+    }
+
     impl Gate {
-        /// Wait while the gate is closed.
-        pub(super) fn pass(&self) {
+        /// Fail if the next attach to `interface` is to fail, and wait while
+        /// its attaches are held.
+        pub(super) fn pass(&self, interface: &str) -> io::Result<()> {
             let mut state = lock(&self.state);
-            state.1 += 1;
+            if state.failing.remove(interface) {
+                return Err(io::Error::other(format!(
+                    "the test failed the attach to {interface}"
+                )));
+            }
+            state.waiting.push(interface.to_owned());
             self.changed.notify_all();
-            while state.0 {
+            while state.closed.contains(interface) {
                 state = self.changed.wait(state).unwrap();
             }
-            state.1 -= 1;
+            let at = state
+                .waiting
+                .iter()
+                .position(|waiting| waiting == interface);
+            state.waiting.swap_remove(at.unwrap());
+            Ok(())
         }
 
-        fn close(&self) {
-            lock(&self.state).0 = true;
+        fn close(&self, interface: &str) {
+            lock(&self.state).closed.insert(interface.to_owned());
         }
 
-        fn open(&self) {
-            lock(&self.state).0 = false;
+        fn open(&self, interface: &str) {
+            lock(&self.state).closed.remove(interface);
             self.changed.notify_all();
         }
 
-        /// Wait until an attach waits at the gate.
-        fn held(&self) {
+        fn fail_next(&self, interface: &str) {
+            lock(&self.state).failing.insert(interface.to_owned());
+        }
+
+        /// Wait until an attach to `interface` waits at the gate.
+        fn held(&self, interface: &str) {
             let mut state = lock(&self.state);
-            while state.1 == 0 {
+            while !state.waiting.iter().any(|waiting| waiting == interface) {
                 state = self.changed.wait(state).unwrap();
             }
         }
+    }
+
+    /// Wait up to two seconds for `done`.
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    fn decap_on(interface: &str) -> usize {
+        SchedClassifier::query_tcx(interface, TcAttachType::Ingress)
+            .unwrap()
+            .1
+            .len()
     }
 
     /// A short-cut and the end of a short-cut wait for no attach: not for
@@ -1095,12 +1140,7 @@ mod tests {
                 let routing = crate::tun::Routing::Upf { ue_address };
                 crate::tun::TunPort::create(crate::tun::TunConfig::new(name, routing)).unwrap()
             };
-            let decap = |n3| {
-                SchedClassifier::query_tcx(n3, TcAttachType::Ingress)
-                    .unwrap()
-                    .1
-                    .len()
-            };
+            let decap = decap_on;
             // A short-cut of `tun` from `local` to `peer`, and its end, on
             // another thread: what they return.
             let shortcut = |fast_path: &FastPath, tun: u32, local: &str, peer: &str| {
@@ -1128,16 +1168,18 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
 
-            ATTACHES.close();
+            ATTACHES.close("oxu2");
+            ATTACHES.close("n3");
             let second = tun("oxu2", Ipv4Addr::new(198, 18, 0, 3));
             let adding = {
                 let (fast_path, index) = (fast_path.clone(), second.index());
                 std::thread::spawn(move || fast_path.add_tun(index))
             };
-            ATTACHES.held();
+            ATTACHES.held("oxu2");
             let through_lo = shortcut(&fast_path, first.index(), lo.0, lo.1);
             let through_n3 = shortcut(&fast_path, first.index(), n3.0, n3.1);
-            ATTACHES.open();
+            ATTACHES.open("oxu2");
+            ATTACHES.open("n3");
             through_lo
                 .expect("a short-cut waited for another TUN's attach")
                 .unwrap();
@@ -1148,6 +1190,122 @@ mod tests {
             while decap("n3") == 0 {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
+        });
+    }
+
+    /// Until `decap` is on its N3 interface, the downlink of a short-cut
+    /// tunnel comes through the endpoint's socket, and then through the
+    /// kernel. An interface whose attach failed gets `decap` with the next
+    /// short-cut through it.
+    #[test]
+    #[ignore = "needs root"]
+    fn the_downlink_waits_in_userspace_for_its_program_which_a_failed_attach_does_not_lose() {
+        crate::bounded(|| {
+            isolate();
+            for args in [
+                "link set lo up",
+                "link add n3r type veth peer name n3r-peer",
+                "address add 192.0.2.1/24 dev n3r",
+                "link set n3r up",
+                "link set n3r-peer up",
+            ] {
+                let status = std::process::Command::new("ip")
+                    .args(args.split(' '))
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "ip {args}");
+            }
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let fast_path = FastPath::load().unwrap();
+            let ue = Ipv4Addr::new(198, 18, 0, 2);
+            let routing = crate::tun::Routing::UePolicy {
+                address: ue,
+                table: 29100,
+                priority: 15100,
+            };
+            let port = {
+                let _runtime = runtime.enter();
+                crate::tun::TunPort::create(crate::tun::TunConfig::new("oxu3", routing)).unwrap()
+            };
+            fast_path.add_tun(port.index()).unwrap();
+
+            // A failed attach leaves the interface to the next short-cut.
+            let n3r = |fast_path: &FastPath| {
+                let remote = RemoteTunnel::new("192.0.2.8:2152".parse().unwrap(), 0x2001);
+                fast_path.shortcut(
+                    port.index(),
+                    "192.0.2.1:2152".parse().unwrap(),
+                    2,
+                    remote,
+                    Some(9),
+                )
+            };
+            let index = Netlink::new().unwrap().index_of("n3r").unwrap();
+            ATTACHES.fail_next("n3r");
+            n3r(&fast_path).unwrap();
+            until("the failed attach left the interface marked", || {
+                !lock(&fast_path.inner.state).n3s.contains(&index)
+            });
+            assert_eq!(decap_on("n3r"), 0);
+            n3r(&fast_path).unwrap();
+            until(
+                "the short-cut after a failed attach attached no decap",
+                || decap_on("n3r") == 1,
+            );
+            fast_path.end_shortcut(port.index());
+
+            // The downlink through loopback, before and after its decap.
+            runtime.block_on(async {
+                let (gnb, mut received) = crate::Endpoint::bind("127.0.0.1:2152".parse().unwrap())
+                    .await
+                    .unwrap();
+                let peer = tokio::net::UdpSocket::bind("127.0.0.9:2152").await.unwrap();
+                let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x3001);
+                let teid = gnb.install(1, 1, remote, Some(9)).unwrap();
+                ATTACHES.close("lo");
+                fast_path
+                    .shortcut(
+                        port.index(),
+                        "127.0.0.1:2152".parse().unwrap(),
+                        teid,
+                        remote,
+                        Some(9),
+                    )
+                    .unwrap();
+                let inner = crate::ip::udp(
+                    std::net::SocketAddrV4::new(Ipv4Addr::new(198, 18, 0, 1), 9),
+                    std::net::SocketAddrV4::new(ue, 9),
+                    b"x",
+                )
+                .unwrap();
+                let g_pdu = crate::Packet::downlink(teid, 9, inner).encode().unwrap();
+                let second = std::time::Duration::from_secs(1);
+                peer.send_to(&g_pdu, gnb.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                let seen = tokio::time::timeout(second, received.recv()).await;
+                assert!(
+                    seen.is_ok_and(|packet| packet.is_some()),
+                    "the downlink was lost before decap"
+                );
+                assert_eq!(fast_path.stats().downlink_packets, 0);
+                assert_eq!(decap_on("lo"), 0);
+
+                ATTACHES.open("lo");
+                until("decap was not attached to loopback", || decap_on("lo") == 1);
+                peer.send_to(&g_pdu, gnb.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                let seen = tokio::time::timeout(second / 4, received.recv()).await;
+                assert!(
+                    seen.is_err(),
+                    "the downlink came through userspace after decap"
+                );
+                assert_eq!(fast_path.stats().downlink_packets, 1);
+            });
         });
     }
 
