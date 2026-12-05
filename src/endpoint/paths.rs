@@ -434,6 +434,23 @@ mod tests {
         );
     }
 
+    /// A response from another address than the request's peer answers it
+    /// not, and leaves it waiting for its peer's response.
+    #[tokio::test]
+    async fn an_echo_response_from_another_peer_answers_nothing() {
+        let paths = Paths::new();
+        let peer: SocketAddr = "192.0.2.1:2152".parse().unwrap();
+        let (sequence, mut answer) = paths.register(peer.ip()).unwrap();
+        paths.sent(sequence);
+        let response = Packet::echo_response(sequence).encode().unwrap();
+        let response = Packet::decode_borrowed(&response).unwrap();
+        let stranger = "192.0.2.9:2152".parse().unwrap();
+        assert!(!paths.echo_response(&response, stranger));
+        assert!(answer.try_recv().is_err());
+        assert!(paths.echo_response(&response, peer));
+        assert!(answer.await.is_ok());
+    }
+
     /// A request whose exchange has ended, here unanswered, is no longer
     /// awaited: a response that comes after it answers nothing.
     #[tokio::test]

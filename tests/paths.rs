@@ -207,41 +207,6 @@ async fn an_echo_response_without_its_request_is_discarded() {
     assert_eq!(gnb.stats().ignored_messages, 2);
 }
 
-/// A response from another address than the request's peer answers it not:
-/// the request still waits for its peer's response.
-#[tokio::test]
-async fn an_echo_response_from_another_peer_is_discarded() {
-    let (gnb, _) = Endpoint::bind("127.0.0.1:0".parse().unwrap())
-        .await
-        .unwrap();
-    gnb.set_path_timers(fast(200, 3, 1000)).unwrap();
-    // It answers the request when it comes again.
-    let upf = peer(1).await;
-    let echo = tokio::spawn({
-        let gnb = gnb.clone();
-        async move { gnb.echo(upf.address).await }
-    });
-    let sequence = timeout(WAIT, async {
-        loop {
-            if let Some(sequence) = upf.requests.lock().unwrap().first() {
-                return *sequence;
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .unwrap();
-    let stranger = UdpSocket::bind("127.0.0.2:0").await.unwrap();
-    let response = Packet::echo_response(sequence).encode().unwrap();
-    stranger
-        .send_to(&response, gnb.local_addr().unwrap())
-        .await
-        .unwrap();
-    timeout(WAIT, echo).await.unwrap().unwrap().unwrap();
-    assert_eq!(upf.requests.lock().unwrap().len(), 2);
-    assert_eq!(gnb.stats().ignored_messages, 1);
-}
-
 /// A peer's notification is delivered, and the tunnels go on.
 #[tokio::test]
 async fn a_peers_notification_is_delivered() {
