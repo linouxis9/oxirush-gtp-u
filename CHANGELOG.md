@@ -58,6 +58,14 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   IPv4, as it carries its IPv4 packets. `decap` leaves to userspace an
   ICMPv6 Echo Reply, a Router Solicitation, a Router Advertisement and an
   inner IPv6 packet with an extension header.
+- The fast path merges the TCP segments that a tunnel brings down before
+  its TUN, as Linux merges what a network card receives (GRO): `decap`
+  sends them through the stage the other way, whose near end merges them
+  and whose new program `deliver` sends them to their TUN. A UE's TCP stack
+  takes one large segment where it took many. A segment with no payload, an
+  ACK alone, goes to its TUN directly. Where Linux refuses GRO, TSO
+  off or a queue for each CPU at the stage, `load` warns and the segments
+  go to their TUN as before.
 - `icmp::echo_request`, `icmp::parse_echo` and `icmp::reply_to` take and
   give ICMPv6 Echo messages in IPv6 packets too. `Echo::source` and
   `Echo::destination` are `IpAddr`, and `echo_request` takes two addresses

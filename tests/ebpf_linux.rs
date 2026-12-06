@@ -8,7 +8,7 @@
 
 use std::ffi::{CStr, CString};
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1247,6 +1247,244 @@ async fn a_g_pdu_whose_ipv4_header_linux_refuses_is_not_carried() {
         assert!(quiet.is_err(), "the UE got what Linux refuses");
     }
     assert_eq!(fast_path.stats().downlink_packets, 1);
+}
+
+/// The ones' complement sum of `octets`, as a checksum.
+fn internet_checksum(octets: &[u8]) -> u16 {
+    let sum = octets
+        .chunks(2)
+        .map(|word| u32::from(u16::from_be_bytes([word[0], *word.get(1).unwrap_or(&0)])))
+        .sum::<u32>();
+    let sum = (sum & 0xffff) + (sum >> 16);
+    !((sum & 0xffff) + (sum >> 16)) as u16
+}
+
+/// A TCP segment of `payload` from `source` to `destination`, with sequence
+/// number `sequence`, as a sender's stack writes a segment of a stream: in
+/// IPv4 with Identification `id` and Don't Fragment set.
+fn tcp_segment(
+    source: SocketAddr,
+    destination: SocketAddr,
+    id: u16,
+    sequence: u32,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut tcp = [
+        &source.port().to_be_bytes()[..],
+        &destination.port().to_be_bytes(),
+        &sequence.to_be_bytes(),
+        &1u32.to_be_bytes(),
+        // A header of 20 octets, ACK, a window, the checksum and no urgent
+        // pointer.
+        &[0x50, 0x10, 0xff, 0xff, 0, 0, 0, 0],
+        payload,
+    ]
+    .concat();
+    let length = tcp.len() as u16;
+    let pseudo = match (source.ip(), destination.ip()) {
+        (IpAddr::V4(source), IpAddr::V4(destination)) => [
+            &source.octets()[..],
+            &destination.octets(),
+            &[0, 6],
+            &length.to_be_bytes(),
+        ]
+        .concat(),
+        (IpAddr::V6(source), IpAddr::V6(destination)) => [
+            &source.octets()[..],
+            &destination.octets(),
+            &u32::from(length).to_be_bytes(),
+            &[0, 0, 0, 6],
+        ]
+        .concat(),
+        _ => unreachable!("two families"),
+    };
+    let sum = internet_checksum(&[pseudo, tcp.clone()].concat());
+    tcp[16..18].copy_from_slice(&sum.to_be_bytes());
+    match (source.ip(), destination.ip()) {
+        (IpAddr::V4(source), IpAddr::V4(destination)) => {
+            let ip = [
+                &[0x45, 0][..],
+                &(20 + length).to_be_bytes(),
+                &id.to_be_bytes(),
+                &[0x40, 0, 64, 6, 0, 0],
+                &source.octets(),
+                &destination.octets(),
+            ]
+            .concat();
+            checksummed([ip, tcp].concat())
+        }
+        (IpAddr::V6(source), IpAddr::V6(destination)) => ipv6(source, destination, 6, &tcp),
+        _ => unreachable!("two families"),
+    }
+}
+
+/// The TCP segments that the tunnels bring down are merged on their way to
+/// their TUNs, as a network card merges what it receives (GRO): a burst of
+/// segments of a flow reaches its TUN in fewer packets, its octets in their
+/// order. The segments of two TUNs whose UEs share an address and the flow
+/// are not merged together. A packet of another protocol is not merged, nor
+/// a segment with no payload, an ACK, which has nothing to merge.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn the_tcp_segments_of_a_tunnel_reach_its_tun_merged() {
+    isolate();
+    // The peer behind a veth, N3, which takes a burst of G-PDUs at once, as
+    // a network card's queue gives them: one send of the peer's socket,
+    // which Linux splits into datagrams when the veth transmits it.
+    // SAFETY: gettid has no preconditions.
+    let here = unsafe { libc::gettid() }.to_string();
+    let peer = std::thread::spawn(move || {
+        // SAFETY: unshare only changes this thread's namespace.
+        assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0);
+        let veth = ["type", "veth", "peer", "name", "oxn3a", "netns", &here];
+        ip(&[&["link", "add", "oxn3b"], &veth[..]].concat());
+        let off = ["-K", "oxn3b", "tx-udp-segmentation", "off"];
+        assert!(
+            std::process::Command::new("ethtool")
+                .args(off)
+                .status()
+                .unwrap()
+                .success()
+        );
+        ip(&["addr", "add", "10.98.0.2/24", "dev", "oxn3b"]);
+        ip(&["link", "set", "oxn3b", "up"]);
+        std::net::UdpSocket::bind("10.98.0.2:2152").unwrap()
+    })
+    .join()
+    .unwrap();
+    ip(&["addr", "add", "10.98.0.1/24", "dev", "oxn3a"]);
+    ip(&["link", "set", "oxn3a", "up"]);
+    let fast_path = FastPath::load().unwrap();
+    let near = stages()
+        .into_iter()
+        .find(|name| name.ends_with('a'))
+        .unwrap();
+    let gnb = bind("10.98.0.1:2152").await;
+    let mut tunnels = Vec::new();
+    for ue in 1..=2u8 {
+        let remote = RemoteTunnel {
+            address: peer.local_addr().unwrap(),
+            teid: 0x7000 + u32::from(ue),
+        };
+        let teid = gnb.install(u32::from(ue), 1, remote, Some(9)).unwrap();
+        let routing = Routing::UeVrf {
+            vrf: Vrf::create(format!("oxr{ue}"), 29100 + u32::from(ue)).unwrap(),
+            addresses: Addresses::ipv4(UE),
+            metric: 1,
+        };
+        let port = TunPort::create(TunConfig::new(format!("oxu{ue}"), routing)).unwrap();
+        fast_path.add_tun(port.index()).unwrap();
+        let session = (u32::from(ue), 1);
+        shortcut(&fast_path, &gnb, session, remote, Some(9), port.index()).unwrap();
+        tunnels.push((teid, capture(port.name()), port));
+    }
+    let stage = capture(&near);
+    let gnb = gnb.local_addr().unwrap();
+    let server = SocketAddr::from((Ipv4Addr::new(203, 0, 113, 9), 80));
+    let datagram = ip::udp(
+        SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 80),
+        SocketAddrV4::new(UE, 4001),
+        b"downlink",
+    )
+    .unwrap();
+    let g_pdu = Packet::downlink(tunnels[0].0, 9, datagram)
+        .encode()
+        .unwrap();
+    peer.send_to(&g_pdu, gnb).unwrap();
+    // A stream in each family for each UE, of eight segments: their packets
+    // have one length, 1,040 octets, so that one send carries them all.
+    let flows = [
+        (server, SocketAddr::from((UE, 4000)), 1000),
+        (SocketAddr::V6(SERVER6), SocketAddr::from((UE6, 4000)), 980),
+    ];
+    let octets = |ue: usize, size: usize| -> Vec<u8> {
+        (0..8 * size).map(|i| (i % 251 + ue) as u8).collect()
+    };
+    // An ACK of each family to the first UE, which has nothing to merge.
+    for (source, destination, size) in flows {
+        let ack = tcp_segment(source, destination, 9, 8 * size as u32, b"");
+        let g_pdu = Packet::downlink(tunnels[0].0, 9, ack).encode().unwrap();
+        peer.send_to(&g_pdu, gnb).unwrap();
+    }
+    let mut burst = Vec::new();
+    for segment in 0..8 {
+        for (index, (teid, ..)) in tunnels.iter().enumerate() {
+            for (source, destination, size) in flows {
+                let payload = &octets(index, size)[segment * size..][..size];
+                let sequence = (segment * size) as u32;
+                let inner = tcp_segment(source, destination, segment as u16, sequence, payload);
+                burst.push(Packet::downlink(*teid, 9, inner).encode().unwrap());
+            }
+        }
+    }
+    let size = burst[0].len() as libc::c_int;
+    assert!(burst.iter().all(|g_pdu| g_pdu.len() == size as usize));
+    // SAFETY: an int and its length.
+    let status = unsafe {
+        libc::setsockopt(
+            std::os::fd::AsRawFd::as_raw_fd(&peer),
+            libc::SOL_UDP,
+            libc::UDP_SEGMENT,
+            (&raw const size).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(status, 0, "{}", io::Error::last_os_error());
+    peer.send_to(&burst.concat(), gnb).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    for (index, (_, capture, port)) in tunnels.iter().enumerate() {
+        let received = captured(capture);
+        for (source, _, size) in flows {
+            // Where the source address and the protocol are, and the length
+            // of the headers.
+            let (from, at, protocol, skip) = match source.ip() {
+                IpAddr::V4(ip) => (ip.octets().to_vec(), 12..16, 9, 40),
+                IpAddr::V6(ip) => (ip.octets().to_vec(), 8..24, 6, 60),
+            };
+            let packets: Vec<&Vec<u8>> = received
+                .iter()
+                .filter(|packet| packet.len() > skip && packet[at.clone()] == from[..])
+                .filter(|packet| packet[protocol] == 6)
+                .collect();
+            let stream: Vec<u8> = packets
+                .iter()
+                .flat_map(|packet| packet[skip..].to_vec())
+                .collect();
+            let name = port.name();
+            assert!(
+                stream == octets(index, size),
+                "{name}: the stream from {source} changed"
+            );
+            assert!(
+                packets.len() < 8,
+                "{name}: {} packets from {source}",
+                packets.len()
+            );
+            let acks = (received.iter())
+                .filter(|packet| packet.len() == skip && packet[at.clone()] == from[..])
+                .count();
+            assert_eq!(acks, usize::from(index == 0), "{name}: ACKs from {source}");
+        }
+    }
+    // What `decap` sent through the stage: the frames of its source
+    // address. The uplink crosses the stage the other way.
+    let merged: Vec<Vec<u8>> = captured(&stage)
+        .into_iter()
+        .filter(|frame| frame[6..8] == [0x02, 0x00])
+        .collect();
+    assert!(!merged.is_empty());
+    // A TCP segment with a payload, behind headers of 20 octets.
+    let data = |frame: &Vec<u8>| match [frame[12], frame[13]] {
+        [0x08, 0x00] => frame[23] == 6 && frame.len() > 14 + 40,
+        [0x86, 0xdd] => frame[20] == 6 && frame.len() > 14 + 60,
+        _ => false,
+    };
+    assert!(
+        merged.iter().all(data),
+        "a packet of another protocol, or with no payload, crossed the stage"
+    );
+    assert_eq!(fast_path.stats().downlink_packets, 35);
 }
 
 /// A G-PDU whose headers are not in the linear part of its packet, as a

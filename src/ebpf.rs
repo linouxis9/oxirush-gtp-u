@@ -45,7 +45,7 @@
 //!
 //! # The programs
 //!
-//! [`FastPath::load`] loads three TCX programs:
+//! [`FastPath::load`] loads four TCX programs:
 //!
 //! - `uplink`, at the egress of a TUN, hands the IPv4 and IPv6 packets of a
 //!   short-cut tunnel to the stage. The stage is a veth pair without checksum offload,
@@ -68,7 +68,18 @@
 //!   checksum, which a TCX program cannot: it is not told whether Linux or
 //!   the network card checked it, and that of a G-PDU from a socket of the
 //!   same host, on loopback or a veth, is still to be completed there. The
-//!   inner packet's own checksums are checked where it is delivered.
+//!   inner packet's own checksums are checked where it is delivered. It
+//!   sends a TCP segment with a payload, but for an IPv4 fragment, through
+//!   the stage the other way, from its far end to its near end, where Linux merges the
+//!   segments of a flow as it merges what a network card receives (GRO):
+//!   the UE's TCP stack then takes one large segment where it took many.
+//!   The near end merges on a queue for each CPU, and the far end has no
+//!   TSO, without which a veth merges nothing. The TUN's index, which the
+//!   packet carries in its Ethernet source address, keeps the flows of two
+//!   TUNs apart. Where Linux refuses these settings, `load` warns, and the
+//!   TCP packets go to their TUN as they come.
+//! - `deliver`, at the ingress of the stage's near end, sends what `decap`
+//!   sent through the stage, merged, to its TUN.
 //!
 //! The N3 interface of a tunnel is the one Linux routes it through, from the
 //! endpoint's address to the peer's: the loopback interface for a peer on the
@@ -289,7 +300,8 @@ impl FastPath {
     /// Load the programs and create the stage, a veth pair without checksum
     /// offload. The UEs' packets cross it before their encapsulation:
     /// transmitting through it splits the large segments of their TCP stack
-    /// and completes their checksums.
+    /// and completes their checksums. The TCP packets of the tunnels cross
+    /// it the other way after their decapsulation, and are merged there.
     ///
     /// It fails without TCX (Linux 6.6) or without the rights to load eBPF
     /// programs and create interfaces, and leaves nothing behind then. It
@@ -326,18 +338,31 @@ impl FastPath {
                 _ => {}
             }
         }
-        disable_tx_checksum(&near)?;
+        ethtool(
+            &near,
+            &mut [ETHTOOL_STXCSUM, 0],
+            "disable the stage's checksum offload",
+        )?;
+        // Without it the TCP packets of the tunnels go to their TUNs as they
+        // come.
+        let merging = merge_at(&near, &far)
+            .inspect_err(|error| {
+                tracing::warn!("the fast path does not merge the tunnels' TCP packets: {error}")
+            })
+            .map_or(0, |()| far_index);
 
         let mut ebpf = EbpfLoader::new()
             .override_global("STAGE", &index, true)
+            .override_global("FAR", &merging, true)
             .load(OBJECT)
             .map_err(|error| other("load the eBPF programs", error))?;
-        for name in ["uplink", "encap", "decap"] {
+        for name in ["uplink", "encap", "decap", "deliver"] {
             program(&mut ebpf, name)?
                 .load()
                 .map_err(|error| other("load the eBPF programs", error))?;
         }
         attach(&mut ebpf, "encap", &far, TcAttachType::Ingress)?;
+        attach(&mut ebpf, "deliver", &near, TcAttachType::Ingress)?;
         // Up only now: a stage that is up without its program is a dead
         // process's, which the next load removes.
         stage.netlink.set_up(index)?;
@@ -907,17 +932,22 @@ fn name_of(index: u32) -> io::Result<String> {
         .into_owned())
 }
 
-/// Clear the TX checksum offload of device `name`.
-fn disable_tx_checksum(name: &str) -> io::Result<()> {
+const ETHTOOL_STXCSUM: u32 = 0x17;
+const ETHTOOL_STSO: u32 = 0x1f;
+const ETHTOOL_SGRO: u32 = 0x2c;
+const ETHTOOL_GCHANNELS: u32 = 0x3c;
+const ETHTOOL_SCHANNELS: u32 = 0x3d;
+
+/// Run on device `name` the ethtool command whose structure is `data`,
+/// which starts with the command; `what` names it in an error.
+fn ethtool<const N: usize>(name: &str, data: &mut [u32; N], what: &str) -> io::Result<()> {
     const SIOCETHTOOL: libc::Ioctl = 0x8946;
-    const ETHTOOL_STXCSUM: u32 = 0x17;
-    let mut value = [ETHTOOL_STXCSUM, 0];
     // SAFETY: ifreq is plain data, for which all zeros is valid.
     let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
     for (target, byte) in request.ifr_name.iter_mut().zip(name.bytes()) {
         *target = byte as libc::c_char;
     }
-    request.ifr_ifru.ifru_data = value.as_mut_ptr().cast();
+    request.ifr_ifru.ifru_data = data.as_mut_ptr().cast();
     // SAFETY: a new descriptor, owned from here on.
     let socket = unsafe {
         let socket = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
@@ -926,12 +956,26 @@ fn disable_tx_checksum(name: &str) -> io::Result<()> {
         }
         OwnedFd::from_raw_fd(socket)
     };
-    // SAFETY: the request and the value it points to outlive the call.
+    // SAFETY: the request and the data it points to outlive the call.
     if unsafe { libc::ioctl(socket.as_raw_fd(), SIOCETHTOOL, &mut request) } < 0 {
-        return Err(context(
-            io::Error::last_os_error(),
-            "disable the stage's checksum offload",
-        ));
+        return Err(context(io::Error::last_os_error(), what));
+    }
+    Ok(())
+}
+
+/// Have the near end of the stage `near` and `far` merge what the far end
+/// sends it (GRO), on as many queues as there are CPUs, each with its NAPI.
+/// veth merges only what a device without TSO sends it.
+fn merge_at(near: &str, far: &str) -> io::Result<()> {
+    ethtool(near, &mut [ETHTOOL_SGRO, 1], "turn GRO on at the stage")?;
+    ethtool(far, &mut [ETHTOOL_STSO, 0], "turn TSO off at the stage")?;
+    // max_rx, max_tx, max_other, max_combined, rx_count, tx_count,
+    // other_count, combined_count.
+    for (end, count, max) in [(near, 5, 1), (far, 6, 2)] {
+        let mut channels = [ETHTOOL_GCHANNELS, 0, 0, 0, 0, 0, 0, 0, 0];
+        ethtool(end, &mut channels, "read the stage's queues")?;
+        (channels[0], channels[count]) = (ETHTOOL_SCHANNELS, channels[max]);
+        ethtool(end, &mut channels, "give the stage a queue for each CPU")?;
     }
     Ok(())
 }

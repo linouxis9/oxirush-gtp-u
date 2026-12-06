@@ -28,9 +28,9 @@ mod layout;
 use layout::*;
 
 const ETH: usize = 14;
-/// What `decap` reads of a G-PDU at most: up to the ports of an IPv6
-/// packet behind the longest GTP-U header that it handles.
-const LINEAR: usize = ETH + IP + UDP + 16 + IPV6 + 4;
+/// What `decap` reads of a G-PDU at most: up to the data offset of the TCP
+/// header of an IPv6 packet behind the longest GTP-U header that it handles.
+const LINEAR: usize = ETH + IP + UDP + 16 + IPV6 + 13;
 const ETH_P_IP: u16 = 0x0800;
 const ETH_P_IPV6: u16 = 0x86dd;
 const IP: usize = 20;
@@ -69,6 +69,17 @@ static STATS: PerCpuArray<u64> = PerCpuArray::with_max_entries(DOWNLINK_PACKETS 
 #[unsafe(no_mangle)]
 static STAGE: Global<u32> = Global::new(0);
 
+/// The stage's far end, through which `decap` sends the TCP packets of the
+/// tunnels to the near end, which merges them (GRO) before `deliver` hands
+/// them to their TUNs: the TUN's receiver, the UE's TCP stack, then takes
+/// one large segment where it took many.
+#[unsafe(no_mangle)]
+static FAR: Global<u32> = Global::new(0);
+
+/// The first two octets of the source address that `decap` gives a packet
+/// that it sends through the stage, before the TUN's index.
+const MERGED: [u8; 2] = [0x02, 0x00];
+
 #[inline(always)]
 fn count(counter: u32) {
     if let Some(value) = STATS.get_ptr_mut(counter) {
@@ -82,6 +93,14 @@ fn count(counter: u32) {
 fn mix(hash: u32, octets: &[u8], at: usize) -> u32 {
     let word = u32::from_be_bytes([octets[at], octets[at + 1], octets[at + 2], octets[at + 3]]);
     (hash ^ word).wrapping_mul(0x9e37_79b1).rotate_left(13)
+}
+
+/// Whether the TCP segment at `offset`, `length` octets with its header, has
+/// a payload. A segment without one, an ACK alone, has nothing for GRO to
+/// merge: the stage would only delay it.
+#[inline(always)]
+fn has_payload(ctx: &TcContext, offset: usize, length: u32) -> bool {
+    at::<13>(ctx, offset).is_some_and(|tcp| length > u32::from(tcp[12] >> 4) * 4)
 }
 
 /// Whether the transport protocol `protocol` has its ports in the first
@@ -321,7 +340,7 @@ pub fn decap(ctx: TcContext) -> i32 {
     // TCP, UDP and SCTP, for the RPS of the TUN: Linux would otherwise run
     // its flow dissector for it on this CPU, which carries all of a UPF's
     // downlink.
-    let (flags, hash) = match inner[0] >> 4 {
+    let (flags, hash, tcp) = match inner[0] >> 4 {
         4 => {
             let header = usize::from(inner[0] & 0x0f) * 4;
             let protocol = inner[9];
@@ -338,7 +357,12 @@ pub fn decap(ctx: TcContext) -> i32 {
             {
                 hash = mix(hash, ports, 0);
             }
-            (BPF_F_ADJ_ROOM_DECAP_L3_IPV4, hash)
+            let total = u32::from(inner[2]) << 8 | u32::from(inner[3]);
+            let segment = total.saturating_sub(header as u32);
+            let tcp = protocol == IPPROTO_TCP
+                && fragment == 0
+                && has_payload(&ctx, ETH + size + header, segment);
+            (BPF_F_ADJ_ROOM_DECAP_L3_IPV4, hash, tcp)
         }
         6 => {
             let protocol = inner[6];
@@ -370,7 +394,9 @@ pub fn decap(ctx: TcContext) -> i32 {
             {
                 hash = mix(hash, ports, 0);
             }
-            (BPF_F_ADJ_ROOM_DECAP_L3_IPV6, hash)
+            let segment = u32::from(inner[4]) << 8 | u32::from(inner[5]);
+            let tcp = protocol == IPPROTO_TCP && has_payload(&ctx, ETH + size + IPV6, segment);
+            (BPF_F_ADJ_ROOM_DECAP_L3_IPV6, hash, tcp)
         }
         _ => return pass,
     };
@@ -382,13 +408,48 @@ pub fn decap(ctx: TcContext) -> i32 {
         return pass;
     }
     count(DOWNLINK_PACKETS);
-    // SAFETY: helpers. The hash of the G-PDU is that of its outer flow: all
+    // SAFETY: a helper. The hash of the G-PDU is that of its outer flow: all
     // of a UPF's downlink would go to one of the CPUs that the TUN's RPS
     // spreads over. RPS takes no hash of 0.
-    unsafe {
-        bpf_set_hash(skb, (hash ^ hash >> 16) | 1);
-        bpf_redirect(tun, u64::from(BPF_F_INGRESS)) as i32
+    unsafe { bpf_set_hash(skb, (hash ^ hash >> 16) | 1) };
+    let far = FAR.load();
+    if tcp && far != 0 {
+        // Through the stage, to be merged. GRO merges the packets of a flow
+        // whose Ethernet headers are the same: the TUN's index in the
+        // source address keeps the flows of two TUNs apart. A destination
+        // that is not the near end's has Linux drop a packet there that
+        // `deliver` did not take. A packet whose header could not be
+        // written goes unmerged.
+        let [a, b, c, d] = tun.to_be_bytes();
+        let [e, f] = if flags == u64::from(BPF_F_ADJ_ROOM_DECAP_L3_IPV4) {
+            ETH_P_IP.to_be_bytes()
+        } else {
+            ETH_P_IPV6.to_be_bytes()
+        };
+        let header = [0, 0, 0, 0, 0, 0, MERGED[0], MERGED[1], a, b, c, d, e, f];
+        if ctx.store(0, &header, 0).is_ok() {
+            // SAFETY: a helper.
+            return unsafe { bpf_redirect(far, 0) as i32 };
+        }
     }
+    // SAFETY: a helper.
+    unsafe { bpf_redirect(tun, u64::from(BPF_F_INGRESS)) as i32 }
+}
+
+/// Ingress of the stage's near end: the TCP packets that `decap` sent
+/// through the stage, merged, go to the TUN whose index their source
+/// address holds.
+#[classifier]
+pub fn deliver(ctx: TcContext) -> i32 {
+    let Some(header) = at::<ETH>(&ctx, 0) else {
+        return NEXT;
+    };
+    if header[6..8] != MERGED {
+        return NEXT;
+    }
+    let tun = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
+    // SAFETY: a helper.
+    unsafe { bpf_redirect(tun, u64::from(BPF_F_INGRESS)) as i32 }
 }
 
 #[panic_handler]
