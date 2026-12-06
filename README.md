@@ -359,7 +359,7 @@ sends goes into the tunnel.
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::net::Ipv4Addr;
 
-    use oxirush_gtp_u::tun::{Routing, TunConfig};
+    use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig};
     use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
     use oxirush_gtp_u::{Endpoint, RemoteTunnel};
 
@@ -373,7 +373,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // TUN's packets both ways, and closes the TUN with the tunnel.
     let ue = Ipv4Addr::new(10, 45, 0, 2);
     let routing = Routing::UePolicy {
-        address: ue,
+        addresses: Addresses::ipv4(ue),
         table: 100,
         priority: 100,
     };
@@ -402,6 +402,40 @@ unshare --user --map-root-user --net sh -c 'ip link set lo up && target/debug/ex
 Where users may not create user namespaces, as on Ubuntu, use `sudo
 unshare --net` instead of `unshare --user --map-root-user --net`.
 
+A UE's sessions can share a VRF, named by its IMSI, and have IPv6. An
+IPv6 session gives the interface identifier that the network sent: once
+the tunnel carries the TUN, Linux solicits a router in it, and makes the
+address from the prefix of the answer.
+
+```rust,no_run
+#[cfg(target_os = "linux")]
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    use oxirush_gtp_u::tun::{Addresses, Ipv6, Routing, TunConfig, Vrf};
+    use oxirush_gtp_u::{Endpoint, RemoteTunnel};
+
+    let (gnb, _received) = Endpoint::bind("192.0.2.1:2152".parse()?).await?;
+    gnb.install(1, 5, RemoteTunnel::new("192.0.2.2:2152".parse()?, 0x1001), Some(9))?;
+
+    // The UE's VRF refuses a family that none of its sessions has, rather
+    // than leave by the host's routes. A program bound to it uses the
+    // sessions of the lowest metric.
+    let vrf = Vrf::create("208930000000001", 1001)?;
+    let addresses = Addresses::ipv4v6(
+        "10.45.0.2".parse()?,
+        Ipv6::InterfaceIdentifier(0x1111_2222_3333_4444),
+    );
+    let routing = Routing::UeVrf { vrf: vrf.clone(), addresses, metric: 1 };
+    let config = TunConfig::new("ue0", routing).with_altname("internet.5.208930000000001");
+    gnb.attach_tun(1, 5, config)?;
+    Ok(())
+}
+```
+
+A program that reads the TUN itself makes it with `TunPort::create`, calls
+`add_link_local` once it carries what the TUN gives, and learns the
+addresses from `ipv6_addresses`.
+
 ## Carry the tunnel in the kernel
 
 With the `ebpf` feature, on Linux 6.6, eBPF programs carry the packets of a
@@ -415,7 +449,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::net::{Ipv4Addr, SocketAddrV4};
 
     use oxirush_gtp_u::ebpf::FastPath;
-    use oxirush_gtp_u::tun::{Routing, TunConfig};
+    use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig};
     use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
     use oxirush_gtp_u::{Endpoint, RemoteTunnel};
 
@@ -432,7 +466,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // tunnel through it: the kernel carries the tunnel's packets.
     let ue = Ipv4Addr::new(10, 45, 0, 2);
     let routing = Routing::UePolicy {
-        address: ue,
+        addresses: Addresses::ipv4(ue),
         table: 100,
         priority: 100,
     };
@@ -472,10 +506,11 @@ sudo unshare --net sh -c 'ip link set lo up && target/debug/examples/fast_path'
 - The test peer is not a UPF or an SGW: it has no PFCP, no QoS, no
   charging and no routing beyond its echo service and its TUNs.
 - It has no GTP' and no versions 0 and 2 of GTP.
-- The UDP helpers of `ip`, the TUN routing and the fast path are IPv4 only.
-  `icmp` has ICMPv6, of the echo and of Neighbor Discovery alone: no error
-  message of RFC 4443 §3, no Redirect and no SEND options. The codec and
-  the endpoint carry any payload.
+- The UDP helpers of `ip`, the fast path and the test peer's TUN are IPv4
+  only; a UE's TUN has IPv4, IPv6 or both. `icmp` has ICMPv6, of the echo
+  and of Neighbor Discovery alone: no error message of RFC 4443 §3, no
+  Redirect and no SEND options. The codec and the endpoint carry any
+  payload.
 - Off Linux, `tun` and `ebpf` add nothing; `ebpf` also adds nothing on 32-bit
   x86 and on big-endian targets.
 

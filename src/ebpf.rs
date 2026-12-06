@@ -13,7 +13,7 @@
 //!
 //! ```no_run
 //! use oxirush_gtp_u::ebpf::FastPath;
-//! use oxirush_gtp_u::tun::{Routing, TunConfig};
+//! use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig};
 //! use oxirush_gtp_u::{Endpoint, RemoteTunnel};
 //!
 //! # #[tokio::main(flavor = "current_thread")]
@@ -25,7 +25,7 @@
 //! let remote = RemoteTunnel::new("192.0.2.2:2152".parse().unwrap(), 0x1001);
 //! let teid = gnb.install(1, 5, remote, Some(9))?;
 //! let routing = Routing::UePolicy {
-//!     address: "10.45.0.2".parse().unwrap(),
+//!     addresses: Addresses::ipv4("10.45.0.2".parse().unwrap()),
 //!     table: 100,
 //!     priority: 100,
 //! };
@@ -1222,7 +1222,7 @@ mod tests {
             let fast_path = FastPath::load().unwrap();
             let ue = Ipv4Addr::new(198, 18, 0, 2);
             let routing = crate::tun::Routing::UePolicy {
-                address: ue,
+                addresses: crate::tun::Addresses::ipv4(ue),
                 table: 29100,
                 priority: 15100,
             };

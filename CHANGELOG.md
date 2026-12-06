@@ -25,6 +25,24 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   Discovery.
 - The fuzz target `icmpv6`, and Wireshark's ICMPv6 dissector in the
   Wireshark test.
+- IPv6 for a UE's TUN. `tun::Addresses` is a session's IPv4 address, its
+  IPv6 (`tun::Ipv6`: the interface identifier that the network gave, or an
+  address) or both. A TUN with IPv6 gets, while it is down, the IPv6
+  settings that decide what Linux sends through it by itself and how it
+  takes a Router Advertisement, whatever the host's defaults are.
+  `TunPort::add_link_local` gives it `fe80::IID`, after which Linux
+  solicits a router; `Endpoint::attach_tun` calls it once the tunnel
+  carries the TUN. `TunPort::ipv6_addresses` tells the global addresses
+  that Linux gives the TUN, each once; in policy mode each has a rule by
+  its prefix. One watcher of the addresses serves a network namespace.
+- `tun::Vrf`, a UE's VRF, which the TUNs of its sessions share and the last
+  of them removes. Its table has an unreachable default route of each
+  family, so that a family that no session has is refused in the VRF. Its
+  alias names the process that made it, and `Vrf::create` removes a VRF of
+  that name that an ended process left, with no device in it. Its table is
+  its own: `Vrf::create` refuses a table that another VRF has, and the
+  table's two routes go with the VRF.
+- `TunConfig::altname`, an alternative name of the TUN.
 
 ### Changed
 
@@ -35,6 +53,10 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   answers an ICMPv6 Echo Request.
 - `Error::UnexpectedPacket` displays "unexpected packet", not "unexpected
   IPv4 packet".
+- `Routing::UePolicy` takes `addresses` instead of `address`, and its rules
+  have the same priority for both families. `Routing::UeVrf` takes a `Vrf`,
+  `addresses` and the `metric` of the session's default routes, instead of
+  `address`, `table` and `vrf_name`.
 
 ### Fixed
 

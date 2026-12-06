@@ -14,7 +14,7 @@ use std::net::Ipv4Addr;
 use std::process::Stdio;
 use std::time::Duration;
 
-use oxirush_gtp_u::tun::{Routing, TunConfig, TunPort};
+use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig, TunPort, Vrf};
 use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
 use oxirush_gtp_u::{Endpoint, ExtensionHeader, Packet, RemoteTunnel};
 use tokio::process::Command;
@@ -291,7 +291,7 @@ async fn ue_policy_routes_the_ue_s_traffic_through_the_tun() {
     isolate();
     let address = Ipv4Addr::new(198, 19, 0, 2);
     let routing = Routing::UePolicy {
-        address,
+        addresses: Addresses::ipv4(address),
         table: 29001,
         priority: 15001,
     };
@@ -318,7 +318,7 @@ async fn clones_share_the_tun_which_goes_with_the_last_one() {
     isolate();
     let address = Ipv4Addr::new(198, 19, 0, 8);
     let routing = Routing::UePolicy {
-        address,
+        addresses: Addresses::ipv4(address),
         table: 29005,
         priority: 15005,
     };
@@ -348,9 +348,9 @@ async fn ue_vrf_routes_the_vrf_s_traffic_through_the_tun() {
     isolate();
     let address = Ipv4Addr::new(198, 19, 0, 3);
     let routing = Routing::UeVrf {
-        address,
-        table: 29002,
-        vrf_name: "oxr0".into(),
+        vrf: Vrf::create("oxr0", 29002).unwrap(),
+        addresses: Addresses::ipv4(address),
+        metric: 1,
     };
     let port = TunPort::create(TunConfig::new("oxv0", routing)).unwrap();
     let destination = Ipv4Addr::new(203, 0, 113, 2);
@@ -376,7 +376,7 @@ async fn rejects_names_in_use_and_cleans_up_a_failed_setup() {
     .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
     let policy = |address| Routing::UePolicy {
-        address,
+        addresses: Addresses::ipv4(address),
         table: 29003,
         priority: 15003,
     };
@@ -400,7 +400,7 @@ async fn rejects_names_in_use_and_cleans_up_a_failed_setup() {
         (
             "oxc0",
             Routing::UePolicy {
-                address: Ipv4Addr::LOCALHOST,
+                addresses: Addresses::ipv4(Ipv4Addr::LOCALHOST),
                 table: 254,
                 priority: 1,
             },
@@ -408,7 +408,7 @@ async fn rejects_names_in_use_and_cleans_up_a_failed_setup() {
         (
             "oxc0",
             Routing::UePolicy {
-                address: Ipv4Addr::LOCALHOST,
+                addresses: Addresses::ipv4(Ipv4Addr::LOCALHOST),
                 table: 1,
                 priority: 32766,
             },
@@ -545,7 +545,7 @@ async fn upf_routes_32_tun_sessions_without_crossing_teids() {
 /// The TUN `name` of the UE at 198.19.1.`host`, for an endpoint's tunnel.
 fn ue_tun(name: &str, host: u8) -> TunConfig {
     let routing = Routing::UePolicy {
-        address: Ipv4Addr::new(198, 19, 1, host),
+        addresses: Addresses::ipv4(Ipv4Addr::new(198, 19, 1, host)),
         table: 29100 + u32::from(host),
         priority: 15100 + u32::from(host),
     };
@@ -655,7 +655,7 @@ async fn an_endpoint_s_tuns_close_with_a_ue_s_tunnels_shutdown_and_the_last_clon
 async fn linux_sends_nothing_unasked_through_a_tun() {
     isolate();
     let routing = Routing::UePolicy {
-        address: Ipv4Addr::new(198, 19, 0, 6),
+        addresses: Addresses::ipv4(Ipv4Addr::new(198, 19, 0, 6)),
         table: 29004,
         priority: 15004,
     };
@@ -679,7 +679,7 @@ async fn linux_sends_nothing_unasked_through_a_tun_on_a_host_that_forwards() {
     isolate();
     fs::write("/proc/sys/net/ipv6/conf/all/forwarding", "1").unwrap();
     let routing = Routing::UePolicy {
-        address: Ipv4Addr::new(198, 19, 0, 7),
+        addresses: Addresses::ipv4(Ipv4Addr::new(198, 19, 0, 7)),
         table: 29005,
         priority: 15005,
     };

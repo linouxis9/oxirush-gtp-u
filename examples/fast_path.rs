@@ -14,7 +14,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::net::{Ipv4Addr, SocketAddrV4};
 
     use oxirush_gtp_u::ebpf::FastPath;
-    use oxirush_gtp_u::tun::{Routing, TunConfig};
+    use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig};
     use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
     use oxirush_gtp_u::{Endpoint, RemoteTunnel};
 
@@ -31,7 +31,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // tunnel through it: the kernel carries the tunnel's packets.
     let ue = Ipv4Addr::new(10, 45, 0, 2);
     let routing = Routing::UePolicy {
-        address: ue,
+        addresses: Addresses::ipv4(ue),
         table: 100,
         priority: 100,
     };

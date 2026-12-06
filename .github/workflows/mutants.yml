@@ -72,7 +72,7 @@ jobs:
         with:
           tool: cargo-mutants@27.1.0
       # The tests of the job `tun` of the CI, and those of the library, with the ignored
-      # ones; the four that use a VRF are skipped without its module, as there.
+      # ones; those that use a VRF are skipped without its module, as there.
       - name: Load the vrf module
         id: vrf
         run: |
@@ -82,14 +82,14 @@ jobs:
             echo "skip=" >> "$GITHUB_OUTPUT"
           else
             echo "::warning::no vrf kernel module: the VRF tests are skipped"
-            echo "skip=--skip ue_vrf --skip carried_in_the_kernel --skip handover --skip first_short_cut --skip another_port" >> "$GITHUB_OUTPUT"
+            echo "skip=--skip vrf --skip carried_in_the_kernel --skip handover --skip first_short_cut --skip another_port" >> "$GITHUB_OUTPUT"
           fi
       - run: |
           cargo mutants --config .cargo/mutants-privileged.toml -j 1 \
             --shard ${{ matrix.shard }}/2 --sharding round-robin \
             -- --lib --bins --test codec_properties --test endpoint --test paths \
             --test peer_limits --test upf_sim --test tun_linux --test tun_cleanup \
-            --test ebpf_linux \
+            --test tun_ipv6 --test ebpf_linux \
             -- --include-ignored ${{ steps.vrf.outputs.skip }} || [ $? -eq 3 ]
           test ! -s mutants.out/missed.txt
         env:

@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use aya::programs::{SchedClassifier, TcAttachType};
 use oxirush_gtp_u::ebpf::FastPath;
-use oxirush_gtp_u::tun::{Routing, TunConfig, TunPort};
+use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig, TunPort, Vrf};
 use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
 use oxirush_gtp_u::{Endpoint, Packet, RemoteTunnel, ip};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -172,9 +172,9 @@ async fn bind(address: &str) -> Endpoint {
 /// only, as the UPF's N6 is in the same namespace.
 fn ue_tun(fast_path: &FastPath) -> TunPort {
     let routing = Routing::UeVrf {
-        address: UE,
-        table: 29100,
-        vrf_name: "oxr1".into(),
+        vrf: Vrf::create("oxr1", 29100).unwrap(),
+        addresses: Addresses::ipv4(UE),
+        metric: 1,
     };
     let port = TunPort::create(TunConfig::new("oxu1", routing)).unwrap();
     fast_path.add_tun(port.index()).unwrap();
@@ -477,7 +477,7 @@ async fn tunnels_keep_their_teids_and_qfis_apart_and_match_the_encoder() {
         let teid = gnb.install(u32::from(i), 1, remote, qfi).unwrap();
         let address = Ipv4Addr::new(198, 19, 1, i);
         let routing = Routing::UePolicy {
-            address,
+            addresses: Addresses::ipv4(address),
             table: 29100 + u32::from(i),
             priority: 15100 + u32::from(i),
         };
@@ -576,7 +576,7 @@ async fn only_plain_ipv4_g_pdus_of_short_cut_tunnels_leave_userspace() {
     let teid = gnb.install(1, 1, remote, Some(9)).unwrap();
     let other = gnb.install(2, 1, remote, Some(9)).unwrap();
     let routing = Routing::UePolicy {
-        address: UE,
+        addresses: Addresses::ipv4(UE),
         table: 29100,
         priority: 15100,
     };
@@ -657,7 +657,7 @@ async fn short_cut_tunnel(fast_path: &FastPath, teid: u32) -> (Endpoint, UdpSock
     };
     let local_teid = gnb.install(1, 1, remote, Some(9)).unwrap();
     let routing = Routing::UePolicy {
-        address: UE,
+        addresses: Addresses::ipv4(UE),
         table: 29100,
         priority: 15100,
     };
@@ -813,7 +813,7 @@ async fn a_peer_on_this_host_is_reached_through_loopback_whatever_its_address() 
     };
     let teid = gnb.install(1, 1, remote, Some(9)).unwrap();
     let routing = Routing::UePolicy {
-        address: UE,
+        addresses: Addresses::ipv4(UE),
         table: 29100,
         priority: 15100,
     };
@@ -884,7 +884,7 @@ async fn a_peer_on_another_host_is_reached_through_the_interface_of_its_route() 
     };
     let teid = gnb.install(1, 1, remote, Some(9)).unwrap();
     let routing = Routing::UePolicy {
-        address: UE,
+        addresses: Addresses::ipv4(UE),
         table: 29100,
         priority: 15100,
     };
@@ -943,7 +943,7 @@ async fn two_fast_paths_share_an_n3_interface() {
         let teid = gnb.install(1, 1, remote, Some(9)).unwrap();
         let address = Ipv4Addr::new(198, 19, 2, i);
         let routing = Routing::UePolicy {
-            address,
+            addresses: Addresses::ipv4(address),
             table: 29100 + u32::from(i),
             priority: 15100 + u32::from(i),
         };
@@ -976,7 +976,7 @@ async fn two_fast_paths_share_an_n3_interface() {
 /// A policy-routed TUN of a UE at `address`, on the fast path.
 fn policy_tun(fast_path: &FastPath, name: &str, address: Ipv4Addr, table: u32) -> TunPort {
     let routing = Routing::UePolicy {
-        address,
+        addresses: Addresses::ipv4(address),
         table,
         priority: 15100 + (table - 29100),
     };
@@ -1203,7 +1203,7 @@ async fn a_tun_that_the_endpoint_attached_is_short_cut_by_its_index() {
     let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x7001);
     let teid = gnb.install(1, 1, remote, Some(9)).unwrap();
     let routing = Routing::UePolicy {
-        address: UE,
+        addresses: Addresses::ipv4(UE),
         table: 29100,
         priority: 15100,
     };

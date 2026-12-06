@@ -10,7 +10,7 @@ use std::io;
 use std::net::Ipv4Addr;
 use std::os::fd::AsRawFd;
 
-use oxirush_gtp_u::tun::{Routing, TunConfig, TunPort};
+use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig, TunPort};
 
 fn isolate() {
     // SAFETY: only the calling test thread enters a fresh network namespace.
@@ -65,7 +65,7 @@ async fn close_uses_the_creation_namespace_and_preserves_other_links() {
     let port = TunPort::create(TunConfig::new(
         "scope_tun",
         Routing::UePolicy {
-            address: Ipv4Addr::new(198, 19, 0, 20),
+            addresses: Addresses::ipv4(Ipv4Addr::new(198, 19, 0, 20)),
             table: 1000,
             priority: 1000,
         },
@@ -97,7 +97,7 @@ async fn close_accepts_externally_removed_resources() {
     let port = TunPort::create(TunConfig::new(
         "gone_tun",
         Routing::UePolicy {
-            address: Ipv4Addr::new(198, 19, 0, 22),
+            addresses: Addresses::ipv4(Ipv4Addr::new(198, 19, 0, 22)),
             table: 1002,
             priority: 1002,
         },

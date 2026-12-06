@@ -34,7 +34,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use aya::programs::{SchedClassifier, TcAttachType, loaded_programs};
 use oxirush_gtp_u::ebpf::FastPath;
-use oxirush_gtp_u::tun::{Routing, TunConfig};
+use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig, Vrf};
 use oxirush_gtp_u::{Endpoint, RemoteTunnel};
 
 /// The near end of N3, the gNB's address.
@@ -490,12 +490,13 @@ impl Gnb {
             let ran = index as u32;
             let teid = endpoint.install(ran, 1, remote, Some(QFI)).unwrap();
             let name = format!("oxb{index:08x}");
-            let routing = Routing::UeVrf {
-                address: ue(index),
-                table: 20000 + index as u32,
-                vrf_name: format!("oxbv{index:08x}"),
-            };
             let at = Instant::now();
+            // The UE's VRF, which its TUN holds.
+            let routing = Routing::UeVrf {
+                vrf: Vrf::create(format!("oxbv{index:08x}"), 20000 + index as u32).unwrap(),
+                addresses: Addresses::ipv4(ue(index)),
+                metric: 1,
+            };
             let tun = endpoint
                 .attach_tun(ran, 1, TunConfig::new(name.clone(), routing))
                 .unwrap();

@@ -513,6 +513,13 @@ impl Endpoint {
     /// and Error Indications, and a G-PDU that has no packet, only its
     /// extension headers.
     ///
+    /// A session with an interface identifier
+    /// ([`Ipv6::InterfaceIdentifier`](crate::tun::Ipv6::InterfaceIdentifier))
+    /// has its link-local address once the tunnel carries what Linux routes
+    /// into the TUN: Linux then solicits a router in the tunnel, and takes
+    /// the address of the prefix that the Router Advertisement gives
+    /// ([`TunPort::ipv6_addresses`]).
+    ///
     /// The TUN closes with its tunnel: on [`remove`](Self::remove),
     /// [`remove_ran`](Self::remove_ran) and [`shutdown`](Self::shutdown),
     /// and when the last clone of the endpoint is dropped. Installing the
@@ -553,10 +560,13 @@ impl Endpoint {
             self.shared.routes.clone(),
             key,
         ));
+        let tun = TunAttachment { port, reader };
+        // Linux solicits a router once the TUN has its link-local address:
+        // the reader carries the solicitation in the tunnel. On an error
+        // `tun` stops its reader and closes the TUN.
+        tun.port.add_link_local()?;
         // Unless the tunnel went away or got a TUN meanwhile.
-        self.shared
-            .routes
-            .attach_tun(key, TunAttachment { port, reader })?;
+        self.shared.routes.attach_tun(key, tun)?;
         Ok(index)
     }
 

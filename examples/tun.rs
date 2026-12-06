@@ -15,7 +15,7 @@
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::net::Ipv4Addr;
 
-    use oxirush_gtp_u::tun::{Routing, TunConfig};
+    use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig};
     use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
     use oxirush_gtp_u::{Endpoint, RemoteTunnel};
 
@@ -29,7 +29,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // TUN's packets both ways, and closes the TUN with the tunnel.
     let ue = Ipv4Addr::new(10, 45, 0, 2);
     let routing = Routing::UePolicy {
-        address: ue,
+        addresses: Addresses::ipv4(ue),
         table: 100,
         priority: 100,
     };

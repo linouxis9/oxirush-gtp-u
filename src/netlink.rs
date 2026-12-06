@@ -2,17 +2,19 @@
 //! acknowledgement, which comes at once, and a second at most.
 
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::AsRawFd;
 use std::time::Duration;
 
 use netlink_packet_core::{
-    NLM_F_ACK, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REQUEST, NetlinkHeader, NetlinkMessage,
-    NetlinkPayload,
+    NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST, NetlinkHeader,
+    NetlinkMessage, NetlinkPayload,
 };
-use netlink_packet_route::address::{AddressAttribute, AddressMessage};
+use netlink_packet_route::address::{
+    AddressAttribute, AddressFlags, AddressHeaderFlags, AddressMessage, AddressScope,
+};
 use netlink_packet_route::link::{
-    InfoData, InfoKind, InfoVrf, LinkAttribute, LinkFlags, LinkInfo, LinkMessage,
+    InfoData, InfoKind, InfoVrf, LinkAttribute, LinkFlags, LinkInfo, LinkMessage, Prop,
 };
 use netlink_packet_route::route::{
     RouteAddress, RouteAttribute, RouteMessage, RouteProtocol, RouteScope, RouteType,
@@ -25,12 +27,26 @@ use netlink_sys::{Socket, SocketAddr};
 /// The main routing table.
 pub(crate) const MAIN_TABLE: u32 = 254;
 
-/// A policy routing rule: packets from `source` use `table`.
-#[derive(Clone, Copy, Debug)]
+/// A policy routing rule: packets from `source/prefix` use `table`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Rule {
-    pub source: Ipv4Addr,
+    pub source: IpAddr,
+    pub prefix: u8,
     pub table: u32,
     pub priority: u32,
+}
+
+/// The highest metric of a route: that of the unreachable default route of
+/// a VRF's table, which every other route of the table goes before
+/// (Documentation/networking/vrf.rst).
+pub(crate) const LAST_METRIC: u32 = 4278198272;
+
+/// A global IPv6 address of a link, as Linux announces it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Ipv6Address {
+    pub index: u32,
+    pub address: Ipv6Addr,
+    pub prefix: u8,
 }
 
 /// How long a request waits for the kernel's answer. The kernel answers
@@ -135,6 +151,44 @@ impl Netlink {
                             };
                         }
                         NetlinkPayload::InnerMessage(message) => answer = Some(message),
+                        _ => {}
+                    }
+                }
+                // Messages are aligned to 4 octets.
+                let length = (reply.header.length as usize + 3) & !3;
+                if length == 0 || length >= datagram.len() {
+                    break;
+                }
+                datagram = &datagram[length..];
+            }
+        }
+    }
+
+    /// Send the dump request `message` and return what the kernel answers,
+    /// up to its end.
+    fn dump(&mut self, message: RouteNetlinkMessage) -> io::Result<Vec<RouteNetlinkMessage>> {
+        self.sequence = self.sequence.wrapping_add(1);
+        let mut header = NetlinkHeader::default();
+        header.flags = NLM_F_REQUEST | NLM_F_DUMP;
+        header.sequence_number = self.sequence;
+        let mut request = NetlinkMessage::new(header, NetlinkPayload::from(message));
+        request.finalize();
+        let mut bytes = vec![0; request.buffer_len()];
+        request.serialize(&mut bytes);
+        self.socket.send(&bytes, 0)?;
+        let mut buffer = Vec::with_capacity(65536);
+        let mut answers = Vec::new();
+        loop {
+            self.receive(&mut buffer)?;
+            let mut datagram = buffer.as_slice();
+            while !datagram.is_empty() {
+                let reply = NetlinkMessage::<RouteNetlinkMessage>::deserialize(datagram)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                if reply.header.sequence_number == self.sequence {
+                    match reply.payload {
+                        NetlinkPayload::Done(_) => return Ok(answers),
+                        NetlinkPayload::Error(error) => return Err(error.to_io()),
+                        NetlinkPayload::InnerMessage(message) => answers.push(message),
                         _ => {}
                     }
                 }
@@ -324,7 +378,6 @@ impl Netlink {
     }
 
     /// Give link `index` the alias `alias` (`ip link set … alias`).
-    #[cfg(fast_path)]
     pub fn set_alias(&mut self, index: u32, alias: &str) -> io::Result<()> {
         let mut message = LinkMessage::default();
         message.header.index = index;
@@ -334,56 +387,182 @@ impl Netlink {
         self.request(RouteNetlinkMessage::SetLink(message), 0)
     }
 
+    /// Whether a link has `controller` as its controller (`ip link show
+    /// master CONTROLLER`).
+    /// The VRFs of the network namespace: their index, name and table.
+    pub fn vrfs(&mut self) -> io::Result<Vec<(u32, String, u32)>> {
+        let links = self.dump(RouteNetlinkMessage::GetLink(LinkMessage::default()))?;
+        Ok(links
+            .into_iter()
+            .filter_map(|link| {
+                let RouteNetlinkMessage::NewLink(link) = link else {
+                    return None;
+                };
+                let (mut name, mut table) = (None, None);
+                for attribute in &link.attributes {
+                    match attribute {
+                        LinkAttribute::IfName(ifname) => name = Some(ifname.clone()),
+                        LinkAttribute::LinkInfo(info) => {
+                            table = info.iter().find_map(|info| match info {
+                                LinkInfo::Data(InfoData::Vrf(data)) => {
+                                    data.iter().find_map(|data| match data {
+                                        InfoVrf::TableId(table) => Some(*table),
+                                        _ => None,
+                                    })
+                                }
+                                _ => None,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                Some((link.header.index, name?, table?))
+            })
+            .collect())
+    }
+
+    pub fn has_ports(&mut self, controller: u32) -> io::Result<bool> {
+        let links = self.dump(RouteNetlinkMessage::GetLink(LinkMessage::default()))?;
+        Ok(links.into_iter().any(|link| match link {
+            RouteNetlinkMessage::NewLink(link) => link
+                .attributes
+                .contains(&LinkAttribute::Controller(controller)),
+            _ => false,
+        }))
+    }
+
+    /// The index and the alias of link `name`, if there is one.
+    pub fn alias_of(&mut self, name: &str) -> io::Result<Option<(u32, Option<String>)>> {
+        let mut message = LinkMessage::default();
+        message
+            .attributes
+            .push(LinkAttribute::IfName(name.to_owned()));
+        let link = match self.get_link(message) {
+            Ok(link) => link,
+            Err(error) if error.raw_os_error() == Some(libc::ENODEV) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let alias = link
+            .attributes
+            .into_iter()
+            .find_map(|attribute| match attribute {
+                LinkAttribute::IfAlias(alias) => Some(alias),
+                _ => None,
+            });
+        Ok(Some((link.header.index, alias)))
+    }
+
+    /// Give link `index` the alternative name `name` (`ip link property
+    /// add … altname`).
+    pub fn add_altname(&mut self, index: u32, name: &str) -> io::Result<()> {
+        let mut message = LinkMessage::default();
+        message.header.index = index;
+        message
+            .attributes
+            .push(LinkAttribute::PropList(vec![Prop::AltIfName(
+                name.to_owned(),
+            )]));
+        self.request(
+            RouteNetlinkMessage::NewLinkProp(message),
+            NLM_F_CREATE | NLM_F_EXCL,
+        )
+    }
+
     pub fn delete_link(&mut self, index: u32) -> io::Result<()> {
         let mut message = LinkMessage::default();
         message.header.index = index;
         self.request(RouteNetlinkMessage::DelLink(message), 0)
     }
 
-    /// Give link `index` the address `address/32`.
-    pub fn add_address(&mut self, index: u32, address: Ipv4Addr) -> io::Result<()> {
+    /// Give link `index` the address `address/prefix`; an IPv6 address
+    /// without duplicate address detection, which a TUN does not run.
+    pub fn add_address(&mut self, index: u32, address: IpAddr, prefix: u8) -> io::Result<()> {
         let mut message = AddressMessage::default();
-        message.header.family = AddressFamily::Inet;
-        message.header.prefix_len = 32;
+        message.header.family = family(address);
+        message.header.prefix_len = prefix;
         message.header.index = index;
-        message
-            .attributes
-            .push(AddressAttribute::Local(address.into()));
-        message
-            .attributes
-            .push(AddressAttribute::Address(address.into()));
+        if address.is_ipv6() {
+            message.header.flags = AddressHeaderFlags::Nodad;
+            message
+                .attributes
+                .push(AddressAttribute::Flags(AddressFlags::Nodad));
+        } else {
+            message.attributes.push(AddressAttribute::Local(address));
+        }
+        message.attributes.push(AddressAttribute::Address(address));
         self.request(
             RouteNetlinkMessage::NewAddress(message),
             NLM_F_CREATE | NLM_F_EXCL,
         )
     }
 
-    /// Route `destination/32`, or everything, through link `index` in
-    /// `table`.
-    pub fn add_route(
-        &mut self,
-        destination: Option<Ipv4Addr>,
-        index: u32,
-        table: u32,
-    ) -> io::Result<()> {
-        let mut message = RouteMessage::default();
-        message.header.address_family = AddressFamily::Inet;
-        // Tables above 255 are only in the attribute.
-        message.header.table = u8::try_from(table).unwrap_or(0);
-        message.header.protocol = RouteProtocol::Boot;
-        message.header.scope = RouteScope::Link;
-        message.header.kind = RouteType::Unicast;
-        if let Some(destination) = destination {
-            message.header.destination_prefix_length = 32;
-            message
-                .attributes
-                .push(RouteAttribute::Destination(RouteAddress::Inet(destination)));
-        }
+    /// The global IPv6 addresses of every link.
+    pub fn ipv6_addresses(&mut self) -> io::Result<Vec<Ipv6Address>> {
+        let mut message = AddressMessage::default();
+        message.header.family = AddressFamily::Inet6;
+        let addresses = self
+            .dump(RouteNetlinkMessage::GetAddress(message))?
+            .iter()
+            .filter_map(|message| match message {
+                RouteNetlinkMessage::NewAddress(address) => global_ipv6(address),
+                _ => None,
+            })
+            .collect();
+        Ok(addresses)
+    }
+
+    /// Route `destination/32` through link `index` in `table`.
+    pub fn add_route(&mut self, destination: Ipv4Addr, index: u32, table: u32) -> io::Result<()> {
+        let mut message = route_message(AddressFamily::Inet, table, None);
+        message.header.destination_prefix_length = 32;
+        message
+            .attributes
+            .push(RouteAttribute::Destination(RouteAddress::Inet(destination)));
         message.attributes.push(RouteAttribute::Oif(index));
-        message.attributes.push(RouteAttribute::Table(table));
         self.request(
             RouteNetlinkMessage::NewRoute(message),
             NLM_F_CREATE | NLM_F_EXCL,
+        )
+    }
+
+    /// Route everything of IPv4, or of IPv6, through link `index` in
+    /// `table`, with `metric`.
+    pub fn add_default_route(
+        &mut self,
+        ipv6: bool,
+        index: u32,
+        table: u32,
+        metric: Option<u32>,
+    ) -> io::Result<()> {
+        let mut message = route_message(family_of(ipv6), table, metric);
+        message.attributes.push(RouteAttribute::Oif(index));
+        self.request(
+            RouteNetlinkMessage::NewRoute(message),
+            NLM_F_CREATE | NLM_F_EXCL,
+        )
+    }
+
+    /// Make everything of IPv4, or of IPv6, unreachable in `table`, after
+    /// any other route: [`LAST_METRIC`].
+    /// Add the unreachable default route of `table`: an `EEXIST` error
+    /// when the table has one, unless `replace`.
+    pub fn add_unreachable_default_route(
+        &mut self,
+        ipv6: bool,
+        table: u32,
+        replace: bool,
+    ) -> io::Result<()> {
+        let replace = if replace { NLM_F_REPLACE } else { NLM_F_EXCL };
+        self.request(
+            RouteNetlinkMessage::NewRoute(unreachable_default(ipv6, table)),
+            NLM_F_CREATE | replace,
+        )
+    }
+
+    pub fn delete_unreachable_default_route(&mut self, ipv6: bool, table: u32) -> io::Result<()> {
+        self.request(
+            RouteNetlinkMessage::DelRoute(unreachable_default(ipv6, table)),
+            0,
         )
     }
 
@@ -397,6 +576,63 @@ impl Netlink {
     pub fn delete_rule(&mut self, rule: Rule) -> io::Result<()> {
         self.request(RouteNetlinkMessage::DelRule(rule_message(rule)), 0)
     }
+}
+
+/// What Linux announces of the IPv6 addresses of the links of the network
+/// namespace that it was made in (`RTNLGRP_IPV6_IFADDR`).
+pub(crate) struct AddressEvents {
+    socket: Socket,
+    buffer: Vec<u8>,
+}
+
+impl AddressEvents {
+    pub fn new() -> io::Result<Self> {
+        let mut socket = socket()?;
+        // The group of the IPv6 addresses, RTMGRP_IPV6_IFADDR.
+        socket.bind(&SocketAddr::new(0, 0x100))?;
+        Ok(Self {
+            socket,
+            buffer: Vec::with_capacity(65536),
+        })
+    }
+
+    /// The global IPv6 addresses that the next datagram announces, each
+    /// with whether it was added or removed, within [`ANSWER`]: `TimedOut`
+    /// past it. `ENOBUFS` says that announcements were lost.
+    pub fn next(&mut self) -> io::Result<Vec<(Ipv6Address, bool)>> {
+        receive(&self.socket, &mut self.buffer)?;
+        Ok(address_changes(&self.buffer))
+    }
+}
+
+/// The global IPv6 addresses of the `RTM_NEWADDR` and `RTM_DELADDR`
+/// messages of `datagram`, each with whether it was added.
+fn address_changes(mut datagram: &[u8]) -> Vec<(Ipv6Address, bool)> {
+    let mut changes = Vec::new();
+    while let Some(length) = datagram
+        .first_chunk::<4>()
+        .map(|length| u32::from_ne_bytes(*length))
+    {
+        let change = match NetlinkMessage::<RouteNetlinkMessage>::deserialize(datagram) {
+            Ok(NetlinkMessage {
+                payload: NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewAddress(address)),
+                ..
+            }) => global_ipv6(&address).map(|address| (address, true)),
+            Ok(NetlinkMessage {
+                payload: NetlinkPayload::InnerMessage(RouteNetlinkMessage::DelAddress(address)),
+                ..
+            }) => global_ipv6(&address).map(|address| (address, false)),
+            _ => None,
+        };
+        changes.extend(change);
+        // Messages are aligned to 4 octets.
+        let length = (length as usize + 3) & !3;
+        if length == 0 || length >= datagram.len() {
+            break;
+        }
+        datagram = &datagram[length..];
+    }
+    changes
 }
 
 /// What Linux announces of the links of the network namespace that it was
@@ -464,18 +700,71 @@ fn link_mtus(mut datagram: &[u8]) -> Vec<(u32, u32)> {
     mtus
 }
 
+fn family(address: IpAddr) -> AddressFamily {
+    family_of(address.is_ipv6())
+}
+
+fn family_of(ipv6: bool) -> AddressFamily {
+    if ipv6 {
+        AddressFamily::Inet6
+    } else {
+        AddressFamily::Inet
+    }
+}
+
+/// A route of `family` to everything, in `table`, with `metric`.
+fn unreachable_default(ipv6: bool, table: u32) -> RouteMessage {
+    let mut message = route_message(family_of(ipv6), table, Some(LAST_METRIC));
+    message.header.scope = RouteScope::Universe;
+    message.header.kind = RouteType::Unreachable;
+    message
+}
+
+fn route_message(family: AddressFamily, table: u32, metric: Option<u32>) -> RouteMessage {
+    let mut message = RouteMessage::default();
+    message.header.address_family = family;
+    // Tables above 255 are only in the attribute.
+    message.header.table = u8::try_from(table).unwrap_or(0);
+    message.header.protocol = RouteProtocol::Boot;
+    message.header.scope = RouteScope::Link;
+    message.header.kind = RouteType::Unicast;
+    message.attributes.push(RouteAttribute::Table(table));
+    message
+        .attributes
+        .extend(metric.map(RouteAttribute::Priority));
+    message
+}
+
+/// The global IPv6 address that `message` gives a link, if it does.
+fn global_ipv6(message: &AddressMessage) -> Option<Ipv6Address> {
+    if message.header.family != AddressFamily::Inet6
+        || message.header.scope != AddressScope::Universe
+    {
+        return None;
+    }
+    message
+        .attributes
+        .iter()
+        .find_map(|attribute| match attribute {
+            AddressAttribute::Address(IpAddr::V6(address)) => Some(Ipv6Address {
+                index: message.header.index,
+                address: *address,
+                prefix: message.header.prefix_len,
+            }),
+            _ => None,
+        })
+}
+
 fn rule_message(rule: Rule) -> RuleMessage {
     let mut message = RuleMessage::default();
-    message.header.family = AddressFamily::Inet;
-    message.header.src_len = 32;
+    message.header.family = family(rule.source);
+    message.header.src_len = rule.prefix;
     message.header.table = u8::try_from(rule.table).unwrap_or(0);
     message.header.action = RuleAction::ToTable;
     message
         .attributes
         .push(RuleAttribute::Priority(rule.priority));
-    message
-        .attributes
-        .push(RuleAttribute::Source(rule.source.into()));
+    message.attributes.push(RuleAttribute::Source(rule.source));
     message.attributes.push(RuleAttribute::Table(rule.table));
     message
 }
@@ -573,7 +862,8 @@ mod tests {
             isolate();
             let mut netlink = Netlink::new().unwrap();
             let rule = Rule {
-                source: Ipv4Addr::new(198, 19, 9, 1),
+                source: Ipv4Addr::new(198, 19, 9, 1).into(),
+                prefix: 32,
                 table: 29200,
                 priority: 15200,
             };
