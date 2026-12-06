@@ -18,8 +18,8 @@ use aya_ebpf::bindings::{
     TC_ACT_UNSPEC,
 };
 use aya_ebpf::helpers::{
-    bpf_redirect, bpf_redirect_neigh, bpf_set_hash_invalid, bpf_skb_change_head,
-    bpf_skb_change_type, bpf_skb_load_bytes,
+    bpf_redirect, bpf_redirect_neigh, bpf_set_hash, bpf_skb_change_head, bpf_skb_change_type,
+    bpf_skb_load_bytes,
 };
 use aya_ebpf::macros::{classifier, map};
 use aya_ebpf::maps::{HashMap, PerCpuArray};
@@ -37,7 +37,9 @@ const IPV6: usize = 40;
 const UDP: usize = 8;
 const IPPROTO_ICMP: u8 = 1;
 const IPPROTO_ICMPV6: u8 = 58;
+const IPPROTO_TCP: u8 = 6;
 const IPPROTO_UDP: u8 = 17;
+const IPPROTO_SCTP: u8 = 132;
 const PACKET_HOST: u32 = 0;
 const GTPU_PORT: u16 = 2152;
 const G_PDU: u8 = 255;
@@ -72,6 +74,20 @@ fn count(counter: u32) {
         // SAFETY: the map gives each CPU its own value.
         unsafe { *value += 1 };
     }
+}
+
+/// `hash` with the four octets at `at` of `octets` mixed in.
+#[inline(always)]
+fn mix(hash: u32, octets: &[u8], at: usize) -> u32 {
+    let word = u32::from_be_bytes([octets[at], octets[at + 1], octets[at + 2], octets[at + 3]]);
+    (hash ^ word).wrapping_mul(0x9e37_79b1).rotate_left(13)
+}
+
+/// Whether the transport protocol `protocol` has its ports in the first
+/// four octets of its header.
+#[inline(always)]
+fn has_ports(protocol: u8) -> bool {
+    matches!(protocol, IPPROTO_TCP | IPPROTO_UDP | IPPROTO_SCTP)
 }
 
 /// The `N` octets of the packet at `offset`, in `to`, or `None` past its
@@ -300,19 +316,34 @@ pub fn decap(ctx: TcContext) -> i32 {
     let Some(inner) = load(skb, ETH + size, &mut inner) else {
         return pass;
     };
+    // The hash of the inner packet's flow, its addresses and the ports of
+    // TCP, UDP and SCTP, for the RPS of the TUN: Linux would otherwise run
+    // its flow dissector for it on this CPU, which carries all of a UPF's
+    // downlink.
     let mut kind = MaybeUninit::<[u8; 1]>::uninit();
-    let flags = match inner[0] >> 4 {
+    let mut ports = MaybeUninit::<[u8; 4]>::uninit();
+    let (flags, hash) = match inner[0] >> 4 {
         4 => {
-            if inner[9] == IPPROTO_ICMP {
-                let header = usize::from(inner[0] & 0x0f) * 4;
-                if load(skb, ETH + size + header, &mut kind).is_none_or(|kind| kind[0] == 0) {
-                    return pass;
-                }
+            let header = usize::from(inner[0] & 0x0f) * 4;
+            let protocol = inner[9];
+            if protocol == IPPROTO_ICMP
+                && load(skb, ETH + size + header, &mut kind).is_none_or(|kind| kind[0] == 0)
+            {
+                return pass;
             }
-            BPF_F_ADJ_ROOM_DECAP_L3_IPV4
+            let mut hash = mix(mix(0, inner, 12), inner, 16);
+            let fragment = (u16::from(inner[6]) << 8 | u16::from(inner[7])) & 0x3fff;
+            if has_ports(protocol)
+                && fragment == 0
+                && let Some(ports) = load(skb, ETH + size + header, &mut ports)
+            {
+                hash = mix(hash, ports, 0);
+            }
+            (BPF_F_ADJ_ROOM_DECAP_L3_IPV4, hash)
         }
         6 => {
-            match inner[6] {
+            let protocol = inner[6];
+            match protocol {
                 // Hop-by-Hop Options, Routing, Fragment, Destination
                 // Options (RFC 8200 §4).
                 0 | 43 | 44 | 60 => return pass,
@@ -326,7 +357,22 @@ pub fn decap(ctx: TcContext) -> i32 {
                 }
                 _ => {}
             }
-            BPF_F_ADJ_ROOM_DECAP_L3_IPV6
+            let mut addresses = MaybeUninit::<[u8; 32]>::uninit();
+            let Some(addresses) = load(skb, ETH + size + 8, &mut addresses) else {
+                return pass;
+            };
+            let mut hash = 0;
+            let mut at = 0;
+            while at < 32 {
+                hash = mix(hash, addresses, at);
+                at += 4;
+            }
+            if has_ports(protocol)
+                && let Some(ports) = load(skb, ETH + size + IPV6, &mut ports)
+            {
+                hash = mix(hash, ports, 0);
+            }
+            (BPF_F_ADJ_ROOM_DECAP_L3_IPV6, hash)
         }
         _ => return pass,
     };
@@ -340,9 +386,9 @@ pub fn decap(ctx: TcContext) -> i32 {
     count(DOWNLINK_PACKETS);
     // SAFETY: helpers. The hash of the G-PDU is that of its outer flow: all
     // of a UPF's downlink would go to one of the CPUs that the TUN's RPS
-    // spreads over. Linux computes the inner packet's hash when it needs it.
+    // spreads over. RPS takes no hash of 0.
     unsafe {
-        bpf_set_hash_invalid(skb);
+        bpf_set_hash(skb, (hash ^ hash >> 16) | 1);
         bpf_redirect(tun, u64::from(BPF_F_INGRESS)) as i32
     }
 }
