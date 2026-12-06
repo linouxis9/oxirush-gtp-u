@@ -91,6 +91,11 @@ All notable changes to `oxirush-gtp-u` are recorded here.
 
 ### Fixed
 
+- `decap` leaves to userspace every fragment of an ICMP message in IPv4,
+  as it leaves those of an ICMPv6 message, so that a caller that pings
+  through the endpoint gets all the fragments of a reply. It carried a
+  fragment after the first to the TUN alone when the octet where an ICMP
+  type would be was not 0.
 - A TUN without IPv6 sends no MLD report when it comes up on a host that
   forwards IPv6: its IPv6 is turned off while it is down. It sent two
   reports of the all-routers group into its tunnel.

@@ -329,10 +329,12 @@ pub fn decap(ctx: TcContext) -> i32 {
     let tun = unsafe { *tun };
 
     // ICMP Echo Replies stay in userspace, which hands them to the TUN and to
-    // whoever pings through the endpoint; in IPv6 the Router Solicitations
-    // and Advertisements too, for the words of a router, a packet with an
-    // extension header, behind which one of them may be, and a fragment of
-    // an ICMPv6 message or of a packet that begins with an extension header.
+    // whoever pings through the endpoint, and so does every fragment of an
+    // ICMP message, which userspace reassembles to read; in IPv6 the Router
+    // Solicitations and Advertisements too, for the words of a router, a
+    // packet with an extension header, behind which one of them may be, and
+    // a fragment of an ICMPv6 message or of a packet that begins with an
+    // extension header.
     let size = IP + UDP + gtp;
     let Some(inner) = at::<IP>(&ctx, ETH + size) else {
         return pass;
@@ -345,13 +347,14 @@ pub fn decap(ctx: TcContext) -> i32 {
         4 => {
             let header = usize::from(inner[0] & 0x0f) * 4;
             let protocol = inner[9];
+            let fragment = (u16::from(inner[6]) << 8 | u16::from(inner[7])) & 0x3fff;
             if protocol == IPPROTO_ICMP
-                && at::<1>(&ctx, ETH + size + header).is_none_or(|kind| kind[0] == 0)
+                && (fragment != 0
+                    || at::<1>(&ctx, ETH + size + header).is_none_or(|kind| kind[0] == 0))
             {
                 return pass;
             }
             let mut hash = mix(mix(0, inner, 12), inner, 16);
-            let fragment = (u16::from(inner[6]) << 8 | u16::from(inner[7])) & 0x3fff;
             if has_ports(protocol)
                 && fragment == 0
                 && let Some(ports) = at::<4>(&ctx, ETH + size + header)

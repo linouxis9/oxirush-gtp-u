@@ -390,6 +390,23 @@ fn fragments(packet: &[u8], first: usize, id: u32) -> [Vec<u8>; 2] {
     ]
 }
 
+/// The two fragments of the IPv4 `packet`, the first with `first` octets of
+/// its payload.
+fn fragments4(packet: &[u8], first: usize) -> [Vec<u8>; 2] {
+    let (header, payload) = packet.split_at(20);
+    let fragment = |offset: usize, more: bool, part: &[u8]| {
+        let mut fragment = [header, part].concat();
+        fragment[2..4].copy_from_slice(&((20 + part.len()) as u16).to_be_bytes());
+        let field = (offset / 8) as u16 | if more { 0x2000 } else { 0 };
+        fragment[6..8].copy_from_slice(&field.to_be_bytes());
+        checksummed(fragment)
+    };
+    [
+        fragment(0, true, &payload[..first]),
+        fragment(first, false, &payload[first..]),
+    ]
+}
+
 /// The test UPF with a session whose N6 is a TUN of the namespace.
 async fn upf(
     uplink_teid: u32,
@@ -801,6 +818,12 @@ async fn only_plain_g_pdus_of_short_cut_tunnels_leave_userspace() {
     let mut echo_reply = udp.unwrap();
     echo_reply[9] = 1;
     let echo_reply = checksummed(echo_reply);
+    // An ICMP message in two fragments, the second of which begins with 7
+    // where the first has the type.
+    let udp = ip::udp(SocketAddrV4::new(N6, 0), SocketAddrV4::new(UE, 0), &[7; 24]);
+    let mut long = udp.unwrap();
+    long[9] = 1;
+    let icmp = fragments4(&checksummed(long), 16);
     let mut sequenced = Packet::downlink(teid, 9, inner.clone());
     sequenced.sequence = Some(7);
     // In IPv6: the ICMPv6 Echo Reply, Router Solicitation and Router
@@ -826,6 +849,14 @@ async fn only_plain_g_pdus_of_short_cut_tunnels_leave_userspace() {
     for (what, packet) in [
         ("another tunnel", Packet::downlink(other, 9, inner.clone())),
         ("an Echo Reply", Packet::downlink(teid, 9, echo_reply)),
+        (
+            "the first fragment of an ICMP message",
+            Packet::downlink(teid, 9, icmp[0].clone()),
+        ),
+        (
+            "the last fragment of an ICMP message",
+            Packet::downlink(teid, 9, icmp[1].clone()),
+        ),
         (
             "an ICMPv6 Echo Reply",
             Packet::downlink(teid, 9, icmpv6(129)),
@@ -869,7 +900,8 @@ async fn only_plain_g_pdus_of_short_cut_tunnels_leave_userspace() {
     }
     assert_eq!(fast_path.stats().downlink_packets, 0);
     // With a sequence number, as without, and in IPv6: the kernel delivers
-    // it, an ICMPv6 Echo Request too, and the fragments of a UDP datagram.
+    // it, an ICMPv6 Echo Request too, and the fragments of a UDP datagram,
+    // in IPv4 and in IPv6.
     let source = SocketAddrV6::new(n6, 9, 0, 0);
     let inner6 = udp6(source, SocketAddrV6::new(UE6, 9, 0, 0), b"x");
     let [first, last] = fragments(
@@ -877,6 +909,8 @@ async fn only_plain_g_pdus_of_short_cut_tunnels_leave_userspace() {
         16,
         3,
     );
+    let udp = ip::udp(SocketAddrV4::new(N6, 9), SocketAddrV4::new(UE, 9), &[6; 24]);
+    let [first4, last4] = fragments4(&udp.unwrap(), 16);
     for packet in [
         sequenced,
         Packet::g_pdu(teid, inner),
@@ -884,6 +918,8 @@ async fn only_plain_g_pdus_of_short_cut_tunnels_leave_userspace() {
         Packet::g_pdu(teid, icmpv6(128)),
         Packet::g_pdu(teid, first),
         Packet::g_pdu(teid, last),
+        Packet::g_pdu(teid, first4),
+        Packet::g_pdu(teid, last4),
     ] {
         peer.send_to(&packet.encode().unwrap(), gnb.local_addr().unwrap())
             .await
@@ -891,7 +927,7 @@ async fn only_plain_g_pdus_of_short_cut_tunnels_leave_userspace() {
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(received.try_recv().is_err());
-    assert_eq!(fast_path.stats().downlink_packets, 6);
+    assert_eq!(fast_path.stats().downlink_packets, 8);
 
     // A TUN with a longer MTU than a veth's default: its packets cross the
     // stage all the same.
