@@ -118,6 +118,18 @@ fn ingress_programs(interface: &str) -> usize {
     programs(interface, TcAttachType::Ingress)
 }
 
+/// Wait until `interface` has no program in `direction`. A program stays
+/// attached until the last descriptor of its link closes, and a process that
+/// another test's thread starts at that moment holds a copy of every
+/// descriptor until it runs its program.
+fn detached(interface: &str, direction: TcAttachType) {
+    let start = std::time::Instant::now();
+    while programs(interface, direction) > 0 {
+        assert!(start.elapsed() < SECOND, "{interface} kept its program");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// Wait until `interface` has `count` ingress programs: a fast path attaches
 /// `decap` on a thread of its own.
 fn decap_on(interface: &str, count: usize) {
@@ -570,7 +582,7 @@ async fn a_tunnel_is_carried_in_the_kernel_once_its_tun_sent_through_userspace()
     assert!(downlink.await.unwrap_err().is_cancelled());
     drop(gnb);
     drop(fast_path);
-    assert_eq!(ingress_programs("lo"), 0);
+    detached("lo", TcAttachType::Ingress);
     assert!(!exists(&stage));
 }
 
@@ -775,7 +787,7 @@ async fn tunnels_keep_their_teids_and_qfis_apart_and_match_the_encoder() {
     for (port, address, ..) in &ports {
         assert_eq!(programs(port.name(), TcAttachType::Egress), 1);
         fast_path.remove_tun(port.index());
-        assert_eq!(programs(port.name(), TcAttachType::Egress), 0);
+        detached(port.name(), TcAttachType::Egress);
         let application = UdpSocket::bind((*address, 4002)).await.unwrap();
         application.send_to(b"closed", server).await.unwrap();
         let size = timeout(SECOND, port.recv(&mut datagram))
