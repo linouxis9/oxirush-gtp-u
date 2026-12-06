@@ -115,6 +115,20 @@ a generator sends those of the downlink to every tunnel in turn, as one
 UPF or, with `--upfs N`, as N UPFs at addresses of their own; and a
 reflector sends back, in its tunnel, each packet of one more UE.
 
+The datagrams of each way are spread over 32 inner flows, or one a TUN.
+`--flows N` gives their number: with `--flows 1`, every generator sends
+the same inner 5-tuple, and one socket of the UE receives it.
+
+`--tcp` measures one TCP stream through the first TUN instead of the
+datagrams, each way of `--directions`. A UE's program connects to a server
+of the far side and sends, or receives what the server sends. The server
+is behind a UPF at 10.200.0.4, which is this crate's fast path in the far
+namespace, so that the far side carries the stream in the kernel too; what
+the fast path leaves, the UPF carries in userspace, as a UPF's slow path.
+The TUNs keep Linux's MTU, 1,500, unless `--mtu` gives another: a full
+segment of 1,500 octets does not fit in a G-PDU on a veth of 1,500, and
+goes through userspace on both sides, in G-PDUs that Linux fragments.
+
 The near side's delivery is counted where the far side cannot lose it: the
 uplink as the packets that `n3` transmitted, the downlink as the datagrams
 that reached the UE's sockets, read or dropped there. The backend `direct`
@@ -137,12 +151,16 @@ Each case is one line of JSON:
 - `round_trip`: the round trips through the reflector at a low rate, their
   median, 99th and 99.9th percentiles and the highest. The UE's program and
   the reflector poll their sockets without sleeping: the time is the
-  path's, and not that of a thread that wakes.
+  path's, and not that of a thread that wakes;
+- `tcp`: for each direction, the TCP stream's goodput over `--cpu-trial`
+  seconds after one of start, the segments that `n3` carried each way, the
+  sender's MSS and retransmissions, and the busy share of each CPU.
 
 The threads and the devices' receive work are bound to CPUs by role:
 
 - `--app-cpus`: the UEs' programs, which send the uplink, and whose
-  sending runs the program `uplink`; and the sinks of the downlink;
+  sending runs the program `uplink`; and the sinks of the downlink. The
+  TCP stream's UE end is on the first;
 - `--path-cpus`: the endpoint's threads, which carry what is not short-cut;
 - `--n3-cpus`: what `n3` receives and the program `decap`, spread over
   them by RPS, which hashes the outer header of a G-PDU: one UPF's G-PDUs
@@ -150,7 +168,8 @@ The threads and the devices' receive work are bound to CPUs by role:
   what Linux does with the packet that the TUN receives, up to the UE's
   socket, is spread over the path CPUs;
 - `--far-gen-cpus`: the generators of the downlink; with `--far-cpu`, what
-  `n3peer` receives;
+  `n3peer` receives, and what the far side's fast path receives for the TCP
+  stream. The stream's server end is on `--far-cpu`;
 - `--reflect-cpu`: the reflector of the round trips.
 
 The busy time of each side and of each CPU is read from `/proc/stat`,
