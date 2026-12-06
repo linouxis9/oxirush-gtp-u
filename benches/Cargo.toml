@@ -9,7 +9,13 @@ license = "Apache-2.0"
 
 [dependencies]
 oxirush-gtp-u = { path = "..", default-features = false, features = ["endpoint"] }
-tokio = { version = "1.38", features = ["macros", "net", "rt"] }
+tokio = { version = "1.38", features = ["macros", "net", "rt", "rt-multi-thread"] }
+
+# The benchmark of the fast path, `fast_path`.
+[target.'cfg(target_os = "linux")'.dependencies]
+oxirush-gtp-u = { path = "..", default-features = false, features = ["ebpf"] }
+aya = "0.14"
+libc = "0.2.164"
 
 [dev-dependencies]
 criterion = { version = "0.5", default-features = false }

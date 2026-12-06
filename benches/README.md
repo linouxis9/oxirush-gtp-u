@@ -88,3 +88,68 @@ times overlap; they overlap for none here.
 
 `benches/compare.sh 3` runs every row on core 3, and fetches go-gtp at the
 version that it pins; perf may need `PERF="sudo -n perf"`.
+
+## The fast path
+
+`src/bin/fast_path/` measures G-PDUs between the TUNs of a gNB and a peer
+on N3, carried by the eBPF programs of the feature `ebpf` or by an
+endpoint's tasks in userspace. It needs root, Linux 6.6 and the `ip` tool
+(`bpftool` too, for the programs' translated instructions), and moves to
+network and mount namespaces of its own, which go with it.
+
+```sh
+cargo build --release --bin fast_path
+sudo target/release/fast_path --backend ebpf --tuns 1000 --dump DIR > ebpf-1000.jsonl
+```
+
+Two namespaces are joined by a veth with one queue each way, as a network
+card's queue, and RPS spreads what each end receives over the CPUs of its
+side (below). On the near one, `n3`, an endpoint
+at 10.200.0.1 has one tunnel and one TUN for each UE, each TUN in a VRF of
+its own, and the fast path with the backend `ebpf`. A UE's programs are UDP
+sockets bound to its TUN. On the far one, `n3peer`, Linux drops the
+G-PDUs of the uplink as soon as it receives them, since their MAC address
+is not its own, on the far CPUs that it spreads them over by their flows;
+a generator sends those of the downlink to every tunnel in turn; and a
+reflector sends back, in its tunnel, each packet of one more UE.
+
+The near side's delivery is counted where the far side cannot lose it: the
+uplink as the packets that `n3` transmitted, the downlink as the datagrams
+that reached the UE's sockets, read or dropped there. The backend `direct`
+sends the same datagrams over the veth without a tunnel, from the same
+threads: what it carries is what the generators and the far side can
+carry, which must be more than the tunnels carry.
+
+Each case is one line of JSON:
+
+- `setup`: the time to make the TUNs and their tunnels, and to put them on
+  the fast path;
+- `program`: each program's verified instructions, its translated and
+  compiled sizes in octets, and its helper calls and map lookups;
+- `rate`: for each direction and size, the highest rate that loses at most
+  0.1 % (`no_drop_pps`, `no_drop_bps` of the inner packets), found by
+  bisection under what the generators reach as fast as they can, with the
+  CPU time per packet of each side at that rate and the counters of IPv4
+  and UDP that say where the packets went. `generator_bound` says that the
+  generators could not reach a loss: the rate is then theirs;
+- `round_trip`: the round trips through the reflector at a low rate, their
+  median, 99th and 99.9th percentiles and the highest. The UE's program and
+  the reflector poll their sockets without sleeping: the time is the
+  path's, and not that of a thread that wakes.
+
+The threads and the devices' receive work are bound to CPUs by role:
+
+- `--app-cpus`: the UEs' programs, which send the uplink, and whose
+  sending runs the program `uplink`; and the sinks of the downlink;
+- `--path-cpus`: the endpoint's threads, which carry what is not short-cut;
+- `--n3-cpu`: what `n3` receives, the program `decap` and, behind it, what
+  Linux does with the packet that the TUN receives, up to the UE's socket;
+  with `direct`, the path CPUs instead;
+- `--far-gen-cpus`: the generators of the downlink; with `--far-cpu`, what
+  `n3peer` receives;
+- `--reflect-cpu`: the reflector of the round trips.
+
+The busy time of each side and of each CPU is read from `/proc/stat`,
+without the generators' time in user mode, and each trial counts what the
+CPUs' backlogs dropped (`/proc/net/softnet_stat`). The defaults are CPUs 2
+to 17, one NUMA node of the machine below.
