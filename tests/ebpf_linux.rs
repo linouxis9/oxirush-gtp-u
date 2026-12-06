@@ -226,6 +226,67 @@ async fn the_first_short_cut_through_an_n3_interface_attaches_its_program() {
     assert_eq!(ingress_programs("lo"), 1);
 }
 
+/// The downlink of a UPF is one flow of G-PDUs, which one CPU receives, as
+/// a network card's queue has it: the packets that they carry spread over
+/// the CPUs that receive what the TUN receives, by their own flows.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn the_downlink_of_one_upf_spreads_over_the_cpus_of_its_tun_by_its_inner_flows() {
+    isolate();
+    let cpus = std::thread::available_parallelism().unwrap().get();
+    assert!(cpus >= 2, "the test needs two CPUs");
+    let fast_path = FastPath::load().unwrap();
+    let gnb = bind("127.0.0.1:2152").await;
+    let remote = RemoteTunnel {
+        address: UPF.parse().unwrap(),
+        teid: 0x1001,
+    };
+    let teid = gnb.install(1, 1, remote, Some(9)).unwrap();
+    let port = ue_tun(&fast_path);
+    shortcut(&fast_path, &gnb, (1, 1), remote, Some(9), port.index()).unwrap();
+    // One UPF: one socket, whose packets carry one hash.
+    let upf = UdpSocket::bind(UPF).await.unwrap();
+    upf.connect("127.0.0.1:2152").await.unwrap();
+    let server = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 9);
+    let mut cpus = std::collections::BTreeSet::new();
+    for _ in 0..32 {
+        // The UE's address is local in its VRF alone. Linux keeps the CPU
+        // that received a datagram for a connected socket only.
+        let socket = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        socket.bind_device(Some(b"oxr1")).unwrap();
+        socket.connect(server).await.unwrap();
+        let SocketAddr::V4(ue) = socket.local_addr().unwrap() else {
+            panic!("an IPv4 socket");
+        };
+        let inner = ip::udp(server, ue, b"downlink").unwrap();
+        upf.send(&Packet::g_pdu(teid, inner).encode().unwrap())
+            .await
+            .unwrap();
+        let mut payload = [0; 16];
+        timeout(SECOND, socket.recv(&mut payload))
+            .await
+            .unwrap()
+            .unwrap();
+        // The CPU that received the datagram for the socket.
+        let mut cpu: libc::c_int = -1;
+        let mut length = size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: an int and its length, which the call fills.
+        let status = unsafe {
+            libc::getsockopt(
+                std::os::fd::AsRawFd::as_raw_fd(&socket),
+                libc::SOL_SOCKET,
+                libc::SO_INCOMING_CPU,
+                (&raw mut cpu).cast(),
+                &mut length,
+            )
+        };
+        assert_eq!(status, 0, "{}", io::Error::last_os_error());
+        cpus.insert(cpu);
+    }
+    assert_eq!(fast_path.stats().downlink_packets, 32);
+    assert!(cpus.len() > 1, "every inner flow on CPU {cpus:?}");
+}
+
 /// The test UPF with a session whose N6 is a TUN of the namespace.
 async fn upf(
     uplink_teid: u32,

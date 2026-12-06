@@ -63,6 +63,10 @@ All notable changes to `oxirush-gtp-u` are recorded here.
 - A TUN without IPv6 sends no MLD report when it comes up on a host that
   forwards IPv6: its IPv6 is turned off while it is down. It sent two
   reports of the all-routers group into its tunnel.
+- The fast path's downlink spreads over the CPUs that receive what a TUN
+  receives (RPS) by the flows of the packets that the G-PDUs carry. `decap`
+  kept the hash of the G-PDU's own flow, so that the whole downlink from
+  one UPF went to one CPU.
 
 ## 0.3.1 - 2026-12-05
 

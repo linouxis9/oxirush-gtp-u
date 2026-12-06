@@ -16,7 +16,8 @@ use aya_ebpf::bindings::{
     BPF_F_ADJ_ROOM_ENCAP_L4_UDP, BPF_F_INGRESS, TC_ACT_SHOT, TC_ACT_UNSPEC,
 };
 use aya_ebpf::helpers::{
-    bpf_redirect, bpf_redirect_neigh, bpf_skb_change_head, bpf_skb_change_type, bpf_skb_load_bytes,
+    bpf_redirect, bpf_redirect_neigh, bpf_set_hash_invalid, bpf_skb_change_head,
+    bpf_skb_change_type, bpf_skb_load_bytes,
 };
 use aya_ebpf::macros::{classifier, map};
 use aya_ebpf::maps::{HashMap, PerCpuArray};
@@ -298,8 +299,13 @@ pub fn decap(ctx: TcContext) -> i32 {
         return pass;
     }
     count(DOWNLINK_PACKETS);
-    // SAFETY: a helper.
-    unsafe { bpf_redirect(tun, u64::from(BPF_F_INGRESS)) as i32 }
+    // SAFETY: helpers. The hash of the G-PDU is that of its outer flow: all
+    // of a UPF's downlink would go to one of the CPUs that the TUN's RPS
+    // spreads over. Linux computes the inner packet's hash when it needs it.
+    unsafe {
+        bpf_set_hash_invalid(skb);
+        bpf_redirect(tun, u64::from(BPF_F_INGRESS)) as i32
+    }
 }
 
 #[panic_handler]
