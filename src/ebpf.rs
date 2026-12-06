@@ -91,14 +91,17 @@
 //! short-cuts tunnels never waits for a program being attached.
 //!
 //! The programs leave to userspace: other messages than G-PDUs, unknown
-//! TEIDs, extension headers other than one PDU Session Container, fragments,
-//! inner packets that are neither IPv4 nor IPv6, G-PDUs longer than the MTU
-//! of N3 (the socket fragments them), and ICMP and ICMPv6 Echo Replies,
-//! which a caller that pings through the endpoint expects on its receiver.
-//! In IPv6 they leave Router Solicitations and Advertisements too, which a
-//! caller that asks for a prefix expects, and an inner packet with an
-//! extension header (RFC 8200 §4), behind which one of them may be. What they leave also goes on
-//! to the interface's other TCX programs and tc filters (`TC_ACT_UNSPEC`), so
+//! TEIDs, extension headers other than one PDU Session Container, fragmented
+//! G-PDUs, inner packets that are neither IPv4 nor IPv6, G-PDUs longer than
+//! the MTU of N3 (the socket fragments them), and ICMP and ICMPv6 Echo
+//! Replies, which a caller that pings through the endpoint expects on its
+//! receiver. In IPv6 they leave Router Solicitations and Advertisements
+//! too, which a caller that asks for a prefix expects, and an inner packet
+//! with an extension header (RFC 8200 §4), behind which one of them may be.
+//! A fragment is left only when it is a part of an ICMPv6 message or of a
+//! packet that begins with an extension header: the others go to the TUN,
+//! where Linux reassembles them. What the programs leave also goes on to
+//! the interface's other TCX programs and tc filters (`TC_ACT_UNSPEC`), so
 //! several fast paths or other tools can share an N3 interface.
 //! [`FastPath::stats`] counts the packets carried, returned as too long and
 //! dropped.

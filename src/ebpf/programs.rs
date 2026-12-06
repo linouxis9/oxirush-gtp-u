@@ -330,8 +330,9 @@ pub fn decap(ctx: TcContext) -> i32 {
 
     // ICMP Echo Replies stay in userspace, which hands them to the TUN and to
     // whoever pings through the endpoint; in IPv6 the Router Solicitations
-    // and Advertisements too, for the words of a router, and a packet with
-    // an extension header, behind which one of them may be.
+    // and Advertisements too, for the words of a router, a packet with an
+    // extension header, behind which one of them may be, and a fragment of
+    // an ICMPv6 message or of a packet that begins with an extension header.
     let size = IP + UDP + gtp;
     let Some(inner) = at::<IP>(&ctx, ETH + size) else {
         return pass;
@@ -366,10 +367,21 @@ pub fn decap(ctx: TcContext) -> i32 {
         }
         6 => {
             let protocol = inner[6];
+            // Hop-by-Hop Options, Routing, Fragment, Destination Options
+            // (RFC 8200 §4).
+            let extension = |next: u8| matches!(next, 0 | 43 | 44 | 60);
             match protocol {
-                // Hop-by-Hop Options, Routing, Fragment, Destination
-                // Options (RFC 8200 §4).
-                0 | 43 | 44 | 60 => return pass,
+                // Every fragment names in its Fragment header the first
+                // header of the packet that it is a part of (RFC 8200 §4.5).
+                // It is hashed on its addresses alone, as an IPv4 fragment
+                // is, so that the fragments of a packet share a CPU.
+                44 => {
+                    let next = at::<1>(&ctx, ETH + size + IPV6);
+                    if next.is_none_or(|next| next[0] == IPPROTO_ICMPV6 || extension(next[0])) {
+                        return pass;
+                    }
+                }
+                next if extension(next) => return pass,
                 IPPROTO_ICMPV6 => {
                     // Echo Reply, Router Solicitation and Advertisement
                     // (RFC 4443 §4.2, RFC 4861 §4.1 and §4.2).

@@ -56,8 +56,12 @@ All notable changes to `oxirush-gtp-u` are recorded here.
 
 - The fast path carries the IPv6 packets of a TUN both ways, in G-PDUs over
   IPv4, as it carries its IPv4 packets. `decap` leaves to userspace an
-  ICMPv6 Echo Reply, a Router Solicitation, a Router Advertisement and an
-  inner IPv6 packet with an extension header.
+  ICMPv6 Echo Reply, a Router Solicitation, a Router Advertisement, an
+  inner IPv6 packet with an extension header other than a Fragment header,
+  and a fragment of an ICMPv6 message or of a packet that begins with an
+  extension header. It carries the other fragments to the TUN, where Linux
+  reassembles them, and hashes them on their addresses alone, as it hashes
+  IPv4 fragments.
 - The fast path merges the TCP segments that a tunnel brings down before
   its TUN, as Linux merges what a network card receives (GRO): `decap`
   sends them through the stage the other way, whose near end merges them

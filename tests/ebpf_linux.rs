@@ -169,12 +169,12 @@ async fn bind(address: &str) -> Endpoint {
     endpoint
 }
 
-/// A UE TUN on the fast path, in its VRF: its address is local in the VRF
-/// only, as the UPF's N6 is in the same namespace.
-fn ue_tun(fast_path: &FastPath) -> TunPort {
+/// A UE TUN on the fast path, in its VRF: its addresses are local in the
+/// VRF only, as the UPF's N6 is in the same namespace.
+fn ue_tun(fast_path: &FastPath, addresses: Addresses) -> TunPort {
     let routing = Routing::UeVrf {
         vrf: Vrf::create("oxr1", 29100).unwrap(),
-        addresses: Addresses::ipv4(UE),
+        addresses,
         metric: 1,
     };
     let port = TunPort::create(TunConfig::new("oxu1", routing)).unwrap();
@@ -220,7 +220,7 @@ async fn the_first_short_cut_through_an_n3_interface_attaches_its_program() {
     };
     gnb.install(1, 1, remote, Some(9)).unwrap();
     assert_eq!(ingress_programs("lo"), 0);
-    let port = ue_tun(&fast_path);
+    let port = ue_tun(&fast_path, Addresses::ipv4(UE));
     shortcut(&fast_path, &gnb, (1, 1), remote, Some(9), port.index()).unwrap();
     assert_eq!(ingress_programs("lo"), 1);
     shortcut(&fast_path, &gnb, (1, 1), remote, Some(9), port.index()).unwrap();
@@ -243,7 +243,7 @@ async fn the_downlink_of_one_upf_spreads_over_the_cpus_of_its_tun_by_its_inner_f
         teid: 0x1001,
     };
     let teid = gnb.install(1, 1, remote, Some(9)).unwrap();
-    let port = ue_tun(&fast_path);
+    let port = ue_tun(&fast_path, Addresses::ipv4(UE));
     shortcut(&fast_path, &gnb, (1, 1), remote, Some(9), port.index()).unwrap();
     // One UPF: one socket, whose packets carry one hash.
     let upf = UdpSocket::bind(UPF).await.unwrap();
@@ -286,6 +286,108 @@ async fn the_downlink_of_one_upf_spreads_over_the_cpus_of_its_tun_by_its_inner_f
     }
     assert_eq!(fast_path.stats().downlink_packets, 32);
     assert!(cpus.len() > 1, "every inner flow on CPU {cpus:?}");
+}
+
+/// The fragments of an IPv6 datagram go to the TUN in the kernel, where
+/// Linux reassembles the datagram, and are hashed on their addresses alone,
+/// as IPv4 fragments are: the fragments of every datagram between two
+/// addresses are taken on one CPU, where whole datagrams spread over the
+/// CPUs by their ports.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn the_fragments_of_an_ipv6_datagram_reach_the_tun_on_one_cpu() {
+    isolate();
+    let cpus = std::thread::available_parallelism().unwrap().get();
+    assert!(cpus >= 2, "the test needs two CPUs");
+    let fast_path = FastPath::load().unwrap();
+    let gnb = bind("127.0.0.1:2152").await;
+    let remote = RemoteTunnel {
+        address: UPF.parse().unwrap(),
+        teid: 0x1001,
+    };
+    let teid = gnb.install(1, 1, remote, Some(9)).unwrap();
+    let port = ue_tun(&fast_path, Addresses::ipv4v6(UE, Ipv6::Address(UE6)));
+    let mut addresses = port.ipv6_addresses();
+    let have = timeout(SECOND, addresses.wait_for(|have| have.contains(&UE6))).await;
+    assert!(matches!(have, Ok(Ok(_))), "the TUN has no {UE6}");
+    shortcut(&fast_path, &gnb, (1, 1), remote, Some(9), port.index()).unwrap();
+    let upf = UdpSocket::bind(UPF).await.unwrap();
+    upf.connect("127.0.0.1:2152").await.unwrap();
+    let (mut whole, mut fragmented) = (
+        std::collections::BTreeSet::new(),
+        std::collections::BTreeSet::new(),
+    );
+    for id in 0..32u8 {
+        let socket = UdpSocket::bind("[::]:0").await.unwrap();
+        socket.bind_device(Some(b"oxr1")).unwrap();
+        socket.connect(SERVER6).await.unwrap();
+        let SocketAddr::V6(ue) = socket.local_addr().unwrap() else {
+            panic!("an IPv6 socket");
+        };
+        let mut payload = [0; 64];
+        let datagram = udp6(SERVER6, ue, b"whole");
+        upf.send(&Packet::g_pdu(teid, datagram).encode().unwrap())
+            .await
+            .unwrap();
+        let length = timeout(SECOND, socket.recv(&mut payload)).await;
+        assert_eq!(length.unwrap().unwrap(), 5);
+        whole.insert(incoming_cpu(&socket));
+        // The fragment that comes last completes the datagram on its CPU:
+        // the last one, or the first, every other datagram.
+        let mut parts = fragments(&udp6(SERVER6, ue, &[id; 48]), 32, u32::from(id));
+        if id % 2 == 1 {
+            parts.reverse();
+        }
+        for fragment in parts {
+            upf.send(&Packet::g_pdu(teid, fragment).encode().unwrap())
+                .await
+                .unwrap();
+        }
+        let length = timeout(SECOND, socket.recv(&mut payload)).await;
+        assert_eq!(length.unwrap().unwrap(), 48, "datagram {id}");
+        assert_eq!(payload[..48], [id; 48]);
+        fragmented.insert(incoming_cpu(&socket));
+    }
+    assert_eq!(fast_path.stats().downlink_packets, 32 * 3);
+    assert!(whole.len() > 1, "every whole datagram on CPU {whole:?}");
+    assert_eq!(fragmented.len(), 1, "fragments on CPUs {fragmented:?}");
+}
+
+/// The CPU that received the last datagram for connected socket `socket`.
+fn incoming_cpu(socket: &UdpSocket) -> libc::c_int {
+    let mut cpu: libc::c_int = -1;
+    let mut length = size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: an int and its length, which the call fills.
+    let status = unsafe {
+        libc::getsockopt(
+            std::os::fd::AsRawFd::as_raw_fd(socket),
+            libc::SOL_SOCKET,
+            libc::SO_INCOMING_CPU,
+            (&raw mut cpu).cast(),
+            &mut length,
+        )
+    };
+    assert_eq!(status, 0, "{}", io::Error::last_os_error());
+    cpu
+}
+
+/// IPv6 packet `packet` as two fragments with identification `id`
+/// (RFC 8200 §4.5): the first `first` octets of its payload, a multiple of
+/// 8, and the rest.
+fn fragments(packet: &[u8], first: usize, id: u32) -> [Vec<u8>; 2] {
+    let (header, payload) = packet.split_at(40);
+    let address = |at: usize| Ipv6Addr::from(<[u8; 16]>::try_from(&header[at..at + 16]).unwrap());
+    let fragment = |offset: usize, more: bool, part: &[u8]| {
+        let mut fragment = vec![header[6], 0];
+        fragment.extend_from_slice(&(offset as u16 | u16::from(more)).to_be_bytes());
+        fragment.extend_from_slice(&id.to_be_bytes());
+        fragment.extend_from_slice(part);
+        ipv6(address(8), address(24), 44, &fragment)
+    };
+    [
+        fragment(0, true, &payload[..first]),
+        fragment(first, false, &payload[first..]),
+    ]
 }
 
 /// The test UPF with a session whose N6 is a TUN of the namespace.
@@ -366,7 +468,7 @@ async fn a_tunnel_is_carried_in_the_kernel_once_its_tun_sent_through_userspace()
     };
     let downlink_teid = gnb.install(1, 1, remote, Some(9)).unwrap();
     let (_upf, _observed) = upf(remote.teid, downlink_teid, &gnb).await;
-    let port = ue_tun(&fast_path);
+    let port = ue_tun(&fast_path, Addresses::ipv4(UE));
     assert_ne!(steering(port.name()), 0);
 
     // The N3 interface gets its program with a first short-cut.
@@ -469,7 +571,7 @@ async fn the_short_cut_follows_handover_modification_and_release() {
     };
     let source_teid = source.install(1, 1, remote, Some(9)).unwrap();
     let (upf, mut observed) = upf(remote.teid, source_teid, &source).await;
-    let port = ue_tun(&fast_path);
+    let port = ue_tun(&fast_path, Addresses::ipv4(UE));
     shortcut(&fast_path, &source, (1, 1), remote, Some(9), port.index()).unwrap();
     // The UPF sees the Echo Reply to its N6, from the serving node.
     let mut exchange = async |from: &str, qfi: u8| {
@@ -702,11 +804,25 @@ async fn only_plain_g_pdus_of_short_cut_tunnels_leave_userspace() {
     let mut sequenced = Packet::downlink(teid, 9, inner.clone());
     sequenced.sequence = Some(7);
     // In IPv6: the ICMPv6 Echo Reply, Router Solicitation and Router
-    // Advertisement, for `ping` and the words of a router; and a packet with
-    // an extension header, which may hide one of them.
+    // Advertisement, for `ping` and the words of a router; a packet with an
+    // extension header, which may hide one of them; and a fragment of an
+    // ICMPv6 message, or of a packet that begins with an extension header.
     let n6 = *SERVER6.ip();
     let icmpv6 = |kind: u8| ipv6(n6, UE6, 58, &[kind, 0, 0, 0, 0, 0, 0, 0]);
     let behind = |next: u8| ipv6(n6, UE6, next, &[58, 0, 0, 0, 0, 0, 0, 0, 129, 0, 0, 0]);
+    let echo = ipv6(
+        n6,
+        UE6,
+        58,
+        &[129, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    );
+    // A Destination Options header, with a PadN option, before an Echo Reply.
+    let options = ipv6(
+        n6,
+        UE6,
+        60,
+        &[58, 0, 1, 4, 0, 0, 0, 0, 129, 0, 0, 0, 0, 0, 0, 0],
+    );
     for (what, packet) in [
         ("another tunnel", Packet::downlink(other, 9, inner.clone())),
         ("an Echo Reply", Packet::downlink(teid, 9, echo_reply)),
@@ -727,7 +843,18 @@ async fn only_plain_g_pdus_of_short_cut_tunnels_leave_userspace() {
             Packet::downlink(teid, 9, behind(0)),
         ),
         ("a Routing header", Packet::downlink(teid, 9, behind(43))),
-        ("a Fragment header", Packet::downlink(teid, 9, behind(44))),
+        (
+            "the first fragment of an Echo Reply",
+            Packet::downlink(teid, 9, fragments(&echo, 8, 1)[0].clone()),
+        ),
+        (
+            "the last fragment of an Echo Reply",
+            Packet::downlink(teid, 9, fragments(&echo, 8, 1)[1].clone()),
+        ),
+        (
+            "a fragment that begins with a Destination Options header",
+            Packet::downlink(teid, 9, fragments(&options, 8, 2)[0].clone()),
+        ),
         (
             "a Destination Options header",
             Packet::downlink(teid, 9, behind(60)),
@@ -742,14 +869,21 @@ async fn only_plain_g_pdus_of_short_cut_tunnels_leave_userspace() {
     }
     assert_eq!(fast_path.stats().downlink_packets, 0);
     // With a sequence number, as without, and in IPv6: the kernel delivers
-    // it, an ICMPv6 Echo Request too.
+    // it, an ICMPv6 Echo Request too, and the fragments of a UDP datagram.
     let source = SocketAddrV6::new(n6, 9, 0, 0);
     let inner6 = udp6(source, SocketAddrV6::new(UE6, 9, 0, 0), b"x");
+    let [first, last] = fragments(
+        &udp6(source, SocketAddrV6::new(UE6, 9, 0, 0), &[6; 24]),
+        16,
+        3,
+    );
     for packet in [
         sequenced,
         Packet::g_pdu(teid, inner),
         Packet::g_pdu(teid, inner6),
         Packet::g_pdu(teid, icmpv6(128)),
+        Packet::g_pdu(teid, first),
+        Packet::g_pdu(teid, last),
     ] {
         peer.send_to(&packet.encode().unwrap(), gnb.local_addr().unwrap())
             .await
@@ -757,7 +891,7 @@ async fn only_plain_g_pdus_of_short_cut_tunnels_leave_userspace() {
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(received.try_recv().is_err());
-    assert_eq!(fast_path.stats().downlink_packets, 4);
+    assert_eq!(fast_path.stats().downlink_packets, 6);
 
     // A TUN with a longer MTU than a veth's default: its packets cross the
     // stage all the same.
@@ -1832,7 +1966,7 @@ async fn a_tunnel_to_another_port_gets_no_short_cut() {
         teid: 0x1001,
     };
     gnb.install(1, 1, remote, Some(9)).unwrap();
-    let port = ue_tun(&fast_path);
+    let port = ue_tun(&fast_path, Addresses::ipv4(UE));
     let error = shortcut(&fast_path, &gnb, (1, 1), remote, Some(9), port.index()).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{error}");
 }
