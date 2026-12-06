@@ -92,14 +92,28 @@ version that it pins; perf may need `PERF="sudo -n perf"`.
 ## The fast path
 
 `src/bin/fast_path/` measures G-PDUs between the TUNs of a gNB and a peer
-on N3, carried by the eBPF programs of the feature `ebpf` or by an
-endpoint's tasks in userspace. It needs root, Linux 6.6 and the `ip` tool
-(`bpftool` too, for the programs' translated instructions), and moves to
-network and mount namespaces of its own, which go with it.
+on N3, carried by the eBPF programs of the feature `ebpf` (`--backend
+ebpf`) or by an endpoint's tasks in userspace (`userspace`). It needs root,
+Linux 6.6 and the `ip` tool (`bpftool` too, for the programs' translated
+instructions), and moves to network and mount namespaces of its own, which
+go with it.
 
 ```sh
 cargo build --release --bin fast_path
 sudo target/release/fast_path --backend ebpf --tuns 1000 --dump DIR > ebpf-1000.jsonl
+```
+
+The backend `go-gtp` carries the same tunnels in userspace with go-gtp's
+`UPlaneConn`, in the program `compare/relay`, which makes the TUNs and
+reads them, a goroutine each, and hands what the connection receives to
+them from as many goroutines as the path has CPUs. The benchmark gives each
+of its TUNs a VRF, the UE's address and a default route, as the endpoint's
+have. go-gtp sends a G-PDU without a PDU Session Container, 8 octets
+shorter than the endpoint's.
+
+```sh
+(cd compare && CGO_ENABLED=0 go build -buildvcs=false -o ../target/relay ./relay)
+sudo target/release/fast_path --backend go-gtp --relay target/relay --tuns 1000 > go-gtp-1000.jsonl
 ```
 
 Two namespaces are joined by a veth with one queue each way, as a network

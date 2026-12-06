@@ -91,6 +91,8 @@ fn ue6(index: usize) -> Ipv6Addr {
 enum Backend {
     Ebpf,
     Userspace,
+    /// go-gtp's UPlaneConn, in the program that `--relay` names.
+    GoGtp,
     Direct,
 }
 
@@ -131,6 +133,8 @@ struct Args {
     n3_cpus: Vec<usize>,
     /// The UPFs that send the downlink, each from its own address.
     upfs: usize,
+    /// go-gtp's relay (benches/compare/relay), for the backend `go-gtp`.
+    relay: Option<String>,
     far_gen_cpus: Vec<usize>,
     far_cpu: usize,
     reflect_cpu: usize,
@@ -203,6 +207,7 @@ fn parse() -> Args {
         path_cpus: cpus("6-11"),
         n3_cpus: vec![12],
         upfs: 1,
+        relay: None,
         far_gen_cpus: cpus("13-15"),
         far_cpu: 16,
         reflect_cpu: 17,
@@ -219,6 +224,7 @@ fn parse() -> Args {
                 args.backend = match value().as_str() {
                     "ebpf" => Backend::Ebpf,
                     "userspace" => Backend::Userspace,
+                    "go-gtp" => Backend::GoGtp,
                     "direct" => Backend::Direct,
                     other => usage(&format!("no backend {other}")),
                 }
@@ -256,6 +262,7 @@ fn parse() -> Args {
             "--path-cpus" => args.path_cpus = cpus(&value()),
             "--n3-cpus" => args.n3_cpus = cpus(&value()),
             "--upfs" => args.upfs = value().parse().unwrap(),
+            "--relay" => args.relay = Some(value()),
             "--far-gen-cpus" => args.far_gen_cpus = cpus(&value()),
             "--far-cpu" => args.far_cpu = value().parse().unwrap(),
             "--reflect-cpu" => args.reflect_cpu = value().parse().unwrap(),
@@ -266,7 +273,10 @@ fn parse() -> Args {
         usage("--flows needs one flow at least");
     }
     if args.tcp && args.backend == Backend::Direct {
-        usage("--tcp needs a tunnel: the backend ebpf or userspace");
+        usage("--tcp needs a tunnel: the backend ebpf, userspace or go-gtp");
+    }
+    if args.backend == Backend::GoGtp && (args.relay.is_none() || args.ipv6) {
+        usage("the backend go-gtp needs --relay, and carries IPv4");
     }
     args
 }
@@ -274,8 +284,8 @@ fn parse() -> Args {
 fn usage(error: &str) -> ! {
     eprintln!(
         "fast_path: {error}\n\
-         usage: fast_path --backend ebpf|userspace|direct [--tuns N] [--family 4|6]\n\
-         \x20 [--sizes 64,512,1400] [--flows N] [--upfs N] [--tcp] [--mtu N]\n\
+         usage: fast_path --backend ebpf|userspace|go-gtp|direct [--tuns N] [--family 4|6]\n\
+         \x20 [--sizes 64,512,1400] [--flows N] [--upfs N] [--tcp] [--mtu N] [--relay PATH]\n\
          \x20 [--directions uplink,downlink] [--trial S] [--cpu-trial S] [--loss F] [--iterations N]\n\
          \x20 [--rtt-samples N] [--rtt-rate PPS] [--dump DIR] [--app-cpus L] [--path-cpus L]\n\
          \x20 [--n3-cpus L] [--far-gen-cpus L] [--far-cpu C] [--reflect-cpu C]"
@@ -392,6 +402,29 @@ fn pin(cpus: &[usize]) {
         let status = libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &set);
         assert_eq!(status, 0, "pin to {cpus:?}: {}", io::Error::last_os_error());
     }
+}
+
+/// `ip -batch`, a command a line.
+fn ip_batch(commands: &str) {
+    use std::io::Write;
+    let mut child = std::process::Command::new("ip")
+        .args(["-batch", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(commands.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "ip -batch: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 fn ip(args: &[&str]) {
@@ -571,10 +604,12 @@ fn counter(path: &str) -> u64 {
         .unwrap()
 }
 
-/// The gNB's side: the endpoint, its tunnels and TUNs, and the fast path.
+/// The gNB's side: the endpoint, its tunnels and TUNs, and the fast path; or
+/// go-gtp's relay and the VRFs of its TUNs.
 struct Gnb {
     endpoint: Option<Endpoint>,
     fast_path: Option<FastPath>,
+    relay: Option<(std::process::Child, Vec<Vrf>)>,
     /// The local TEID of each tunnel; the last is the round trips'.
     teids: Vec<u32>,
     names: Vec<String>,
@@ -586,9 +621,13 @@ impl Gnb {
             return Self {
                 endpoint: None,
                 fast_path: None,
+                relay: None,
                 teids: Vec::new(),
                 names: Vec::new(),
             };
+        }
+        if args.backend == Backend::GoGtp {
+            return Self::relay(args);
         }
         let local = SocketAddrV4::new(GNB, PORT);
         let (endpoint, _received) = Endpoint::bind(SocketAddr::V4(local)).await.unwrap();
@@ -666,6 +705,80 @@ impl Gnb {
         Self {
             endpoint: Some(endpoint),
             fast_path,
+            relay: None,
+            teids,
+            names,
+        }
+    }
+
+    /// go-gtp's relay with the same tunnels, its TUNs each in a VRF of its
+    /// own, with the UE's address and its default route, as the endpoint's.
+    fn relay(args: &Args) -> Self {
+        use std::io::{BufRead, Write};
+        let start = Instant::now();
+        let (mut teids, mut names, mut lines) = (Vec::new(), Vec::new(), String::new());
+        for index in 0..=args.tuns {
+            let peer = if index == args.tuns {
+                PEER
+            } else if args.tcp && index == 0 {
+                STREAM_UPF
+            } else {
+                SINK
+            };
+            let (teid, name) = (0x2000_0000 + index as u32, format!("oxb{index:08x}"));
+            let remote = 0x4000_0000 + index as u32;
+            writeln!(lines, "{name} {teid:x} {remote:x} {peer}:{PORT}").unwrap();
+            teids.push(teid);
+            names.push(name);
+        }
+        // It inherits this thread's namespace and CPUs, the path's.
+        let mut child = std::process::Command::new(args.relay.as_deref().unwrap())
+            .arg(format!("{GNB}:{PORT}"))
+            .arg(args.path_cpus.len().to_string())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("start go-gtp's relay");
+        let mut input = child.stdin.take().unwrap();
+        input.write_all(lines.as_bytes()).unwrap();
+        drop(input);
+        let mut ready = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(ready.trim(), "ready", "go-gtp's relay did not start");
+        let mut vrfs = Vec::new();
+        let mut batch = String::new();
+        for (index, name) in names.iter().enumerate() {
+            let vrf = Vrf::create(format!("oxbv{index:08x}"), 20000 + index as u32).unwrap();
+            write(&format!("/proc/sys/net/ipv6/conf/{name}/disable_ipv6"), "1");
+            writeln!(batch, "link set {name} master {}", vrf.name()).unwrap();
+            writeln!(batch, "address add {}/32 dev {name}", ue(index)).unwrap();
+            if let Some(mtu) = args.mtu {
+                writeln!(batch, "link set {name} mtu {mtu}").unwrap();
+            }
+            writeln!(batch, "link set {name} up").unwrap();
+            writeln!(
+                batch,
+                "route add default dev {name} table {} metric 1",
+                vrf.table()
+            )
+            .unwrap();
+            vrfs.push(vrf);
+        }
+        ip_batch(&batch);
+        println!(
+            "{{\"case\":\"setup\",\"backend\":\"{:?}\",\"tuns\":{},\"family\":{},\"seconds\":{:.3},\"tun_seconds\":{:.3},\"fast_path_seconds\":0.000}}",
+            args.backend,
+            args.tuns,
+            args.family(),
+            start.elapsed().as_secs_f64(),
+            start.elapsed().as_secs_f64(),
+        );
+        Self {
+            endpoint: None,
+            fast_path: None,
+            relay: Some((child, vrfs)),
             teids,
             names,
         }
@@ -679,6 +792,11 @@ impl Drop for Gnb {
             eprintln!("fast path at the end: {stats:?}");
         }
         drop(self.endpoint.take());
+        if let Some((mut child, _)) = self.relay.take() {
+            // Its TUNs go with it, then the VRFs.
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 

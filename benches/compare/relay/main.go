@@ -1,0 +1,131 @@
+// The side of go-gtp in the fast path's benchmark (../../src/bin/fast_path,
+// `--backend go-gtp`): a gNB's user plane in userspace over go-gtp's
+// UPlaneConn, which carries each tunnel's G-PDUs to its TUN and what Linux
+// routes into the TUN to the tunnel's peer.
+//
+//	relay ADDRESS:PORT READERS < TUNNELS
+//
+// Each line of the standard input is a tunnel: the name of its TUN, its local
+// TEID, the peer's TEID and the peer's address and port, the TEIDs in
+// hexadecimal. The relay makes the TUNs, says "ready" on its standard output
+// once each has its reader, and runs until it is killed. READERS goroutines
+// read the G-PDUs that the connection hands over (ReadFromGTP); each TUN has
+// one more, which reads the TUN.
+package main
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"net"
+	"os"
+	"strconv"
+	"strings"
+	"unsafe"
+
+	"github.com/wmnsk/go-gtp/gtpv1"
+	"golang.org/x/sys/unix"
+)
+
+type tunnel struct {
+	tun   *os.File
+	teid  uint32
+	local uint32
+	peer  net.Addr
+}
+
+func main() {
+	if len(os.Args) != 3 {
+		fmt.Fprintln(os.Stderr, "usage: relay ADDRESS:PORT READERS < TUNNELS")
+		os.Exit(2)
+	}
+	local, err := net.ResolveUDPAddr("udp", os.Args[1])
+	check(err)
+	readers, err := strconv.Atoi(os.Args[2])
+	check(err)
+
+	var tunnels []*tunnel
+	scanner := bufio.NewScanner(os.Stdin)
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
+		if len(fields) != 4 {
+			fmt.Fprintf(os.Stderr, "relay: a tunnel is NAME LOCAL-TEID PEER-TEID PEER, not %q\n", scanner.Text())
+			os.Exit(2)
+		}
+		peer, err := net.ResolveUDPAddr("udp", fields[3])
+		check(err)
+		tunnels = append(tunnels, &tunnel{
+			tun:   open(fields[0]),
+			local: hex(fields[1]),
+			teid:  hex(fields[2]),
+			peer:  peer,
+		})
+	}
+	check(scanner.Err())
+
+	conn := gtpv1.NewUPlaneConn(local)
+	conn.DisableErrorIndication()
+	go func() { check(conn.ListenAndServe(context.Background())) }()
+
+	byTEID := make(map[uint32]*tunnel, len(tunnels))
+	for _, t := range tunnels {
+		byTEID[t.local] = t
+		go uplink(conn, t)
+	}
+	for range readers {
+		go downlink(conn, byTEID)
+	}
+	fmt.Println("ready")
+	select {}
+}
+
+// What Linux routes into the TUN goes to the tunnel's peer.
+func uplink(conn *gtpv1.UPlaneConn, t *tunnel) {
+	buffer := make([]byte, 65535)
+	for {
+		n, err := t.tun.Read(buffer)
+		check(err)
+		// A full socket buffer drops the packet, as a TUN's reader would.
+		_, _ = conn.WriteToGTP(t.teid, buffer[:n], t.peer)
+	}
+}
+
+// What a tunnel brings goes to its TUN.
+func downlink(conn *gtpv1.UPlaneConn, byTEID map[uint32]*tunnel) {
+	buffer := make([]byte, 65535)
+	for {
+		n, _, teid, err := conn.ReadFromGTP(buffer)
+		check(err)
+		if t, ok := byTEID[teid]; ok {
+			_, _ = t.tun.Write(buffer[:n])
+		}
+	}
+}
+
+// The TUN NAME, made without its packet information header and read through
+// Go's poller.
+func open(name string) *os.File {
+	fd, err := unix.Open("/dev/net/tun", unix.O_RDWR|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	check(err)
+	var request [unix.IFNAMSIZ + 64]byte
+	copy(request[:unix.IFNAMSIZ-1], name)
+	*(*uint16)(unsafe.Pointer(&request[unix.IFNAMSIZ])) = unix.IFF_TUN | unix.IFF_NO_PI
+	_, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), unix.TUNSETIFF, uintptr(unsafe.Pointer(&request[0])))
+	if errno != 0 {
+		check(fmt.Errorf("TUNSETIFF %s: %w", name, errno))
+	}
+	return os.NewFile(uintptr(fd), name)
+}
+
+func hex(text string) uint32 {
+	value, err := strconv.ParseUint(text, 16, 32)
+	check(err)
+	return uint32(value)
+}
+
+func check(err error) {
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "relay:", err)
+		os.Exit(1)
+	}
+}
