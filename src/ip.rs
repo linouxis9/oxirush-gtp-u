@@ -1,7 +1,8 @@
 //! Inner IPv4 packets, to exercise a tunnel without a TUN: UDP datagrams,
 //! the header of any other protocol, and the Internet checksum. They are
 //! IPv4 only; the codec and the endpoint carry any payload, IPv6 included.
-//! [`icmp`](crate::icmp) has the ICMP Echo messages.
+//! [`icmp`](crate::icmp) has the ICMP Echo messages, and the ICMPv6 messages
+//! of a ping and of Neighbor Discovery in IPv6 packets.
 
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -26,8 +27,28 @@ pub enum Expected {
     Udp,
     /// Protocol 1, ICMP.
     Icmp,
-    /// An ICMP Echo Request or Echo Reply, of code 0.
+    /// An ICMP Echo Request or Echo Reply, of code 0, or the ICMPv6 one.
     Echo,
+    /// IP version 6.
+    Ipv6,
+    /// Next Header 58, ICMPv6, right after the IPv6 header.
+    Icmpv6,
+    /// A Neighbor Discovery message whose Hop Limit is 255, so that it
+    /// cannot come from beyond the link (RFC 4861 §6.1, §7.1).
+    HopLimit255,
+    /// A Router Advertisement from a link-local address (RFC 4861 §6.1.2).
+    LinkLocalSource,
+    /// A Neighbor Solicitation or Advertisement whose Target Address is no
+    /// multicast address (RFC 4861 §7.1).
+    UnicastTarget,
+    /// A Neighbor Advertisement to a multicast address whose Solicited flag
+    /// is clear (RFC 4861 §7.1.2).
+    UnsolicitedToMulticast,
+    /// A Router or Neighbor Solicitation from the unspecified address
+    /// without a Source Link-Layer Address option, and a Neighbor
+    /// Solicitation from it to a solicited-node multicast address (RFC 4861
+    /// §6.1.1, §7.1.1).
+    UnspecifiedSource,
 }
 
 impl fmt::Display for Expected {
@@ -38,6 +59,18 @@ impl fmt::Display for Expected {
             Expected::Udp => "not UDP",
             Expected::Icmp => "not ICMP",
             Expected::Echo => "not an ICMP Echo",
+            Expected::Ipv6 => "not IPv6",
+            Expected::Icmpv6 => "not ICMPv6",
+            Expected::HopLimit255 => "a Neighbor Discovery message whose Hop Limit is not 255",
+            Expected::LinkLocalSource => "a Router Advertisement from no link-local address",
+            Expected::UnicastTarget => "a Target Address that is multicast",
+            Expected::UnsolicitedToMulticast => {
+                "a solicited Neighbor Advertisement to a multicast address"
+            }
+            Expected::UnspecifiedSource => {
+                "a solicitation from the unspecified address with a Source Link-Layer Address \
+                 option, or a Neighbor Solicitation from it to no solicited-node address"
+            }
         })
     }
 }

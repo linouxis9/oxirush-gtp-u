@@ -3,7 +3,7 @@ use std::fmt;
 use crate::ip::Expected;
 use crate::{InformationElementType, MessageType};
 
-/// Why a GTP-U message, or an inner IPv4 packet, cannot be decoded or encoded.
+/// Why a GTP-U message, or an inner IP packet, cannot be decoded or encoded.
 ///
 /// An error names the part of the message that is wrong and has the numbers
 /// that disagree:
@@ -88,8 +88,16 @@ pub enum Error {
     /// A message of this type has no information elements: a G-PDU
     /// carries a T-PDU, and nothing else (TS 29.281 §7.1).
     NoInformationElements(MessageType),
-    /// An IPv4 packet that is not what the helper handles.
+    /// An IP packet that is not what the helper handles.
     UnexpectedPacket(Expected),
+    /// A packet is asked for from a source and to a destination of two
+    /// families, IPv4 and IPv6.
+    AddressFamilies {
+        /// The source.
+        source: std::net::IpAddr,
+        /// The destination.
+        destination: std::net::IpAddr,
+    },
     /// A checksum does not match.
     InvalidChecksum {
         /// What the checksum covers.
@@ -171,6 +179,16 @@ pub enum Part {
     UdpDatagram,
     /// An ICMP message: what its IPv4 packet carries.
     IcmpMessage,
+    /// The header of an IPv6 packet, 40 octets (RFC 8200 §3).
+    Ipv6Header,
+    /// An IPv6 packet: its header and what its Payload Length counts.
+    Ipv6Packet,
+    /// The Flow Label of an IPv6 header, 20 bits.
+    FlowLabel,
+    /// An ICMPv6 message: what its IPv6 packet carries (RFC 4443 §2.1).
+    Icmpv6Message,
+    /// An option of a Neighbor Discovery message (RFC 4861 §4.6).
+    NdOption,
 }
 
 impl fmt::Display for Part {
@@ -208,6 +226,11 @@ impl fmt::Display for Part {
             Part::UdpHeader => "UDP header",
             Part::UdpDatagram => "UDP datagram",
             Part::IcmpMessage => "ICMP message",
+            Part::Ipv6Header => "IPv6 header",
+            Part::Ipv6Packet => "IPv6 packet",
+            Part::FlowLabel => "Flow Label",
+            Part::Icmpv6Message => "ICMPv6 message",
+            Part::NdOption => "Neighbor Discovery option",
         })
     }
 }
@@ -272,7 +295,14 @@ impl fmt::Display for Error {
                 f,
                 "a {message} has no information elements: its payload is the packet it carries"
             ),
-            Error::UnexpectedPacket(expected) => write!(f, "unexpected IPv4 packet: {expected}"),
+            Error::UnexpectedPacket(expected) => write!(f, "unexpected packet: {expected}"),
+            Error::AddressFamilies {
+                source,
+                destination,
+            } => write!(
+                f,
+                "a packet from {source} to {destination}: the two addresses are of two families"
+            ),
             Error::InvalidChecksum {
                 what,
                 received,
@@ -389,7 +419,18 @@ mod tests {
             ),
             (
                 Error::UnexpectedPacket(Expected::Udp),
-                "unexpected IPv4 packet: not UDP",
+                "unexpected packet: not UDP",
+            ),
+            (
+                Error::UnexpectedPacket(Expected::HopLimit255),
+                "unexpected packet: a Neighbor Discovery message whose Hop Limit is not 255",
+            ),
+            (
+                Error::AddressFamilies {
+                    source: "10.45.0.2".parse().unwrap(),
+                    destination: "2001:db8::1".parse().unwrap(),
+                },
+                "a packet from 10.45.0.2 to 2001:db8::1: the two addresses are of two families",
             ),
             (
                 Error::InvalidChecksum {

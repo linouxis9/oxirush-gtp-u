@@ -1,13 +1,18 @@
 //! Checks the encoder against Wireshark's GTP dissector, an independent
-//! reading of TS 29.281 and TS 38.415. Needs `tshark` 4.4.0 or later, the
+//! reading of TS 29.281 and TS 38.415, and the ICMPv6 encoder against its
+//! ICMPv6 dissector, of RFC 4443, RFC 4861 and RFC 4191. Needs `tshark` 4.4.0 or later, the
 //! first whose dissector has every field that the tests read (an older one
 //! fails with "Some fields aren't valid"): `cargo test --test wireshark --
 //! --ignored`. The property tests check that what decodes encodes again.
 
 use std::io::Write;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
 use std::process::{Command, Stdio};
 
+use oxirush_gtp_u::icmp::{
+    self, Icmpv6, NeighborAdvertisement, NeighborSolicitation, Preference, PrefixInformation,
+    RouteInformation, RouterAdvertisement, RouterSolicitation,
+};
 use oxirush_gtp_u::{
     Cause, DownlinkPduSessionInformation, ExtensionHeader, ExtensionHeaderType, InformationElement,
     Packet, PduSessionContainer, UplinkPduSessionInformation, UplinkTimeStamps,
@@ -23,6 +28,12 @@ fn dissect(packet: &Packet, fields: &[&str]) -> (Vec<String>, String) {
         &gtp,
     )
     .unwrap();
+    dissect_ip(&ip, fields)
+}
+
+/// Dissect the IP packet `ip` and return `fields` as tshark prints them,
+/// plus its expert info.
+fn dissect_ip(ip: &[u8], fields: &[&str]) -> (Vec<String>, String) {
     // A pcap file with one raw IPv4 packet (link type 101), which tshark
     // reads from its standard input.
     let mut pcap = Vec::new();
@@ -33,7 +44,7 @@ fn dissect(packet: &Packet, fields: &[&str]) -> (Vec<String>, String) {
     for word in [0, 0, length, length] {
         pcap.extend_from_slice(&word.to_le_bytes());
     }
-    pcap.extend_from_slice(&ip);
+    pcap.extend_from_slice(ip);
     let mut command = Command::new("tshark");
     command.args([
         "-r",
@@ -71,6 +82,125 @@ fn dissect(packet: &Packet, fields: &[&str]) -> (Vec<String>, String) {
         .collect();
     let expert = values.remove(0);
     (values, expert)
+}
+
+/// Check `fields` of the ICMPv6 message `message`, whose checksum tshark
+/// finds good.
+fn check_icmpv6(message: &Icmpv6, expected: &[(&str, &str)]) {
+    let mut fields = vec!["icmpv6.checksum.status"];
+    fields.extend(expected.iter().map(|(field, _)| *field));
+    let (values, expert) = dissect_ip(&message.encode().unwrap(), &fields);
+    assert_eq!(expert, "", "Wireshark reports a problem with {message:?}");
+    assert_eq!(values[0], "1", "the checksum of {message:?}");
+    for ((field, want), got) in expected.iter().zip(&values[1..]) {
+        assert_eq!(got, want, "{field} of {message:?}");
+    }
+}
+
+#[test]
+#[ignore = "needs tshark"]
+fn router_solicitation_and_advertisement() {
+    let ue: Ipv6Addr = "fe80::1111:2222:3333:4444".parse().unwrap();
+    let router: Ipv6Addr = "fe80::1".parse().unwrap();
+    let mut solicitation = RouterSolicitation::default();
+    solicitation.source_link_layer_address = Some(vec![2, 0, 0, 0, 0, 2]);
+    check_icmpv6(
+        &Icmpv6::new(ue, icmp::ALL_ROUTERS, solicitation),
+        &[
+            ("ipv6.hlim", "255"),
+            ("icmpv6.type", "133"),
+            ("icmpv6.opt.src_linkaddr", "02:00:00:00:00:02"),
+        ],
+    );
+    let mut advertisement = RouterAdvertisement::default();
+    advertisement.cur_hop_limit = 64;
+    advertisement.managed = true;
+    advertisement.preference = Preference::Low;
+    advertisement.router_lifetime = 1800;
+    advertisement.reachable_time = 30_000;
+    advertisement.retrans_timer = 1_000;
+    advertisement.mtu = Some(1400);
+    let mut prefix = PrefixInformation::new("2001:db8:64:1::".parse().unwrap(), 64);
+    prefix.on_link = false;
+    advertisement.prefixes.push(prefix);
+    let mut route = RouteInformation::new("2001:db8:46::".parse().unwrap(), 48);
+    route.preference = Preference::High;
+    route.route_lifetime = 600;
+    advertisement.routes.push(route);
+    check_icmpv6(
+        &Icmpv6::new(router, ue, advertisement),
+        &[
+            ("icmpv6.type", "134"),
+            ("icmpv6.nd.ra.cur_hop_limit", "64"),
+            ("icmpv6.nd.ra.flag.m", "True"),
+            ("icmpv6.nd.ra.flag.o", "False"),
+            ("icmpv6.nd.ra.flag.prf", "3"),
+            ("icmpv6.nd.ra.router_lifetime", "1800"),
+            ("icmpv6.nd.ra.reachable_time", "30000"),
+            ("icmpv6.nd.ra.retrans_timer", "1000"),
+            ("icmpv6.opt.mtu", "1400"),
+            ("icmpv6.opt.prefix.length", "64,48"),
+            ("icmpv6.opt.prefix.flag.l", "False"),
+            ("icmpv6.opt.prefix.flag.a", "True"),
+            ("icmpv6.opt.prefix.valid_lifetime", "2592000"),
+            ("icmpv6.opt.prefix.preferred_lifetime", "604800"),
+            ("icmpv6.opt.prefix", "2001:db8:64:1::,2001:db8:46::"),
+            ("icmpv6.opt.route_info.flag.route_preference", "1"),
+            ("icmpv6.opt.route_lifetime", "600"),
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs tshark"]
+fn neighbor_solicitation_and_advertisement_and_echo() {
+    let ue: Ipv6Addr = "fe80::2".parse().unwrap();
+    let router: Ipv6Addr = "fe80::1".parse().unwrap();
+    let mut solicitation = NeighborSolicitation::new(router);
+    solicitation.source_link_layer_address = Some(vec![2, 0, 0, 0, 0, 2]);
+    check_icmpv6(
+        &Icmpv6::new(ue, router, solicitation),
+        &[
+            ("icmpv6.type", "135"),
+            ("icmpv6.nd.ns.target_address", "fe80::1"),
+            ("icmpv6.opt.src_linkaddr", "02:00:00:00:00:02"),
+        ],
+    );
+    let mut advertisement = NeighborAdvertisement::new(router);
+    advertisement.router = true;
+    advertisement.solicited = true;
+    advertisement.target_link_layer_address = Some(vec![2, 0, 0, 0, 0, 1]);
+    check_icmpv6(
+        &Icmpv6::new(router, ue, advertisement),
+        &[
+            ("icmpv6.type", "136"),
+            ("icmpv6.nd.na.flag.r", "True"),
+            ("icmpv6.nd.na.flag.s", "True"),
+            ("icmpv6.nd.na.flag.o", "False"),
+            ("icmpv6.nd.na.target_address", "fe80::1"),
+            ("icmpv6.opt.target_linkaddr", "02:00:00:00:00:01"),
+        ],
+    );
+    let global: Ipv6Addr = "2001:db8:64:1::2".parse().unwrap();
+    let request = icmp::echo_request(
+        global,
+        "2001:db8:46::10".parse().unwrap(),
+        0x4f58,
+        7,
+        b"ping",
+    )
+    .unwrap();
+    let (values, expert) = dissect_ip(
+        &request,
+        &[
+            "icmpv6.checksum.status",
+            "icmpv6.type",
+            "icmpv6.echo.identifier",
+            "icmpv6.echo.sequence_number",
+        ],
+    );
+    assert_eq!(expert, "");
+    assert_eq!(values, ["1", "128", "0x4f58", "7"]);
 }
 
 fn check(packet: &Packet, expected: &[(&str, &str)]) {

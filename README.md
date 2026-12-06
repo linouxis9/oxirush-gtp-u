@@ -55,7 +55,7 @@ tokio = { version = "1", features = ["macros", "rt", "net"] } # for the endpoint
 
 | Feature | Adds | Needs |
 |---------|------|-------|
-| none | The codec, and the IPv4 and ICMP helpers | Nothing |
+| none | The codec, the IPv4 helpers, and the ICMP and ICMPv6 messages | Nothing |
 | `endpoint` (default) | `Endpoint` and the test peer, `upf_sim` | A Tokio runtime |
 | `tun` | TUN devices for the tunnels (`attach_tun`) | Linux, `CAP_NET_ADMIN`; turns on `endpoint` |
 | `ebpf` | The eBPF fast path, prebuilt | Linux 6.6, `CAP_BPF` and `CAP_NET_ADMIN`; turns on `tun` |
@@ -143,8 +143,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Ping through a tunnel
 
-`icmp` writes and reads the ICMP Echo messages of a ping. The echo service
-of the test peer answers an Echo Request for any destination.
+`icmp` writes and reads the ICMP and ICMPv6 Echo messages of a ping. The
+echo service of the test peer answers an Echo Request for any destination,
+in IPv4 and in IPv6.
 
 ```rust
 use oxirush_gtp_u::icmp::{self, EchoKind};
@@ -171,6 +172,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `icmp::reply_to` writes the reply to a request, for a program that
 answers the UE itself.
+
+## Solicit a router in IPv6
+
+`icmp::Icmpv6` writes and reads the ICMPv6 messages of a UE that sets up
+the IPv6 address of a session: the Router Solicitation and Advertisement,
+the Neighbor Solicitation and Advertisement (RFC 4861), and the Echo
+Request and Reply (RFC 4443), with their options. `validate` checks a
+message as a host takes it.
+
+```rust
+use oxirush_gtp_u::icmp::{self, Icmpv6, Icmpv6Message, PrefixInformation};
+use oxirush_gtp_u::icmp::{RouterAdvertisement, RouterSolicitation};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // The UE solicits a router from the link-local address of the
+    // interface identifier that the network gave it
+    let ue = "fe80::1111:2222:3333:4444".parse()?;
+    let solicitation = Icmpv6::new(ue, icmp::ALL_ROUTERS, RouterSolicitation::default());
+    assert_eq!(solicitation.encode()?.len(), 40 + 8);
+
+    // The router advertises the /64 of the session, with SLAAC
+    let mut advertisement = RouterAdvertisement::default();
+    advertisement.router_lifetime = 1800;
+    let prefix = PrefixInformation::new("2001:db8:64:1::".parse()?, 64);
+    advertisement.prefixes.push(prefix);
+    let packet = Icmpv6::new("fe80::1".parse()?, ue, advertisement).encode()?;
+
+    // The UE reads it, checks it, and takes the prefix
+    let read = Icmpv6::decode(&packet)?;
+    read.validate()?;
+    let Icmpv6Message::RouterAdvertisement(advertisement) = &read.message else {
+        return Err("a Router Advertisement".into());
+    };
+    assert!(advertisement.prefixes[0].autonomous);
+    Ok(())
+}
+```
 
 ## Answer Echo and Error Indication, and supervise a path
 
@@ -398,8 +436,10 @@ sudo unshare --net sh -c 'ip link set lo up && target/debug/examples/fast_path'
 - The test peer is not a UPF or an SGW: it has no PFCP, no QoS, no
   charging and no routing beyond its echo service and its TUNs.
 - It has no GTP' and no versions 0 and 2 of GTP.
-- The helpers, the TUN routing and the fast path are IPv4 only. The codec
-  and the endpoint carry any payload.
+- The UDP helpers of `ip`, the TUN routing and the fast path are IPv4 only.
+  `icmp` has ICMPv6, of the echo and of Neighbor Discovery alone: no error
+  message of RFC 4443 §3, no Redirect and no SEND options. The codec and
+  the endpoint carry any payload.
 - Off Linux, `tun` and `ebpf` add nothing; `ebpf` also adds nothing on 32-bit
   x86 and on big-endian targets.
 
@@ -426,10 +466,11 @@ cargo test --all-features
 ```
 
 Each example of this page checks what it gives with `assert_eq!`, and runs
-as a documentation test. Property tests and a fuzz target check that
-decoding never panics and that what decodes encodes back to the same value;
-another holds what a node answers, and the test peer's Echo Reply, to
-TS 29.281 and RFC 792. The TUN and the fast path have tests of their own,
+as a documentation test. Property tests and fuzz targets check that
+decoding a GTP-U or an ICMPv6 message never panics and that what decodes
+encodes back to the same value; another holds what a node answers, and the test peer's Echo
+Reply, to TS 29.281, RFC 792 and RFC 4443. Wireshark's dissectors read what
+the encoders write. The TUN and the fast path have tests of their own,
 which need a network namespace or root, and CI rebuilds the eBPF object from
 its source and compares.
 [The documentation](https://docs.rs/oxirush-gtp-u) has the terms, what the

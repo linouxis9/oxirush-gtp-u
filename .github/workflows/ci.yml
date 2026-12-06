@@ -160,7 +160,7 @@ jobs:
       - run: cargo test --locked --test wireshark -- --ignored
 
   fuzz:
-    name: Fuzz the decoders and the answers of a node (2 minutes)
+    name: Fuzz the decoders and the answers of a node (3 minutes)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -173,6 +173,9 @@ jobs:
       - run: |
           mkdir -p fuzz/corpus/answers
           cargo fuzz run answers fuzz/corpus/answers fuzz/seeds/answers -- -max_total_time=60 -max_len=512
+      - run: |
+          mkdir -p fuzz/corpus/icmpv6
+          cargo fuzz run icmpv6 fuzz/corpus/icmpv6 fuzz/seeds/icmpv6 -- -max_total_time=60 -max_len=512
 
   clippy:
     name: Clippy

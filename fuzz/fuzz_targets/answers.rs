@@ -5,9 +5,9 @@
 //! G-PDU with an extension header that it must understand and does not (§5.2.1). Every
 //! answer decodes, and gets no answer: two nodes do not answer each other without end.
 //! An Echo Request of a length that is not its own gets an Echo Response with the Cause
-//! "Invalid message format" (§9.1). The ICMP Echo Reply of the test UPF answers an
-//! Echo Request of valid checksums alone, from the address that the request went to,
-//! with its identifier, its sequence number and its data, and valid checksums.
+//! "Invalid message format" (§9.1). The ICMP and ICMPv6 Echo Reply of the test UPF
+//! answers an Echo Request of valid checksums alone, from the address that the request
+//! went to, with its identifier, its sequence number and its data, and valid checksums.
 #![no_main]
 
 use std::net::SocketAddr;
@@ -80,11 +80,24 @@ fn answered(packet: &Packet<&[u8]>, from: SocketAddr) {
     );
 }
 
-/// What holds of the ICMP Echo Reply to `request`.
+/// The ones' complement sum of the pseudo-header of an ICMPv6 message of `length`
+/// octets from `source` to `destination` (RFC 8200 §8.1), followed by `message`.
+fn sum_v6(source: &[u8], destination: &[u8], message: &[u8]) -> u16 {
+    let mut octets = [source, destination].concat();
+    octets.extend_from_slice(&(message.len() as u32).to_be_bytes());
+    octets.extend_from_slice(&[0, 0, 0, 58]);
+    octets.extend_from_slice(message);
+    sum(&octets)
+}
+
+/// What holds of the ICMP or ICMPv6 Echo Reply to `request`.
 fn echoed(request: &[u8]) {
     let Some(reply) = echo_reply(request) else {
         return;
     };
+    if request[0] >> 4 == 6 {
+        return echoed_v6(request, &reply);
+    }
     let length = usize::from(request[0] & 0x0f) * 4;
     let total = usize::from(u16::from_be_bytes([request[2], request[3]]));
     assert!(
@@ -122,6 +135,48 @@ fn echoed(request: &[u8]) {
     );
     assert_eq!(sum(&reply[20..]), 0xffff, "the ICMP checksum of the reply");
     assert!(echo_reply(&reply).is_none(), "an Echo Reply is answered");
+}
+
+/// What holds of the ICMPv6 Echo Reply `reply` to `request`.
+fn echoed_v6(request: &[u8], reply: &[u8]) {
+    let length = usize::from(u16::from_be_bytes([request[4], request[5]]));
+    assert!(
+        request.len() >= 40 + length && request[6] == 58,
+        "an IPv6 packet of an ICMPv6 message"
+    );
+    let icmp = &request[40..40 + length];
+    assert!(icmp.len() >= 8 && icmp[..2] == [128, 0], "an Echo Request");
+    let (source, destination) = (&request[8..24], &request[24..40]);
+    assert_eq!(
+        sum_v6(source, destination, icmp),
+        0xffff,
+        "the ICMPv6 checksum of the request"
+    );
+
+    assert_eq!(reply[0] >> 4, 6, "an IPv6 packet");
+    assert_eq!(
+        usize::from(u16::from_be_bytes([reply[4], reply[5]])) + 40,
+        reply.len(),
+        "the payload length of the reply"
+    );
+    assert_eq!(reply[6], 58, "ICMPv6");
+    assert_eq!(
+        (&reply[8..24], &reply[24..40]),
+        (destination, source),
+        "the addresses, swapped"
+    );
+    assert_eq!(reply[40..42], [129, 0], "an Echo Reply");
+    assert_eq!(
+        reply[44..],
+        icmp[4..],
+        "the identifier, the sequence number and the data"
+    );
+    assert_eq!(
+        sum_v6(&reply[8..24], &reply[24..40], &reply[40..]),
+        0xffff,
+        "the ICMPv6 checksum of the reply"
+    );
+    assert!(echo_reply(reply).is_none(), "an Echo Reply is answered");
 }
 
 fuzz_target!(|bytes: &[u8]| {

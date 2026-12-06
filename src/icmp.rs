@@ -1,25 +1,47 @@
-//! ICMP Echo messages in IPv4 packets (RFC 792), as a UE pings through a
-//! tunnel and a host on N6 answers: a request, the reply to it, and what a
-//! receiver reads of either.
+//! ICMP Echo messages in IPv4 packets (RFC 792), and the ICMPv6 messages of
+//! a ping and of Neighbor Discovery in IPv6 packets (RFC 4443, RFC 4861), as
+//! a UE and the network exchange them through a tunnel.
+//!
+//! A ping is the same three calls in both families: a request, the reply to
+//! it, and what a receiver reads of either.
 //!
 //! ```
+//! use std::net::IpAddr;
+//!
 //! use oxirush_gtp_u::icmp::{self, EchoKind};
 //!
 //! // A ping of a UE, the reply of the server, and what the UE reads of it
-//! let (ue, server) = ("10.45.0.2".parse().unwrap(), "192.0.2.1".parse().unwrap());
+//! let (ue, server): (IpAddr, IpAddr) = ("10.45.0.2".parse()?, "192.0.2.1".parse()?);
 //! let request = icmp::echo_request(ue, server, 0x4f58, 1, b"ping")?;
 //! let reply = icmp::reply_to(&request).unwrap();
 //! let echo = icmp::parse_echo(&reply)?;
 //! assert_eq!((echo.kind, echo.source, echo.destination), (EchoKind::Reply, server, ue));
 //! assert_eq!((echo.identifier, echo.sequence, echo.payload), (0x4f58, 1, b"ping".as_slice()));
-//! # Ok::<(), oxirush_gtp_u::Error>(())
+//!
+//! // The same in IPv6, from the address that the UE made of its prefix
+//! let (ue, server): (IpAddr, IpAddr) = ("2001:db8:64:1::2".parse()?, "2001:db8:46::10".parse()?);
+//! let reply = icmp::reply_to(&icmp::echo_request(ue, server, 0x4f58, 2, b"ping")?).unwrap();
+//! assert_eq!(icmp::parse_echo(&reply)?.destination, ue);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
+//!
+//! [`Icmpv6`] is any ICMPv6 message in its IPv6 packet, typed for the Router
+//! Solicitation and Advertisement, the Neighbor Solicitation and
+//! Advertisement and the Echo Request and Reply.
 
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 
 use crate::error::truncated;
 use crate::ip::{Expected, checksum, header, parse, total_length};
 use crate::{Error, Part};
+
+mod v6;
+
+pub use v6::{
+    ALL_NODES, ALL_ROUTERS, EchoMessage, Icmpv6, Icmpv6Message, NdOption, NeighborAdvertisement,
+    NeighborSolicitation, Preference, PrefixInformation, RouteInformation, RouterAdvertisement,
+    RouterSolicitation,
+};
 
 const ICMP: u8 = 1;
 const HEADER_LEN: usize = 20;
@@ -27,22 +49,22 @@ const ECHO_HEADER_LEN: usize = 8;
 const ECHO_REQUEST: u8 = 8;
 const ECHO_REPLY: u8 = 0;
 
-/// The type of an ICMP Echo message.
+/// The type of an ICMP or ICMPv6 Echo message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EchoKind {
-    /// Type 8, an Echo Request.
+    /// An Echo Request: type 8, or type 128 in ICMPv6.
     Request,
-    /// Type 0, an Echo Reply.
+    /// An Echo Reply: type 0, or type 129 in ICMPv6.
     Reply,
 }
 
-/// An ICMP Echo message that [`parse_echo`] read.
+/// An ICMP or ICMPv6 Echo message that [`parse_echo`] read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Echo<'a> {
-    /// The source of the IPv4 packet.
-    pub source: Ipv4Addr,
-    /// Its destination.
-    pub destination: Ipv4Addr,
+    /// The source of the IP packet.
+    pub source: IpAddr,
+    /// Its destination, of the same family.
+    pub destination: IpAddr,
     /// A request or a reply.
     pub kind: EchoKind,
     /// The Identifier, which a reply has of its request.
@@ -53,15 +75,33 @@ pub struct Echo<'a> {
     pub payload: &'a [u8],
 }
 
-/// An IPv4 ICMP Echo message of `kind`, with the header of [`header`].
+/// An ICMP or ICMPv6 Echo message of `kind`, in an IPv4 packet with the
+/// header of [`header`] or in an IPv6 packet of hop limit 64.
 fn echo(
-    source: Ipv4Addr,
-    destination: Ipv4Addr,
+    source: IpAddr,
+    destination: IpAddr,
     kind: EchoKind,
     identifier: u16,
     sequence: u16,
     payload: &[u8],
 ) -> Result<Vec<u8>, Error> {
+    let (source, destination) = match (source, destination) {
+        (IpAddr::V4(source), IpAddr::V4(destination)) => (source, destination),
+        (IpAddr::V6(source), IpAddr::V6(destination)) => {
+            let message = EchoMessage::new(identifier, sequence, payload);
+            let message = match kind {
+                EchoKind::Request => Icmpv6Message::EchoRequest(message),
+                EchoKind::Reply => Icmpv6Message::EchoReply(message),
+            };
+            return Icmpv6::new(source, destination, message).encode();
+        }
+        (source, destination) => {
+            return Err(Error::AddressFamilies {
+                source,
+                destination,
+            });
+        }
+    };
     let total_length = total_length(HEADER_LEN + ECHO_HEADER_LEN + payload.len())?;
     let mut bytes = header(source, destination, ICMP, total_length);
     let kind = match kind {
@@ -77,21 +117,24 @@ fn echo(
     Ok(bytes)
 }
 
-/// An IPv4 ICMP Echo Request from `source` to `destination`, with the
-/// header of [`ip::header`](crate::ip::header) and the ICMP checksum.
+/// An Echo Request from `source` to `destination`, with its checksum: an
+/// ICMP one in an IPv4 packet with the header of
+/// [`ip::header`](crate::ip::header) for two IPv4 addresses, an ICMPv6 one
+/// (RFC 4443 §4.1) in an IPv6 packet of hop limit 64 for two IPv6 addresses.
 ///
-/// A payload that makes the packet longer than its Total Length can say is
-/// [`Error::OutOfRange`].
-pub fn echo_request(
-    source: Ipv4Addr,
-    destination: Ipv4Addr,
+/// Two addresses of two families are [`Error::AddressFamilies`]. A payload
+/// that makes the packet longer than its Total Length, or its Payload
+/// Length, can say is [`Error::OutOfRange`].
+pub fn echo_request<A: Into<IpAddr>>(
+    source: A,
+    destination: A,
     identifier: u16,
     sequence: u16,
     payload: &[u8],
 ) -> Result<Vec<u8>, Error> {
     echo(
-        source,
-        destination,
+        source.into(),
+        destination.into(),
         EchoKind::Request,
         identifier,
         sequence,
@@ -99,16 +142,18 @@ pub fn echo_request(
     )
 }
 
-/// The ICMP Echo message of an IPv4 packet that is no fragment, whose
-/// header checksum and ICMP checksum are valid, and whose ICMP type is 8 or
-/// 0 with code 0.
+/// The Echo message of an IP packet: of an IPv4 packet that is no
+/// fragment, whose header checksum and ICMP checksum are valid, and whose
+/// ICMP type is 8 or 0 with code 0; or of an IPv6 packet whose Next Header
+/// is ICMPv6, whose checksum is valid, and whose ICMPv6 type is 128 or 129
+/// with code 0.
 ///
 /// ```
 /// use oxirush_gtp_u::icmp;
 /// use oxirush_gtp_u::ip::Expected;
 /// use oxirush_gtp_u::{Error, Part};
 ///
-/// let localhost = "127.0.0.1".parse().unwrap();
+/// let localhost = std::net::Ipv4Addr::LOCALHOST;
 /// let mut request = icmp::echo_request(localhost, localhost, 1, 1, b"ping")?;
 /// assert_eq!(icmp::parse_echo(&request)?.payload, b"ping");
 ///
@@ -124,6 +169,9 @@ pub fn echo_request(
 /// # Ok::<(), oxirush_gtp_u::Error>(())
 /// ```
 pub fn parse_echo(bytes: &[u8]) -> Result<Echo<'_>, Error> {
+    if bytes.first().is_some_and(|first| first >> 4 == 6) {
+        return v6::parse_echo(bytes);
+    }
     let packet = parse(bytes)?;
     if packet.protocol != ICMP {
         return Err(Error::UnexpectedPacket(Expected::Icmp));
@@ -145,8 +193,8 @@ pub fn parse_echo(bytes: &[u8]) -> Result<Echo<'_>, Error> {
         });
     }
     Ok(Echo {
-        source: packet.source,
-        destination: packet.destination,
+        source: packet.source.into(),
+        destination: packet.destination.into(),
         kind,
         identifier: u16::from_be_bytes([echo_header[4], echo_header[5]]),
         sequence: u16::from_be_bytes([echo_header[6], echo_header[7]]),
@@ -154,10 +202,11 @@ pub fn parse_echo(bytes: &[u8]) -> Result<Echo<'_>, Error> {
     })
 }
 
-/// The IPv4 ICMP Echo Reply to `request`, if it is an Echo Request that
-/// [`parse_echo`] reads: the addresses swapped, the Identifier, the Sequence
-/// Number and the data of the request, in a header of
-/// [`ip::header`](crate::ip::header). The echo service of
+/// The Echo Reply to `request`, if it is an Echo Request that
+/// [`parse_echo`] reads: the addresses swapped, the Identifier, the
+/// Sequence Number and the data of the request, in an IPv4 packet with the
+/// header of [`ip::header`](crate::ip::header) or in an IPv6 packet of hop
+/// limit 64. The echo service of
 /// [`UpfSimulator`](crate::upf_sim::UpfSimulator) answers so.
 pub fn reply_to(request: &[u8]) -> Option<Vec<u8>> {
     let echo = parse_echo(request)
@@ -176,6 +225,8 @@ pub fn reply_to(request: &[u8]) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv4Addr;
+
     use super::*;
 
     fn request(payload: &[u8]) -> Vec<u8> {
@@ -224,8 +275,8 @@ mod tests {
             let request = request(b"ping!");
             assert_eq!(request.len(), 20 + 8 + 5);
             let read = Echo {
-                source: ue,
-                destination: server,
+                source: ue.into(),
+                destination: server.into(),
                 kind: EchoKind::Request,
                 identifier: 0x1234,
                 sequence: 7,
@@ -236,8 +287,8 @@ mod tests {
             assert_eq!(
                 parse_echo(&reply),
                 Ok(Echo {
-                    source: server,
-                    destination: ue,
+                    source: server.into(),
+                    destination: ue.into(),
                     kind: EchoKind::Reply,
                     ..read
                 })

@@ -48,7 +48,8 @@
 //! | Encode and decode a G-PDU | [`Packet`], [`Packet::uplink`], [`Packet::decode_borrowed`], [`PduSessionContainer`] |
 //! | Carry a PDU session to a test peer | [`Endpoint`], [`Endpoint::install`], [`Endpoint::send`], [`upf_sim::UpfSimulator`], [`upf_sim::Session`], [`ip::udp`] |
 //! | Carry an E-RAB on S1-U | [`upf_sim::Session::s1_u`], [`Endpoint::install`] with no QoS flow |
-//! | Ping through a tunnel | [`icmp::echo_request`], [`icmp::parse_echo`], [`icmp::reply_to`] |
+//! | Ping through a tunnel, in IPv4 or IPv6 | [`icmp::echo_request`], [`icmp::parse_echo`], [`icmp::reply_to`] |
+//! | Solicit and advertise a router or a neighbor, in IPv6 | [`icmp::Icmpv6`], [`icmp::RouterSolicitation`], [`icmp::RouterAdvertisement`], [`icmp::NeighborSolicitation`], [`icmp::NeighborAdvertisement`] |
 //! | Answer Echo and Error Indication, and supervise a path | [`Packet::echo_request`], [`InformationElement`], [`Endpoint::echo`], [`Endpoint::supervise`], [`Endpoint::path_state`], [`Endpoint::path_events`], [`PathEvent`] |
 //! | Read and write extension headers | [`ExtensionHeader`], [`ExtensionHeaderType`] |
 //! | The headers of a handover | [`ExtensionHeader::PdcpPduNumber`], [`Packet::end_marker`] |
@@ -70,7 +71,7 @@
 //!
 //! | Part | Feature | Needs |
 //! | ---- | ------- | ----- |
-//! | The codec ([`Packet`], [`ExtensionHeader`], [`InformationElement`]) and the IPv4 helpers of [`ip`] and [`icmp`] | none | no dependency |
+//! | The codec ([`Packet`], [`ExtensionHeader`], [`InformationElement`]), the IPv4 helpers of [`ip`], and the ICMP and ICMPv6 messages of [`icmp`] | none | no dependency |
 //! | [`Endpoint`], [`upf_sim`] | `endpoint`, the default | a Tokio runtime |
 //! | [`tun`], and `attach_tun` of [`Endpoint`] and [`UpfSimulator`](upf_sim::UpfSimulator) | `tun` | Linux, `CAP_NET_ADMIN` |
 //! | [`ebpf`] | `ebpf` | Linux 6.6, `CAP_BPF` and `CAP_NET_ADMIN` |

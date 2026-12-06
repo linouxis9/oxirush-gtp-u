@@ -2,6 +2,35 @@
 
 All notable changes to `oxirush-gtp-u` are recorded here.
 
+## Unreleased
+
+### Added
+
+- `icmp::Icmpv6`: an ICMPv6 message in its IPv6 packet, which encodes,
+  decodes and checks its checksum over the pseudo-header. It has a type for
+  the Router Solicitation and Advertisement and the Neighbor Solicitation
+  and Advertisement (RFC 4861 §4.1 to §4.4), with the Source and Target
+  Link-Layer Address, Prefix Information and MTU options (§4.6) and the
+  Route Information option (RFC 4191), and for the Echo Request and Reply
+  (RFC 4443 §4). Any other message is kept as its type, code and octets, and
+  any other option as its type and octets. `Icmpv6::validate` checks a
+  message as RFC 4861 has a host take it.
+- `Error::AddressFamilies`; the `Part`s of an IPv6 packet, of an ICMPv6
+  message and of an option; the `Expected` of IPv6, ICMPv6 and Neighbor
+  Discovery.
+- The fuzz target `icmpv6`, and Wireshark's ICMPv6 dissector in the
+  Wireshark test.
+
+### Changed
+
+- `icmp::echo_request`, `icmp::parse_echo` and `icmp::reply_to` take and
+  give ICMPv6 Echo messages in IPv6 packets too. `Echo::source` and
+  `Echo::destination` are `IpAddr`, and `echo_request` takes two addresses
+  of one type that converts to `IpAddr`. The echo service of the test peer
+  answers an ICMPv6 Echo Request.
+- `Error::UnexpectedPacket` displays "unexpected packet", not "unexpected
+  IPv4 packet".
+
 ## 0.3.1 - 2026-12-05
 
 ### Changed

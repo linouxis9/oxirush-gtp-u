@@ -36,8 +36,8 @@ rebuilds the object and compares.
 cargo +nightly fuzz run decode -- -max_total_time=60
 ```
 
-`fuzz/` has two [cargo-fuzz](https://crates.io/crates/cargo-fuzz) targets:
-`decode` and `answers`, what a node answers. CI runs each for a minute at a
+`fuzz/` has three [cargo-fuzz](https://crates.io/crates/cargo-fuzz) targets:
+`decode`, `answers`, what a node answers, and `icmpv6`, the ICMPv6 messages. CI runs each for a minute at a
 push, an hour each day but Friday and Sunday, and four hours on Friday.
 
 ## Benchmarks

@@ -7,7 +7,7 @@
 //! [`set_session`](UpfSimulator::set_session): a PDU session of N3
 //! ([`Session::new`]) or an E-RAB of S1-U ([`Session::s1_u`]). Uplink
 //! packets go to an echo service, which reflects IPv4 UDP and answers ICMP
-//! Echo Requests, or to the TUN that `attach_tun` gives the session.
+//! and ICMPv6 Echo Requests, or to the TUN that `attach_tun` gives the session.
 //! [`set_echo_service`](UpfSimulator::set_echo_service) turns the echo
 //! service off, for a program that answers the UE itself.
 //! [`send_downlink`](UpfSimulator::send_downlink) sends a packet to the UE.
@@ -145,7 +145,7 @@ impl fmt::Debug for UplinkPacket {
 /// an unknown uplink TEID, within the limit of replies of an
 /// [`Endpoint`](crate::Endpoint), and passes a session's uplink T-PDUs on:
 /// to its TUN if it has one, else the echo service, which reflects IPv4
-/// UDP and ICMP Echo Request packets, unless
+/// UDP and ICMP and ICMPv6 Echo Request packets, unless
 /// [`set_echo_service`](Self::set_echo_service) turned it off. The TEID
 /// alone identifies a session, whatever address the gNB sends from. Clones
 /// share the socket and sessions; the task stops and the TUNs close when the

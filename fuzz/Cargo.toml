@@ -29,3 +29,10 @@ path = "fuzz_targets/answers.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "icmpv6"
+path = "fuzz_targets/icmpv6.rs"
+test = false
+doc = false
+bench = false

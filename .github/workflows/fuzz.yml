@@ -49,4 +49,5 @@ jobs:
       # The seeds of a target are copied into its corpus.
       targets: >-
         [{"target": "decode", "max_len": 512},
-         {"target": "answers", "max_len": 512, "seeds": "fuzz/seeds/answers"}]
+         {"target": "answers", "max_len": 512, "seeds": "fuzz/seeds/answers"},
+         {"target": "icmpv6", "max_len": 512, "seeds": "fuzz/seeds/icmpv6"}]
