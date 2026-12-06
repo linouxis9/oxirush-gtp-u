@@ -67,6 +67,9 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   receives (RPS) by the flows of the packets that the G-PDUs carry. `decap`
   kept the hash of the G-PDU's own flow, so that the whole downlink from
   one UPF went to one CPU.
+- A packet that left a TUN for the fast path while its short-cut ended goes
+  to the TUN's reader. `encap` dropped it, so that a handover could lose an
+  uplink packet.
 
 ## 0.3.1 - 2026-12-05
 

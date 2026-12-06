@@ -39,7 +39,7 @@ pub const NO_CONTAINER: u8 = 0xff;
 pub const UPLINK_PACKETS: u32 = 0;
 /// Packets too long for N3 once encapsulated, returned to the TUN's reader.
 pub const UPLINK_OVERSIZED: u32 = 1;
-/// Packets a program dropped: a failed helper, or a tunnel removed meanwhile.
+/// Packets a program dropped: a helper failed.
 pub const UPLINK_DROPS: u32 = 2;
 /// Packets decapsulated and delivered to their TUN.
 pub const DOWNLINK_PACKETS: u32 = 3;

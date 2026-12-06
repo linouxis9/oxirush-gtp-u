@@ -117,11 +117,18 @@ pub fn encap(ctx: TcContext) -> i32 {
     // SAFETY: the context is this program's packet.
     let tun = unsafe { (*skb).mark };
     let Some(up) = UPLINKS.get_ptr(&tun) else {
-        // Its tunnel went away meanwhile; unmarked frames are the stage's own.
-        if tun != 0 {
-            count(UPLINK_DROPS);
+        // Unmarked frames are the stage's own.
+        if tun == 0 {
+            return TC_ACT_SHOT as i32;
         }
-        return TC_ACT_SHOT as i32;
+        // Its short-cut ended after it left the TUN: the TUN's reader takes
+        // it, as it takes what `uplink` leaves.
+        // SAFETY: the context is this program's packet. Egress of a TUN
+        // drops the Ethernet header.
+        return unsafe {
+            (*skb).mark = TO_READER;
+            bpf_redirect(tun, 0) as i32
+        };
     };
     // SAFETY: a map value, valid for this run of the program.
     let up = unsafe { *up };

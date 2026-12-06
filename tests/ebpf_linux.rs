@@ -766,6 +766,57 @@ async fn a_packet_that_no_longer_fits_n3_once_its_mtu_shrank_is_left_to_userspac
     fast_path.follows_mtus().unwrap();
 }
 
+/// A packet that left the TUN for the stage while its tunnel's short-cut
+/// ended goes to the TUN's reader: no packet is lost at a handover.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn a_packet_whose_short_cut_ends_on_its_way_is_left_to_userspace() {
+    isolate();
+    let fast_path = Arc::new(FastPath::load().unwrap());
+    let (gnb, peer, port, _) = short_cut_tunnel(&fast_path, 0x5101).await;
+    let remote = RemoteTunnel {
+        address: peer.local_addr().unwrap(),
+        teid: 0x5101,
+    };
+    let SocketAddr::V4(local) = gnb.local_addr().unwrap() else {
+        panic!("an IPv4 endpoint");
+    };
+    let teid = gnb.local_teid(1, 1).unwrap();
+    let tun = port.index();
+    let toggling = {
+        let fast_path = fast_path.clone();
+        std::thread::spawn(move || {
+            for _ in 0..2000 {
+                fast_path.end_shortcut(tun);
+                fast_path
+                    .shortcut(tun, local, teid, remote, Some(9))
+                    .unwrap();
+            }
+        })
+    };
+    let server = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 9);
+    let application = UdpSocket::bind((UE, 4000)).await.unwrap();
+    let (mut sent, mut read) = (0u64, 0u64);
+    let mut packet = vec![0; 2048];
+    while !toggling.is_finished() {
+        for _ in 0..32 {
+            application.send_to(&[5; 64], server).await.unwrap();
+            sent += 1;
+        }
+        // What the TUN's reader got meanwhile.
+        while let Ok(Ok(_)) = timeout(Duration::ZERO, port.recv(&mut packet)).await {
+            read += 1;
+        }
+    }
+    toggling.join().unwrap();
+    while let Ok(Ok(_)) = timeout(Duration::from_millis(100), port.recv(&mut packet)).await {
+        read += 1;
+    }
+    let stats = fast_path.stats();
+    assert_eq!(stats.uplink_drops, 0);
+    assert_eq!(stats.uplink_packets + read, sent);
+}
+
 /// Send `frame` out of the loopback interface, which receives it as from a
 /// peer, with whatever its headers have.
 fn inject(frame: &[u8]) {

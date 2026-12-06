@@ -176,8 +176,8 @@ pub struct FastPathStats {
     /// Uplink packets too long for N3 once encapsulated, returned to the
     /// TUN's reader.
     pub uplink_oversized: u64,
-    /// Uplink packets a program dropped: a helper failed, or their tunnel was
-    /// removed after they left the TUN.
+    /// Uplink packets a program dropped: a helper failed. A packet whose
+    /// short-cut ended after it left the TUN goes to the TUN's reader.
     pub uplink_drops: u64,
     /// Downlink packets decapsulated into their TUN.
     pub downlink_packets: u64,
