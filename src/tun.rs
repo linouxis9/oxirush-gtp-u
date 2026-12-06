@@ -179,6 +179,10 @@ pub struct TunConfig {
     /// a name of 16 octets or more (`SO_BINDTODEVICE`) is bound to the
     /// device of its first 15, or to none: they take the name.
     pub altname: Option<String>,
+    /// The link MTU, which Linux gives IPv6 too; `None` keeps Linux's,
+    /// 1,500. A TUN with IPv6 has at least 1,280, the least of IPv6
+    /// (RFC 8200 §5): below it Linux turns IPv6 off on the device.
+    pub mtu: Option<u32>,
 }
 
 impl TunConfig {
@@ -188,12 +192,20 @@ impl TunConfig {
             name: name.into(),
             routing,
             altname: None,
+            mtu: None,
         }
     }
 
     /// The same TUN, with the alternative name `altname`.
     pub fn with_altname(mut self, altname: impl Into<String>) -> Self {
         self.altname = Some(altname.into());
+        self
+    }
+
+    /// The same TUN, with the link MTU `mtu`: that which the network gives
+    /// the session.
+    pub fn with_mtu(mut self, mtu: u32) -> Self {
+        self.mtu = Some(mtu);
         self
     }
 }
@@ -249,8 +261,7 @@ impl TunPort {
         let mut netlink = Netlink::new()?;
         let device = TunDevice::create(&config.name)?;
         let index = netlink.index_of(&config.name)?;
-        let routing =
-            RoutingLease::create(config.name, netlink, index, config.routing, config.altname)?;
+        let routing = RoutingLease::create(config, netlink, index)?;
         Ok(Self {
             inner: Arc::new(Inner {
                 routing,

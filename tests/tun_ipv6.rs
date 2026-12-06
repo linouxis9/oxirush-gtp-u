@@ -98,6 +98,15 @@ fn ip(args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+/// The link MTU of device `name`, as `ip` says it: `/sys` shows the
+/// namespace of the process.
+fn link_mtu(name: &str) -> String {
+    let link = ip(&["-o", "link", "show", "dev", name]);
+    let mut words = link.split_whitespace();
+    words.find(|word| *word == "mtu");
+    words.next().unwrap_or_default().to_owned()
+}
+
 fn exists(name: &str) -> bool {
     std::process::Command::new("ip")
         .args(["link", "show", "dev", name])
@@ -421,6 +430,37 @@ async fn a_tun_in_a_vrf_solicits_a_router_once_it_has_its_link_local_and_takes_e
     // The TUN was the VRF's last holder.
     drop(port);
     assert!(!exists(name) && !exists("208930000000001"));
+}
+
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN"]
+async fn a_tun_has_the_mtu_that_it_is_given() {
+    isolate();
+    let addresses = Addresses::ipv4v6([10, 45, 0, 2].into(), Ipv6::Address(of("2001:db8:64:1::")));
+    let name = "oxu0000000501";
+    let config = TunConfig::new(name, policy(addresses, 105)).with_mtu(1400);
+    let port = TunPort::create(config).unwrap();
+    let mtu = link_mtu(name);
+    assert_eq!(mtu, "1400");
+    // IPv6 takes the link's.
+    assert_eq!(read_setting(name, "mtu").as_deref(), Some("1400"));
+    drop(port);
+    // Without one, Linux's.
+    let port = TunPort::create(TunConfig::new(name, policy(addresses, 105))).unwrap();
+    let mtu = link_mtu(name);
+    assert_eq!(mtu, "1500");
+    drop(port);
+    // Below IPv6's least, Linux would turn IPv6 off on the TUN: refused.
+    let config = TunConfig::new(name, policy(addresses, 105)).with_mtu(1279);
+    let error = TunPort::create(config).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+    assert!(!exists(name));
+    let addresses = Addresses::ipv4([10, 45, 0, 2].into());
+    let config = TunConfig::new(name, policy(addresses, 105)).with_mtu(576);
+    let port = TunPort::create(config).unwrap();
+    let mtu = link_mtu(name);
+    assert_eq!(mtu, "576");
+    drop(port);
 }
 
 #[tokio::test]

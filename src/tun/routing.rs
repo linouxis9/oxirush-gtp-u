@@ -94,7 +94,26 @@ pub(super) fn validate(config: &TunConfig) -> io::Result<()> {
         }
         Routing::Upf { .. } => {}
     }
+    if let Some(mtu) = config.mtu
+        && mtu < IPV6_MIN_MTU
+        && ipv6_of(&config.routing).is_some()
+    {
+        return Err(invalid(format!(
+            "MTU {mtu} is below {IPV6_MIN_MTU}, the least of IPv6, which the TUN has"
+        )));
+    }
     Ok(())
+}
+
+/// The least MTU of a link of IPv6 (RFC 8200 §5).
+const IPV6_MIN_MTU: u32 = 1280;
+
+/// The IPv6 of a UE session's addresses.
+fn ipv6_of(routing: &Routing) -> Option<Ipv6> {
+    match routing {
+        Routing::UePolicy { addresses, .. } | Routing::UeVrf { addresses, .. } => addresses.ipv6,
+        Routing::Upf { .. } => None,
+    }
 }
 
 /// Write `value` into the IPv6 setting `key` of device `name`, in the
@@ -215,19 +234,14 @@ pub(super) fn remove_link(netlink: &mut Netlink, index: u32, name: &str) -> io::
 }
 
 impl RoutingLease {
-    pub(super) fn create(
-        name: String,
-        netlink: Netlink,
-        index: u32,
-        routing: Routing,
-        altname: Option<String>,
-    ) -> io::Result<Self> {
-        let ipv6 = match &routing {
-            Routing::UePolicy { addresses, .. } | Routing::UeVrf { addresses, .. } => {
-                addresses.ipv6
-            }
-            Routing::Upf { .. } => None,
-        };
+    pub(super) fn create(config: TunConfig, netlink: Netlink, index: u32) -> io::Result<Self> {
+        let TunConfig {
+            name,
+            routing,
+            altname,
+            mtu,
+        } = config;
+        let ipv6 = ipv6_of(&routing);
         let identifier = match ipv6 {
             Some(Ipv6::InterfaceIdentifier(identifier)) => Some(identifier),
             _ => None,
@@ -246,7 +260,7 @@ impl RoutingLease {
                 vrf: None,
             }),
         };
-        lease.configure(routing, ipv6.is_some(), altname)?;
+        lease.configure(routing, ipv6.is_some(), altname, mtu)?;
         Ok(lease)
     }
 
@@ -263,6 +277,7 @@ impl RoutingLease {
         routing: Routing,
         ipv6: bool,
         altname: Option<String>,
+        mtu: Option<u32>,
     ) -> io::Result<()> {
         let Cleanup {
             netlink,
@@ -283,7 +298,13 @@ impl RoutingLease {
             } => Some((*table, *priority)),
             _ => None,
         };
-        // While the TUN is down.
+        // While the TUN is down, the MTU first: a new one gives IPv6 the
+        // link's again.
+        if let Some(mtu) = mtu {
+            netlink
+                .set_mtu(index, mtu)
+                .map_err(|e| context(e, format_args!("give {name} the MTU {mtu}")))?;
+        }
         if ipv6 {
             write_ipv6_settings(name)
                 .map_err(|e| context(e, format_args!("set up IPv6 on {name}")))?;

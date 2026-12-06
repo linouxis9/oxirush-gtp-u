@@ -280,6 +280,13 @@ impl Netlink {
         self.request(RouteNetlinkMessage::SetLink(message), 0)
     }
 
+    pub fn set_mtu(&mut self, index: u32, mtu: u32) -> io::Result<()> {
+        let mut message = LinkMessage::default();
+        message.header.index = index;
+        message.attributes.push(LinkAttribute::Mtu(mtu));
+        self.request(RouteNetlinkMessage::SetLink(message), 0)
+    }
+
     /// Give link `index` no IPv6 addresses, not even a link-local one.
     #[cfg(fast_path)]
     pub fn disable_ipv6_addresses(&mut self, index: u32) -> io::Result<()> {

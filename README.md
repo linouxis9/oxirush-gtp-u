@@ -426,7 +426,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ipv6::InterfaceIdentifier(0x1111_2222_3333_4444),
     );
     let routing = Routing::UeVrf { vrf: vrf.clone(), addresses, metric: 1 };
-    let config = TunConfig::new("ue0", routing).with_altname("internet.5.208930000000001");
+    // With the link MTU that the network gives the session.
+    let config = TunConfig::new("ue0", routing)
+        .with_altname("internet.5.208930000000001")
+        .with_mtu(1400);
     gnb.attach_tun(1, 5, config)?;
     Ok(())
 }

@@ -43,6 +43,9 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   its own: `Vrf::create` refuses a table that another VRF has, and the
   table's two routes go with the VRF.
 - `TunConfig::altname`, an alternative name of the TUN.
+- `TunConfig::mtu`, the TUN's link MTU, which Linux gives IPv6 too: that
+  which the network gives the session. A TUN with IPv6 and an MTU below
+  1,280 is refused, as Linux would turn IPv6 off on it.
 
 ### Changed
 
