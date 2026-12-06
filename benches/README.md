@@ -107,7 +107,8 @@ card's queue, and RPS spreads what each end receives over the CPUs of its
 side (below). On the near one, `n3`, an endpoint
 at 10.200.0.1 has one tunnel and one TUN for each UE, each TUN in a VRF of
 its own, and the fast path with the backend `ebpf`. A UE's programs are UDP
-sockets bound to its TUN. On the far one, `n3peer`, Linux drops the
+sockets bound to its TUN, over IPv4 or, with `--family 6`, over IPv6 (the
+TUN then has an IPv6 address alone); N3 is IPv4 either way. On the far one, `n3peer`, Linux drops the
 G-PDUs of the uplink as soon as it receives them, since their MAC address
 is not its own, on the far CPUs that it spreads them over by their flows;
 a generator sends those of the downlink to every tunnel in turn; and a
@@ -129,8 +130,8 @@ Each case is one line of JSON:
 - `rate`: for each direction and size, the highest rate that loses at most
   0.1 % (`no_drop_pps`, `no_drop_bps` of the inner packets), found by
   bisection under what the generators reach as fast as they can, with the
-  CPU time per packet of each side at that rate and the counters of IPv4
-  and UDP that say where the packets went. `generator_bound` says that the
+  CPU time per packet of each side at that rate and the counters of IP and
+  UDP, of both families, that say where the packets went. `generator_bound` says that the
   generators could not reach a loss: the rate is then theirs;
 - `round_trip`: the round trips through the reflector at a low rate, their
   median, 99th and 99.9th percentiles and the highest. The UE's program and

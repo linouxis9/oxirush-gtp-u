@@ -5,7 +5,7 @@
 //! - Near: an endpoint at 10.200.0.1:2152 on the veth `n3`, with one tunnel
 //!   and one TUN a UE, each TUN in a VRF of its own, and the fast path when
 //!   the backend is `ebpf`. A UE's programs are UDP sockets bound to its
-//!   TUN. One more tunnel, toward the reflector, carries the round trips.
+//!   TUN, over IPv4 or, with `--family 6`, over IPv6. One more tunnel, toward the reflector, carries the round trips.
 //! - Far: the veth `n3peer` at 10.200.0.3. The G-PDUs of the uplink go to
 //!   10.200.0.2, whose MAC address on the near side is no device's: Linux
 //!   drops each one as soon as it has received it, as a packet for another
@@ -26,7 +26,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
@@ -34,7 +34,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use aya::programs::{SchedClassifier, TcAttachType, loaded_programs};
 use oxirush_gtp_u::ebpf::FastPath;
-use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig, Vrf};
+use oxirush_gtp_u::tun::{Addresses, Ipv6, Routing, TunConfig, Vrf};
 use oxirush_gtp_u::{Endpoint, RemoteTunnel};
 
 /// The near end of N3, the gNB's address.
@@ -45,6 +45,8 @@ const SINK: Ipv4Addr = Ipv4Addr::new(10, 200, 0, 2);
 const PEER: Ipv4Addr = Ipv4Addr::new(10, 200, 0, 3);
 /// Where the UEs send: a host of the data network.
 const SERVER: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
+/// The same host in IPv6.
+const SERVER6: Ipv6Addr = Ipv6Addr::new(0x2001, 2, 0, 0, 0, 0, 0, 1);
 const SERVER_PORT: u16 = 9000;
 const PORT: u16 = 2152;
 const QFI: u8 = 9;
@@ -56,6 +58,10 @@ const FLOWS: usize = 32;
 
 fn ue(index: usize) -> Ipv4Addr {
     Ipv4Addr::from(u32::from(Ipv4Addr::new(10, 60, 0, 1)) + index as u32)
+}
+
+fn ue6(index: usize) -> Ipv6Addr {
+    Ipv6Addr::from(u128::from(Ipv6Addr::new(0x2001, 2, 0, 1, 0, 0, 0, 1)) + index as u128)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -74,6 +80,8 @@ enum Direction {
 struct Args {
     backend: Backend,
     tuns: usize,
+    /// The UEs' packets are IPv6, not IPv4. N3 is IPv4 either way.
+    ipv6: bool,
     sizes: Vec<usize>,
     directions: Vec<Direction>,
     trial: f64,
@@ -96,6 +104,43 @@ struct Args {
     reflect_cpu: usize,
 }
 
+impl Args {
+    /// The address of UE `index`, in the family of the UEs' packets.
+    fn ue(&self, index: usize) -> IpAddr {
+        if self.ipv6 {
+            ue6(index).into()
+        } else {
+            ue(index).into()
+        }
+    }
+
+    fn server(&self) -> IpAddr {
+        if self.ipv6 {
+            SERVER6.into()
+        } else {
+            SERVER.into()
+        }
+    }
+
+    /// The unspecified address of the family.
+    fn any(&self) -> IpAddr {
+        if self.ipv6 {
+            Ipv6Addr::UNSPECIFIED.into()
+        } else {
+            Ipv4Addr::UNSPECIFIED.into()
+        }
+    }
+
+    /// The octets of IP and UDP header in a UE's packet.
+    fn headers(&self) -> usize {
+        if self.ipv6 { 48 } else { 28 }
+    }
+
+    fn family(&self) -> u8 {
+        if self.ipv6 { 6 } else { 4 }
+    }
+}
+
 fn cpus(text: &str) -> Vec<usize> {
     text.split(',')
         .flat_map(|part| match part.split_once('-') {
@@ -109,6 +154,7 @@ fn parse() -> Args {
     let mut args = Args {
         backend: Backend::Ebpf,
         tuns: 1,
+        ipv6: false,
         sizes: vec![64, 512, 1400],
         directions: vec![Direction::Uplink, Direction::Downlink],
         trial: 1.0,
@@ -142,6 +188,13 @@ fn parse() -> Args {
                 }
             }
             "--tuns" => args.tuns = value().parse().unwrap(),
+            "--family" => {
+                args.ipv6 = match value().as_str() {
+                    "4" => false,
+                    "6" => true,
+                    other => usage(&format!("no family {other}")),
+                }
+            }
             "--sizes" => args.sizes = cpus(&value()),
             "--directions" => {
                 args.directions = value()
@@ -175,7 +228,8 @@ fn parse() -> Args {
 fn usage(error: &str) -> ! {
     eprintln!(
         "fast_path: {error}\n\
-         usage: fast_path --backend ebpf|userspace|direct [--tuns N] [--sizes 64,512,1400]\n\
+         usage: fast_path --backend ebpf|userspace|direct [--tuns N] [--family 4|6]\n\
+         \x20 [--sizes 64,512,1400]\n\
          \x20 [--directions uplink,downlink] [--trial S] [--cpu-trial S] [--loss F] [--iterations N]\n\
          \x20 [--rtt-samples N] [--rtt-rate PPS] [--dump DIR] [--app-cpus L] [--path-cpus L]\n\
          \x20 [--n3-cpu C] [--far-gen-cpus L] [--far-cpu C] [--reflect-cpu C]"
@@ -343,9 +397,9 @@ impl Far {
         }
     }
 
-    /// The `snmp` file of the far namespace in procfs.
-    fn snmp(&self) -> String {
-        format!("/proc/{}/task/{}/net/snmp", std::process::id(), self.thread)
+    /// The `net` directory of the far namespace in procfs.
+    fn net(&self) -> String {
+        format!("/proc/{}/task/{}/net", std::process::id(), self.thread)
     }
 
     fn run<T: Send + 'static>(&self, job: impl FnOnce() -> T + Send + 'static) -> T {
@@ -494,7 +548,10 @@ impl Gnb {
             // The UE's VRF, which its TUN holds.
             let routing = Routing::UeVrf {
                 vrf: Vrf::create(format!("oxbv{index:08x}"), 20000 + index as u32).unwrap(),
-                addresses: Addresses::ipv4(ue(index)),
+                addresses: match args.ue(index) {
+                    IpAddr::V4(address) => Addresses::ipv4(address),
+                    IpAddr::V6(address) => Addresses::ipv6(Ipv6::Address(address)),
+                },
                 metric: 1,
             };
             let tun = endpoint
@@ -527,9 +584,10 @@ impl Gnb {
             }
         }
         println!(
-            "{{\"case\":\"setup\",\"backend\":\"{:?}\",\"tuns\":{},\"seconds\":{:.3},\"tun_seconds\":{:.3},\"fast_path_seconds\":{:.3}}}",
+            "{{\"case\":\"setup\",\"backend\":\"{:?}\",\"tuns\":{},\"family\":{},\"seconds\":{:.3},\"tun_seconds\":{:.3},\"fast_path_seconds\":{:.3}}}",
             args.backend,
             args.tuns,
+            args.family(),
             setup.as_secs_f64(),
             tun_setup.as_secs_f64(),
             fast_setup.as_secs_f64()
@@ -584,15 +642,24 @@ fn programs(started: SystemTime, dump: Option<&str>) {
     }
 }
 
-/// A UDP socket, not blocking unless `blocking`.
-fn socket(blocking: bool) -> OwnedFd {
+/// The socket domain of `address`.
+fn domain(address: IpAddr) -> libc::c_int {
+    if address.is_ipv4() {
+        libc::AF_INET
+    } else {
+        libc::AF_INET6
+    }
+}
+
+/// A UDP socket of `domain`, not blocking unless `blocking`.
+fn socket(domain: libc::c_int, blocking: bool) -> OwnedFd {
     let mut kind = libc::SOCK_DGRAM | libc::SOCK_CLOEXEC;
     if !blocking {
         kind |= libc::SOCK_NONBLOCK;
     }
     // SAFETY: a new descriptor, owned from here on.
     unsafe {
-        let fd = libc::socket(libc::AF_INET, kind, 0);
+        let fd = libc::socket(domain, kind, 0);
         assert!(fd >= 0, "socket: {}", io::Error::last_os_error());
         OwnedFd::from_raw_fd(fd)
     }
@@ -628,29 +695,54 @@ fn address(address: SocketAddrV4) -> libc::sockaddr_in {
     }
 }
 
-fn bind(fd: RawFd, to: SocketAddrV4) {
-    let to = address(to);
-    // SAFETY: a sockaddr_in of its size.
-    let status = unsafe {
-        libc::bind(
-            fd,
-            (&raw const to).cast(),
-            size_of::<libc::sockaddr_in>() as libc::socklen_t,
-        )
+/// The socket address of `address`, and its length.
+fn socket_address(address: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
+    // SAFETY: plain data, for which all zeros is valid.
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let length = match address {
+        SocketAddr::V4(address) => {
+            // SAFETY: the storage has the size and alignment of every
+            // socket address.
+            unsafe {
+                (&raw mut storage)
+                    .cast::<libc::sockaddr_in>()
+                    .write(self::address(address))
+            };
+            size_of::<libc::sockaddr_in>()
+        }
+        SocketAddr::V6(address) => {
+            let address = libc::sockaddr_in6 {
+                sin6_family: libc::AF_INET6 as libc::sa_family_t,
+                sin6_port: address.port().to_be(),
+                sin6_flowinfo: 0,
+                sin6_addr: libc::in6_addr {
+                    s6_addr: address.ip().octets(),
+                },
+                sin6_scope_id: 0,
+            };
+            // SAFETY: as above.
+            unsafe {
+                (&raw mut storage)
+                    .cast::<libc::sockaddr_in6>()
+                    .write(address)
+            };
+            size_of::<libc::sockaddr_in6>()
+        }
     };
+    (storage, length as libc::socklen_t)
+}
+
+fn bind(fd: RawFd, to: impl Into<SocketAddr>) {
+    let (to, length) = socket_address(to.into());
+    // SAFETY: a socket address of its length.
+    let status = unsafe { libc::bind(fd, (&raw const to).cast(), length) };
     assert_eq!(status, 0, "bind: {}", io::Error::last_os_error());
 }
 
-fn connect(fd: RawFd, to: SocketAddrV4) {
-    let to = address(to);
+fn connect(fd: RawFd, to: impl Into<SocketAddr>) {
+    let (to, length) = socket_address(to.into());
     // SAFETY: as above.
-    let status = unsafe {
-        libc::connect(
-            fd,
-            (&raw const to).cast(),
-            size_of::<libc::sockaddr_in>() as libc::socklen_t,
-        )
-    };
+    let status = unsafe { libc::connect(fd, (&raw const to).cast(), length) };
     assert_eq!(status, 0, "connect: {}", io::Error::last_os_error());
 }
 
@@ -671,8 +763,8 @@ fn bind_device(fd: RawFd, name: &str) {
 const BUFFER: libc::c_int = 16 << 20;
 
 /// A socket of a UE's program, bound to its TUN.
-fn ue_socket(tun: &str, from: SocketAddrV4, blocking: bool) -> OwnedFd {
-    let fd = socket(blocking);
+fn ue_socket(tun: &str, from: SocketAddr, to: SocketAddr, blocking: bool) -> OwnedFd {
+    let fd = socket(domain(from.ip()), blocking);
     bind_device(fd.as_raw_fd(), tun);
     option(
         fd.as_raw_fd(),
@@ -687,14 +779,14 @@ fn ue_socket(tun: &str, from: SocketAddrV4, blocking: bool) -> OwnedFd {
         &BUFFER,
     );
     bind(fd.as_raw_fd(), from);
-    connect(fd.as_raw_fd(), SocketAddrV4::new(SERVER, SERVER_PORT));
+    connect(fd.as_raw_fd(), to);
     fd
 }
 
 /// Sockets that share an address, for the generators; connected to `to`,
 /// if there is one.
 fn shared_socket(from: SocketAddrV4, to: Option<SocketAddrV4>) -> OwnedFd {
-    let fd = socket(false);
+    let fd = socket(libc::AF_INET, false);
     option(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_REUSEPORT, &1);
     option(
         fd.as_raw_fd(),
@@ -943,8 +1035,9 @@ impl Trial {
     }
 }
 
-/// The counters of IPv4 and UDP that say where the packets went.
-const COUNTERS: [(&str, &str); 8] = [
+/// The counters of IP and UDP, of both families, that say where the
+/// packets went.
+const COUNTERS: [(&str, &str); 16] = [
     ("Ip", "InReceives"),
     ("Ip", "InDiscards"),
     ("Ip", "InAddrErrors"),
@@ -953,14 +1046,38 @@ const COUNTERS: [(&str, &str); 8] = [
     ("Udp", "InErrors"),
     ("Udp", "RcvbufErrors"),
     ("Udp", "InCsumErrors"),
+    ("Ip6", "InReceives"),
+    ("Ip6", "InDiscards"),
+    ("Ip6", "InAddrErrors"),
+    ("Udp6", "InDatagrams"),
+    ("Udp6", "NoPorts"),
+    ("Udp6", "InErrors"),
+    ("Udp6", "RcvbufErrors"),
+    ("Udp6", "InCsumErrors"),
 ];
 
-/// The `COUNTERS` of a network namespace, from its `snmp` file in procfs.
-fn counters(path: &str) -> [u64; COUNTERS.len()] {
-    let text = std::fs::read_to_string(path).unwrap();
+/// The `COUNTERS` of a network namespace, from the `snmp` and `snmp6`
+/// files of its `net` directory in procfs.
+fn counters(net: &str) -> [u64; COUNTERS.len()] {
+    let snmp = std::fs::read_to_string(format!("{net}/snmp")).unwrap();
+    let snmp6 = std::fs::read_to_string(format!("{net}/snmp6")).unwrap();
     COUNTERS.map(|(group, name)| {
+        if group.ends_with('6') {
+            // One line a counter: its group and name, then its value.
+            let key = format!("{group}{name}");
+            let line = snmp6
+                .lines()
+                .find(|line| line.split_whitespace().next() == Some(&key));
+            return line
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+        }
         let prefix = format!("{group}:");
-        let mut lines = text.lines().filter(|line| line.starts_with(&prefix));
+        let mut lines = snmp.lines().filter(|line| line.starts_with(&prefix));
         let (names, values) = (lines.next().unwrap(), lines.next().unwrap());
         let at = names
             .split_whitespace()
@@ -983,7 +1100,7 @@ fn counters_json(values: &[u64; COUNTERS.len()]) -> String {
 struct Meter<'a> {
     args: &'a Args,
     gnb: &'a Gnb,
-    /// The `snmp` file of the far namespace.
+    /// The `net` directory of the far namespace in procfs.
     far: String,
 }
 
@@ -1020,7 +1137,7 @@ impl Meter<'_> {
         };
         let (near, far) = (self.near_cpus(), self.far_cpus());
         let stop = Arc::new(AtomicBool::new(false));
-        let snmp = || (counters("/proc/thread-self/net/snmp"), counters(&self.far));
+        let snmp = || (counters("/proc/thread-self/net"), counters(&self.far));
         let before = (delivered(), cpu_times(), softnet(), fast(), snmp());
         let at = Instant::now();
         let threads = start(rate, stop.clone());
@@ -1126,8 +1243,11 @@ impl Meter<'_> {
             .map(|best| best.rate.unwrap_or(best.delivered_rate()));
         let measured = rate.map(|rate| run(Some(rate), args.cpu_trial));
         let mut line = format!(
-            "{{\"case\":\"rate\",\"backend\":\"{:?}\",\"tuns\":{},\"direction\":\"{direction:?}\",\"size\":{size},\"loss\":{}",
-            args.backend, args.tuns, args.loss
+            "{{\"case\":\"rate\",\"backend\":\"{:?}\",\"tuns\":{},\"family\":{},\"direction\":\"{direction:?}\",\"size\":{size},\"loss\":{}",
+            args.backend,
+            args.tuns,
+            args.family(),
+            args.loss
         );
         let pps = best.as_ref().map_or(0.0, |best| best.delivered_rate());
         let _ = write!(
@@ -1200,16 +1320,17 @@ fn uplink(args: &Args, gnb: &Gnb, far: &Far, topology: &Topology, size: usize) -
         let mut sockets = Vec::new();
         for (index, name) in gnb.names.iter().take(args.tuns).enumerate() {
             for flow in 0..per_tun {
-                let from = SocketAddrV4::new(ue(index), 10000 + flow as u16);
-                sockets.push(ue_socket(name, from, false));
+                let from = SocketAddr::new(args.ue(index), 10000 + flow as u16);
+                let to = SocketAddr::new(args.server(), SERVER_PORT);
+                sockets.push(ue_socket(name, from, to, false));
             }
         }
-        (sockets, vec![0x5a; size - 28])
+        (sockets, vec![0x5a; size - args.headers()])
     };
     let meter = Meter {
         args,
         gnb,
-        far: far.snmp(),
+        far: far.net(),
     };
     let threads = args.app_cpus.len();
     let run = |rate: Option<f64>, seconds: f64| {
@@ -1258,7 +1379,7 @@ impl Sink {
             .app_cpus
             .iter()
             .map(|&cpu| {
-                let fd = socket(true);
+                let fd = socket(domain(args.any()), true);
                 option(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_REUSEPORT, &1);
                 option(
                     fd.as_raw_fd(),
@@ -1276,10 +1397,7 @@ impl Sink {
                     libc::SO_RCVTIMEO,
                     &timeout,
                 );
-                bind(
-                    fd.as_raw_fd(),
-                    SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, SERVER_PORT),
-                );
+                bind(fd.as_raw_fd(), SocketAddr::new(args.any(), SERVER_PORT));
                 let (stop, received) = (stop.clone(), received.clone());
                 std::thread::spawn(move || {
                     pin(&[cpu]);
@@ -1341,26 +1459,31 @@ impl Sink {
 }
 
 /// The datagrams that the UDP sockets on `port` of this network namespace
-/// dropped.
+/// dropped, of both families.
 fn udp_drops(port: u16) -> u64 {
-    let table = std::fs::read_to_string("/proc/thread-self/net/udp").unwrap();
     let local = format!(":{port:04X}");
-    table
-        .lines()
-        .skip(1)
-        .filter(|line| {
-            line.split_whitespace()
-                .nth(1)
-                .is_some_and(|address| address.ends_with(&local))
+    ["udp", "udp6"]
+        .iter()
+        .map(|table| std::fs::read_to_string(format!("/proc/thread-self/net/{table}")).unwrap())
+        .map(|table| {
+            table
+                .lines()
+                .skip(1)
+                .filter(|line| {
+                    line.split_whitespace()
+                        .nth(1)
+                        .is_some_and(|address| address.ends_with(&local))
+                })
+                .filter_map(|line| line.split_whitespace().last()?.parse::<u64>().ok())
+                .sum::<u64>()
         })
-        .filter_map(|line| line.split_whitespace().last()?.parse::<u64>().ok())
         .sum()
 }
 
-fn checksum(header: &[u8]) -> u16 {
-    let mut sum: u32 = header
+fn checksum(data: &[u8]) -> u16 {
+    let mut sum: u32 = data
         .chunks(2)
-        .map(|word| u32::from(u16::from_be_bytes([word[0], word[1]])))
+        .map(|word| u32::from(u16::from_be_bytes([word[0], *word.get(1).unwrap_or(&0)])))
         .sum();
     while sum >> 16 != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
@@ -1368,21 +1491,48 @@ fn checksum(header: &[u8]) -> u16 {
     !(sum as u16)
 }
 
-/// An IPv4 UDP packet of `size` octets, without UDP checksum.
-fn udp_packet(from: SocketAddrV4, to: SocketAddrV4, size: usize) -> Vec<u8> {
+/// A UDP packet of `size` octets: in IPv4 without UDP checksum, in IPv6
+/// with the checksum that it requires (RFC 8200 §8.1).
+fn udp_packet(from: SocketAddr, to: SocketAddr, size: usize) -> Vec<u8> {
     let mut packet = vec![0u8; size];
-    packet[0] = 0x45;
-    packet[2..4].copy_from_slice(&(size as u16).to_be_bytes());
-    packet[6] = 0x40;
-    packet[8] = 64;
-    packet[9] = 17;
-    packet[12..16].copy_from_slice(&from.ip().octets());
-    packet[16..20].copy_from_slice(&to.ip().octets());
-    let sum = checksum(&packet[..20]);
-    packet[10..12].copy_from_slice(&sum.to_be_bytes());
-    packet[20..22].copy_from_slice(&from.port().to_be_bytes());
-    packet[22..24].copy_from_slice(&to.port().to_be_bytes());
-    packet[24..26].copy_from_slice(&((size - 20) as u16).to_be_bytes());
+    let udp = match (from.ip(), to.ip()) {
+        (IpAddr::V4(source), IpAddr::V4(destination)) => {
+            packet[0] = 0x45;
+            packet[2..4].copy_from_slice(&(size as u16).to_be_bytes());
+            packet[6] = 0x40;
+            packet[8] = 64;
+            packet[9] = 17;
+            packet[12..16].copy_from_slice(&source.octets());
+            packet[16..20].copy_from_slice(&destination.octets());
+            let sum = checksum(&packet[..20]);
+            packet[10..12].copy_from_slice(&sum.to_be_bytes());
+            20
+        }
+        (IpAddr::V6(source), IpAddr::V6(destination)) => {
+            packet[0] = 0x60;
+            packet[4..6].copy_from_slice(&((size - 40) as u16).to_be_bytes());
+            packet[6] = 17;
+            packet[7] = 64;
+            packet[8..24].copy_from_slice(&source.octets());
+            packet[24..40].copy_from_slice(&destination.octets());
+            40
+        }
+        _ => panic!("{from} and {to} are of two families"),
+    };
+    packet[udp..udp + 2].copy_from_slice(&from.port().to_be_bytes());
+    packet[udp + 2..udp + 4].copy_from_slice(&to.port().to_be_bytes());
+    packet[udp + 4..udp + 6].copy_from_slice(&((size - udp) as u16).to_be_bytes());
+    if udp == 40 {
+        let mut pseudo = packet[8..40].to_vec();
+        pseudo.extend_from_slice(&((size - 40) as u32).to_be_bytes());
+        pseudo.extend_from_slice(&[0, 0, 0, 17]);
+        pseudo.extend_from_slice(&packet[40..]);
+        let sum = match checksum(&pseudo) {
+            0 => 0xffff,
+            sum => sum,
+        };
+        packet[46..48].copy_from_slice(&sum.to_be_bytes());
+    }
     packet
 }
 
@@ -1403,12 +1553,13 @@ fn downlink(args: &Args, gnb: &Gnb, far: &Far, sink: &Sink, size: usize) -> Stri
     let flows = FLOWS.max(args.tuns);
     let datagrams: Vec<Vec<u8>> = (0..flows)
         .map(|flow| {
-            let server = SocketAddrV4::new(SERVER, 20000 + (flow % 64) as u16);
+            let server = SocketAddr::new(args.server(), 20000 + (flow % 64) as u16);
             if args.backend == Backend::Direct {
                 vec![0x5a; size - 28]
             } else {
                 let tunnel = flow % args.tuns;
-                let inner = udp_packet(server, SocketAddrV4::new(ue(tunnel), SERVER_PORT), size);
+                let ue = SocketAddr::new(args.ue(tunnel), SERVER_PORT);
+                let inner = udp_packet(server, ue, size);
                 g_pdu(gnb.teids[tunnel], &inner)
             }
         })
@@ -1439,7 +1590,7 @@ fn downlink(args: &Args, gnb: &Gnb, far: &Far, sink: &Sink, size: usize) -> Stri
     let meter = Meter {
         args,
         gnb,
-        far: far.snmp(),
+        far: far.net(),
     };
     let run = |rate: Option<f64>, seconds: f64| {
         meter.trial(
@@ -1487,7 +1638,7 @@ fn round_trips(args: &Args, gnb: &Gnb, far: &Far, size: usize) -> String {
     // Both ends poll their sockets without sleeping, so that the round trip
     // is the path's and not the time a sleeping thread takes to wake.
     let reflector = far.run(move || {
-        let fd = socket(false);
+        let fd = socket(libc::AF_INET, false);
         bind(fd.as_raw_fd(), SocketAddrV4::new(PEER, PORT));
         connect(fd.as_raw_fd(), SocketAddrV4::new(GNB, PORT));
         fd
@@ -1529,17 +1680,25 @@ fn round_trips(args: &Args, gnb: &Gnb, far: &Far, size: usize) -> String {
                     }
                 }
                 let inner = &mut buffer[at..length];
-                if inner.len() < 28 || inner[0] != 0x45 {
-                    continue;
-                }
-                // The addresses and ports swapped: the IPv4 checksum stays.
-                let (source, destination) = (inner[12..16].to_vec(), inner[16..20].to_vec());
-                inner[12..16].copy_from_slice(&destination);
-                inner[16..20].copy_from_slice(&source);
-                let (from, to) = (inner[20..22].to_vec(), inner[22..24].to_vec());
-                inner[20..22].copy_from_slice(&to);
-                inner[22..24].copy_from_slice(&from);
-                inner[26..28].copy_from_slice(&[0, 0]);
+                // The addresses and ports swapped, which keeps the
+                // checksums. An IPv4 packet goes without UDP checksum, as
+                // the downlink's do.
+                let udp = match inner.first() {
+                    Some(0x45) if inner.len() >= 28 => {
+                        let (source, destination) = inner[12..20].split_at_mut(4);
+                        source.swap_with_slice(destination);
+                        inner[26..28].copy_from_slice(&[0, 0]);
+                        20
+                    }
+                    Some(&first) if first >> 4 == 6 && inner.len() >= 48 => {
+                        let (source, destination) = inner[8..40].split_at_mut(16);
+                        source.swap_with_slice(destination);
+                        40
+                    }
+                    _ => continue,
+                };
+                let (from, to) = inner[udp..udp + 4].split_at_mut(2);
+                from.swap_with_slice(to);
                 let reply = g_pdu(downlink_teid, inner);
                 // SAFETY: the reply and its length.
                 unsafe { libc::send(reflector.as_raw_fd(), reply.as_ptr().cast(), reply.len(), 0) };
@@ -1548,13 +1707,14 @@ fn round_trips(args: &Args, gnb: &Gnb, far: &Far, size: usize) -> String {
     };
     let socket = ue_socket(
         &gnb.names[tunnel],
-        SocketAddrV4::new(ue(tunnel), 7000),
+        SocketAddr::new(args.ue(tunnel), 7000),
+        SocketAddr::new(args.server(), SERVER_PORT),
         false,
     );
     pin(&args.app_cpus[..1]);
     let base = Instant::now();
     let interval = Duration::from_secs_f64(1.0 / args.rtt_rate as f64);
-    let mut payload = vec![0u8; size - 28];
+    let mut payload = vec![0u8; size - args.headers()];
     let mut buffer = vec![0u8; 2048];
     let mut times = Vec::with_capacity(args.rtt_samples);
     let mut next = Instant::now() + Duration::from_millis(100);
@@ -1613,9 +1773,10 @@ fn round_trips(args: &Args, gnb: &Gnb, far: &Far, size: usize) -> String {
         times[((times.len() - 1) as f64 * q).round() as usize] as f64 / 1000.0
     };
     format!(
-        "{{\"case\":\"round_trip\",\"backend\":\"{:?}\",\"tuns\":{},\"size\":{size},\"rate\":{},\"sent\":{sent},\"received\":{},\"p50_us\":{:.1},\"p99_us\":{:.1},\"p999_us\":{:.1},\"max_us\":{:.1}}}",
+        "{{\"case\":\"round_trip\",\"backend\":\"{:?}\",\"tuns\":{},\"family\":{},\"size\":{size},\"rate\":{},\"sent\":{sent},\"received\":{},\"p50_us\":{:.1},\"p99_us\":{:.1},\"p999_us\":{:.1},\"max_us\":{:.1}}}",
         args.backend,
         args.tuns,
+        args.family(),
         args.rtt_rate,
         times.len(),
         quantile(0.5),
