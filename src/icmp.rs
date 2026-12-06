@@ -27,7 +27,9 @@
 //!
 //! [`Icmpv6`] is any ICMPv6 message in its IPv6 packet, typed for the Router
 //! Solicitation and Advertisement, the Neighbor Solicitation and
-//! Advertisement and the Echo Request and Reply.
+//! Advertisement and the Echo Request and Reply. With the feature `tree` it
+//! converts to and from a tree whose members are named as RFC 4861 and
+//! RFC 4443 name the fields.
 
 use std::net::IpAddr;
 
@@ -35,6 +37,8 @@ use crate::error::truncated;
 use crate::ip::{Expected, checksum, header, parse, total_length};
 use crate::{Error, Part};
 
+#[cfg(feature = "tree")]
+mod tree;
 mod v6;
 
 pub use v6::{

@@ -59,7 +59,7 @@
 // Without its feature an item of the tasks is plain text: the links are checked in the
 // build of every feature on Linux, which docs.rs makes.
 #![cfg_attr(
-    not(all(target_os = "linux", feature = "ebpf")),
+    not(all(target_os = "linux", feature = "ebpf", feature = "tree")),
     allow(rustdoc::broken_intra_doc_links)
 )]
 //!
@@ -72,6 +72,7 @@
 //! | Part | Feature | Needs |
 //! | ---- | ------- | ----- |
 //! | The codec ([`Packet`], [`ExtensionHeader`], [`InformationElement`]), the IPv4 helpers of [`ip`], and the ICMP and ICMPv6 messages of [`icmp`] | none | no dependency |
+//! | The tree of an ICMPv6 message ([`icmp::Icmpv6`] as a [`tree::Tree`]) | `tree` | oxirush-utils |
 //! | [`Endpoint`], [`upf_sim`] | `endpoint`, the default | a Tokio runtime |
 //! | [`tun`], and `attach_tun` of [`Endpoint`] and [`UpfSimulator`](upf_sim::UpfSimulator) | `tun` | Linux, `CAP_NET_ADMIN` |
 //! | [`ebpf`] | `ebpf` | Linux 6.6, `CAP_BPF` and `CAP_NET_ADMIN` |
@@ -166,6 +167,14 @@ pub use packet::Packet;
 pub use stats::ReceiveStats;
 pub use types::{Cause, ExtensionHeaderType, InformationElementType, MessageType};
 
+/// The trees of oxirush-utils, of the version that this crate is built with:
+/// JSON whose objects keep the order in which their members are written, and
+/// [`tree::Tree`], which [`icmp::Icmpv6`] has. A crate that reads or writes
+/// them takes them from here.
+#[cfg(feature = "tree")]
+#[cfg_attr(docsrs, doc(cfg(feature = "tree")))]
+pub use oxirush_utils::tree;
+
 /// The UDP port of GTP-U.
 pub const PORT: u16 = 2152;
 
@@ -213,7 +222,7 @@ pub const MAX_EXTENSION_HEADERS: usize = 16;
 
 /// The blocks of the README, which are compiled, and run unless they need
 /// privileges, with the documentation tests.
-#[cfg(all(doctest, fast_path))]
+#[cfg(all(doctest, fast_path, feature = "tree"))]
 #[doc = include_str!("../README.md")]
 struct _Readme;
 

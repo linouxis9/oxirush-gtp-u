@@ -1,5 +1,5 @@
 //! What an ICMPv6 message encodes to decodes to the same message, and so
-//! does what decodes.
+//! does what decodes; a tree gives the message back.
 
 use std::net::Ipv6Addr;
 
@@ -186,12 +186,18 @@ fn plausible_packet() -> impl Strategy<Value = Vec<u8>> {
     })
 }
 
-/// What decodes encodes to a packet that decodes to the same message.
+/// What decodes encodes to a packet that decodes to the same message, and,
+/// with the feature `tree`, comes back from its tree.
 fn round_trips(bytes: &[u8]) -> Result<(), TestCaseError> {
     if let Ok(message) = Icmpv6::decode(bytes) {
         let encoded = message.encode().expect("a decoded message encodes");
         prop_assert!(encoded.len() <= bytes.len());
         prop_assert_eq!(Icmpv6::decode(&encoded), Ok(message.clone()));
+        #[cfg(feature = "tree")]
+        {
+            use oxirush_gtp_u::tree::{self, Tree};
+            prop_assert_eq!(tree::from_value::<Icmpv6>(&message.to_tree()), Ok(message));
+        }
     }
     Ok(())
 }
@@ -206,6 +212,17 @@ proptest! {
         prop_assert_eq!(message.validate().is_ok(), Icmpv6::decode(&bytes).unwrap().validate().is_ok());
     }
 
+    #[cfg(feature = "tree")]
+    #[test]
+    fn a_message_comes_back_from_its_tree(message in icmpv6()) {
+        use oxirush_gtp_u::tree::{self, Tree};
+        let written = message.to_tree();
+        prop_assert_eq!(tree::from_value::<Icmpv6>(&written), Ok(message));
+        // And from its text, as a file writes it.
+        let text = written.to_string();
+        let parsed: tree::Value = text.parse().unwrap();
+        prop_assert_eq!(tree::from_value::<Icmpv6>(&parsed).map(|message| message.to_tree()), Ok(written));
+    }
 
     #[test]
     fn what_decodes_comes_back(bytes in plausible_packet()) {

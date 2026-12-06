@@ -528,12 +528,12 @@ mod tests {
             removed.sort_unstable();
             teids.sort_unstable();
             assert_eq!(removed, teids);
-            assert_eq!(table.remove_ran(7), []);
+            assert!(table.remove_ran(7).is_empty());
             assert_indexed(&table, 2);
             assert!(table.route((6, 255)).is_some());
             assert!(table.route((8, 0)).is_some());
             assert_eq!(indicated(&table, 44, "192.0.2.1"), Some((6, 255)));
-            assert_eq!(table.remove_ran(u32::MAX), []);
+            assert!(table.remove_ran(u32::MAX).is_empty());
             assert_eq!(table.remove_ran(6).len(), 1);
             assert_eq!(table.remove_ran(8).len(), 1);
             assert_indexed(&table, 0);

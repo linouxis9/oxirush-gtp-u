@@ -9,8 +9,9 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-# The endpoint, whose answers the target `answers` holds to the specification
-oxirush-gtp-u = { path = "..", default-features = false, features = ["endpoint"] }
+# The endpoint, whose answers the target `answers` holds to the specification, and
+# the tree, which the target `icmpv6` reads back
+oxirush-gtp-u = { path = "..", default-features = false, features = ["endpoint", "tree"] }
 
 # Not part of any parent workspace.
 [workspace]

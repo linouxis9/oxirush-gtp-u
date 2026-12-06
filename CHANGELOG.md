@@ -15,6 +15,9 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   (RFC 4443 §4). Any other message is kept as its type, code and octets, and
   any other option as its type and octets. `Icmpv6::validate` checks a
   message as RFC 4861 has a host take it.
+- The feature `tree`: an `Icmpv6` converts to a tree whose members are named
+  as the RFCs name the fields, and back, on the engine of oxirush-utils,
+  which `oxirush_gtp_u::tree` re-exports.
 - `Error::AddressFamilies`; the `Part`s of an IPv6 packet, of an ICMPv6
   message and of an option; the `Expected` of IPv6, ICMPv6 and Neighbor
   Discovery.

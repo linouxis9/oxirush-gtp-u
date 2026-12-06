@@ -56,6 +56,7 @@ tokio = { version = "1", features = ["macros", "rt", "net"] } # for the endpoint
 | Feature | Adds | Needs |
 |---------|------|-------|
 | none | The codec, the IPv4 helpers, and the ICMP and ICMPv6 messages | Nothing |
+| `tree` | The tree of an ICMPv6 message, JSON with the names of the RFCs | oxirush-utils |
 | `endpoint` (default) | `Endpoint` and the test peer, `upf_sim` | A Tokio runtime |
 | `tun` | TUN devices for the tunnels (`attach_tun`) | Linux, `CAP_NET_ADMIN`; turns on `endpoint` |
 | `ebpf` | The eBPF fast path, prebuilt | Linux 6.6, `CAP_BPF` and `CAP_NET_ADMIN`; turns on `tun` |
@@ -179,11 +180,14 @@ answers the UE itself.
 the IPv6 address of a session: the Router Solicitation and Advertisement,
 the Neighbor Solicitation and Advertisement (RFC 4861), and the Echo
 Request and Reply (RFC 4443), with their options. `validate` checks a
-message as a host takes it.
+message as a host takes it. With the `tree` feature, a message converts to
+a tree that prints as JSON and uses the names of the RFCs, and back.
 
 ```rust
 use oxirush_gtp_u::icmp::{self, Icmpv6, Icmpv6Message, PrefixInformation};
 use oxirush_gtp_u::icmp::{RouterAdvertisement, RouterSolicitation};
+use oxirush_gtp_u::tree;
+use oxirush_gtp_u::tree::Tree;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The UE solicits a router from the link-local address of the
@@ -206,9 +210,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("a Router Advertisement".into());
     };
     assert!(advertisement.prefixes[0].autonomous);
+    assert_eq!(read.to_tree(), tree!({
+        "message": "Router Advertisement",
+        "Source Address": "fe80::1",
+        "Destination Address": "fe80::1111:2222:3333:4444",
+        "Cur Hop Limit": 0,
+        "M": false,
+        "O": false,
+        "Router Lifetime": 1800,
+        "Reachable Time": 0,
+        "Retrans Timer": 0,
+        "Prefix Information": [{
+            "Prefix Length": 64,
+            "L": true,
+            "A": true,
+            "Valid Lifetime": 2592000,
+            "Preferred Lifetime": 604800,
+            "Prefix": "2001:db8:64:1::"
+        }]
+    }));
+    // A tree written by hand: names match without case or punctuation
+    let written = tree!({
+        "message": "neighbor solicitation",
+        "source address": "fe80::1111:2222:3333:4444",
+        "destination address": "fe80::1",
+        "target address": "fe80::1"
+    });
+    let solicitation = tree::from_value::<Icmpv6>(&written)?;
+    assert_eq!(solicitation.encode()?.len(), 40 + 24);
     Ok(())
 }
 ```
+
+A tree has the Traffic Class, the Flow Label and the Hop Limit of the
+IPv6 header where they are not what `Icmpv6::new` writes. Options of no
+member are in `Other Options` as their type and octets.
 
 ## Answer Echo and Error Indication, and supervise a path
 
@@ -468,7 +504,8 @@ cargo test --all-features
 Each example of this page checks what it gives with `assert_eq!`, and runs
 as a documentation test. Property tests and fuzz targets check that
 decoding a GTP-U or an ICMPv6 message never panics and that what decodes
-encodes back to the same value; another holds what a node answers, and the test peer's Echo
+encodes back to the same value, and that an ICMPv6 message comes back from
+its tree; another holds what a node answers, and the test peer's Echo
 Reply, to TS 29.281, RFC 792 and RFC 4443. Wireshark's dissectors read what
 the encoders write. The TUN and the fast path have tests of their own,
 which need a network namespace or root, and CI rebuilds the eBPF object from
