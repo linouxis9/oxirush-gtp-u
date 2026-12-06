@@ -111,7 +111,8 @@ sockets bound to its TUN, over IPv4 or, with `--family 6`, over IPv6 (the
 TUN then has an IPv6 address alone); N3 is IPv4 either way. On the far one, `n3peer`, Linux drops the
 G-PDUs of the uplink as soon as it receives them, since their MAC address
 is not its own, on the far CPUs that it spreads them over by their flows;
-a generator sends those of the downlink to every tunnel in turn; and a
+a generator sends those of the downlink to every tunnel in turn, as one
+UPF or, with `--upfs N`, as N UPFs at addresses of their own; and a
 reflector sends back, in its tunnel, each packet of one more UE.
 
 The near side's delivery is counted where the far side cannot lose it: the
@@ -143,9 +144,11 @@ The threads and the devices' receive work are bound to CPUs by role:
 - `--app-cpus`: the UEs' programs, which send the uplink, and whose
   sending runs the program `uplink`; and the sinks of the downlink;
 - `--path-cpus`: the endpoint's threads, which carry what is not short-cut;
-- `--n3-cpu`: what `n3` receives, the program `decap` and, behind it, what
-  Linux does with the packet that the TUN receives, up to the UE's socket;
-  with `direct`, the path CPUs instead;
+- `--n3-cpus`: what `n3` receives and the program `decap`, spread over
+  them by RPS, which hashes the outer header of a G-PDU: one UPF's G-PDUs
+  stay on one CPU; with `direct`, the path CPUs instead. Behind `decap`,
+  what Linux does with the packet that the TUN receives, up to the UE's
+  socket, is spread over the path CPUs;
 - `--far-gen-cpus`: the generators of the downlink; with `--far-cpu`, what
   `n3peer` receives;
 - `--reflect-cpu`: the reflector of the round trips.

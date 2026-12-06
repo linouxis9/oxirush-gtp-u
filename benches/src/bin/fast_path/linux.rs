@@ -10,8 +10,9 @@
 //!   10.200.0.2, whose MAC address on the near side is no device's: Linux
 //!   drops each one as soon as it has received it, as a packet for another
 //!   host, on the far CPUs that it spreads them over. The downlink's
-//!   generator sends from 10.200.0.3, and the reflector of the round trips
-//!   answers there.
+//!   generator sends from 10.200.0.3, and, with `--upfs N`, as N UPFs, from
+//!   10.200.0.17 on as well. The reflector of the round trips answers at
+//!   10.200.0.3.
 //!
 //! What the near side delivers is counted where the far side cannot lose
 //! it: the uplink as the packets that `n3` transmitted, the downlink as the
@@ -43,6 +44,14 @@ const GNB: Ipv4Addr = Ipv4Addr::new(10, 200, 0, 1);
 const SINK: Ipv4Addr = Ipv4Addr::new(10, 200, 0, 2);
 /// The far end of N3: the downlink's generator and the reflector.
 const PEER: Ipv4Addr = Ipv4Addr::new(10, 200, 0, 3);
+
+/// The address of UPF `index` of the downlink: the first is the peer.
+fn upf(index: usize) -> Ipv4Addr {
+    match index {
+        0 => PEER,
+        _ => Ipv4Addr::new(10, 200, 0, 16 + index as u8),
+    }
+}
 /// Where the UEs send: a host of the data network.
 const SERVER: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
 /// The same host in IPv6.
@@ -97,8 +106,11 @@ struct Args {
     /// The path: the runtime of the endpoint, and what the fast path
     /// steers its devices' work to.
     path_cpus: Vec<usize>,
-    /// What `n3` receives, as a network card's queue would have it.
-    n3_cpu: usize,
+    /// What `n3` receives, as a network card's queue would have it, spread
+    /// by RPS over these CPUs.
+    n3_cpus: Vec<usize>,
+    /// The UPFs that send the downlink, each from its own address.
+    upfs: usize,
     far_gen_cpus: Vec<usize>,
     far_cpu: usize,
     reflect_cpu: usize,
@@ -166,7 +178,8 @@ fn parse() -> Args {
         dump: None,
         app_cpus: cpus("2-5"),
         path_cpus: cpus("6-11"),
-        n3_cpu: 12,
+        n3_cpus: vec![12],
+        upfs: 1,
         far_gen_cpus: cpus("13-15"),
         far_cpu: 16,
         reflect_cpu: 17,
@@ -215,7 +228,8 @@ fn parse() -> Args {
             "--dump" => args.dump = Some(value()),
             "--app-cpus" => args.app_cpus = cpus(&value()),
             "--path-cpus" => args.path_cpus = cpus(&value()),
-            "--n3-cpu" => args.n3_cpu = value().parse().unwrap(),
+            "--n3-cpus" => args.n3_cpus = cpus(&value()),
+            "--upfs" => args.upfs = value().parse().unwrap(),
             "--far-gen-cpus" => args.far_gen_cpus = cpus(&value()),
             "--far-cpu" => args.far_cpu = value().parse().unwrap(),
             "--reflect-cpu" => args.reflect_cpu = value().parse().unwrap(),
@@ -229,10 +243,10 @@ fn usage(error: &str) -> ! {
     eprintln!(
         "fast_path: {error}\n\
          usage: fast_path --backend ebpf|userspace|direct [--tuns N] [--family 4|6]\n\
-         \x20 [--sizes 64,512,1400]\n\
+         \x20 [--sizes 64,512,1400] [--upfs N]\n\
          \x20 [--directions uplink,downlink] [--trial S] [--cpu-trial S] [--loss F] [--iterations N]\n\
          \x20 [--rtt-samples N] [--rtt-rate PPS] [--dump DIR] [--app-cpus L] [--path-cpus L]\n\
-         \x20 [--n3-cpu C] [--far-gen-cpus L] [--far-cpu C] [--reflect-cpu C]"
+         \x20 [--n3-cpus L] [--far-gen-cpus L] [--far-cpu C] [--reflect-cpu C]"
     );
     std::process::exit(2);
 }
@@ -436,9 +450,18 @@ impl Topology {
         // would have them.
         let mut far_cpus = args.far_gen_cpus.clone();
         far_cpus.push(args.far_cpu);
+        let upfs = args.upfs;
         let peer_mac = far.run(move || {
             write("/proc/sys/net/ipv6/conf/n3peer/disable_ipv6", "1");
-            ip(&["addr", "add", "10.200.0.3/24", "dev", "n3peer"]);
+            for index in 0..upfs {
+                ip(&[
+                    "addr",
+                    "add",
+                    &format!("{}/24", upf(index)),
+                    "dev",
+                    "n3peer",
+                ]);
+            }
             ip(&["link", "set", "n3peer", "up"]);
             ip(&[
                 "neigh",
@@ -486,7 +509,7 @@ impl Topology {
         let cpus = if args.backend == Backend::Direct {
             &args.path_cpus[..]
         } else {
-            &[args.n3_cpu][..]
+            &args.n3_cpus[..]
         };
         write("/sys/class/net/n3/queues/rx-0/rps_cpus", &rps(cpus));
         // The UEs' sockets of the downlink listen in every VRF.
@@ -1108,7 +1131,7 @@ impl Meter<'_> {
     fn near_cpus(&self) -> Vec<usize> {
         let mut cpus = self.args.app_cpus.clone();
         cpus.extend(&self.args.path_cpus);
-        cpus.push(self.args.n3_cpu);
+        cpus.extend(&self.args.n3_cpus);
         cpus.sort_unstable();
         cpus.dedup();
         cpus
@@ -1566,8 +1589,10 @@ fn downlink(args: &Args, gnb: &Gnb, far: &Far, sink: &Sink, size: usize) -> Stri
         .collect();
     let direct = args.backend == Backend::Direct;
     let threads = args.far_gen_cpus.len();
-    // The direct datagrams spread over flows by their source port.
-    let ports = if direct { FLOWS } else { 1 };
+    // The direct datagrams spread over flows by their source port; the
+    // G-PDUs over the UPFs, a socket each per thread.
+    let ports = if direct { FLOWS } else { args.upfs };
+    let upfs = args.upfs;
     let sockets: Vec<OwnedFd> = far.run(move || {
         (0..threads * ports)
             .map(|index| {
@@ -1582,7 +1607,7 @@ fn downlink(args: &Args, gnb: &Gnb, far: &Far, sink: &Sink, size: usize) -> Stri
                     // near side. Without one, Linux hashes the outer header,
                     // as a network card does: the same for every G-PDU of
                     // one UPF.
-                    shared_socket(SocketAddrV4::new(PEER, PORT), None)
+                    shared_socket(SocketAddrV4::new(upf(index % upfs), PORT), None)
                 }
             })
             .collect()
