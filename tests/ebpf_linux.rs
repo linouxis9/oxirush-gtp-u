@@ -8,7 +8,7 @@
 
 use std::ffi::{CStr, CString};
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use aya::programs::{SchedClassifier, TcAttachType};
 use oxirush_gtp_u::ebpf::FastPath;
-use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig, TunPort, Vrf};
+use oxirush_gtp_u::tun::{Addresses, Ipv6, Routing, TunConfig, TunPort, Vrf};
 use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
 use oxirush_gtp_u::{Endpoint, Packet, RemoteTunnel, ip};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -28,6 +28,7 @@ const SECOND: Duration = Duration::from_secs(3);
 /// An N6 address of the namespace: Linux answers for it.
 const N6: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
 const UE: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
+const UE6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0x18, 0, 0, 0, 0, 2);
 const UPF: &str = "127.0.0.8:2152";
 
 /// Move this thread, and the processes it starts, to a new network
@@ -537,8 +538,9 @@ async fn tunnels_keep_their_teids_and_qfis_apart_and_match_the_encoder() {
         };
         let teid = gnb.install(u32::from(i), 1, remote, qfi).unwrap();
         let address = Ipv4Addr::new(198, 19, 1, i);
+        let address6 = Ipv6Addr::new(0x2001, 0xdb8, 0x19, u16::from(i), 0, 0, 0, 1);
         let routing = Routing::UePolicy {
-            addresses: Addresses::ipv4(address),
+            addresses: Addresses::ipv4v6(address, Ipv6::Address(address6)),
             table: 29100 + u32::from(i),
             priority: 15100 + u32::from(i),
         };
@@ -549,10 +551,10 @@ async fn tunnels_keep_their_teids_and_qfis_apart_and_match_the_encoder() {
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
         fast_path.add_tun(port.index()).unwrap();
         shortcut(&fast_path, &gnb, key, remote, qfi, port.index()).unwrap();
-        ports.push((port, address, remote.teid, teid, qfi));
+        ports.push((port, address, address6, remote.teid, teid, qfi));
     }
     let mut datagram = vec![0; 2048];
-    for (_, address, uplink_teid, downlink_teid, qfi) in &ports {
+    for (_, address, address6, uplink_teid, downlink_teid, qfi) in &ports {
         let application = UdpSocket::bind((*address, 4000)).await.unwrap();
         application.send_to(b"uplink", server).await.unwrap();
         let (size, from) = timeout(SECOND, peer.recv_from(&mut datagram))
@@ -585,15 +587,49 @@ async fn tunnels_keep_their_teids_and_qfis_apart_and_match_the_encoder() {
             .unwrap()
             .unwrap();
         assert_eq!((&datagram[..size], from), (&b"downlink"[..], server.into()));
+
+        // The same in IPv6.
+        let application = UdpSocket::bind((*address6, 4000)).await.unwrap();
+        application.send_to(b"uplink6", SERVER6).await.unwrap();
+        let (size, from) = timeout(SECOND, peer.recv_from(&mut datagram))
+            .await
+            .unwrap()
+            .unwrap();
+        let packet = Packet::decode(&datagram[..size]).unwrap();
+        let expected = match qfi {
+            Some(qfi) => Packet::uplink(*uplink_teid, *qfi, packet.payload.clone()),
+            None => Packet::g_pdu(*uplink_teid, packet.payload.clone()),
+        };
+        assert_eq!(expected.encode().unwrap(), &datagram[..size]);
+        let source = SocketAddrV6::new(*address6, 4000, 0, 0);
+        assert_eq!(
+            unlabelled(&packet.payload),
+            udp6(source, SERVER6, b"uplink6")
+        );
+
+        let reply = udp6(SERVER6, source, b"downlink6");
+        let reply = match qfi {
+            Some(qfi) => Packet::downlink(*downlink_teid, *qfi, reply),
+            None => Packet::g_pdu(*downlink_teid, reply),
+        };
+        peer.send_to(&reply.encode().unwrap(), from).await.unwrap();
+        let (size, from) = timeout(SECOND, application.recv_from(&mut datagram))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (&datagram[..size], from),
+            (&b"downlink6"[..], SERVER6.into())
+        );
     }
     let stats = fast_path.stats();
-    assert_eq!((stats.uplink_packets, stats.downlink_packets), (6, 6));
+    assert_eq!((stats.uplink_packets, stats.downlink_packets), (12, 12));
     assert_eq!((stats.uplink_oversized, stats.uplink_drops), (0, 0));
     assert!(received.try_recv().is_err(), "a G-PDU reached userspace");
 
     // A packet that fills the TUN's MTU does not fit N3 with its GTP-U
     // header: it is the TUN's reader that gets it, for the endpoint's socket.
-    let (port, address, ..) = &ports[0];
+    let (port, address, address6, ..) = &ports[0];
     let application = UdpSocket::bind((*address, 4001)).await.unwrap();
     application.send_to(&[7; 1472], server).await.unwrap();
     let size = timeout(SECOND, port.recv(&mut datagram))
@@ -601,8 +637,19 @@ async fn tunnels_keep_their_teids_and_qfis_apart_and_match_the_encoder() {
         .unwrap()
         .unwrap();
     assert_eq!(ip::parse_udp(&datagram[..size]).unwrap().2, [7; 1472]);
+    let application = UdpSocket::bind((*address6, 4001)).await.unwrap();
+    application.send_to(&[7; 1452], SERVER6).await.unwrap();
+    let size = timeout(SECOND, port.recv(&mut datagram))
+        .await
+        .unwrap()
+        .unwrap();
+    let source = SocketAddrV6::new(*address6, 4001, 0, 0);
+    assert_eq!(
+        unlabelled(&datagram[..size]),
+        udp6(source, SERVER6, &[7; 1452])
+    );
     let stats = fast_path.stats();
-    assert_eq!((stats.uplink_packets, stats.uplink_oversized), (6, 1));
+    assert_eq!((stats.uplink_packets, stats.uplink_oversized), (12, 2));
 
     // A TUN taken off the fast path leaves nothing of its tunnel behind: its
     // packets are for its reader.
@@ -618,12 +665,12 @@ async fn tunnels_keep_their_teids_and_qfis_apart_and_match_the_encoder() {
             .unwrap();
         assert_eq!(ip::parse_udp(&datagram[..size]).unwrap().2, b"closed");
     }
-    assert_eq!(fast_path.stats().uplink_packets, 6);
+    assert_eq!(fast_path.stats().uplink_packets, 12);
 }
 
 #[tokio::test]
 #[ignore = "needs root"]
-async fn only_plain_ipv4_g_pdus_of_short_cut_tunnels_leave_userspace() {
+async fn only_plain_g_pdus_of_short_cut_tunnels_leave_userspace() {
     isolate();
     let fast_path = FastPath::load().unwrap();
     let (gnb, mut received) = Endpoint::bind("127.0.0.1:2152".parse().unwrap())
@@ -654,12 +701,37 @@ async fn only_plain_ipv4_g_pdus_of_short_cut_tunnels_leave_userspace() {
     let echo_reply = checksummed(echo_reply);
     let mut sequenced = Packet::downlink(teid, 9, inner.clone());
     sequenced.sequence = Some(7);
-    let mut ipv6 = vec![0x60; 40];
-    ipv6[4..6].copy_from_slice(&0u16.to_be_bytes());
+    // In IPv6: the ICMPv6 Echo Reply, Router Solicitation and Router
+    // Advertisement, for `ping` and the words of a router; and a packet with
+    // an extension header, which may hide one of them.
+    let n6 = *SERVER6.ip();
+    let icmpv6 = |kind: u8| ipv6(n6, UE6, 58, &[kind, 0, 0, 0, 0, 0, 0, 0]);
+    let behind = |next: u8| ipv6(n6, UE6, next, &[58, 0, 0, 0, 0, 0, 0, 0, 129, 0, 0, 0]);
     for (what, packet) in [
         ("another tunnel", Packet::downlink(other, 9, inner.clone())),
         ("an Echo Reply", Packet::downlink(teid, 9, echo_reply)),
-        ("IPv6", Packet::downlink(teid, 9, ipv6)),
+        (
+            "an ICMPv6 Echo Reply",
+            Packet::downlink(teid, 9, icmpv6(129)),
+        ),
+        (
+            "a Router Solicitation",
+            Packet::downlink(teid, 9, icmpv6(133)),
+        ),
+        (
+            "a Router Advertisement",
+            Packet::downlink(teid, 9, icmpv6(134)),
+        ),
+        (
+            "a Hop-by-Hop Options header",
+            Packet::downlink(teid, 9, behind(0)),
+        ),
+        ("a Routing header", Packet::downlink(teid, 9, behind(43))),
+        ("a Fragment header", Packet::downlink(teid, 9, behind(44))),
+        (
+            "a Destination Options header",
+            Packet::downlink(teid, 9, behind(60)),
+        ),
         ("an End Marker", Packet::end_marker(other)),
     ] {
         peer.send_to(&packet.encode().unwrap(), gnb.local_addr().unwrap())
@@ -669,15 +741,23 @@ async fn only_plain_ipv4_g_pdus_of_short_cut_tunnels_leave_userspace() {
         assert!(seen.is_ok(), "{what} did not reach userspace");
     }
     assert_eq!(fast_path.stats().downlink_packets, 0);
-    // With a sequence number, as without: the kernel delivers it.
-    for packet in [sequenced, Packet::g_pdu(teid, inner)] {
+    // With a sequence number, as without, and in IPv6: the kernel delivers
+    // it, an ICMPv6 Echo Request too.
+    let source = SocketAddrV6::new(n6, 9, 0, 0);
+    let inner6 = udp6(source, SocketAddrV6::new(UE6, 9, 0, 0), b"x");
+    for packet in [
+        sequenced,
+        Packet::g_pdu(teid, inner),
+        Packet::g_pdu(teid, inner6),
+        Packet::g_pdu(teid, icmpv6(128)),
+    ] {
         peer.send_to(&packet.encode().unwrap(), gnb.local_addr().unwrap())
             .await
             .unwrap();
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(received.try_recv().is_err());
-    assert_eq!(fast_path.stats().downlink_packets, 2);
+    assert_eq!(fast_path.stats().downlink_packets, 4);
 
     // A TUN with a longer MTU than a veth's default: its packets cross the
     // stage all the same.
@@ -858,6 +938,62 @@ fn checksummed(mut packet: Vec<u8>) -> Vec<u8> {
     let sum = !((sum & 0xffff) + (sum >> 16)) as u16;
     packet[10..12].copy_from_slice(&sum.to_be_bytes());
     packet
+}
+
+/// A server of the data network, in IPv6.
+const SERVER6: SocketAddrV6 =
+    SocketAddrV6::new(Ipv6Addr::new(0x2001, 0xdb8, 0x113, 0, 0, 0, 0, 9), 9, 0, 0);
+
+/// An IPv6 packet from `source` to `destination` with `next` header and
+/// `payload`, and a hop limit of 64.
+fn ipv6(source: Ipv6Addr, destination: Ipv6Addr, next: u8, payload: &[u8]) -> Vec<u8> {
+    let mut packet = vec![0x60, 0, 0, 0];
+    packet.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    packet.extend_from_slice(&[next, 64]);
+    packet.extend_from_slice(&source.octets());
+    packet.extend_from_slice(&destination.octets());
+    packet.extend_from_slice(payload);
+    packet
+}
+
+/// An IPv6 packet with the flow label that Linux gives a flow zeroed.
+fn unlabelled(packet: &[u8]) -> Vec<u8> {
+    let mut packet = packet.to_vec();
+    packet[1] &= 0xf0;
+    packet[2..4].fill(0);
+    packet
+}
+
+/// A UDP datagram in IPv6, with its checksum, as Linux sends it but for the
+/// flow label.
+fn udp6(source: SocketAddrV6, destination: SocketAddrV6, payload: &[u8]) -> Vec<u8> {
+    let length = (8 + payload.len()) as u16;
+    let mut udp = Vec::new();
+    udp.extend_from_slice(&source.port().to_be_bytes());
+    udp.extend_from_slice(&destination.port().to_be_bytes());
+    udp.extend_from_slice(&length.to_be_bytes());
+    udp.extend_from_slice(&[0, 0]);
+    udp.extend_from_slice(payload);
+    // RFC 8200 §8.1: over the pseudo-header of the two addresses, the
+    // length and the next header.
+    let mut words = Vec::new();
+    words.extend_from_slice(&source.ip().octets());
+    words.extend_from_slice(&destination.ip().octets());
+    words.extend_from_slice(&u32::from(length).to_be_bytes());
+    words.extend_from_slice(&[0, 0, 0, 17]);
+    words.extend_from_slice(&udp);
+    if words.len() % 2 == 1 {
+        words.push(0);
+    }
+    let sum = words
+        .chunks(2)
+        .map(|word| u32::from(u16::from_be_bytes([word[0], word[1]])))
+        .sum::<u32>();
+    let sum = (sum & 0xffff) + (sum >> 16);
+    let sum = !((sum & 0xffff) + (sum >> 16)) as u16;
+    let sum = if sum == 0 { 0xffff } else { sum };
+    udp[6..8].copy_from_slice(&sum.to_be_bytes());
+    ipv6(*source.ip(), *destination.ip(), 17, &udp)
 }
 
 /// `decap` checks the outer IPv4 header as Linux does before it delivers a

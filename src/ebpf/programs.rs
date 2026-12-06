@@ -12,8 +12,9 @@ use core::ptr;
 use aya_ebpf::Global;
 use aya_ebpf::bindings::bpf_adj_room_mode::BPF_ADJ_ROOM_MAC;
 use aya_ebpf::bindings::{
-    __sk_buff, BPF_F_ADJ_ROOM_DECAP_L3_IPV4, BPF_F_ADJ_ROOM_ENCAP_L3_IPV4,
-    BPF_F_ADJ_ROOM_ENCAP_L4_UDP, BPF_F_INGRESS, TC_ACT_SHOT, TC_ACT_UNSPEC,
+    __sk_buff, BPF_F_ADJ_ROOM_DECAP_L3_IPV4, BPF_F_ADJ_ROOM_DECAP_L3_IPV6,
+    BPF_F_ADJ_ROOM_ENCAP_L3_IPV4, BPF_F_ADJ_ROOM_ENCAP_L4_UDP, BPF_F_INGRESS, TC_ACT_SHOT,
+    TC_ACT_UNSPEC,
 };
 use aya_ebpf::helpers::{
     bpf_redirect, bpf_redirect_neigh, bpf_set_hash_invalid, bpf_skb_change_head,
@@ -29,9 +30,12 @@ use layout::*;
 
 const ETH: usize = 14;
 const ETH_P_IP: u16 = 0x0800;
+const ETH_P_IPV6: u16 = 0x86dd;
 const IP: usize = 20;
+const IPV6: usize = 40;
 const UDP: usize = 8;
 const IPPROTO_ICMP: u8 = 1;
+const IPPROTO_ICMPV6: u8 = 58;
 const IPPROTO_UDP: u8 = 17;
 const PACKET_HOST: u32 = 0;
 const GTPU_PORT: u16 = 2152;
@@ -82,22 +86,27 @@ fn load(skb: *mut __sk_buff, offset: usize, to: &mut [u8]) -> bool {
     }
 }
 
-/// Egress of a UE TUN: hand the IPv4 packets of a short-cut tunnel over to
-/// the stage, as Ethernet frames. Anything else goes to the TUN's reader.
+/// Egress of a UE TUN: hand the IPv4 and IPv6 packets of a short-cut tunnel
+/// over to the stage, as Ethernet frames of their type. Anything else goes
+/// to the TUN's reader.
 #[classifier]
 pub fn uplink(ctx: TcContext) -> i32 {
     let skb = ctx.skb.skb;
     // SAFETY: the context is this program's packet.
     let (tun, mark, protocol) = unsafe { ((*skb).ifindex, (*skb).mark, (*skb).protocol) };
-    if mark == TO_READER
-        || protocol != u32::from(ETH_P_IP.to_be())
-        || UPLINKS.get_ptr(&tun).is_none()
-    {
+    let ethertype = if protocol == u32::from(ETH_P_IP.to_be()) {
+        ETH_P_IP
+    } else if protocol == u32::from(ETH_P_IPV6.to_be()) {
+        ETH_P_IPV6
+    } else {
+        return NEXT;
+    };
+    if mark == TO_READER || UPLINKS.get_ptr(&tun).is_none() {
         return NEXT;
     }
     let mut eth = [0u8; ETH];
-    eth[12] = (ETH_P_IP >> 8) as u8;
-    eth[13] = ETH_P_IP as u8;
+    eth[12] = (ethertype >> 8) as u8;
+    eth[13] = ethertype as u8;
     // SAFETY: helpers on this program's packet.
     unsafe {
         if bpf_skb_change_head(skb, ETH as u32, 0) != 0 || ctx.store(0, &eth, 0).is_err() {
@@ -284,21 +293,46 @@ pub fn decap(ctx: TcContext) -> i32 {
     // SAFETY: a map value, valid for this run of the program.
     let tun = unsafe { *tun };
 
-    // IPv4 only. ICMP Echo Replies stay in userspace, which hands them to the
-    // TUN and to whoever pings through the endpoint.
+    // ICMP Echo Replies stay in userspace, which hands them to the TUN and to
+    // whoever pings through the endpoint; in IPv6 the Router Solicitations
+    // and Advertisements too, for the words of a router, and a packet with
+    // an extension header, behind which one of them may be.
     let size = IP + UDP + gtp;
     let mut inner = [0u8; IP];
-    if !load(skb, ETH + size, &mut inner) || inner[0] >> 4 != 4 {
+    if !load(skb, ETH + size, &mut inner) {
         return pass;
     }
-    if inner[9] == IPPROTO_ICMP {
-        let mut kind = [0u8; 1];
-        let header = usize::from(inner[0] & 0x0f) * 4;
-        if !load(skb, ETH + size + header, &mut kind) || kind[0] == 0 {
-            return pass;
+    let mut kind = [0u8; 1];
+    let flags = match inner[0] >> 4 {
+        4 => {
+            if inner[9] == IPPROTO_ICMP {
+                let header = usize::from(inner[0] & 0x0f) * 4;
+                if !load(skb, ETH + size + header, &mut kind) || kind[0] == 0 {
+                    return pass;
+                }
+            }
+            BPF_F_ADJ_ROOM_DECAP_L3_IPV4
         }
-    }
-    let flags = u64::from(BPF_F_ADJ_ROOM_DECAP_L3_IPV4);
+        6 => {
+            match inner[6] {
+                // Hop-by-Hop Options, Routing, Fragment, Destination
+                // Options (RFC 8200 §4).
+                0 | 43 | 44 | 60 => return pass,
+                IPPROTO_ICMPV6 => {
+                    // Echo Reply, Router Solicitation and Advertisement
+                    // (RFC 4443 §4.2, RFC 4861 §4.1 and §4.2).
+                    if !load(skb, ETH + size + IPV6, &mut kind) || matches!(kind[0], 129 | 133 | 134)
+                    {
+                        return pass;
+                    }
+                }
+                _ => {}
+            }
+            BPF_F_ADJ_ROOM_DECAP_L3_IPV6
+        }
+        _ => return pass,
+    };
+    let flags = u64::from(flags);
     if ctx
         .adjust_room(-(size as i32), BPF_ADJ_ROOM_MAC, flags)
         .is_err()

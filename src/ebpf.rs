@@ -47,8 +47,8 @@
 //!
 //! [`FastPath::load`] loads three TCX programs:
 //!
-//! - `uplink`, at the egress of a TUN, hands the IPv4 packets of a short-cut
-//!   tunnel to the stage. The stage is a veth pair without checksum offload,
+//! - `uplink`, at the egress of a TUN, hands the IPv4 and IPv6 packets of a
+//!   short-cut tunnel to the stage. The stage is a veth pair without checksum offload,
 //!   so that Linux splits the large segments of the UE's TCP stack and
 //!   completes their checksums before the encapsulation. It has the largest
 //!   MTU: whatever a TUN lets through crosses it.
@@ -81,9 +81,12 @@
 //!
 //! The programs leave to userspace: other messages than G-PDUs, unknown
 //! TEIDs, extension headers other than one PDU Session Container, fragments,
-//! inner packets that are not IPv4, G-PDUs longer than the MTU of N3 (the
-//! socket fragments them), and ICMP Echo Replies, which a caller that pings
-//! through the endpoint expects on its receiver. What they leave also goes on
+//! inner packets that are neither IPv4 nor IPv6, G-PDUs longer than the MTU
+//! of N3 (the socket fragments them), and ICMP and ICMPv6 Echo Replies,
+//! which a caller that pings through the endpoint expects on its receiver.
+//! In IPv6 they leave Router Solicitations and Advertisements too, which a
+//! caller that asks for a prefix expects, and an inner packet with an
+//! extension header (RFC 8200 §4), behind which one of them may be. What they leave also goes on
 //! to the interface's other TCX programs and tc filters (`TC_ACT_UNSPEC`), so
 //! several fast paths or other tools can share an N3 interface.
 //! [`FastPath::stats`] counts the packets carried, returned as too long and

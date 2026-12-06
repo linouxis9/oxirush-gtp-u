@@ -441,8 +441,9 @@ addresses from `ipv6_addresses`.
 
 ## Carry the tunnel in the kernel
 
-With the `ebpf` feature, on Linux 6.6, eBPF programs carry the packets of a
-tunnel between its TUN and the network. The fast path is an object of its own,
+With the `ebpf` feature, on Linux 6.6, eBPF programs carry the IPv4 and
+IPv6 packets of a tunnel between its TUN and the network, in G-PDUs over
+IPv4. The fast path is an object of its own,
 which you give what you gave the endpoint: the TUN, and the tunnel's TEIDs,
 addresses and QoS flow.
 
@@ -509,8 +510,9 @@ sudo unshare --net sh -c 'ip link set lo up && target/debug/examples/fast_path'
 - The test peer is not a UPF or an SGW: it has no PFCP, no QoS, no
   charging and no routing beyond its echo service and its TUNs.
 - It has no GTP' and no versions 0 and 2 of GTP.
-- The UDP helpers of `ip`, the fast path and the test peer's TUN are IPv4
-  only; a UE's TUN has IPv4, IPv6 or both. `icmp` has ICMPv6, of the echo
+- The UDP helpers of `ip` and the test peer's TUN are IPv4 only; a UE's TUN
+  has IPv4, IPv6 or both. The fast path carries both in its G-PDUs, whose
+  own IP is IPv4. `icmp` has ICMPv6, of the echo
   and of Neighbor Discovery alone: no error message of RFC 4443 §3, no
   Redirect and no SEND options. The codec and the endpoint carry any
   payload.
