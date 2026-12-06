@@ -501,6 +501,30 @@ cargo build --features ebpf --example fast_path
 sudo unshare --net sh -c 'ip link set lo up && target/debug/examples/fast_path'
 ```
 
+## Run a program through a tunnel
+
+`ebpf::BoundSockets` makes a cgroup in which each socket of a process is
+bound to one device, a TUN or the VRF of a UE's TUNs, as `ip vrf exec`
+binds them. A program that knows nothing of the tunnel, and its children,
+then send through it:
+
+```rust,no_run
+use std::process::Command;
+use oxirush_gtp_u::ebpf::BoundSockets;
+
+fn main() -> std::io::Result<()> {
+    let vrf = 7; // the index of the VRF
+    let bound = BoundSockets::new(vrf)?;
+    let mut curl = Command::new("curl");
+    curl.arg("http://192.0.2.1/");
+    let status = bound.enter(&mut curl).status()?;
+    println!("{status}");
+    Ok(())
+}
+```
+
+The cgroup and its program go when `bound` does.
+
 ## Limits
 
 - It has no control plane: no NGAP, S1AP or PFCP.

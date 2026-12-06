@@ -1,6 +1,6 @@
 #!/bin/sh
-# Rebuild the eBPF object embedded in oxirush-gtp-u (src/ebpf/gtpu.o) from
-# src/ebpf/programs.rs.
+# Rebuild the eBPF objects embedded in oxirush-gtp-u: src/ebpf/gtpu.o from
+# src/ebpf/programs.rs, and src/ebpf/sockets.o from src/ebpf/sockets.rs.
 #
 # Needs rustup, bpf-linker in the PATH, and the nightly toolchain that
 # rust-toolchain.toml pins, with rust-src: `rustup toolchain install` in this
@@ -16,4 +16,6 @@ cp programs.lock build/Cargo.lock
 cp config.toml build/.cargo/config.toml
 cp rust-toolchain.toml build/rust-toolchain.toml
 (cd build && cargo build --release --locked)
-cp "${CARGO_TARGET_DIR:-build/target}/bpfel-unknown-none/release/gtpu" ../src/ebpf/gtpu.o
+for program in gtpu sockets; do
+    cp "${CARGO_TARGET_DIR:-build/target}/bpfel-unknown-none/release/$program" "../src/ebpf/$program.o"
+done

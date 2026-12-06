@@ -18,6 +18,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "sockets"
+path = "../../src/ebpf/sockets.rs"
+test = false
+doc = false
+bench = false
+
 [profile.release]
 lto = true
 panic = "abort"

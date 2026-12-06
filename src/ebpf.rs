@@ -11,6 +11,10 @@
 //! What the programs leave alone still goes through userspace, the
 //! endpoint's socket and the TUN's reader.
 //!
+//! [`BoundSockets`] binds the sockets of a program, and of its children, to
+//! a TUN or to the VRF of TUNs, so that a program that knows nothing of
+//! them sends through a tunnel.
+//!
 //! ```no_run
 //! use oxirush_gtp_u::ebpf::FastPath;
 //! use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig};
@@ -136,12 +140,14 @@
 //! # The object
 //!
 //! The programs' source is `src/ebpf/programs.rs` and their object
-//! `src/ebpf/gtpu.o`: building the crate needs no nightly toolchain and no
-//! eBPF linker. `ebpf/build.sh` rebuilds the object, with the nightly
+//! `src/ebpf/gtpu.o`, and those of [`BoundSockets`] `src/ebpf/sockets.rs`
+//! and `src/ebpf/sockets.o`: building the crate needs no nightly toolchain
+//! and no eBPF linker. `ebpf/build.sh` rebuilds the objects, with the nightly
 //! toolchain that `ebpf/rust-toolchain.toml` pins, `rust-src` and
-//! `bpf-linker`; CI rebuilds it the same way with bpf-linker 0.11.1 and fails
-//! when it differs from the committed one. The published crate has these files
-//! too: in a copy of it, `ebpf/build.sh` rebuilds the object that it ships.
+//! `bpf-linker`; CI rebuilds them the same way with bpf-linker 0.11.1 and
+//! fails when one differs from the committed one. The published crate has
+//! these files too: in a copy of it, `ebpf/build.sh` rebuilds the objects
+//! that it ships.
 
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -163,6 +169,8 @@ use crate::RemoteTunnel;
 use crate::netlink::{LinkEvents, Netlink};
 use crate::path::lock;
 
+mod bound;
+pub use bound::BoundSockets;
 mod layout;
 use layout::{
     DOWNLINK_PACKETS, DownlinkKey, NO_CONTAINER, UPLINK_DROPS, UPLINK_OVERSIZED, UPLINK_PACKETS,

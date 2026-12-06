@@ -2179,3 +2179,58 @@ async fn an_endpoint_on_another_port_gets_no_short_cut() {
         .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::Unsupported);
 }
+
+/// The device that a socket made by this process is bound to, as
+/// `SO_BINDTODEVICE` reads it; without allocating, so that a child may call
+/// it between its fork and its exec. `false` where it is not `name`.
+fn bound_to(name: &[u8]) -> bool {
+    // SAFETY: a socket of this process, and a buffer of the call's length.
+    unsafe {
+        let socket = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+        let mut device = [0u8; libc::IFNAMSIZ];
+        let mut length = device.len() as libc::socklen_t;
+        let read = libc::getsockopt(
+            socket,
+            libc::SOL_SOCKET,
+            libc::SO_BINDTODEVICE,
+            device.as_mut_ptr().cast(),
+            &mut length,
+        );
+        libc::close(socket);
+        let length = (length as usize).min(device.len());
+        read == 0 && device[..length].split(|&octet| octet == 0).next() == Some(name)
+    }
+}
+
+/// A process that enters a `BoundSockets` has each socket that it makes
+/// bound to the device; the caller's sockets are not, and the cgroup goes
+/// with the value.
+#[test]
+#[ignore = "needs root"]
+fn the_sockets_of_a_bound_cgroup_go_through_its_device() {
+    isolate();
+    // The `/sys` of `isolate` hides the cgroups.
+    mount(Some(c"cgroup2"), c"/sys/fs/cgroup", Some(c"cgroup2"), 0);
+    ip(&["link", "add", "oxv1", "type", "vrf", "table", "100"]);
+    let index = std::fs::read_to_string("/sys/class/net/oxv1/ifindex").unwrap();
+    let bound = oxirush_gtp_u::ebpf::BoundSockets::new(index.trim().parse().unwrap()).unwrap();
+    let cgroup = bound.cgroup().to_owned();
+    assert!(cgroup.join("cgroup.procs").exists(), "{cgroup:?}");
+    let mut command = std::process::Command::new("true");
+    bound.enter(&mut command);
+    // SAFETY: the check allocates nothing, and _exit is safe to call
+    // between a fork and an exec.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut command, || {
+            libc::_exit(if bound_to(b"oxv1") { 0 } else { 1 })
+        });
+    }
+    assert_eq!(
+        command.status().unwrap().code(),
+        Some(0),
+        "the child's socket"
+    );
+    assert!(!bound_to(b"oxv1"), "the caller's socket");
+    drop(bound);
+    assert!(!cgroup.exists(), "{cgroup:?}");
+}

@@ -6,6 +6,10 @@ All notable changes to `oxirush-gtp-u` are recorded here.
 
 ### Added
 
+- `ebpf::BoundSockets`: a cgroup in which each socket that a process makes
+  is bound to one device, a TUN or the VRF of TUNs, by an eBPF program of
+  its own (`src/ebpf/sockets.rs`, built into `src/ebpf/sockets.o`). A
+  `Command` that `enter` gives joins it before it runs its program.
 - `icmp::Icmpv6`: an ICMPv6 message in its IPv6 packet, which encodes,
   decodes and checks its checksum over the pseudo-header. It has a type for
   the Router Solicitation and Advertisement and the Neighbor Solicitation

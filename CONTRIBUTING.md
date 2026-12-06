@@ -26,9 +26,10 @@ Where users may not create user namespaces, as on Ubuntu, use `sudo unshare
 
 ## The eBPF programs
 
-The object of the eBPF programs, `src/ebpf/gtpu.o`, is committed. After a
-change of the programs, rebuild it with `ebpf/build.sh` and commit both; CI
-rebuilds the object and compares.
+The objects of the eBPF programs, `src/ebpf/gtpu.o` and
+`src/ebpf/sockets.o`, are committed. After a change of the programs,
+rebuild them with `ebpf/build.sh` and commit them with their sources; CI
+rebuilds the objects and compares.
 
 ## Fuzzing
 

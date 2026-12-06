@@ -113,7 +113,7 @@ jobs:
           tool: bpf-linker@0.11.1
       - run: ebpf/build.sh
       # A committed object that its source does not produce fails here.
-      - run: git diff --exit-code -- src/ebpf/gtpu.o
+      - run: git diff --exit-code -- src/ebpf/gtpu.o src/ebpf/sockets.o
 
   package:
     name: Package
@@ -132,9 +132,9 @@ jobs:
           for file in build.sh programs.toml programs.lock config.toml rust-toolchain.toml; do
             grep -qx "ebpf/$file" "$files"
           done
-          grep -qx src/ebpf/programs.rs "$files"
-          grep -qx src/ebpf/layout.rs "$files"
-          grep -qx src/ebpf/gtpu.o "$files"
+          for file in programs.rs layout.rs gtpu.o sockets.rs sockets.o; do
+            grep -qx "src/ebpf/$file" "$files"
+          done
 
   wireshark:
     name: Wire format against Wireshark
