@@ -71,8 +71,12 @@ const PREFIX_INFORMATION: &[&str] = &[
     "Prefix Length",
     "L",
     "A",
+    "R",
+    "P",
+    "Reserved1",
     "Valid Lifetime",
     "Preferred Lifetime",
+    "Reserved2",
     "Prefix",
 ];
 const ROUTE_INFORMATION: &[&str] = &["Prefix Length", "Prf", "Route Lifetime", "Prefix"];
@@ -276,8 +280,22 @@ fn advertisement_tree(members: &mut Members, advertisement: &RouterAdvertisement
             members.put("Prefix Length", number(prefix.prefix_length.into()));
             members.put("L", Value::Bool(prefix.on_link));
             members.put("A", Value::Bool(prefix.autonomous));
+            // The flags of the later RFCs and the Reserved fields, where
+            // they are set.
+            if prefix.router_address {
+                members.put("R", Value::Bool(true));
+            }
+            if prefix.dhcpv6_pd_preferred {
+                members.put("P", Value::Bool(true));
+            }
+            if prefix.reserved1 != 0 {
+                members.put("Reserved1", number(prefix.reserved1.into()));
+            }
             members.put("Valid Lifetime", number(prefix.valid_lifetime));
             members.put("Preferred Lifetime", number(prefix.preferred_lifetime));
+            if prefix.reserved2 != 0 {
+                members.put("Reserved2", number(prefix.reserved2));
+            }
             members.put("Prefix", address(prefix.prefix));
             members.finish()
         });
@@ -340,9 +358,13 @@ fn read_prefix(value: &Value, reading: &mut Reading) -> Result<PrefixInformation
     let mut information = PrefixInformation::new(prefix, length as u8);
     information.on_link = flag(&read, reading, "L")?;
     information.autonomous = flag(&read, reading, "A")?;
+    information.router_address = flag(&read, reading, "R")?;
+    information.dhcpv6_pd_preferred = flag(&read, reading, "P")?;
+    information.reserved1 = number(&read, reading, "Reserved1", 0x0f)? as u8;
     information.valid_lifetime = number(&read, reading, "Valid Lifetime", u32::MAX.into())? as u32;
     information.preferred_lifetime =
         number(&read, reading, "Preferred Lifetime", u32::MAX.into())? as u32;
+    information.reserved2 = number(&read, reading, "Reserved2", u32::MAX.into())? as u32;
     Ok(information)
 }
 
@@ -513,6 +535,47 @@ mod tests {
                     "Prefix": "2001:db8:46::",
                 }],
                 "Other Options": [{"type": 25, "octets": "000000000000"}],
+            });
+            assert_eq!(message.to_tree(), written);
+            assert_eq!(read(&written), Ok(message));
+        });
+    }
+
+    #[test]
+    fn a_prefix_information_keeps_its_flags_and_reserved_fields_in_its_tree() {
+        crate::bounded(|| {
+            let mut advertisement = RouterAdvertisement::default();
+            let mut information = PrefixInformation::new("2001:db8:64:1::".parse().unwrap(), 64);
+            (information.router_address, information.dhcpv6_pd_preferred) = (true, true);
+            (information.reserved1, information.reserved2) = (0x0f, 0xdead_beef);
+            advertisement.prefixes.push(information);
+            let message = Icmpv6::new(
+                "fe80::1".parse().unwrap(),
+                "ff02::1".parse().unwrap(),
+                advertisement,
+            );
+            let written = oxirush_utils::tree!({
+                "message": "Router Advertisement",
+                "Source Address": "fe80::1",
+                "Destination Address": "ff02::1",
+                "Cur Hop Limit": 0,
+                "M": false,
+                "O": false,
+                "Router Lifetime": 0,
+                "Reachable Time": 0,
+                "Retrans Timer": 0,
+                "Prefix Information": [{
+                    "Prefix Length": 64,
+                    "L": true,
+                    "A": true,
+                    "R": true,
+                    "P": true,
+                    "Reserved1": 15,
+                    "Valid Lifetime": 2592000,
+                    "Preferred Lifetime": 604800,
+                    "Reserved2": 3735928559u32,
+                    "Prefix": "2001:db8:64:1::",
+                }],
             });
             assert_eq!(message.to_tree(), written);
             assert_eq!(read(&written), Ok(message));

@@ -189,6 +189,9 @@ pub enum Part {
     Icmpv6Message,
     /// An option of a Neighbor Discovery message (RFC 4861 §4.6).
     NdOption,
+    /// The Reserved1 field of a Prefix Information option: 4 bits, since
+    /// RFC 6275 §7.2 and RFC 9762 took two of the 6 of RFC 4861 §4.6.2.
+    Reserved1,
 }
 
 impl fmt::Display for Part {
@@ -231,6 +234,7 @@ impl fmt::Display for Part {
             Part::FlowLabel => "Flow Label",
             Part::Icmpv6Message => "ICMPv6 message",
             Part::NdOption => "Neighbor Discovery option",
+            Part::Reserved1 => "Reserved1 of a Prefix Information option",
         })
     }
 }

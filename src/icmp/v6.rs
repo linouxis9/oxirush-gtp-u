@@ -99,8 +99,8 @@ pub struct Icmpv6 {
 /// The Reserved fields of a message and of its options are written as zero
 /// and are not read, as RFC 4861 has a receiver ignore them, and so are the
 /// flags of the later documents that this type has no member for (the H
-/// and P flags of a Router Advertisement, the R and P flags of a Prefix
-/// Information option).
+/// and P flags of a Router Advertisement). A Prefix Information option
+/// keeps its flags and its Reserved fields, and reads back octet for octet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Icmpv6Message {
@@ -232,10 +232,21 @@ pub struct PrefixInformation {
     /// A, the autonomous address-configuration flag: a host makes an
     /// address of the prefix (RFC 4862 §5.5.3).
     pub autonomous: bool,
+    /// R, the Router Address flag (RFC 6275 §7.2): `prefix` is a whole
+    /// address of the router.
+    pub router_address: bool,
+    /// P, the DHCPv6-PD preferred flag (RFC 9762): the network prefers that
+    /// a host asks for a prefix of its own by DHCPv6 Prefix Delegation.
+    pub dhcpv6_pd_preferred: bool,
+    /// Reserved1: the four low bits of the flags' octet, which a sender
+    /// sets to zero. A value of more than 4 bits is not encoded.
+    pub reserved1: u8,
     /// Valid Lifetime, in seconds; `u32::MAX` is infinity.
     pub valid_lifetime: u32,
     /// Preferred Lifetime, in seconds; `u32::MAX` is infinity.
     pub preferred_lifetime: u32,
+    /// Reserved2, which a sender sets to zero.
+    pub reserved2: u32,
     /// Prefix.
     pub prefix: Ipv6Addr,
 }
@@ -344,8 +355,12 @@ impl PrefixInformation {
             prefix_length,
             on_link: true,
             autonomous: true,
+            router_address: false,
+            dhcpv6_pd_preferred: false,
+            reserved1: 0,
             valid_lifetime: 2_592_000,
             preferred_lifetime: 604_800,
+            reserved2: 0,
             prefix,
         }
     }
@@ -804,11 +819,20 @@ impl RouterAdvertisement {
                     prefix_length: content[0],
                     on_link: content[1] & 0x80 != 0,
                     autonomous: content[1] & 0x40 != 0,
+                    router_address: content[1] & 0x20 != 0,
+                    dhcpv6_pd_preferred: content[1] & 0x10 != 0,
+                    reserved1: content[1] & 0x0f,
                     valid_lifetime: u32::from_be_bytes([
                         content[2], content[3], content[4], content[5],
                     ]),
                     preferred_lifetime: u32::from_be_bytes([
                         content[6], content[7], content[8], content[9],
+                    ]),
+                    reserved2: u32::from_be_bytes([
+                        content[10],
+                        content[11],
+                        content[12],
+                        content[13],
                     ]),
                     prefix: address(&content[14..30]),
                 });
@@ -841,11 +865,22 @@ impl RouterAdvertisement {
             out.extend_from_slice(&mtu.to_be_bytes());
         }
         for prefix in &self.prefixes {
-            let flags = u8::from(prefix.on_link) << 7 | u8::from(prefix.autonomous) << 6;
+            if prefix.reserved1 > 0x0f {
+                return Err(Error::OutOfRange {
+                    what: Part::Reserved1,
+                    value: prefix.reserved1.into(),
+                    max: 0x0f,
+                });
+            }
+            let flags = u8::from(prefix.on_link) << 7
+                | u8::from(prefix.autonomous) << 6
+                | u8::from(prefix.router_address) << 5
+                | u8::from(prefix.dhcpv6_pd_preferred) << 4
+                | prefix.reserved1;
             out.extend_from_slice(&[PREFIX_INFORMATION, 4, prefix.prefix_length, flags]);
             out.extend_from_slice(&prefix.valid_lifetime.to_be_bytes());
             out.extend_from_slice(&prefix.preferred_lifetime.to_be_bytes());
-            out.extend_from_slice(&[0; 4]);
+            out.extend_from_slice(&prefix.reserved2.to_be_bytes());
             out.extend_from_slice(&prefix.prefix.octets());
         }
         for route in &self.routes {
@@ -1187,6 +1222,64 @@ mod tests {
                 let echo = written.message.kind() <= ECHO_REPLY;
                 assert_eq!(parse_echo(&packet).is_ok(), echo);
             }
+        });
+    }
+
+    #[test]
+    fn a_prefix_information_reads_back_octet_for_octet() {
+        crate::bounded(|| {
+            let mut icmp = vec![ROUTER_ADVERTISEMENT, 0, 0, 0];
+            icmp.extend_from_slice(&[0; 12]);
+            // L, A, R and P, and the four bits of Reserved1; Reserved2.
+            icmp.extend_from_slice(&[PREFIX_INFORMATION, 4, 64, 0xff, 0, 0, 0x0e, 0x10]);
+            icmp.extend_from_slice(&[0, 0, 0x07, 0x08, 0xde, 0xad, 0xbe, 0xef]);
+            let prefix: Ipv6Addr = "2001:db8:64:1::".parse().unwrap();
+            icmp.extend_from_slice(&prefix.octets());
+            let message = Icmpv6Message::read(ROUTER_ADVERTISEMENT, 0, &icmp).unwrap();
+            let Icmpv6Message::RouterAdvertisement(read) = &message else {
+                panic!("a Router Advertisement");
+            };
+            let information = &read.prefixes[0];
+            assert!(information.on_link && information.autonomous);
+            assert!(information.router_address && information.dhcpv6_pd_preferred);
+            assert_eq!(
+                (information.reserved1, information.reserved2),
+                (0x0f, 0xdead_beef)
+            );
+            let mut written = vec![message.kind(), message.code(), 0, 0];
+            message.write_body(&mut written).unwrap();
+            assert_eq!(written, icmp);
+            // R and P alone, each where RFC 6275 and RFC 9762 put it.
+            let mut advertisement = RouterAdvertisement::default();
+            let mut information = PrefixInformation::new(prefix, 64);
+            (information.on_link, information.autonomous) = (false, false);
+            information.router_address = true;
+            advertisement.prefixes.push(information.clone());
+            information.router_address = false;
+            information.dhcpv6_pd_preferred = true;
+            advertisement.prefixes.push(information);
+            let message = Icmpv6Message::RouterAdvertisement(advertisement);
+            let mut written = Vec::new();
+            message.write_body(&mut written).unwrap();
+            assert_eq!((written[15], written[47]), (0x20, 0x10));
+        });
+    }
+
+    #[test]
+    fn a_reserved1_of_more_than_four_bits_is_refused() {
+        crate::bounded(|| {
+            let mut advertisement = RouterAdvertisement::default();
+            let mut information = PrefixInformation::new("2001:db8::".parse().unwrap(), 64);
+            information.reserved1 = 0x10;
+            advertisement.prefixes.push(information);
+            assert_eq!(
+                Icmpv6::new(ROUTER, UE, advertisement).encode(),
+                Err(Error::OutOfRange {
+                    what: Part::Reserved1,
+                    value: 0x10,
+                    max: 0x0f,
+                })
+            );
         });
     }
 

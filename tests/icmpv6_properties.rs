@@ -43,13 +43,16 @@ fn prefix() -> impl Strategy<Value = PrefixInformation> {
     (
         address(),
         any::<u8>(),
-        any::<(bool, bool)>(),
+        any::<(bool, bool, bool, bool)>(),
+        (0..16u8, any::<u32>()),
         any::<(u32, u32)>(),
     )
         .prop_map(
-            |(prefix, length, (on_link, autonomous), (valid, preferred))| {
+            |(prefix, length, (on_link, autonomous, router, pd), reserved, (valid, preferred))| {
                 let mut information = PrefixInformation::new(prefix, length);
                 (information.on_link, information.autonomous) = (on_link, autonomous);
+                (information.router_address, information.dhcpv6_pd_preferred) = (router, pd);
+                (information.reserved1, information.reserved2) = reserved;
                 (information.valid_lifetime, information.preferred_lifetime) = (valid, preferred);
                 information
             },

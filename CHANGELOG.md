@@ -12,8 +12,10 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   and Advertisement (RFC 4861 §4.1 to §4.4), with the Source and Target
   Link-Layer Address, Prefix Information and MTU options (§4.6) and the
   Route Information option (RFC 4191), and for the Echo Request and Reply
-  (RFC 4443 §4). Any other message is kept as its type, code and octets, and
-  any other option as its type and octets. `Icmpv6::validate` checks a
+  (RFC 4443 §4). A Prefix Information option has the R and P flags too
+  (RFC 6275 §7.2, RFC 9762), and keeps its Reserved fields: it reads back
+  octet for octet. Any other message is kept as its type, code and octets,
+  and any other option as its type and octets. `Icmpv6::validate` checks a
   message as RFC 4861 has a host take it.
 - The feature `tree`: an `Icmpv6` converts to a tree whose members are named
   as the RFCs name the fields, and back, on the engine of oxirush-utils,
