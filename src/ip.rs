@@ -2,13 +2,19 @@
 //! the header of any other protocol, and the Internet checksum. They are
 //! IPv4 only; the codec and the endpoint carry any payload, IPv6 included.
 //! [`icmp`](crate::icmp) has the ICMP Echo messages, and the ICMPv6 messages
-//! of a ping and of Neighbor Discovery in IPv6 packets.
+//! of a ping and of Neighbor Discovery in IPv6 packets. [`Reassembly`]
+//! makes whole the datagrams that come in fragments, IPv4 and IPv6, for
+//! what reads a whole datagram, as [`icmp::parse_echo`](crate::icmp::parse_echo)
+//! does.
 
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddrV4};
 
 use crate::error::truncated;
 use crate::{Error, Part};
+
+mod reassembly;
+pub use reassembly::{Reassembly, fragment_protocol};
 
 const HEADER_LEN: usize = 20;
 const UDP_HEADER_LEN: usize = 8;

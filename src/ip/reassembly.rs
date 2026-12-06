@@ -1,0 +1,673 @@
+//! The reassembly of fragmented IPv4 and IPv6 datagrams, as a host does it
+//! (RFC 791 §3.2, RFC 8200 §4.5), within bounds.
+
+use std::borrow::Cow;
+use std::time::{Duration, Instant};
+
+use super::{HEADER_LEN, checksum};
+
+/// The IPv6 header, which the Fragment header follows.
+const IPV6_HEADER_LEN: usize = 40;
+const FRAGMENT_HEADER_LEN: usize = 8;
+/// Next Header 44, the Fragment header (RFC 8200 §4.5).
+const FRAGMENT: u8 = 44;
+/// The longest IPv4 datagram, header included, and the longest payload of
+/// an IPv6 datagram without a Jumbo Payload option.
+const LONGEST: usize = 65_535;
+/// How long a datagram waits for its fragments after its first one comes:
+/// 30 s in IPv4, Linux's default of `ipfrag_time` (RFC 791 §3.2 leaves the
+/// time to the host and suggests 15 s), and the 60 s of RFC 8200 §4.5 in
+/// IPv6, Linux's default of `ip6frag_time`.
+const IPV4_LIFETIME: Duration = Duration::from_secs(30);
+const IPV6_LIFETIME: Duration = Duration::from_secs(60);
+
+/// The protocol of the datagram that `packet` is a fragment of: the
+/// Protocol of an IPv4 packet that has More Fragments or a fragment
+/// offset, or the Next Header of the Fragment header that follows an IPv6
+/// header. `None` for any other packet: a whole datagram, an IPv6 fragment
+/// whose Fragment header comes after another extension header, which
+/// [`Reassembly`] does not take, or no IP packet.
+///
+/// ```
+/// use oxirush_gtp_u::{icmp, ip};
+///
+/// let localhost = std::net::Ipv4Addr::LOCALHOST;
+/// let request = icmp::echo_request(localhost, localhost, 1, 1, b"ping")?;
+/// assert_eq!(ip::fragment_protocol(&request), None);
+///
+/// // The same request with More Fragments, and its header checksum again:
+/// // a fragment of an ICMP datagram
+/// let mut first = request.clone();
+/// first[6] = 0x20;
+/// first[10..12].fill(0);
+/// let sum = ip::checksum(&[&first[..20]]);
+/// first[10..12].copy_from_slice(&sum.to_be_bytes());
+/// assert_eq!(ip::fragment_protocol(&first), Some(1));
+/// # Ok::<(), oxirush_gtp_u::Error>(())
+/// ```
+pub fn fragment_protocol(packet: &[u8]) -> Option<u8> {
+    Fragment::of(packet).map(|fragment| fragment.protocol)
+}
+
+/// The datagrams of a host, reassembled from their fragments.
+///
+/// [`push`](Self::push) takes each packet that the host receives, and gives
+/// back each datagram that is whole: a packet that is no fragment at once,
+/// as it is, and a datagram of fragments when its last missing fragment
+/// comes, in any order. The datagram has the header of its first fragment,
+/// with its length and without its fragmentation: in IPv4 its Total
+/// Length, no More Fragments and offset, and its checksum again; in IPv6
+/// its Payload Length, and the Next Header of the Fragment header in place
+/// of that header. An IPv6 fragment whose offset is zero and that has no
+/// More Fragments is a whole datagram (RFC 6946).
+///
+/// A datagram is reassembled as RFC 791 §3.2 and RFC 8200 §4.5 have a host
+/// reassemble it: its fragments are those of one source, destination and
+/// Identification, and in IPv4 of one protocol too. It is abandoned when its
+/// fragments overlap, unless one is a copy of another, which is left; when
+/// a fragment ends after the end that the last fragment set; when a
+/// fragment that is not the last carries a length that is no multiple of 8;
+/// and when it is not whole 30 s after its first fragment in IPv4, 60 s in
+/// IPv6. None of these is counted.
+///
+/// A reassembly holds at most [`DATAGRAMS`](Self::DATAGRAMS) datagrams at a
+/// time, each at most as long as its header's length field allows: 65,535
+/// octets in IPv4, a payload of 65,535 in IPv6. A fragment of a new datagram
+/// when it holds that many, and a fragment that would make its datagram
+/// longer, are dropped with their datagram, and [`dropped`](Self::dropped)
+/// counts them. An IPv6 fragment whose Fragment header comes after another
+/// extension header comes back as it is.
+///
+/// ```
+/// use std::time::Instant;
+///
+/// use oxirush_gtp_u::{icmp, ip};
+///
+/// // A reply of 2,980 octets in two fragments, the second first
+/// let (ue, server) = ("10.45.0.2".parse::<std::net::Ipv4Addr>()?, "192.0.2.1".parse()?);
+/// let mut reply = icmp::reply_to(&icmp::echo_request(ue, server, 1, 1, &[7; 2952])?).unwrap();
+/// reply[6] = 0; // no Don't Fragment
+/// reply[10..12].fill(0);
+/// let sum = ip::checksum(&[&reply[..20]]);
+/// reply[10..12].copy_from_slice(&sum.to_be_bytes());
+/// // Flags and offset (in units of 8 octets), and the data of a fragment
+/// let fragment = |field: u16, data: &[u8]| {
+///     let length = u16::try_from(20 + data.len()).unwrap();
+///     let mut header = reply[..20].to_vec();
+///     header[2..4].copy_from_slice(&length.to_be_bytes());
+///     header[6..8].copy_from_slice(&field.to_be_bytes());
+///     header[10..12].fill(0);
+///     let sum = ip::checksum(&[&header]);
+///     header[10..12].copy_from_slice(&sum.to_be_bytes());
+///     [header.as_slice(), data].concat()
+/// };
+/// // More Fragments and 1,480 octets of the ICMP message, then the rest at
+/// // 185 x 8 octets
+/// let first = fragment(0x2000, &reply[20..1500]);
+/// let second = fragment(185, &reply[1500..]);
+///
+/// let mut reassembly = ip::Reassembly::new();
+/// let now = Instant::now();
+/// assert_eq!(reassembly.push(&second, now), None);
+/// let datagram = reassembly.push(&first, now).unwrap();
+/// assert_eq!(*datagram, reply);
+/// assert_eq!(icmp::parse_echo(&datagram)?.payload.len(), 2952);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Clone, Debug, Default)]
+pub struct Reassembly {
+    datagrams: Vec<Datagram>,
+    dropped: u64,
+}
+
+impl Reassembly {
+    /// The most datagrams that a reassembly holds at a time.
+    pub const DATAGRAMS: usize = 64;
+
+    /// A reassembly that holds no datagram.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The datagram that `packet` makes whole, received at `now`: `packet`
+    /// itself when it is no fragment, the reassembled datagram when it is
+    /// its last missing fragment, and `None` while its datagram waits for
+    /// others, or when the fragment is dropped.
+    pub fn push<'a>(&mut self, packet: &'a [u8], now: Instant) -> Option<Cow<'a, [u8]>> {
+        self.datagrams.retain(|datagram| now < datagram.until);
+        let Some(fragment) = Fragment::of(packet) else {
+            return Some(Cow::Borrowed(packet));
+        };
+        if fragment.offset == 0 && !fragment.more {
+            return Some(Cow::Owned(fragment.whole()));
+        }
+        let at = (self.datagrams.iter()).position(|datagram| datagram.key == fragment.key);
+        let end = fragment.offset + fragment.data.len();
+        if end > fragment.longest {
+            if let Some(at) = at {
+                self.datagrams.swap_remove(at);
+            }
+            self.dropped += 1;
+            return None;
+        }
+        let at = match at {
+            Some(at) => at,
+            None if self.datagrams.len() >= Self::DATAGRAMS => {
+                self.dropped += 1;
+                return None;
+            }
+            None => {
+                self.datagrams
+                    .push(Datagram::new(fragment.key, now + fragment.lifetime));
+                self.datagrams.len() - 1
+            }
+        };
+        let datagram = &mut self.datagrams[at];
+        match datagram.add(&fragment) {
+            Added::Held => None,
+            Added::Abandoned => {
+                self.datagrams.swap_remove(at);
+                None
+            }
+            Added::Whole => Some(Cow::Owned(self.datagrams.swap_remove(at).whole())),
+        }
+    }
+
+    /// The fragments that the reassembly dropped for its bounds, with their
+    /// datagrams.
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+}
+
+/// What makes the fragments of one datagram (RFC 791 §3.2, RFC 8200 §4.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Key {
+    V4 {
+        addresses: [u8; 8],
+        protocol: u8,
+        identification: u16,
+    },
+    V6 {
+        addresses: [u8; 32],
+        identification: u32,
+    },
+}
+
+/// What a fragment says of its datagram.
+struct Fragment<'a> {
+    key: Key,
+    /// The protocol of the datagram: the IPv4 Protocol, or the Next Header
+    /// of the Fragment header.
+    protocol: u8,
+    /// Where the fragment's data goes in the datagram's data, in octets.
+    offset: usize,
+    more: bool,
+    /// The IPv4 header, or the IPv6 header without the Fragment header.
+    header: &'a [u8],
+    data: &'a [u8],
+    /// The longest that the datagram's data may be.
+    longest: usize,
+    lifetime: Duration,
+}
+
+impl<'a> Fragment<'a> {
+    /// The fragment that `packet` is, if it is one whose header is sound.
+    fn of(packet: &'a [u8]) -> Option<Self> {
+        match packet.first()? >> 4 {
+            4 => Self::v4(packet),
+            6 => Self::v6(packet),
+            _ => None,
+        }
+    }
+
+    fn v4(packet: &'a [u8]) -> Option<Self> {
+        let header_len = usize::from(packet[0] & 0x0f) * 4;
+        let total = usize::from(u16::from_be_bytes([*packet.get(2)?, *packet.get(3)?]));
+        if header_len < HEADER_LEN || total < header_len || total > packet.len() {
+            return None;
+        }
+        let header = &packet[..header_len];
+        let more = header[6] & 0x20 != 0;
+        let offset = usize::from(u16::from_be_bytes([header[6] & 0x1f, header[7]])) * 8;
+        if !more && offset == 0 || checksum(&[header]) != 0 {
+            return None;
+        }
+        Some(Self {
+            key: Key::V4 {
+                addresses: header[12..20].try_into().ok()?,
+                protocol: header[9],
+                identification: u16::from_be_bytes([header[4], header[5]]),
+            },
+            protocol: header[9],
+            offset,
+            more,
+            header,
+            data: &packet[header_len..total],
+            longest: LONGEST - header_len,
+            lifetime: IPV4_LIFETIME,
+        })
+    }
+
+    fn v6(packet: &'a [u8]) -> Option<Self> {
+        let start = IPV6_HEADER_LEN + FRAGMENT_HEADER_LEN;
+        let first = packet.first_chunk::<{ IPV6_HEADER_LEN + FRAGMENT_HEADER_LEN }>()?;
+        let length = usize::from(u16::from_be_bytes([first[4], first[5]]));
+        if first[6] != FRAGMENT
+            || length < FRAGMENT_HEADER_LEN
+            || IPV6_HEADER_LEN + length > packet.len()
+        {
+            return None;
+        }
+        let fragment = &first[IPV6_HEADER_LEN..];
+        let field = u16::from_be_bytes([fragment[2], fragment[3]]);
+        Some(Self {
+            key: Key::V6 {
+                addresses: first[8..40].try_into().ok()?,
+                identification: u32::from_be_bytes(fragment[4..8].try_into().ok()?),
+            },
+            protocol: fragment[0],
+            offset: usize::from(field >> 3) * 8,
+            more: field & 1 != 0,
+            header: &first[..IPV6_HEADER_LEN],
+            data: &packet[start..IPV6_HEADER_LEN + length],
+            longest: LONGEST,
+            lifetime: IPV6_LIFETIME,
+        })
+    }
+
+    /// The datagram of a fragment that is all of it.
+    fn whole(&self) -> Vec<u8> {
+        let mut datagram = Vec::with_capacity(self.header.len() + self.data.len());
+        datagram.extend_from_slice(self.header);
+        datagram.extend_from_slice(self.data);
+        finish(&mut datagram, self.header.len(), self.protocol);
+        datagram
+    }
+}
+
+/// The header of `datagram`, of `header_len` octets, given the length of
+/// the datagram and none of its fragmentation.
+fn finish(datagram: &mut [u8], header_len: usize, protocol: u8) {
+    if datagram[0] >> 4 == 4 {
+        let total = u16::try_from(datagram.len()).expect("a datagram of the bound");
+        datagram[2..4].copy_from_slice(&total.to_be_bytes());
+        // Don't Fragment and the reserved flag stay.
+        datagram[6] &= 0xc0;
+        datagram[7] = 0;
+        datagram[10..12].fill(0);
+        let sum = checksum(&[&datagram[..header_len]]);
+        datagram[10..12].copy_from_slice(&sum.to_be_bytes());
+    } else {
+        let length = datagram.len() - header_len;
+        let length = u16::try_from(length).expect("a datagram of the bound");
+        datagram[4..6].copy_from_slice(&length.to_be_bytes());
+        datagram[6] = protocol;
+    }
+}
+
+/// What a fragment did to its datagram.
+enum Added {
+    Held,
+    Abandoned,
+    Whole,
+}
+
+/// A datagram whose fragments have not all come.
+#[derive(Clone, Debug)]
+struct Datagram {
+    key: Key,
+    until: Instant,
+    /// The header of the first fragment, and its protocol, once it came.
+    header: Option<(Vec<u8>, u8)>,
+    data: Vec<u8>,
+    /// The ranges of `data` that came, which do not overlap.
+    ranges: Vec<(usize, usize)>,
+    /// The length of the data, once the last fragment came.
+    length: Option<usize>,
+}
+
+impl Datagram {
+    fn new(key: Key, until: Instant) -> Self {
+        Self {
+            key,
+            until,
+            header: None,
+            data: Vec::new(),
+            ranges: Vec::new(),
+            length: None,
+        }
+    }
+
+    fn add(&mut self, fragment: &Fragment) -> Added {
+        let (start, end) = (fragment.offset, fragment.offset + fragment.data.len());
+        if self.ranges.contains(&(start, end)) {
+            return Added::Held;
+        }
+        let overlaps = (self.ranges.iter()).any(|&(from, to)| start < to && from < end);
+        let inconsistent = match self.length {
+            // A second last fragment, or one after the last
+            Some(length) => !fragment.more || end > length,
+            // A last fragment before data that came
+            None => !fragment.more && self.data.len() > end,
+        };
+        if overlaps || inconsistent || fragment.more && !fragment.data.len().is_multiple_of(8) {
+            return Added::Abandoned;
+        }
+        if !fragment.more {
+            self.length = Some(end);
+        }
+        if start == 0 {
+            self.header = Some((fragment.header.to_vec(), fragment.protocol));
+        }
+        if self.data.len() < end {
+            self.data.resize(end, 0);
+        }
+        self.data[start..end].copy_from_slice(fragment.data);
+        self.ranges.push((start, end));
+        let came = self
+            .ranges
+            .iter()
+            .map(|(from, to)| to - from)
+            .sum::<usize>();
+        match self.length {
+            Some(length) if came == length && self.header.is_some() => Added::Whole,
+            _ => Added::Held,
+        }
+    }
+
+    fn whole(self) -> Vec<u8> {
+        let (mut datagram, protocol) = self
+            .header
+            .expect("a whole datagram has its first fragment");
+        let header_len = datagram.len();
+        datagram.extend_from_slice(&self.data);
+        finish(&mut datagram, header_len, protocol);
+        datagram
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use super::*;
+    use crate::icmp;
+
+    const UE: Ipv4Addr = Ipv4Addr::new(10, 45, 0, 2);
+    const SERVER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+    const UE6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0x64, 1, 0, 0, 0, 2);
+    const SERVER6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0x46, 0, 0, 0, 0, 0x10);
+
+    /// An Echo Reply of `length` octets of data in IPv4, with no Don't
+    /// Fragment and the Identification `identification`.
+    fn reply(length: usize, identification: u16) -> Vec<u8> {
+        let request = icmp::echo_request(UE, SERVER, 1, 1, &vec![7; length]).unwrap();
+        let mut reply = icmp::reply_to(&request).unwrap();
+        reply[4..6].copy_from_slice(&identification.to_be_bytes());
+        reply[6] = 0;
+        reply[10..12].fill(0);
+        let sum = checksum(&[&reply[..20]]);
+        reply[10..12].copy_from_slice(&sum.to_be_bytes());
+        reply
+    }
+
+    /// The Echo Reply of `length` octets of data in IPv6.
+    fn reply6(length: usize) -> Vec<u8> {
+        let request = icmp::echo_request(UE6, SERVER6, 1, 1, &vec![7; length]).unwrap();
+        icmp::reply_to(&request).unwrap()
+    }
+
+    /// The fragments of the IPv4 `packet`, cut at the offsets `cuts` of its
+    /// data.
+    fn fragments(packet: &[u8], cuts: &[usize]) -> Vec<Vec<u8>> {
+        let data = &packet[20..];
+        let ends = cuts.iter().copied().chain([data.len()]);
+        let starts = [0].into_iter().chain(cuts.iter().copied());
+        (starts.zip(ends))
+            .map(|(start, end)| {
+                let length = u16::try_from(20 + end - start).unwrap();
+                let mut header = packet[..20].to_vec();
+                header[2..4].copy_from_slice(&length.to_be_bytes());
+                let more = if end < data.len() { 0x2000 } else { 0 };
+                let field = more | u16::try_from(start / 8).unwrap();
+                header[6..8].copy_from_slice(&field.to_be_bytes());
+                header[10..12].fill(0);
+                let sum = checksum(&[&header]);
+                header[10..12].copy_from_slice(&sum.to_be_bytes());
+                [&header, &data[start..end]].concat()
+            })
+            .collect()
+    }
+
+    /// The fragments of the IPv6 `packet`, cut at the offsets `cuts` of
+    /// what follows its header, with the Identification `identification`.
+    fn fragments6(packet: &[u8], cuts: &[usize], identification: u32) -> Vec<Vec<u8>> {
+        let data = &packet[40..];
+        let ends = cuts.iter().copied().chain([data.len()]);
+        let starts = [0].into_iter().chain(cuts.iter().copied());
+        (starts.zip(ends))
+            .map(|(start, end)| {
+                let mut header = packet[..40].to_vec();
+                let length = u16::try_from(8 + end - start).unwrap();
+                header[4..6].copy_from_slice(&length.to_be_bytes());
+                header[6] = FRAGMENT;
+                let more = u16::from(end < data.len());
+                let field = u16::try_from(start).unwrap() | more;
+                let mut fragment = vec![packet[6], 0];
+                fragment.extend_from_slice(&field.to_be_bytes());
+                fragment.extend_from_slice(&identification.to_be_bytes());
+                [&header, &fragment, &data[start..end]].concat()
+            })
+            .collect()
+    }
+
+    /// What a copy of `reassembly` makes of `packet` at `now`.
+    fn copy_push(reassembly: &Reassembly, packet: &[u8], now: Instant) -> Option<Vec<u8>> {
+        reassembly.clone().push(packet, now).map(Cow::into_owned)
+    }
+
+    /// What `reassembly` makes of `packets`, pushed in that order at `now`.
+    fn push_all(reassembly: &mut Reassembly, packets: &[&Vec<u8>], now: Instant) -> Vec<Vec<u8>> {
+        (packets.iter())
+            .filter_map(|packet| reassembly.push(packet, now).map(Cow::into_owned))
+            .collect()
+    }
+
+    /// The fragments of an IPv4 and of an IPv6 Echo Reply make the reply
+    /// again, octet for octet, in order, reversed, and the middle first;
+    /// what reads a whole datagram reads it.
+    #[test]
+    fn fragments_in_any_order_make_their_datagram_again() {
+        crate::bounded(|| {
+            let now = Instant::now();
+            let v4 = reply(2952, 0x1234);
+            let v6 = reply6(2952);
+            for (packet, parts) in [
+                (&v4, fragments(&v4, &[1480])),
+                (&v4, fragments(&v4, &[1000, 2000])),
+                (&v6, fragments6(&v6, &[1448], 7)),
+                (&v6, fragments6(&v6, &[1000, 2000], 7)),
+            ] {
+                let in_order: Vec<_> = parts.iter().collect();
+                let reversed: Vec<_> = parts.iter().rev().collect();
+                let mut middle = in_order.clone();
+                middle.rotate_left(1);
+                for order in [in_order, reversed, middle] {
+                    let mut reassembly = Reassembly::new();
+                    assert_eq!(push_all(&mut reassembly, &order, now), [packet.as_slice()]);
+                    assert!(reassembly.datagrams.is_empty());
+                }
+            }
+            let mut reassembly = Reassembly::new();
+            let parts = fragments(&v4, &[1480]);
+            let whole = push_all(&mut reassembly, &[&parts[0], &parts[1]], now);
+            assert_eq!(icmp::parse_echo(&whole[0]).unwrap().payload.len(), 2952);
+            assert_eq!(reassembly.dropped(), 0);
+        });
+    }
+
+    /// The fragments of two datagrams that come mixed make the two.
+    #[test]
+    fn the_fragments_of_two_datagrams_make_each() {
+        crate::bounded(|| {
+            let now = Instant::now();
+            let (first, second) = (reply(2000, 1), reply(2000, 2));
+            let a = fragments(&first, &[1480]);
+            let b = fragments(&second, &[1480]);
+            let mut reassembly = Reassembly::new();
+            let whole = push_all(&mut reassembly, &[&a[1], &b[0], &a[0], &b[1]], now);
+            assert_eq!(whole, [first, second]);
+        });
+    }
+
+    /// A packet that is no fragment comes back as it is, without a copy; an
+    /// IPv6 fragment of offset zero without More Fragments is a whole
+    /// datagram (RFC 6946); a Fragment header after another extension
+    /// header is not read.
+    #[test]
+    fn a_whole_packet_and_an_atomic_fragment_are_whole_datagrams() {
+        crate::bounded(|| {
+            let now = Instant::now();
+            let mut reassembly = Reassembly::new();
+            let packet = reply(100, 1);
+            assert_eq!(fragment_protocol(&packet), None);
+            assert!(
+                matches!(reassembly.push(&packet, now), Some(Cow::Borrowed(p)) if *p == packet)
+            );
+            let packet6 = reply6(100);
+            let atomic = fragments6(&packet6, &[], 9).remove(0);
+            assert_eq!(fragment_protocol(&atomic), Some(58));
+            assert_eq!(
+                reassembly.push(&atomic, now).as_deref(),
+                Some(packet6.as_slice())
+            );
+            // Destination Options (60) before the Fragment header
+            let mut behind = atomic.clone();
+            behind[6] = 60;
+            assert_eq!(fragment_protocol(&behind), None);
+            assert!(matches!(
+                reassembly.push(&behind, now),
+                Some(Cow::Borrowed(_))
+            ));
+            assert_eq!(fragment_protocol(b""), None);
+            assert!(reassembly.datagrams.is_empty());
+        });
+    }
+
+    /// A copy of a fragment is left; a fragment that overlaps another, one
+    /// that ends after the last, a second last one, and one that is not the
+    /// last whose length is no multiple of 8, abandon their datagram,
+    /// uncounted.
+    #[test]
+    fn inconsistent_fragments_abandon_their_datagram() {
+        crate::bounded(|| {
+            let now = Instant::now();
+            let packet = reply(2952, 1);
+            let parts = fragments(&packet, &[1480]);
+            let mut reassembly = Reassembly::new();
+            let copy = [&parts[0], &parts[0], &parts[1]];
+            assert_eq!(push_all(&mut reassembly, &copy, now), [packet.as_slice()]);
+            let shifted = fragments(&packet, &[1472]);
+            let longer = fragments(&packet, &[1488]);
+            let unaligned = fragments(&packet, &[1476]);
+            // Of the same Identification: [1480, 2960) not the last, and
+            // [1000, 1200) the last
+            let big = fragments(&reply(4000, 1), &[1480, 2960]);
+            let small = fragments(&reply(1192, 1), &[1000]);
+            for (first, then) in [
+                (&parts[0], &shifted[1]),
+                (&parts[1], &longer[0]),
+                (&big[1], &small[1]),
+                (&small[1], &parts[1]),
+                (&small[1], &big[1]),
+                (&parts[1], &unaligned[0]),
+            ] {
+                let mut reassembly = Reassembly::new();
+                assert_eq!(reassembly.push(first, now), None, "held");
+                assert_eq!(reassembly.push(then, now), None, "abandoned");
+                assert!(reassembly.datagrams.is_empty());
+                assert_eq!(reassembly.dropped(), 0);
+            }
+        });
+    }
+
+    /// A datagram that is not whole 30 s after its first fragment in IPv4,
+    /// 60 s in IPv6, is abandoned, uncounted: the fragment after it starts
+    /// another datagram.
+    #[test]
+    fn a_datagram_waits_30_s_in_ipv4_and_60_s_in_ipv6() {
+        crate::bounded(|| {
+            let start = Instant::now();
+            let packet = reply(2952, 1);
+            let parts = fragments(&packet, &[1480]);
+            let mut reassembly = Reassembly::new();
+            reassembly.push(&parts[0], start);
+            let late = start + Duration::from_secs(30);
+            let early = late - Duration::from_millis(1);
+            assert_eq!(
+                copy_push(&reassembly, &parts[1], early).as_ref(),
+                Some(&packet)
+            );
+            assert_eq!(reassembly.push(&parts[1], late), None);
+            assert_eq!(reassembly.datagrams.len(), 1, "the second fragment waits");
+            assert_eq!(reassembly.dropped(), 0);
+            let packet6 = reply6(2952);
+            let parts6 = fragments6(&packet6, &[1448], 3);
+            let mut reassembly = Reassembly::new();
+            reassembly.push(&parts6[1], start);
+            let early = start + Duration::from_secs(60) - Duration::from_millis(1);
+            assert_eq!(
+                copy_push(&reassembly, &parts6[0], early).as_ref(),
+                Some(&packet6)
+            );
+            assert_eq!(
+                reassembly.push(&parts6[0], start + Duration::from_secs(60)),
+                None
+            );
+        });
+    }
+
+    /// A reassembly holds 64 datagrams: a fragment of another is dropped and
+    /// counted, and one of a datagram that it holds still makes it. A
+    /// fragment that would make its datagram longer than its length field
+    /// allows is dropped with its datagram, and counted.
+    #[test]
+    fn the_bounds_drop_and_count() {
+        crate::bounded(|| {
+            let now = Instant::now();
+            let mut reassembly = Reassembly::new();
+            let held: Vec<_> = (0..65)
+                .map(|id| fragments(&reply(2000, id), &[1480]))
+                .collect();
+            for parts in &held[..64] {
+                assert_eq!(reassembly.push(&parts[0], now), None);
+            }
+            assert_eq!(reassembly.push(&held[64][0], now), None);
+            assert_eq!(reassembly.dropped(), 1);
+            assert_eq!(reassembly.push(&held[64][1], now), None);
+            assert_eq!(reassembly.dropped(), 2);
+            assert!(reassembly.push(&held[3][1], now).is_some());
+            assert_eq!(reassembly.datagrams.len(), 63);
+
+            // In IPv6, a last fragment at 1,448 octets that makes 65,535
+            // octets of data is the longest; one octet more is too long.
+            let mut reassembly = Reassembly::new();
+            let first = fragments6(&reply6(2000), &[1448], 5).remove(0);
+            let last = |length: usize| {
+                let mut packet = first[..48].to_vec();
+                packet[42..44].copy_from_slice(&1448_u16.to_be_bytes());
+                let total = u16::try_from(8 + length).unwrap();
+                packet[4..6].copy_from_slice(&total.to_be_bytes());
+                [packet, vec![0; length]].concat()
+            };
+            reassembly.push(&first, now);
+            let longest = reassembly.push(&last(65_535 - 1448), now).map(|d| d.len());
+            assert_eq!(longest, Some(40 + 65_535));
+            reassembly.push(&first, now);
+            assert_eq!(reassembly.push(&last(65_535 - 1448 + 1), now), None);
+            assert!(reassembly.datagrams.is_empty(), "dropped with its datagram");
+            assert_eq!(reassembly.dropped(), 1);
+        });
+    }
+}

@@ -51,6 +51,13 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   path to the tunnel's remote end less the headers that the endpoint writes
   for it. A remote end on this host, reached through loopback, counts as a
   path of 1,500 octets.
+- `ip::Reassembly`: the datagrams of a host made whole from their
+  fragments, in IPv4 and in IPv6, in any order, as RFC 791 and RFC 8200
+  have a host reassemble them, for what reads a whole datagram, as
+  `icmp::parse_echo` does. It holds at most 64 datagrams, waits 30 s for
+  the fragments of one in IPv4 and 60 s in IPv6, and counts the fragments
+  that it drops for its bounds. `ip::fragment_protocol` tells the protocol
+  of the datagram that a packet is a fragment of.
 
 ### Changed
 
