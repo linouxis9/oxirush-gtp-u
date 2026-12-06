@@ -153,3 +153,34 @@ The busy time of each side and of each CPU is read from `/proc/stat`,
 without the generators' time in user mode, and each trial counts what the
 CPUs' backlogs dropped (`/proc/net/softnet_stat`). The defaults are CPUs 2
 to 17, one NUMA node of the machine below.
+
+### Figures of the fast path
+
+On a KVM guest of two Intel Xeon E5-2680 v4 (Broadwell, 2.4 GHz, 28 vCPUs a
+NUMA node), on the defaults' CPUs and node 0's memory, with Linux 7.0 and
+Rust 1.100.0, on 2026-12-06: the medians of ten runs of each backend with 1
+and 1,000 TUNs, with the programs and the endpoint of a0a7f62, of IPv4
+packets. A rate is the highest at which no more than 0.1 % is lost, in
+packets a second:
+
+| | eBPF, 1 TUN | eBPF, 1,000 TUNs | userspace, 1 TUN | userspace, 1,000 TUNs |
+|---|---|---|---|---|
+| Uplink, 64 octets | 1.91 M | 2.16 M | 0.15 M | 0.85 M |
+| Uplink, 512 octets | 1.82 M | 2.05 M | 0.15 M | 0.82 M |
+| Uplink, 1,400 octets | 1.65 M | 1.91 M | 0.14 M | 0.79 M |
+| Downlink, 64 octets | 1.33 M | 1.04 M | 0.13 M | 0.09 M |
+| Downlink, 512 octets | 1.30 M | 0.81 M | 0.14 M | 0.10 M |
+| Downlink, 1,400 octets | 1.21 M | 0.74 M | 0.10 M | 0.08 M |
+| Round trip of 64 octets, median | 55 µs | 62 µs | 84 µs | 81 µs |
+| Setup of the tunnels and TUNs | 0.03 s | 10.3 s | 0.002 s | 1.2 s |
+
+The uplink runs in the UEs' programs, on the four application CPUs, from
+their sockets through `uplink` and `encap` to `n3`: in most trials they
+could send no faster, and its rates are what four CPUs carry. The downlink
+of one UPF is received by one CPU, as one queue of a network card has it:
+`decap` and the redirect to the TUN run there, and the rest on the path
+CPUs. With 1,000 TUNs that CPU also walks longer chains: Linux finds the TUN
+of a redirect by its index in a hash table of the namespace's devices, which
+has a VRF for each TUN as well, and the program finds the tunnel in a map of
+1,000. The userspace backend carries each packet through the endpoint's
+tasks.
