@@ -670,6 +670,29 @@ async fn linux_sends_nothing_unasked_through_a_tun() {
     );
 }
 
+/// On a host that forwards IPv6, a new device joins the all-routers group
+/// and Linux reports it with MLD when the device comes up: a TUN of an
+/// IPv4 session has no IPv6, and so sends no report either.
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN"]
+async fn linux_sends_nothing_unasked_through_a_tun_on_a_host_that_forwards() {
+    isolate();
+    fs::write("/proc/sys/net/ipv6/conf/all/forwarding", "1").unwrap();
+    let routing = Routing::UePolicy {
+        address: Ipv4Addr::new(198, 19, 0, 7),
+        table: 29005,
+        priority: 15005,
+    };
+    let port = TunPort::create(TunConfig::new("oxq1", routing)).unwrap();
+    let mut buffer = vec![0u8; 65535];
+    let read = tokio::time::timeout(Duration::from_secs(3), port.recv(&mut buffer)).await;
+    assert!(
+        read.is_err(),
+        "unexpected packet: {read:?} {:02x?}",
+        &buffer[..64]
+    );
+}
+
 #[tokio::test]
 #[ignore = "needs CAP_NET_ADMIN"]
 async fn close_wakes_a_reader() {

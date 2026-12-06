@@ -36,6 +36,12 @@ All notable changes to `oxirush-gtp-u` are recorded here.
 - `Error::UnexpectedPacket` displays "unexpected packet", not "unexpected
   IPv4 packet".
 
+### Fixed
+
+- A TUN without IPv6 sends no MLD report when it comes up on a host that
+  forwards IPv6: its IPv6 is turned off while it is down. It sent two
+  reports of the all-routers group into its tunnel.
+
 ## 0.3.1 - 2026-12-05
 
 ### Changed

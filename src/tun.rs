@@ -19,8 +19,8 @@
 //!   To reach another network, enable IPv4 forwarding and add the routes or
 //!   NAT that network needs.
 //!
-//! The routing is IPv4 and the TUN has no IPv6 address, so Linux sends nothing
-//! through it unasked. `recv` and `send` exchange raw IP packets with Linux.
+//! The routing is IPv4 and the TUN has no IPv6, so Linux sends nothing
+//! through it unasked, even on a host that forwards IPv6. `recv` and `send` exchange raw IP packets with Linux.
 //! A [`TunPort`] is `Clone`, for a task that reads it and one that writes.
 //!
 //! `close` removes the TUN and its routing at once, and so does dropping the

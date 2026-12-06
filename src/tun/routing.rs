@@ -116,23 +116,11 @@ impl RoutingLease {
         } = &mut *cleanup;
         let index = index.expect("new TUN has an interface index");
         let name = &self.name;
-        // The routing is IPv4 only. Without IPv6 addresses, Linux sends no
-        // router solicitations through the TUN. A kernel without IPv6 has
-        // none to disable.
-        match netlink.disable_ipv6_addresses(index) {
-            Err(error)
-                if !matches!(
-                    error.raw_os_error(),
-                    Some(libc::EAFNOSUPPORT | libc::EOPNOTSUPP)
-                ) =>
-            {
-                return Err(context(
-                    error,
-                    format_args!("disable IPv6 addresses on {name}"),
-                ));
-            }
-            _ => {}
-        }
+        // The routing is IPv4 only, and the TUN has no IPv6: Linux sends no
+        // router solicitation through it, and no MLD report, which a host
+        // that forwards IPv6 sends for a new device as it comes up. A
+        // kernel without IPv6 has none to disable.
+        disable_ipv6(name).map_err(|e| context(e, format_args!("disable IPv6 on {name}")))?;
         match routing {
             Routing::UePolicy {
                 address,
@@ -249,6 +237,15 @@ impl Drop for RoutingLease {
         if let Err(error) = self.close() {
             tracing::warn!("{error}");
         }
+    }
+}
+
+/// Turn IPv6 off on device `name`, which is down, in the network namespace
+/// of this thread: where the kernel has no IPv6, there is nothing to do.
+fn disable_ipv6(name: &str) -> io::Result<()> {
+    match std::fs::write(format!("/proc/sys/net/ipv6/conf/{name}/disable_ipv6"), "1") {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
     }
 }
 
