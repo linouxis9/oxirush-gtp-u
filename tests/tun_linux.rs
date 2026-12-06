@@ -171,6 +171,63 @@ fn process_has_socket(inode: &str) -> bool {
     })
 }
 
+/// A TUN of a tunnel has the MTU of the tunnel's path less the headers that
+/// the endpoint writes: IP, UDP and GTP-U, with the PDU Session Container
+/// where the tunnel has a QFI. A path through loopback counts as 1,500.
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN"]
+async fn a_tun_of_a_tunnel_has_the_mtu_of_its_path_less_the_headers() {
+    isolate();
+    ip(&[
+        "link", "add", "oxn3", "type", "veth", "peer", "name", "oxn3p",
+    ]);
+    ip(&["link", "set", "oxn3", "mtu", "1400", "up"]);
+    ip(&["link", "set", "oxn3p", "up"]);
+    ip(&["addr", "add", "10.33.0.1/24", "dev", "oxn3"]);
+    ip(&["addr", "add", "fd33::1/64", "dev", "oxn3", "nodad"]);
+    // A route with an MTU of its own.
+    ip(&[
+        "route",
+        "add",
+        "10.33.1.0/24",
+        "via",
+        "10.33.0.2",
+        "mtu",
+        "1300",
+    ]);
+    let (endpoint, _) = Endpoint::bind("10.33.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let upf = |address: &str| RemoteTunnel::new(address.parse().unwrap(), 1);
+    let tunnels = [
+        ("10.33.0.2:2152", Some(9), 1400 - 20 - 8 - 16),
+        ("10.33.0.2:2152", None, 1400 - 20 - 8 - 8),
+        ("10.33.1.2:2152", Some(9), 1300 - 20 - 8 - 16),
+        // A UPF on this host: on N3's own address and on loopback.
+        ("10.33.0.1:2153", Some(9), 1500 - 20 - 8 - 16),
+        ("127.0.0.8:2152", None, 1500 - 20 - 8 - 8),
+    ];
+    for (session, (address, qfi, mtu)) in (1..).zip(tunnels) {
+        endpoint.install(1, session, upf(address), qfi).unwrap();
+        assert_eq!(endpoint.tun_mtu(1, session).unwrap(), mtu, "{address}");
+    }
+    let error = endpoint.tun_mtu(2, 1).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+
+    let (endpoint, _) = Endpoint::bind("[fd33::1]:0".parse().unwrap())
+        .await
+        .unwrap();
+    let tunnels = [
+        ("[fd33::2]:2152", Some(9), 1400 - 40 - 8 - 16),
+        ("[fd33::2]:2152", None, 1400 - 40 - 8 - 8),
+        ("[::1]:2152", Some(9), 1500 - 40 - 8 - 16),
+    ];
+    for (session, (address, qfi, mtu)) in (1..).zip(tunnels) {
+        endpoint.install(1, session, upf(address), qfi).unwrap();
+        assert_eq!(endpoint.tun_mtu(1, session).unwrap(), mtu, "{address}");
+    }
+}
+
 #[tokio::test]
 #[ignore = "needs CAP_NET_ADMIN"]
 async fn replacing_an_attached_session_closes_its_old_tun() {

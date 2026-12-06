@@ -46,6 +46,11 @@ All notable changes to `oxirush-gtp-u` are recorded here.
 - `TunConfig::mtu`, the TUN's link MTU, which Linux gives IPv6 too: that
   which the network gives the session. A TUN with IPv6 and an MTU below
   1,280 is refused, as Linux would turn IPv6 off on it.
+- `Endpoint::tun_mtu`: the MTU to give a TUN of a tunnel, so that each of
+  its packets fits one G-PDU that Linux does not fragment: the MTU of the
+  path to the tunnel's remote end less the headers that the endpoint writes
+  for it. A remote end on this host, reached through loopback, counts as a
+  path of 1,500 octets.
 
 ### Changed
 

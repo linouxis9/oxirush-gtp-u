@@ -333,6 +333,36 @@ impl fmt::Debug for TunPort {
     }
 }
 
+/// The MTU of the path along which Linux routes from `local` to `remote`,
+/// which it tells for a connected socket.
+pub(crate) fn path_mtu(
+    local: std::net::SocketAddr,
+    remote: std::net::SocketAddr,
+) -> io::Result<u32> {
+    let socket = std::net::UdpSocket::bind(local)?;
+    socket.connect(remote)?;
+    let (level, option) = match remote {
+        std::net::SocketAddr::V4(_) => (libc::IPPROTO_IP, libc::IP_MTU),
+        std::net::SocketAddr::V6(_) => (libc::IPPROTO_IPV6, libc::IPV6_MTU),
+    };
+    let mut mtu: libc::c_int = 0;
+    let mut length = size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: an int and its length, which the call fills.
+    let status = unsafe {
+        libc::getsockopt(
+            std::os::fd::AsRawFd::as_raw_fd(&socket),
+            level,
+            option,
+            (&raw mut mtu).cast(),
+            &mut length,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(mtu as u32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::error::context;

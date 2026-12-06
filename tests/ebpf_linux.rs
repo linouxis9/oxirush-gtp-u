@@ -808,6 +808,215 @@ async fn short_cut_tunnel(fast_path: &FastPath, teid: u32) -> (Endpoint, UdpSock
     (gnb, peer, port, local_teid)
 }
 
+/// Move this thread to network namespace `namespace`.
+fn enter(namespace: &std::fs::File) {
+    // SAFETY: setns only changes this thread's namespace.
+    let status = unsafe {
+        libc::setns(
+            std::os::fd::AsRawFd::as_raw_fd(namespace),
+            libc::CLONE_NEWNET,
+        )
+    };
+    assert_eq!(status, 0, "setns: {}", io::Error::last_os_error());
+}
+
+/// A TCP stream through a TUN of the MTU that its tunnel gives it, 8,956
+/// octets, behind an N3 of 9,000, both ways, carried by the fast path
+/// (`fast`) or by the endpoint in userspace: it arrives byte for byte, and
+/// each G-PDU on N3 holds its whole inner packet, none fragmented, the
+/// largest as long as N3's MTU.
+async fn a_tcp_stream_crosses_a_jumbo_n3(fast: bool) {
+    isolate();
+    // The UPF in a network namespace of its own, behind a veth of 9,000.
+    // SAFETY: gettid has no preconditions.
+    let here = unsafe { libc::gettid() }.to_string();
+    let upf_namespace = std::thread::spawn(move || {
+        // SAFETY: unshare only changes this thread's namespace.
+        assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0);
+        let peer = ["peer", "name", "oxn3a", "mtu", "9000", "netns", &here];
+        ip(&[
+            &["link", "add", "oxn3b", "mtu", "9000", "type", "veth"],
+            &peer[..],
+        ]
+        .concat());
+        ip(&["addr", "add", "10.98.0.2/24", "dev", "oxn3b"]);
+        ip(&["link", "set", "oxn3b", "up"]);
+        std::fs::File::open("/proc/thread-self/ns/net").unwrap()
+    })
+    .join()
+    .unwrap();
+    ip(&["addr", "add", "10.98.0.1/24", "dev", "oxn3a"]);
+    ip(&["link", "set", "oxn3a", "up"]);
+    ip(&["addr", "add", "198.18.0.1/32", "dev", "lo"]);
+    let capture = capture("oxn3a");
+
+    let gnb_namespace = std::fs::File::open("/proc/thread-self/ns/net").unwrap();
+    enter(&upf_namespace);
+    let (upf, _observed) = UpfSimulator::bind("10.98.0.2:2152".parse().unwrap())
+        .await
+        .unwrap();
+    enter(&gnb_namespace);
+    let fast_path = fast.then(|| FastPath::load().unwrap());
+    let gnb = bind("10.98.0.1:2152").await;
+    let remote = RemoteTunnel {
+        address: upf.local_addr().unwrap(),
+        teid: 0x1001,
+    };
+    let downlink_teid = gnb.install(1, 1, remote, Some(9)).unwrap();
+    let session = Session::new(remote.teid, downlink_teid, gnb.local_addr().unwrap(), 9);
+    upf.set_session(session).unwrap();
+    let n6 = TunConfig::new("oxn1", Routing::Upf { ue_address: UE }).with_mtu(9000);
+    upf.attach_tun(remote.teid, n6).unwrap();
+    let mtu = gnb.tun_mtu(1, 1).unwrap();
+    assert_eq!(mtu, 9000 - 20 - 8 - 16);
+    let routing = Routing::UeVrf {
+        vrf: Vrf::create("oxr1", 29100).unwrap(),
+        addresses: Addresses::ipv4(UE),
+        metric: 1,
+    };
+    let config = TunConfig::new("oxu1", routing).with_mtu(mtu);
+    let _port = match &fast_path {
+        Some(fast_path) => {
+            let port = TunPort::create(config).unwrap();
+            fast_path.add_tun(port.index()).unwrap();
+            shortcut(fast_path, &gnb, (1, 1), remote, Some(9), port.index()).unwrap();
+            Some(port)
+        }
+        None => {
+            gnb.attach_tun(1, 1, config).unwrap();
+            None
+        }
+    };
+    ip(&["rule", "add", "pref", "32765", "table", "local"]);
+    ip(&["rule", "del", "pref", "0"]);
+
+    let listener = TcpListener::bind((N6, 5001)).await.unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut data = vec![0; 1 << 20];
+        stream.read_exact(&mut data).await.unwrap();
+        stream.write_all(&data).await.unwrap();
+    });
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind_device(Some(b"oxr1")).unwrap();
+    let mut stream = timeout(SECOND, socket.connect((N6, 5001).into()))
+        .await
+        .unwrap()
+        .unwrap();
+    let sent: Vec<u8> = (0..1 << 20).map(|i| (i % 251) as u8).collect();
+    let mut echoed = vec![0; sent.len()];
+    timeout(4 * SECOND, async {
+        stream.write_all(&sent).await.unwrap();
+        stream.read_exact(&mut echoed).await.unwrap();
+    })
+    .await
+    .expect("the stream stalled");
+    assert!(sent == echoed, "TCP data changed in the tunnel");
+    server.await.unwrap();
+    if let Some(fast_path) = &fast_path {
+        let stats = fast_path.stats();
+        assert_eq!((stats.uplink_oversized, stats.uplink_drops), (0, 0));
+        assert!(stats.uplink_packets > 100 && stats.downlink_packets > 100);
+    }
+
+    // What N3 carried, both ways.
+    let (mut g_pdus, mut largest) = (0, 0);
+    for frame in captured(&capture) {
+        if frame[12..14] != [0x08, 0x00] {
+            continue;
+        }
+        let outer = &frame[14..];
+        let total = usize::from(u16::from_be_bytes([outer[2], outer[3]]));
+        assert_eq!(outer[6] & 0x3f | outer[7], 0, "a fragment on N3");
+        if outer[9] != 17 || outer[22..24] != [0x08, 0x68] {
+            continue;
+        }
+        let packet = Packet::decode(&outer[28..total]).unwrap();
+        let inner = &packet.payload;
+        let length = usize::from(u16::from_be_bytes([inner[2], inner[3]]));
+        assert_eq!(length, inner.len(), "a G-PDU without its whole packet");
+        (g_pdus, largest) = (g_pdus + 1, largest.max(total));
+    }
+    assert!(g_pdus > 200, "{g_pdus} G-PDUs");
+    assert_eq!(largest, 9000);
+}
+
+/// A packet socket that keeps what interface `name` sends and receives.
+fn capture(name: &str) -> std::os::fd::OwnedFd {
+    use std::os::fd::FromRawFd;
+    let all = (libc::ETH_P_ALL as u16).to_be();
+    // SAFETY: a new descriptor, owned from here on.
+    let socket = unsafe {
+        let socket = libc::socket(libc::AF_PACKET, libc::SOCK_RAW, i32::from(all));
+        assert!(socket >= 0, "packet socket: {}", io::Error::last_os_error());
+        std::os::fd::OwnedFd::from_raw_fd(socket)
+    };
+    let raw = std::os::fd::AsRawFd::as_raw_fd(&socket);
+    let size: libc::c_int = 64 << 20;
+    // SAFETY: an int and its length.
+    let status = unsafe {
+        libc::setsockopt(
+            raw,
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUFFORCE,
+            (&raw const size).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(status, 0, "{}", io::Error::last_os_error());
+    // SAFETY: plain data, for which all zeros is valid.
+    let mut address: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
+    address.sll_family = libc::AF_PACKET as u16;
+    address.sll_protocol = all;
+    let name = CString::new(name).unwrap();
+    // SAFETY: a C string.
+    address.sll_ifindex = unsafe { libc::if_nametoindex(name.as_ptr()) } as i32;
+    // SAFETY: the address outlives the call.
+    let status = unsafe {
+        libc::bind(
+            raw,
+            (&raw const address).cast(),
+            size_of::<libc::sockaddr_ll>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(status, 0, "{}", io::Error::last_os_error());
+    socket
+}
+
+/// The frames that `capture` kept, in their order.
+fn captured(capture: &std::os::fd::OwnedFd) -> Vec<Vec<u8>> {
+    let mut frames = Vec::new();
+    let mut frame = vec![0; 1 << 16];
+    loop {
+        // SAFETY: the buffer outlives the call.
+        let size = unsafe {
+            libc::recv(
+                std::os::fd::AsRawFd::as_raw_fd(capture),
+                frame.as_mut_ptr().cast(),
+                frame.len(),
+                libc::MSG_DONTWAIT | libc::MSG_TRUNC,
+            )
+        };
+        if size < 0 {
+            return frames;
+        }
+        assert!(size as usize <= frame.len(), "a frame of {size} octets");
+        frames.push(frame[..size as usize].to_vec());
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs root"]
+async fn a_tcp_stream_crosses_a_jumbo_n3_on_the_fast_path() {
+    a_tcp_stream_crosses_a_jumbo_n3(true).await;
+}
+
+#[tokio::test]
+#[ignore = "needs root"]
+async fn a_tcp_stream_crosses_a_jumbo_n3_in_userspace() {
+    a_tcp_stream_crosses_a_jumbo_n3(false).await;
+}
+
 /// The fast path follows the MTU of N3, which Linux announces: a packet
 /// that no longer fits once N3's shrank is the TUN's reader's, whose socket
 /// fragments the G-PDU.

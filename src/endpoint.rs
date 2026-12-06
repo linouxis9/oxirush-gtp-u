@@ -570,6 +570,39 @@ impl Endpoint {
         Ok(index)
     }
 
+    /// The MTU to give a TUN of a tunnel, so that each of its packets fits
+    /// one G-PDU that Linux does not fragment: the MTU of the path along
+    /// which Linux routes from the endpoint's address to the tunnel's remote
+    /// end, less the IP and UDP headers and the GTP-U header that the
+    /// endpoint writes for the tunnel, with its PDU Session Container where
+    /// the tunnel has a QFI. A remote end on this host, which Linux reaches
+    /// through loopback, counts as a path of 1,500 octets, Ethernet's:
+    /// loopback has no link to size the TUN by.
+    ///
+    /// # Errors
+    ///
+    /// - [`NotFound`](io::ErrorKind::NotFound): the endpoint has no such
+    ///   tunnel.
+    /// - Another error: Linux has no route to the remote end.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    pub fn tun_mtu(&self, ran_id: u32, session_id: u8) -> io::Result<u32> {
+        let key = (ran_id, session_id);
+        let route = (self.shared.routes.route(key)).ok_or_else(|| routes::no_tunnel(key))?;
+        let local = SocketAddr::new(self.local_addr()?.ip(), 0);
+        let remote = route.remote.address;
+        let ip = if remote.is_ipv4() { 20 } else { 40 };
+        let gtp = route
+            .uplink(&[][..])
+            .encoded_len()
+            .map_err(io::Error::other)?;
+        // An address that a socket can be bound to is this host's.
+        let mtu = match std::net::UdpSocket::bind((remote.ip(), 0)) {
+            Ok(_) => 1500,
+            Err(_) => crate::tun::path_mtu(local, remote)?,
+        };
+        Ok(mtu.saturating_sub(ip + 8 + gtp as u32))
+    }
+
     /// The local TEID of a tunnel.
     pub fn local_teid(&self, ran_id: u32, session_id: u8) -> Option<u32> {
         self.shared
