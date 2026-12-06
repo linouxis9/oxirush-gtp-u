@@ -475,6 +475,19 @@ impl Netlink {
         )
     }
 
+    /// Take the alternative name `name` from link `index` (`ip link
+    /// property del … altname`).
+    pub fn delete_altname(&mut self, index: u32, name: &str) -> io::Result<()> {
+        let mut message = LinkMessage::default();
+        message.header.index = index;
+        message
+            .attributes
+            .push(LinkAttribute::PropList(vec![Prop::AltIfName(
+                name.to_owned(),
+            )]));
+        self.request(RouteNetlinkMessage::DelLinkProp(message), 0)
+    }
+
     pub fn delete_link(&mut self, index: u32) -> io::Result<()> {
         let mut message = LinkMessage::default();
         message.header.index = index;

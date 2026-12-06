@@ -811,6 +811,38 @@ async fn an_altname_names_the_tun_for_a_human() {
 
 #[tokio::test]
 #[ignore = "needs CAP_NET_ADMIN"]
+async fn a_tun_takes_another_altname() {
+    isolate();
+    let addresses = Addresses::ipv4(Ipv4Addr::new(10, 45, 0, 2));
+    let config = TunConfig::new("oxu0000000107", policy(addresses, 107));
+    let port = TunPort::create(config.with_altname("internet.1.208930000000001")).unwrap();
+    let altnames = || {
+        let link = ip(&["link", "show", "oxu0000000107"]);
+        let names: Vec<String> = (link.split_whitespace())
+            .collect::<Vec<_>>()
+            .windows(2)
+            .filter(|pair| pair[0] == "altname")
+            .map(|pair| pair[1].to_owned())
+            .collect();
+        names
+    };
+    port.set_altname(Some("internet.5.208930000000001"))
+        .unwrap();
+    assert_eq!(altnames(), ["internet.5.208930000000001"]);
+    // Back to the first, and a name that Linux does not take changes nothing.
+    port.set_altname(Some("internet.1.208930000000001"))
+        .unwrap();
+    let error = port.set_altname(Some("internet/1")).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(altnames(), ["internet.1.208930000000001"]);
+    port.set_altname(None).unwrap();
+    assert!(altnames().is_empty());
+    port.set_altname(Some("ims.1.208930000000001")).unwrap();
+    assert_eq!(altnames(), ["ims.1.208930000000001"]);
+}
+
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN"]
 async fn an_endpoint_solicits_a_router_in_the_tunnel_of_an_ipv6_session() {
     isolate();
     let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();

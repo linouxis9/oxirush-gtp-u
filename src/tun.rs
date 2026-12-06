@@ -311,6 +311,18 @@ impl TunPort {
         self.inner.routing.ipv6_addresses()
     }
 
+    /// Give the TUN the alternative name `altname` in place of the one that
+    /// it has (`TunConfig::with_altname`), or take its alternative name away
+    /// with `None`: a name for a human that follows what the TUN carries.
+    /// A name that Linux does not take, empty, of 128 bytes or more, `.`,
+    /// `..`, or with `/`, `:` or white space, is an
+    /// [`InvalidInput`](io::ErrorKind::InvalidInput) error, and the TUN keeps
+    /// its name. This blocks while waiting for netlink acknowledgements and
+    /// requires `CAP_NET_ADMIN` in the creation namespace.
+    pub fn set_altname(&self, altname: Option<&str>) -> io::Result<()> {
+        self.inner.routing.set_altname(altname)
+    }
+
     /// Remove the TUN, its addresses and routes, and its rules, in the
     /// network namespace where it was created; its VRF goes with the last
     /// of its TUNs and clones. The other clones of the port then observe

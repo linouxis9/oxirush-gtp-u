@@ -208,12 +208,15 @@ pub(super) struct RoutingLease {
     cleanup: Mutex<Cleanup>,
 }
 
-/// What `close` removes. The TUN's addresses and routes go with it.
+/// What `close` removes. The TUN's addresses, routes and alternative name
+/// go with it.
 struct Cleanup {
     // A netlink socket remains in its creation namespace even when the
     // port moves to a task running in another namespace.
     netlink: Netlink,
     index: Option<u32>,
+    /// The TUN's alternative name, which `set_altname` replaces.
+    altname: Option<String>,
     rule: Option<Rule>,
     /// The TUN's place with the watcher of its IPv6 addresses, which has the
     /// rules of their prefixes.
@@ -255,6 +258,7 @@ impl RoutingLease {
             cleanup: Mutex::new(Cleanup {
                 netlink,
                 index: Some(index),
+                altname: None,
                 rule: None,
                 watched: None,
                 vrf: None,
@@ -282,6 +286,7 @@ impl RoutingLease {
         let Cleanup {
             netlink,
             index,
+            altname: saved_altname,
             rule: saved_rule,
             watched,
             vrf: saved_vrf,
@@ -356,6 +361,7 @@ impl RoutingLease {
                 .add_altname(index, altname)
                 .map_err(|e| context(e, format_args!("give {name} the altname {altname}")))?;
         }
+        *saved_altname = altname;
         netlink
             .set_up(index)
             .map_err(|e| context(e, format_args!("set {name} up")))?;
@@ -420,6 +426,44 @@ impl RoutingLease {
             .map_err(|e| context(e, format_args!("add {address}/64 to {}", self.name)))
     }
 
+    /// Give the TUN the alternative name `altname` in place of the one that
+    /// it has, or none. The old name goes first, so that the new one may be
+    /// a name that the TUN had.
+    pub(super) fn set_altname(&self, altname: Option<&str>) -> io::Result<()> {
+        if let Some(altname) = altname {
+            validate_altname(altname)?;
+        }
+        let mut cleanup = lock(&self.cleanup);
+        let Cleanup {
+            netlink,
+            index,
+            altname: current,
+            ..
+        } = &mut *cleanup;
+        let Some(index) = *index else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                format!("TUN {} is closed", self.name),
+            ));
+        };
+        if current.as_deref() == altname {
+            return Ok(());
+        }
+        if let Some(old) = current.as_deref() {
+            netlink.delete_altname(index, old).map_err(|e| {
+                context(e, format_args!("take the altname {old} from {}", self.name))
+            })?;
+            *current = None;
+        }
+        if let Some(altname) = altname {
+            netlink.add_altname(index, altname).map_err(|e| {
+                context(e, format_args!("give {} the altname {altname}", self.name))
+            })?;
+            *current = Some(altname.to_owned());
+        }
+        Ok(())
+    }
+
     /// Remove the TUN, its rules and its watch, once, and drop its VRF: what
     /// could not be removed is forgotten, and the first failure returned.
     pub(super) fn close(&self) -> io::Result<()> {
@@ -430,6 +474,7 @@ impl RoutingLease {
             rule,
             watched,
             vrf,
+            ..
         } = &mut *cleanup;
         let mut failure = None;
         if let Some(rule) = rule.take() {
