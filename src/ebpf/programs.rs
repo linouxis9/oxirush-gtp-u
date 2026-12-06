@@ -7,6 +7,7 @@
 #![no_std]
 #![no_main]
 
+use core::mem::MaybeUninit;
 use core::ptr;
 
 use aya_ebpf::Global;
@@ -73,16 +74,20 @@ fn count(counter: u32) {
     }
 }
 
+/// The `N` octets of the packet at `offset`, in `to`, or `None` past its
+/// end. `to` is not zeroed first: the helper writes it whole, where zeroing
+/// it would cost a loop of an instruction an octet.
 #[inline(always)]
-fn load(skb: *mut __sk_buff, offset: usize, to: &mut [u8]) -> bool {
-    // SAFETY: the helper fills `to` or fails.
+fn load<const N: usize>(
+    skb: *mut __sk_buff,
+    offset: usize,
+    to: &mut MaybeUninit<[u8; N]>,
+) -> Option<&[u8; N]> {
+    // SAFETY: the helper fills `to` or fails; it is read only once filled.
     unsafe {
-        bpf_skb_load_bytes(
-            skb.cast(),
-            offset as u32,
-            to.as_mut_ptr().cast(),
-            to.len() as u32,
-        ) == 0
+        let status =
+            bpf_skb_load_bytes(skb.cast(), offset as u32, to.as_mut_ptr().cast(), N as u32);
+        (status == 0).then(|| to.assume_init_ref())
     }
 }
 
@@ -104,12 +109,12 @@ pub fn uplink(ctx: TcContext) -> i32 {
     if mark == TO_READER || UPLINKS.get_ptr(&tun).is_none() {
         return NEXT;
     }
-    let mut eth = [0u8; ETH];
-    eth[12] = (ethertype >> 8) as u8;
-    eth[13] = ethertype as u8;
-    // SAFETY: helpers on this program's packet.
+    // SAFETY: helpers on this program's packet. The helper zeroes the
+    // header that it adds, whose addresses no one reads.
     unsafe {
-        if bpf_skb_change_head(skb, ETH as u32, 0) != 0 || ctx.store(0, &eth, 0).is_err() {
+        if bpf_skb_change_head(skb, ETH as u32, 0) != 0
+            || ctx.store(ETH - 2, &ethertype.to_be_bytes(), 0).is_err()
+        {
             count(UPLINK_DROPS);
             return TC_ACT_SHOT as i32;
         }
@@ -153,52 +158,42 @@ pub fn encap(ctx: TcContext) -> i32 {
         };
     }
 
-    let mut h = [0u8; IP + UDP + 16];
-    h[0] = 0x45;
-    h[2] = ((inner + size) >> 8) as u8;
-    h[3] = (inner + size) as u8;
-    h[6] = 0x40; // don't fragment
-    h[8] = 64;
-    h[9] = IPPROTO_UDP;
-    h[12] = up.local[0];
-    h[13] = up.local[1];
-    h[14] = up.local[2];
-    h[15] = up.local[3];
-    h[16] = up.peer[0];
-    h[17] = up.peer[1];
-    h[18] = up.peer[2];
-    h[19] = up.peer[3];
+    // The headers as words of 32 bits, each written whole: an array of
+    // octets would be zeroed first, a loop of an instruction an octet.
+    let local = u32::from_be_bytes(up.local);
+    let peer = u32::from_be_bytes(up.peer);
+    let ip = [
+        0x4500 << 16 | (inner + size),
+        // Don't fragment.
+        0x4000,
+        64 << 24 | u32::from(IPPROTO_UDP) << 16,
+        local,
+        peer,
+    ];
     let mut sum = 0u32;
     let mut word = 0;
-    while word < IP {
-        sum += (u32::from(h[word]) << 8) | u32::from(h[word + 1]);
-        word += 2;
+    while word < ip.len() {
+        sum += (ip[word] >> 16) + (ip[word] & 0xffff);
+        word += 1;
     }
     sum = (sum & 0xffff) + (sum >> 16);
-    sum = !((sum & 0xffff) + (sum >> 16));
-    h[10] = (sum >> 8) as u8;
-    h[11] = sum as u8;
-    h[IP] = (GTPU_PORT >> 8) as u8;
-    h[IP + 1] = GTPU_PORT as u8;
-    h[IP + 2] = (GTPU_PORT >> 8) as u8;
-    h[IP + 3] = GTPU_PORT as u8;
-    h[IP + 4] = ((inner + UDP as u32 + gtp) >> 8) as u8;
-    h[IP + 5] = (inner + UDP as u32 + gtp) as u8;
+    sum = !((sum & 0xffff) + (sum >> 16)) & 0xffff;
     // TS 29.281 §5.1: version 1, GTP; with the E flag, the three optional
     // fields and the container: UL PDU SESSION INFORMATION and the QFI.
-    let g = IP + UDP;
-    h[g] = if gtp == 8 { 0x30 } else { 0x34 };
-    h[g + 1] = G_PDU;
-    h[g + 2] = ((inner + gtp - 8) >> 8) as u8;
-    h[g + 3] = (inner + gtp - 8) as u8;
-    h[g + 4] = up.teid[0];
-    h[g + 5] = up.teid[1];
-    h[g + 6] = up.teid[2];
-    h[g + 7] = up.teid[3];
-    h[g + 11] = PSC;
-    h[g + 12] = 1;
-    h[g + 13] = 0x10;
-    h[g + 14] = up.qfi;
+    let h: [u32; (IP + UDP + 16) / 4] = [
+        ip[0].to_be(),
+        ip[1].to_be(),
+        (ip[2] | sum).to_be(),
+        local.to_be(),
+        peer.to_be(),
+        (u32::from(GTPU_PORT) << 16 | u32::from(GTPU_PORT)).to_be(),
+        ((inner + UDP as u32 + gtp) << 16).to_be(),
+        (if gtp == 8 { 0x30u32 } else { 0x34 } << 24 | u32::from(G_PDU) << 16 | (inner + gtp - 8))
+            .to_be(),
+        u32::from_ne_bytes(up.teid),
+        u32::from(PSC).to_be(),
+        (1 << 24 | 0x10 << 16 | u32::from(up.qfi) << 8).to_be(),
+    ];
 
     let flags = u64::from(BPF_F_ADJ_ROOM_ENCAP_L3_IPV4 | BPF_F_ADJ_ROOM_ENCAP_L4_UDP);
     let stored = ctx
@@ -206,7 +201,7 @@ pub fn encap(ctx: TcContext) -> i32 {
         .is_ok()
         && if gtp == 8 {
             // SAFETY: the first 36 octets of `h`.
-            ctx.store(ETH, unsafe { &*h.as_ptr().cast::<[u8; IP + UDP + 8]>() }, 0)
+            ctx.store(ETH, unsafe { &*h.as_ptr().cast::<[u32; (IP + UDP + 8) / 4]>() }, 0)
                 .is_ok()
         } else {
             ctx.store(ETH, &h, 0).is_ok()
@@ -233,10 +228,13 @@ pub fn decap(ctx: TcContext) -> i32 {
     // SAFETY: the context is this program's packet.
     let (protocol, segments) = unsafe { ((*skb).protocol, (*skb).gso_segs) };
     // Up to an inner IPv4 header behind the shortest GTP-U header.
-    let mut h = [0u8; ETH + IP + UDP + 8 + IP];
-    if protocol != u32::from(ETH_P_IP.to_be()) || segments > 1 || !load(skb, 0, &mut h) {
+    if protocol != u32::from(ETH_P_IP.to_be()) || segments > 1 {
         return pass;
     }
+    let mut h = MaybeUninit::<[u8; ETH + IP + UDP + 8 + IP]>::uninit();
+    let Some(h) = load(skb, 0, &mut h) else {
+        return pass;
+    };
     let (ip, udp, g) = (ETH, ETH + IP, ETH + IP + UDP);
     let fragment = (u16::from(h[ip + 6]) << 8 | u16::from(h[ip + 7])) & 0x3fff;
     let port = u16::from(h[udp + 2]) << 8 | u16::from(h[udp + 3]);
@@ -298,16 +296,16 @@ pub fn decap(ctx: TcContext) -> i32 {
     // and Advertisements too, for the words of a router, and a packet with
     // an extension header, behind which one of them may be.
     let size = IP + UDP + gtp;
-    let mut inner = [0u8; IP];
-    if !load(skb, ETH + size, &mut inner) {
+    let mut inner = MaybeUninit::<[u8; IP]>::uninit();
+    let Some(inner) = load(skb, ETH + size, &mut inner) else {
         return pass;
-    }
-    let mut kind = [0u8; 1];
+    };
+    let mut kind = MaybeUninit::<[u8; 1]>::uninit();
     let flags = match inner[0] >> 4 {
         4 => {
             if inner[9] == IPPROTO_ICMP {
                 let header = usize::from(inner[0] & 0x0f) * 4;
-                if !load(skb, ETH + size + header, &mut kind) || kind[0] == 0 {
+                if load(skb, ETH + size + header, &mut kind).is_none_or(|kind| kind[0] == 0) {
                     return pass;
                 }
             }
@@ -321,8 +319,8 @@ pub fn decap(ctx: TcContext) -> i32 {
                 IPPROTO_ICMPV6 => {
                     // Echo Reply, Router Solicitation and Advertisement
                     // (RFC 4443 §4.2, RFC 4861 §4.1 and §4.2).
-                    if !load(skb, ETH + size + IPV6, &mut kind) || matches!(kind[0], 129 | 133 | 134)
-                    {
+                    let kind = load(skb, ETH + size + IPV6, &mut kind);
+                    if kind.is_none_or(|kind| matches!(kind[0], 129 | 133 | 134)) {
                         return pass;
                     }
                 }
