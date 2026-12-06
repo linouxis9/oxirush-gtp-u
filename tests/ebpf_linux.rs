@@ -1040,6 +1040,49 @@ async fn a_g_pdu_whose_ipv4_header_linux_refuses_is_not_carried() {
     assert_eq!(fast_path.stats().downlink_packets, 1);
 }
 
+/// A G-PDU whose headers are not in the linear part of its packet, as a
+/// network card or a splice leaves them in pages, is carried as any other.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn a_g_pdu_whose_headers_are_in_pages_is_carried() {
+    use std::os::fd::AsRawFd;
+    isolate();
+    let fast_path = FastPath::load().unwrap();
+    let (_gnb, peer, _port, teid) = short_cut_tunnel(&fast_path, 0x6101).await;
+    peer.connect("127.0.0.1:2152").await.unwrap();
+    let application = UdpSocket::bind((UE, 4000)).await.unwrap();
+    let server = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 9);
+    let inner = ip::udp(server, SocketAddrV4::new(UE, 4000), b"downlink").unwrap();
+    let gtp = Packet::downlink(teid, 9, inner).encode().unwrap();
+    // Spliced from a pipe, the payload of the datagram stays in the pipe's
+    // page: the linear part of the packet ends with its UDP header.
+    let mut pipe = [0; 2];
+    // SAFETY: two descriptors, which the call fills; then the message and
+    // its length; then the descriptors, without offsets.
+    unsafe {
+        assert_eq!(libc::pipe(pipe.as_mut_ptr()), 0);
+        let written = libc::write(pipe[1], gtp.as_ptr().cast(), gtp.len());
+        assert_eq!(written, gtp.len() as isize);
+        let (none, out) = (std::ptr::null_mut(), peer.as_raw_fd());
+        let spliced = libc::splice(pipe[0], none, out, none, gtp.len(), 0);
+        assert_eq!(
+            spliced,
+            gtp.len() as isize,
+            "{}",
+            io::Error::last_os_error()
+        );
+        libc::close(pipe[0]);
+        libc::close(pipe[1]);
+    }
+    let mut datagram = [0; 64];
+    let size = timeout(SECOND, application.recv(&mut datagram))
+        .await
+        .expect("the spliced G-PDU did not reach the UE")
+        .unwrap();
+    assert_eq!(&datagram[..size], b"downlink");
+    assert_eq!(fast_path.stats().downlink_packets, 1);
+}
+
 #[tokio::test]
 #[ignore = "needs root"]
 async fn a_peer_on_this_host_is_reached_through_loopback_whatever_its_address() {

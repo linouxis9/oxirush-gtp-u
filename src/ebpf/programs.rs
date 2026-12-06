@@ -7,19 +7,17 @@
 #![no_std]
 #![no_main]
 
-use core::mem::MaybeUninit;
 use core::ptr;
 
 use aya_ebpf::Global;
 use aya_ebpf::bindings::bpf_adj_room_mode::BPF_ADJ_ROOM_MAC;
 use aya_ebpf::bindings::{
-    __sk_buff, BPF_F_ADJ_ROOM_DECAP_L3_IPV4, BPF_F_ADJ_ROOM_DECAP_L3_IPV6,
+    BPF_F_ADJ_ROOM_DECAP_L3_IPV4, BPF_F_ADJ_ROOM_DECAP_L3_IPV6,
     BPF_F_ADJ_ROOM_ENCAP_L3_IPV4, BPF_F_ADJ_ROOM_ENCAP_L4_UDP, BPF_F_INGRESS, TC_ACT_SHOT,
     TC_ACT_UNSPEC,
 };
 use aya_ebpf::helpers::{
     bpf_redirect, bpf_redirect_neigh, bpf_set_hash, bpf_skb_change_head, bpf_skb_change_type,
-    bpf_skb_load_bytes,
 };
 use aya_ebpf::macros::{classifier, map};
 use aya_ebpf::maps::{HashMap, PerCpuArray};
@@ -30,6 +28,9 @@ mod layout;
 use layout::*;
 
 const ETH: usize = 14;
+/// What `decap` reads of a G-PDU at most: up to the ports of an IPv6
+/// packet behind the longest GTP-U header that it handles.
+const LINEAR: usize = ETH + IP + UDP + 16 + IPV6 + 4;
 const ETH_P_IP: u16 = 0x0800;
 const ETH_P_IPV6: u16 = 0x86dd;
 const IP: usize = 20;
@@ -90,21 +91,17 @@ fn has_ports(protocol: u8) -> bool {
     matches!(protocol, IPPROTO_TCP | IPPROTO_UDP | IPPROTO_SCTP)
 }
 
-/// The `N` octets of the packet at `offset`, in `to`, or `None` past its
-/// end. `to` is not zeroed first: the helper writes it whole, where zeroing
-/// it would cost a loop of an instruction an octet.
+/// The `N` octets of the packet at `offset`, read where they are, or
+/// `None` where the packet's linear part ends before them.
 #[inline(always)]
-fn load<const N: usize>(
-    skb: *mut __sk_buff,
-    offset: usize,
-    to: &mut MaybeUninit<[u8; N]>,
-) -> Option<&[u8; N]> {
-    // SAFETY: the helper fills `to` or fails; it is read only once filled.
-    unsafe {
-        let status =
-            bpf_skb_load_bytes(skb.cast(), offset as u32, to.as_mut_ptr().cast(), N as u32);
-        (status == 0).then(|| to.assume_init_ref())
+fn at<const N: usize>(ctx: &TcContext, offset: usize) -> Option<&[u8; N]> {
+    let start = ctx.data() + offset;
+    if start + N > ctx.data_end() {
+        return None;
     }
+    // SAFETY: within the packet's linear part, as the verifier checks by the
+    // comparison above.
+    Some(unsafe { &*(start as *const [u8; N]) })
 }
 
 /// Egress of a UE TUN: hand the IPv4 and IPv6 packets of a short-cut tunnel
@@ -247,8 +244,13 @@ pub fn decap(ctx: TcContext) -> i32 {
     if protocol != u32::from(ETH_P_IP.to_be()) || segments > 1 {
         return pass;
     }
-    let mut h = MaybeUninit::<[u8; ETH + IP + UDP + 8 + IP]>::uninit();
-    let Some(h) = load(skb, 0, &mut h) else {
+    // The headers are read where they are, in the linear part of the
+    // packet, which Linux makes long enough first where it is not.
+    let want = ctx.len().min(LINEAR as u32);
+    if ctx.data() + want as usize > ctx.data_end() && ctx.pull_data(want).is_err() {
+        return pass;
+    }
+    let Some(h) = at::<{ ETH + IP + UDP + 8 + IP }>(&ctx, 0) else {
         return pass;
     };
     let (ip, udp, g) = (ETH, ETH + IP, ETH + IP + UDP);
@@ -312,22 +314,19 @@ pub fn decap(ctx: TcContext) -> i32 {
     // and Advertisements too, for the words of a router, and a packet with
     // an extension header, behind which one of them may be.
     let size = IP + UDP + gtp;
-    let mut inner = MaybeUninit::<[u8; IP]>::uninit();
-    let Some(inner) = load(skb, ETH + size, &mut inner) else {
+    let Some(inner) = at::<IP>(&ctx, ETH + size) else {
         return pass;
     };
     // The hash of the inner packet's flow, its addresses and the ports of
     // TCP, UDP and SCTP, for the RPS of the TUN: Linux would otherwise run
     // its flow dissector for it on this CPU, which carries all of a UPF's
     // downlink.
-    let mut kind = MaybeUninit::<[u8; 1]>::uninit();
-    let mut ports = MaybeUninit::<[u8; 4]>::uninit();
     let (flags, hash) = match inner[0] >> 4 {
         4 => {
             let header = usize::from(inner[0] & 0x0f) * 4;
             let protocol = inner[9];
             if protocol == IPPROTO_ICMP
-                && load(skb, ETH + size + header, &mut kind).is_none_or(|kind| kind[0] == 0)
+                && at::<1>(&ctx, ETH + size + header).is_none_or(|kind| kind[0] == 0)
             {
                 return pass;
             }
@@ -335,7 +334,7 @@ pub fn decap(ctx: TcContext) -> i32 {
             let fragment = (u16::from(inner[6]) << 8 | u16::from(inner[7])) & 0x3fff;
             if has_ports(protocol)
                 && fragment == 0
-                && let Some(ports) = load(skb, ETH + size + header, &mut ports)
+                && let Some(ports) = at::<4>(&ctx, ETH + size + header)
             {
                 hash = mix(hash, ports, 0);
             }
@@ -350,25 +349,24 @@ pub fn decap(ctx: TcContext) -> i32 {
                 IPPROTO_ICMPV6 => {
                     // Echo Reply, Router Solicitation and Advertisement
                     // (RFC 4443 §4.2, RFC 4861 §4.1 and §4.2).
-                    let kind = load(skb, ETH + size + IPV6, &mut kind);
+                    let kind = at::<1>(&ctx, ETH + size + IPV6);
                     if kind.is_none_or(|kind| matches!(kind[0], 129 | 133 | 134)) {
                         return pass;
                     }
                 }
                 _ => {}
             }
-            let mut addresses = MaybeUninit::<[u8; 32]>::uninit();
-            let Some(addresses) = load(skb, ETH + size + 8, &mut addresses) else {
+            let Some(addresses) = at::<32>(&ctx, ETH + size + 8) else {
                 return pass;
             };
             let mut hash = 0;
-            let mut at = 0;
-            while at < 32 {
-                hash = mix(hash, addresses, at);
-                at += 4;
+            let mut word = 0;
+            while word < 32 {
+                hash = mix(hash, addresses, word);
+                word += 4;
             }
             if has_ports(protocol)
-                && let Some(ports) = load(skb, ETH + size + IPV6, &mut ports)
+                && let Some(ports) = at::<4>(&ctx, ETH + size + IPV6)
             {
                 hash = mix(hash, ports, 0);
             }
