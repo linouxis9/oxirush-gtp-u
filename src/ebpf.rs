@@ -124,9 +124,14 @@
 //! # What it needs and leaves
 //!
 //! The endpoint must be bound to an IPv4 address and port 2152, and a
-//! tunnel's peer must be IPv4 on port 2152 too. Everything happens in the
-//! network namespace `load` was called in. `load` fails without TCX or the
-//! capabilities and then leaves nothing behind. The programs' links go with
+//! tunnel's peer must be IPv4 on port 2152 too. An N3 interface where Linux
+//! merges the UDP datagrams of a flow (`rx-gro-list`) gets no `decap`, and
+//! a warning says so: the G-PDUs of a peer share their addresses and ports,
+//! and `decap` would leave to userspace what Linux merged. The endpoint's
+//! socket does not ask for such merges (`UDP_GRO`) either.
+//!
+//! Everything happens in the network namespace `load` was called in. `load`
+//! fails without TCX or the capabilities and then leaves nothing behind. The programs' links go with
 //! the process, whatever ends it. The stage, `oxs` with eight hexadecimal
 //! digits, outlives a killed process; the next `load` in that namespace
 //! removes it, as an `oxs` veth that is up and whose far end has the alias
@@ -365,6 +370,14 @@ impl FastPath {
             &mut [ETHTOOL_STXCSUM, 0],
             "disable the stage's checksum offload",
         )?;
+        // Linux's default for a veth. A far end that merged what it receives
+        // would merge the UEs' segments that the near end split, which
+        // `encap` would then find too long for N3.
+        ethtool(
+            &far,
+            &mut [ETHTOOL_SGRO, 0],
+            "turn GRO off at the stage's far end",
+        )?;
         // Without it the TCP packets of the tunnels go to their TUNs as they
         // come.
         let merging = merge_at(&near, &far)
@@ -567,11 +580,26 @@ impl FastPath {
 
     /// Attach `decap` to N3 interface `n3` on a thread of its own, which
     /// takes the programs' lock alone. If the attach fails, the interface
-    /// is left to the next short-cut through it.
+    /// is left to the next short-cut through it. An interface where Linux
+    /// merges the datagrams of a peer gets no `decap`, with one warning, and
+    /// is not tried again: the G-PDUs of a peer share their addresses and
+    /// ports, and `decap` leaves to userspace what Linux merged.
     fn attach_decap(&self, n3: u32) -> io::Result<()> {
         let inner = self.inner.clone();
         let attach_it = move || {
-            let attached = name_of(n3).and_then(|name| {
+            let name = match name_of(n3) {
+                Ok(name) if feature_on(&name, MERGES_DATAGRAMS).unwrap_or(false) => {
+                    tracing::warn!(
+                        "the downlink through interface {name} stays in userspace: Linux merges \
+                         the G-PDUs of a peer there ({MERGES_DATAGRAMS}), which `decap` leaves \
+                         to userspace; turn it off (ethtool -K {name} {MERGES_DATAGRAMS} off) \
+                         before the fast path is loaded"
+                    );
+                    return;
+                }
+                name => name,
+            };
+            let attached = name.and_then(|name| {
                 attach(
                     &mut lock(&inner.programs),
                     "decap",
@@ -955,14 +983,22 @@ fn name_of(index: u32) -> io::Result<String> {
 }
 
 const ETHTOOL_STXCSUM: u32 = 0x17;
+const ETHTOOL_GSTRINGS: u32 = 0x1b;
 const ETHTOOL_STSO: u32 = 0x1f;
 const ETHTOOL_SGRO: u32 = 0x2c;
+const ETHTOOL_GSSET_INFO: u32 = 0x37;
+const ETHTOOL_GFEATURES: u32 = 0x3a;
 const ETHTOOL_GCHANNELS: u32 = 0x3c;
 const ETHTOOL_SCHANNELS: u32 = 0x3d;
+/// The string set of the features, as `ethtool -k` names them.
+const ETH_SS_FEATURES: u32 = 4;
+/// The feature by which Linux merges the UDP datagrams of a flow that it
+/// receives, whatever the socket asks (`NETIF_F_GRO_FRAGLIST`).
+const MERGES_DATAGRAMS: &str = "rx-gro-list";
 
 /// Run on device `name` the ethtool command whose structure is `data`,
 /// which starts with the command; `what` names it in an error.
-fn ethtool<const N: usize>(name: &str, data: &mut [u32; N], what: &str) -> io::Result<()> {
+fn ethtool(name: &str, data: &mut [u32], what: &str) -> io::Result<()> {
     const SIOCETHTOOL: libc::Ioctl = 0x8946;
     // SAFETY: ifreq is plain data, for which all zeros is valid.
     let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
@@ -983,6 +1019,38 @@ fn ethtool<const N: usize>(name: &str, data: &mut [u32; N], what: &str) -> io::R
         return Err(context(io::Error::last_os_error(), what));
     }
     Ok(())
+}
+
+/// Whether device `name` has feature `feature` on, by the name that
+/// `ethtool -k` gives it. A feature that Linux does not name is off.
+fn feature_on(name: &str, feature: &str) -> io::Result<bool> {
+    const NAME: usize = 32;
+    // The command, a reserved word, the mask of the sets (64 bits), then
+    // the number of names of each set in it.
+    let mut info = [ETHTOOL_GSSET_INFO, 0, 1 << ETH_SS_FEATURES, 0, 0];
+    ethtool(name, &mut info, "count the device's features")?;
+    let count = info[4] as usize;
+    // The command, the set and the number of names, then the names.
+    let mut names = vec![0u32; 3 + count * NAME / 4];
+    names[..3].copy_from_slice(&[ETHTOOL_GSTRINGS, ETH_SS_FEATURES, count as u32]);
+    ethtool(name, &mut names, "name the device's features")?;
+    let octets: Vec<u8> = names[3..]
+        .iter()
+        .flat_map(|word| word.to_ne_bytes())
+        .collect();
+    let Some(index) = octets
+        .chunks(NAME)
+        .position(|named| named.split(|&octet| octet == 0).next() == Some(feature.as_bytes()))
+    else {
+        return Ok(false);
+    };
+    // The command and the number of blocks, then for each block of 32
+    // features the words available, requested, active and never changed.
+    let blocks = count.div_ceil(32);
+    let mut features = vec![0u32; 2 + 4 * blocks];
+    features[..2].copy_from_slice(&[ETHTOOL_GFEATURES, blocks as u32]);
+    ethtool(name, &mut features, "read the device's features")?;
+    Ok(features[2 + 4 * (index / 32) + 2] & 1 << (index % 32) != 0)
 }
 
 /// Have the near end of the stage `near` and `far` merge what the far end

@@ -127,6 +127,11 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   when Linux draws such an address for it (one in 16,384), and sent it to
   the device whose index the address spelled. The ends of the stage have
   fixed addresses, `02:01:00:00:00:01` and `…:02`, and no ARP.
+- An N3 interface where Linux merges the UDP datagrams of a flow
+  (`rx-gro-list`) gets no `decap`, and a warning names the command that
+  turns the merges off. The G-PDUs of a peer share their addresses and
+  ports: Linux merged them, `decap` left what it merged to userspace, and
+  the downlink went through userspace with no word.
 
 ## 0.3.1 - 2026-12-05
 

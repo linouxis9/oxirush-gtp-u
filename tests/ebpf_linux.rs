@@ -1000,6 +1000,33 @@ async fn short_cut_tunnel_with(
     (gnb, peer, port, local_teid)
 }
 
+/// An N3 interface `oxn3a`, 10.98.0.1/24, of MTU `mtu`: a veth whose other
+/// end, `oxn3b`, 10.98.0.2/24, is in a network namespace of its own, which
+/// this returns.
+fn n3_veth(mtu: &str) -> std::fs::File {
+    // SAFETY: gettid has no preconditions.
+    let here = unsafe { libc::gettid() }.to_string();
+    let mtu = mtu.to_owned();
+    let namespace = std::thread::spawn(move || {
+        // SAFETY: unshare only changes this thread's namespace.
+        assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0);
+        let peer = ["peer", "name", "oxn3a", "mtu", &mtu, "netns", &here];
+        ip(&[
+            &["link", "add", "oxn3b", "mtu", &mtu, "type", "veth"],
+            &peer[..],
+        ]
+        .concat());
+        ip(&["addr", "add", "10.98.0.2/24", "dev", "oxn3b"]);
+        ip(&["link", "set", "oxn3b", "up"]);
+        std::fs::File::open("/proc/thread-self/ns/net").unwrap()
+    })
+    .join()
+    .unwrap();
+    ip(&["addr", "add", "10.98.0.1/24", "dev", "oxn3a"]);
+    ip(&["link", "set", "oxn3a", "up"]);
+    namespace
+}
+
 /// Move this thread to network namespace `namespace`.
 fn enter(namespace: &std::fs::File) {
     // SAFETY: setns only changes this thread's namespace.
@@ -1020,25 +1047,7 @@ fn enter(namespace: &std::fs::File) {
 async fn a_tcp_stream_crosses_a_jumbo_n3(fast: bool) {
     isolate();
     // The UPF in a network namespace of its own, behind a veth of 9,000.
-    // SAFETY: gettid has no preconditions.
-    let here = unsafe { libc::gettid() }.to_string();
-    let upf_namespace = std::thread::spawn(move || {
-        // SAFETY: unshare only changes this thread's namespace.
-        assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0);
-        let peer = ["peer", "name", "oxn3a", "mtu", "9000", "netns", &here];
-        ip(&[
-            &["link", "add", "oxn3b", "mtu", "9000", "type", "veth"],
-            &peer[..],
-        ]
-        .concat());
-        ip(&["addr", "add", "10.98.0.2/24", "dev", "oxn3b"]);
-        ip(&["link", "set", "oxn3b", "up"]);
-        std::fs::File::open("/proc/thread-self/ns/net").unwrap()
-    })
-    .join()
-    .unwrap();
-    ip(&["addr", "add", "10.98.0.1/24", "dev", "oxn3a"]);
-    ip(&["link", "set", "oxn3a", "up"]);
+    let upf_namespace = n3_veth("9000");
     ip(&["addr", "add", "198.18.0.1/32", "dev", "lo"]);
     let capture = capture("oxn3a");
 
@@ -2156,9 +2165,14 @@ async fn a_tunnel_to_another_port_gets_no_short_cut() {
 /// Whether device `name` computes the checksums of what it sends, as
 /// SIOCETHTOOL says.
 fn tx_checksum(name: &str) -> u32 {
+    ethtool_value(name, 0x16)
+}
+
+/// The value that ethtool command `command` (`ETHTOOL_G…`) reads of device
+/// `name`.
+fn ethtool_value(name: &str, command: u32) -> u32 {
     const SIOCETHTOOL: libc::Ioctl = 0x8946;
-    const ETHTOOL_GTXCSUM: u32 = 0x16;
-    let mut value = [ETHTOOL_GTXCSUM, 0];
+    let mut value = [command, 0];
     // SAFETY: ifreq is plain data, for which all zeros is valid.
     let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
     for (target, byte) in request.ifr_name.iter_mut().zip(name.bytes()) {
@@ -2192,6 +2206,102 @@ async fn the_stage_completes_the_checksums_of_what_it_sends() {
         .collect();
     assert_eq!(near.len(), 1, "{near:?}");
     assert_eq!(tx_checksum(&near[0]), 0, "{}", near[0]);
+}
+
+/// GRO is on at the near end of the stage alone: the far end, which `encap`
+/// is at, merges nothing, so that the UEs' segments that the near end split
+/// stay as short as N3 takes them.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn the_stage_merges_at_its_near_end_alone() {
+    isolate();
+    let _fast_path = FastPath::load().unwrap();
+    let ends = stages();
+    let gro: Vec<u32> = ends.iter().map(|end| ethtool_value(end, 0x2b)).collect();
+    assert_eq!(gro, [1, 0], "{ends:?}");
+}
+
+/// An N3 interface where Linux merges the UDP datagrams of a flow
+/// (`rx-gro-list`) gets no `decap`: the G-PDUs of a peer share their
+/// addresses and ports, and `decap` leaves to userspace what Linux merged.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn an_n3_interface_that_merges_datagrams_gets_no_decap() {
+    isolate();
+    let _upf_namespace = n3_veth("1500");
+    let ethtool = std::process::Command::new("ethtool")
+        .args(["-K", "oxn3a", "rx-gro-list", "on"])
+        .status()
+        .expect("ethtool");
+    assert!(ethtool.success());
+    let fast_path = FastPath::load().unwrap();
+    let gnb = bind("10.98.0.1:2152").await;
+    let remote = RemoteTunnel {
+        address: "10.98.0.2:2152".parse().unwrap(),
+        teid: 0x7001,
+    };
+    let teid = gnb.install(1, 1, remote, Some(9)).unwrap();
+    let port = policy_tun(&fast_path, "oxu1", UE, 29100);
+    let SocketAddr::V4(local) = gnb.local_addr().unwrap() else {
+        panic!("an IPv4 endpoint");
+    };
+    fast_path
+        .shortcut(port.index(), local, teid, remote, Some(9))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(ingress_programs("oxn3a"), 0);
+}
+
+/// The endpoint's socket does not ask Linux to merge the datagrams that it
+/// receives (`UDP_GRO`): the G-PDUs of a peer would reach `decap` merged,
+/// which leaves them to userspace.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn the_endpoint_s_socket_does_not_merge_datagrams() {
+    isolate();
+    let gnb = bind("127.0.0.1:2152").await;
+    let address = gnb.local_addr().unwrap();
+    let mut found = 0;
+    for fd in std::fs::read_dir("/proc/self/fd").unwrap() {
+        let Ok(fd) = fd
+            .unwrap()
+            .file_name()
+            .into_string()
+            .unwrap()
+            .parse::<i32>()
+        else {
+            continue;
+        };
+        // SAFETY: plain data, for which all zeros is valid.
+        let mut name: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        let mut length = size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        // SAFETY: the address and its length outlive the call.
+        let named = unsafe { libc::getsockname(fd, (&raw mut name).cast(), &mut length) };
+        let bound = SocketAddr::from((
+            Ipv4Addr::from(u32::from_be(name.sin_addr.s_addr)),
+            u16::from_be(name.sin_port),
+        ));
+        if named != 0 || i32::from(name.sin_family) != libc::AF_INET || bound != address {
+            continue;
+        }
+        let (mut merges, mut size) = (0i32, size_of::<i32>() as libc::socklen_t);
+        // SAFETY: the value and its size outlive the call.
+        let status = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_UDP,
+                libc::UDP_GRO,
+                (&raw mut merges).cast(),
+                &mut size,
+            )
+        };
+        assert_eq!(status, 0, "{}", io::Error::last_os_error());
+        assert_eq!(merges, 0);
+        found += 1;
+    }
+    // The endpoint's, and those of the endpoints of tests that run at the
+    // same time, each in a network namespace of its own.
+    assert!(found >= 1, "no socket of the endpoint");
 }
 
 /// A tunnel has one short-cut. Given to a second TUN, as when a UE's TUN is
