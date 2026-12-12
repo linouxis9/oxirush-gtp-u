@@ -3,7 +3,7 @@
 use super::error::context;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use tokio::io::{Interest, unix::AsyncFd};
 
 pub(super) struct TunDevice {
@@ -45,6 +45,11 @@ impl TunDevice {
         #[allow(deprecated)]
         let io = AsyncFd::new(file)?;
         Ok(Self { io })
+    }
+
+    /// The TUN's descriptor.
+    pub(super) fn fd(&self) -> BorrowedFd<'_> {
+        self.io.get_ref().as_fd()
     }
 
     /// Read a raw IPv4 or IPv6 packet that Linux routed to the TUN.

@@ -3,7 +3,7 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::time::Duration;
 
 use netlink_packet_core::{
@@ -106,6 +106,43 @@ impl Netlink {
             socket,
             sequence: 0,
         })
+    }
+
+    /// Another descriptor of the same socket, which stays in its network
+    /// namespace. Two threads must not exchange on it at once.
+    pub fn try_clone(&self) -> io::Result<Self> {
+        // SAFETY: F_DUPFD_CLOEXEC duplicates a live descriptor; the new one
+        // is owned by the socket made from it.
+        let fd = unsafe { libc::fcntl(self.socket.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            // SAFETY: `fd` is open and owned by nothing else.
+            socket: unsafe { Socket::from_raw_fd(fd) },
+            sequence: self.sequence,
+        })
+    }
+
+    /// The cookie of the socket's network namespace, the same for every
+    /// socket of that namespace (Linux 5.14).
+    pub fn namespace(&self) -> io::Result<u64> {
+        let mut cookie = 0_u64;
+        let mut length = size_of::<u64>() as libc::socklen_t;
+        // SAFETY: the option's value is a u64, which outlives the call.
+        let got = unsafe {
+            libc::getsockopt(
+                self.socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_NETNS_COOKIE,
+                (&raw mut cookie).cast(),
+                &mut length,
+            )
+        };
+        if got != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(cookie)
     }
 
     /// The next datagram from the kernel, within [`ANSWER`].
@@ -495,6 +532,25 @@ impl Netlink {
     pub fn delete_link(&mut self, index: u32) -> io::Result<()> {
         let mut message = LinkMessage::default();
         message.header.index = index;
+        self.request(RouteNetlinkMessage::DelLink(message), 0)
+    }
+
+    /// Put link `name` in device group `group` (`ip link set NAME group
+    /// GROUP`).
+    pub fn set_group(&mut self, name: &str, group: u32) -> io::Result<()> {
+        let mut message = LinkMessage::default();
+        message
+            .attributes
+            .push(LinkAttribute::IfName(name.to_owned()));
+        message.attributes.push(LinkAttribute::Group(group));
+        self.request(RouteNetlinkMessage::SetLink(message), 0)
+    }
+
+    /// Remove every link of device group `group` at once (`ip link delete
+    /// group GROUP`): a group without a link is an `ENODEV` error.
+    pub fn delete_group(&mut self, group: u32) -> io::Result<()> {
+        let mut message = LinkMessage::default();
+        message.attributes.push(LinkAttribute::Group(group));
         self.request(RouteNetlinkMessage::DelLink(message), 0)
     }
 

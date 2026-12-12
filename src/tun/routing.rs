@@ -1,12 +1,15 @@
 //! Namespace-bound ownership of a TUN's routing resources.
 
 use super::error::{context, invalid};
+use super::retire::{self, Device, Kind};
 use super::watcher::{self, Registration};
 use super::{Addresses, Ipv6, Routing, TunConfig, Vrf};
 use crate::netlink::{LAST_METRIC, MAIN_TABLE, Netlink, Rule};
 use crate::path::lock;
+use std::fs::File;
 use std::io;
 use std::net::{IpAddr, Ipv6Addr};
+use std::os::fd::BorrowedFd;
 use std::sync::Mutex;
 use tokio::sync::watch;
 
@@ -215,6 +218,8 @@ struct Cleanup {
     // port moves to a task running in another namespace.
     netlink: Netlink,
     index: Option<u32>,
+    /// The table of the TUN's routes.
+    table: u32,
     /// The TUN's alternative name, which `set_altname` replaces.
     altname: Option<String>,
     rule: Option<Rule>,
@@ -236,8 +241,24 @@ pub(super) fn remove_link(netlink: &mut Netlink, index: u32, name: &str) -> io::
     }
 }
 
+/// The table of the routes of a TUN of `routing`.
+pub(super) fn table_of(routing: &Routing) -> u32 {
+    match routing {
+        Routing::UePolicy { table, .. } => *table,
+        Routing::UeVrf { vrf, .. } => vrf.table(),
+        Routing::Upf { .. } => MAIN_TABLE,
+    }
+}
+
 impl RoutingLease {
-    pub(super) fn create(config: TunConfig, netlink: Netlink, index: u32) -> io::Result<Self> {
+    /// Set up the routing of TUN `index`, whose descriptor is `device`. On
+    /// an error, what was set up goes.
+    pub(super) fn create(
+        config: TunConfig,
+        netlink: Netlink,
+        index: u32,
+        device: BorrowedFd<'_>,
+    ) -> io::Result<Self> {
         let TunConfig {
             name,
             routing,
@@ -258,13 +279,19 @@ impl RoutingLease {
             cleanup: Mutex::new(Cleanup {
                 netlink,
                 index: Some(index),
+                table: table_of(&routing),
                 altname: None,
                 rule: None,
                 watched: None,
                 vrf: None,
             }),
         };
-        lease.configure(routing, ipv6.is_some(), altname, mtu)?;
+        if let Err(error) = lease.configure(routing, ipv6.is_some(), altname, mtu) {
+            if let Err(error) = lease.close(device) {
+                tracing::warn!("{error}");
+            }
+            return Err(error);
+        }
         Ok(lease)
     }
 
@@ -287,6 +314,7 @@ impl RoutingLease {
             netlink,
             index,
             altname: saved_altname,
+            table: _,
             rule: saved_rule,
             watched,
             vrf: saved_vrf,
@@ -432,6 +460,7 @@ impl RoutingLease {
     pub(super) fn set_altname(&self, altname: Option<&str>) -> io::Result<()> {
         if let Some(altname) = altname {
             validate_altname(altname)?;
+            retire::clear(&[altname], None);
         }
         let mut cleanup = lock(&self.cleanup);
         let Cleanup {
@@ -464,17 +493,20 @@ impl RoutingLease {
         Ok(())
     }
 
-    /// Remove the TUN, its rules and its watch, once, and drop its VRF: what
-    /// could not be removed is forgotten, and the first failure returned.
-    pub(super) fn close(&self) -> io::Result<()> {
+    /// Remove the TUN's rules and its watch, once, hand the TUN to the
+    /// retirer with a descriptor of `device`, its own, and drop its VRF:
+    /// what could not be removed is forgotten, and the first failure
+    /// returned. A TUN that the retirer cannot take is removed at once.
+    pub(super) fn close(&self, device: BorrowedFd<'_>) -> io::Result<()> {
         let mut cleanup = lock(&self.cleanup);
         let Cleanup {
             netlink,
             index,
+            table,
+            altname,
             rule,
             watched,
             vrf,
-            ..
         } = &mut *cleanup;
         let mut failure = None;
         if let Some(rule) = rule.take() {
@@ -498,22 +530,29 @@ impl RoutingLease {
                 )
             });
         }
-        if let Some(index) = index.take()
-            && let Err(error) = remove_link(netlink, index, &self.name)
-        {
-            failure.get_or_insert_with(|| context(error, format_args!("remove TUN {}", self.name)));
+        if let Some(index) = index.take() {
+            let retired = device.try_clone_to_owned().ok().map(|kept| {
+                let device = Device {
+                    name: self.name.clone(),
+                    altname: altname.clone(),
+                    table: *table,
+                    kind: Kind::Tun {
+                        _kept: File::from(kept),
+                    },
+                };
+                retire::retire(netlink, device)
+            });
+            if !matches!(retired, Some(Ok(())))
+                && let Err(error) = remove_link(netlink, index, &self.name)
+            {
+                failure.get_or_insert_with(|| {
+                    context(error, format_args!("remove TUN {}", self.name))
+                });
+            }
         }
         // The last of its TUNs and clones removes the VRF.
         drop(vrf.take());
         failure.map_or(Ok(()), Err)
-    }
-}
-
-impl Drop for RoutingLease {
-    fn drop(&mut self) {
-        if let Err(error) = self.close() {
-            tracing::warn!("{error}");
-        }
     }
 }
 

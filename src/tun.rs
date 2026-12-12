@@ -39,12 +39,15 @@
 //!
 //! `recv` and `send` exchange raw IP packets with Linux. A [`TunPort`] is
 //! `Clone`, for a task that reads it and one that writes. `close` removes
-//! the TUN and its routing at once, and so does dropping the last clone,
-//! which logs what it could not remove. Removal happens in the network
-//! namespace of the creation. A process that ends without running
-//! destructors, as on SIGKILL, leaves the rules or the VRF behind; the TUN
-//! goes with the process, and [`Vrf::create`] removes the VRF that such a
-//! process left.
+//! the TUN's rules at once and hands the TUN to a thread of the process,
+//! and so does dropping the last clone, which logs what it could not
+//! remove. The thread removes the devices of TUNs and VRFs in batches,
+//! which takes a fraction of the time that removing each alone takes, and
+//! [`retired`] waits for it. Removal happens in the network namespace of
+//! the creation. A process that ends before its devices are removed, or
+//! without running destructors, as on SIGKILL, leaves the rules or the VRF
+//! behind; the TUN goes with the process, and [`Vrf::create`] removes the
+//! VRF that such a process left.
 
 use crate::netlink::Netlink;
 use std::fmt;
@@ -55,10 +58,12 @@ use tokio::sync::watch;
 
 mod device;
 mod error;
+mod retire;
 mod routing;
 mod vrf;
 mod watcher;
 use device::TunDevice;
+pub use retire::retired;
 use routing::RoutingLease;
 pub use vrf::Vrf;
 
@@ -242,26 +247,40 @@ pub struct TunPort {
 }
 
 struct Inner {
-    // Routing must drop before the descriptor: cleanup still identifies the live device.
     routing: RoutingLease,
     device: TunDevice,
     index: u32,
 }
 
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if let Err(error) = self.routing.close(self.device.fd()) {
+            tracing::warn!("{error}");
+        }
+    }
+}
+
 impl TunPort {
     /// Create the TUN and set up its routing. A name already in use is an
     /// [`AlreadyExists`](io::ErrorKind::AlreadyExists) error. On any error,
-    /// what was set up is removed.
+    /// what was set up is removed. A device of this process that waits to
+    /// be removed, and has the name or the alternative name, or whose
+    /// routes are in the table, goes first.
     ///
     /// # Panics
     ///
     /// Outside a Tokio runtime.
     pub fn create(config: TunConfig) -> io::Result<Self> {
         routing::validate(&config)?;
+        let names: Vec<&str> = [Some(&*config.name), config.altname.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect();
+        retire::clear(&names, Some(routing::table_of(&config.routing)));
         let mut netlink = Netlink::new()?;
         let device = TunDevice::create(&config.name)?;
         let index = netlink.index_of(&config.name)?;
-        let routing = RoutingLease::create(config, netlink, index)?;
+        let routing = RoutingLease::create(config, netlink, index, device.fd())?;
         Ok(Self {
             inner: Arc::new(Inner {
                 routing,
@@ -323,17 +342,19 @@ impl TunPort {
         self.inner.routing.set_altname(altname)
     }
 
-    /// Remove the TUN, its addresses and routes, and its rules, in the
-    /// network namespace where it was created; its VRF goes with the last
-    /// of its TUNs and clones. The other clones of the port then observe
-    /// `recv` and `send` errors.
+    /// Remove the TUN's rules, and hand the TUN, with its addresses and
+    /// routes, to the thread that removes the devices of TUNs and VRFs in
+    /// batches ([`retired`]), in the network namespace where it was
+    /// created; its VRF goes with the last of its TUNs and clones. Once the
+    /// TUN is removed, the other clones of the port observe `recv` and
+    /// `send` errors.
     ///
     /// It tries each of them once, and returns the first failure: what
     /// could not be removed is not tried again. This blocks while waiting
     /// for netlink acknowledgements and requires `CAP_NET_ADMIN` in the
     /// creation namespace.
     pub fn close(&self) -> io::Result<()> {
-        self.inner.routing.close()
+        self.inner.routing.close(self.inner.device.fd())
     }
 }
 

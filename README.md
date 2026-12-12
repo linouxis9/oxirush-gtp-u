@@ -439,6 +439,20 @@ A program that reads the TUN itself makes it with `TunPort::create`, calls
 `add_link_local` once it carries what the TUN gives, and learns the
 addresses from `ipv6_addresses`.
 
+A TUN that closes and a VRF whose last clone goes are removed in the
+background, by a thread of the process that removes them in batches: each
+batch is one deletion of a device group, which Linux makes in one pass.
+`tun::retired` waits for them, which a process does before it ends, or it
+leaves its VRFs. Linux still waits twice for RCU readers for each VRF that
+it removes: 1,000 UEs, each with a TUN in its own VRF, took 27 s to go on a
+host of 16 CPUs with Linux 7.0, against 60 s one device at a time. On a
+host that runs thousands of UEs in VRFs, `rcupdate.rcu_expedited=1` on the
+kernel command line, or `echo 1 > /sys/kernel/rcu_expedited`, shortens
+those waits, at the cost of an interrupt of every CPU at each wait for RCU
+readers on the host: the same 1,000 UEs then took 6 s, against 34 s. This
+crate sets nothing of the host. A TUN of policy mode, with no VRF, goes
+fastest.
+
 ## Carry the tunnel in the kernel
 
 With the `ebpf` feature, on Linux 6.6, eBPF programs carry the IPv4 and
@@ -563,6 +577,9 @@ fn main() -> std::io::Result<()> {
   payload.
 - Off Linux, `tun` and `ebpf` add nothing; `ebpf` also adds nothing on 32-bit
   x86 and on big-endian targets.
+- Linux waits for RCU readers twice for each VRF that it removes
+  (`vrf_dev_uninit`, drivers/net/vrf.c), even when it removes many at
+  once: about 25 ms a VRF, unless the host expedites RCU.
 
 ## Performance
 

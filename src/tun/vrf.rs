@@ -1,6 +1,7 @@
 //! A UE's VRF, which the TUNs of its sessions share.
 
 use super::error::context;
+use super::retire::{self, Device, Kind};
 use super::routing::{remove_link, validate_name, validate_table, write_setting};
 use crate::netlink::Netlink;
 use crate::path::lock;
@@ -24,9 +25,11 @@ const ALIAS: &str = "oxirush-gtp-u UE";
 /// VRF's own: no other VRF may have it, and its two routes go with the VRF.
 ///
 /// Clones share the VRF, and each TUN in it holds one: the last clone to go
-/// removes it, in the network namespace of its creation. A UE that keeps a
-/// clone while it has a TUN, and drops it with its last TUN, has its VRF
-/// as long as it has a TUN.
+/// hands it to the thread that removes the devices of TUNs and VRFs in
+/// batches, in the network namespace of its creation
+/// ([`retired`](super::retired)). A UE that keeps a clone while it has a
+/// TUN, and drops it with its last TUN, has its VRF as long as it has a
+/// TUN.
 ///
 /// ```no_run
 /// use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig, TunPort, Vrf};
@@ -81,10 +84,14 @@ impl Vrf {
     /// [`AlreadyExists`](io::ErrorKind::AlreadyExists) error, which names
     /// that VRF. The unreachable routes that a table has without a VRF, which
     /// a process that ended while it removed its VRF left, are replaced.
+    ///
+    /// A device of that name, or a VRF of that table, that this process
+    /// left and that waits to be removed goes first.
     pub fn create(name: impl Into<String>, table: u32) -> io::Result<Self> {
         let name = name.into();
         validate_name(&name)?;
         validate_table(table)?;
+        retire::clear(&[&name], Some(table));
         let mut netlink = Netlink::new()?;
         let index = match netlink.add_vrf(&name, table) {
             Err(error) if error.raw_os_error() == Some(libc::EEXIST) => {
@@ -258,7 +265,7 @@ fn remove_stale(netlink: &mut Netlink, name: &str) -> io::Result<()> {
 }
 
 /// Remove the unreachable routes of `table`, VRF `name`'s.
-fn remove_routes(netlink: &mut Netlink, table: u32, name: &str) {
+pub(super) fn remove_routes(netlink: &mut Netlink, table: u32, name: &str) {
     for ipv6 in [false, true] {
         match netlink.delete_unreachable_default_route(ipv6, table) {
             // Gone already, or no IPv6 in the kernel.
@@ -281,6 +288,15 @@ impl Drop for Inner {
             .netlink
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let device = Device {
+            name: self.name.clone(),
+            altname: None,
+            table: self.table,
+            kind: Kind::Vrf,
+        };
+        if retire::retire(netlink, device).is_ok() {
+            return;
+        }
         match remove_link(netlink, self.index, &self.name) {
             Ok(()) => remove_routes(netlink, self.table, &self.name),
             Err(error) => tracing::warn!("remove VRF {}: {error}", self.name),

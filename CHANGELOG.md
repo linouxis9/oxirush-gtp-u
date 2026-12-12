@@ -27,6 +27,8 @@ All notable changes to `oxirush-gtp-u` are recorded here.
 - The feature `tree`: an `Icmpv6` converts to a tree whose members are named
   as the RFCs name the fields, and back, on the engine of oxirush-utils,
   which `oxirush_gtp_u::tree` re-exports.
+- `tun::retired`: wait until the devices of the TUNs and VRFs that the
+  process dropped are removed, and say how many are left.
 - `ReceiveStats::ce_on_not_ect`: the G-PDUs marked Congestion Experienced
   around an IP packet that is not ECN-capable, which an endpoint drops
   (RFC 6040 §4.2).
@@ -73,6 +75,15 @@ All notable changes to `oxirush-gtp-u` are recorded here.
 
 ### Changed
 
+- A TUN that closes and a VRF that goes are removed by a thread of the
+  process, in batches: each batch puts its devices in a device group of the
+  process and deletes the group, which Linux does in one pass. 1,000 UEs,
+  each with a TUN in its own VRF, took 60 s to remove one device at a time,
+  and take 27 s, most of it the VRFs' own waits for RCU readers; 34 s and
+  6 s where the host expedites RCU. A TUN or a VRF made with
+  the name, the alternative name or the table of one that waits comes
+  after it. The minimum `libc` is 0.2.171, and Linux before 5.14 removes
+  each device at once, as before.
 - The fast path carries the IPv6 packets of a TUN both ways, in G-PDUs over
   IPv4, as it carries its IPv4 packets. `decap` leaves to userspace an
   ICMPv6 Echo Reply, a Router Solicitation, a Router Advertisement, an

@@ -116,6 +116,14 @@ fn exists(name: &str) -> bool {
         .success()
 }
 
+/// Whether device `name` is gone, once the devices that this process
+/// dropped are removed.
+fn gone(name: &str) -> bool {
+    let left = oxirush_gtp_u::tun::retired(std::time::Duration::from_secs(30));
+    assert_eq!(left, 0, "{left} devices still to remove after 30 s");
+    !exists(name)
+}
+
 /// A Router Advertisement from `fe80::1` to all nodes, with a router
 /// lifetime: a Prefix Information option for `prefix`/64, the MTU option of
 /// 1,400, and a Route Information option for `route`/48 if there is one.
@@ -429,7 +437,7 @@ async fn a_tun_in_a_vrf_solicits_a_router_once_it_has_its_link_local_and_takes_e
 
     // The TUN was the VRF's last holder.
     drop(port);
-    assert!(!exists(name) && !exists("208930000000001"));
+    assert!(gone(name) && gone("208930000000001"));
 }
 
 #[tokio::test]
@@ -454,7 +462,7 @@ async fn a_tun_has_the_mtu_that_it_is_given() {
     let config = TunConfig::new(name, policy(addresses, 105)).with_mtu(1279);
     let error = TunPort::create(config).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
-    assert!(!exists(name));
+    assert!(gone(name));
     let addresses = Addresses::ipv4([10, 45, 0, 2].into());
     let config = TunConfig::new(name, policy(addresses, 105)).with_mtu(576);
     let port = TunPort::create(config).unwrap();
@@ -618,9 +626,9 @@ async fn a_ue_s_sessions_share_its_vrf_which_goes_with_the_last() {
     // or 14 digits is not.
     let error = Vrf::create("2089300000000012", 100).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-    assert!(!exists("2089300000000012"));
+    assert!(gone("2089300000000012"));
     drop(Vrf::create("20893000000001", 101).unwrap());
-    assert!(!exists("20893000000001"));
+    assert!(gone("20893000000001"));
 
     let vrf = Vrf::create("208930000000001", 100).unwrap();
     let details = ip(&["-d", "link", "show", "208930000000001"]);
@@ -658,7 +666,7 @@ async fn a_ue_s_sessions_share_its_vrf_which_goes_with_the_last() {
     drop(a);
     assert!(exists("208930000000001"));
     drop(b);
-    assert!(!exists("208930000000001"));
+    assert!(gone("208930000000001"));
 }
 
 #[tokio::test]
@@ -708,7 +716,7 @@ async fn a_vrf_that_an_ended_process_left_is_removed_first() {
         assert!(exists(name));
     }
     drop(vrf);
-    assert!(!exists("208930000000001"));
+    assert!(gone("208930000000001"));
 }
 
 /// The routes of `table`, of both families, one a line.
@@ -734,9 +742,10 @@ async fn a_vrf_s_table_is_its_own_and_goes_with_it() {
     let error = Vrf::create("208930000000002", 110).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
     assert!(error.to_string().contains("208930000000001"), "{error}");
-    assert!(!exists("208930000000002"));
+    assert!(gone("208930000000002"));
     assert_eq!(routes("110").len(), 2, "{:?}", routes("110"));
     drop(vrf);
+    assert!(gone("208930000000001"));
     assert_eq!(routes("110"), Vec::<String>::new());
 
     // The routes of a process that ended between the removal of its VRF
@@ -788,6 +797,7 @@ async fn a_vrf_s_table_is_its_own_and_goes_with_it() {
     assert_eq!(routes("111"), Vec::<String>::new());
     assert_eq!(routes("112").len(), 2, "{:?}", routes("112"));
     drop(vrf);
+    assert!(gone("208930000000003"));
     assert_eq!(routes("112"), Vec::<String>::new());
 }
 
@@ -805,7 +815,7 @@ async fn an_altname_names_the_tun_for_a_human() {
         let config = TunConfig::new("oxu0000000106", policy(addresses, 106)).with_altname(altname);
         let error = TunPort::create(config).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{altname:?}");
-        assert!(!exists("oxu0000000106"));
+        assert!(gone("oxu0000000106"));
     }
 }
 

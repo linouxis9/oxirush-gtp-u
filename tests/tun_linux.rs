@@ -141,6 +141,14 @@ fn exists(name: &str) -> bool {
     unsafe { libc::if_nametoindex(name.as_ptr()) != 0 }
 }
 
+/// Whether device `name` is gone, once the devices that this process
+/// dropped are removed.
+fn gone(name: &str) -> bool {
+    let left = oxirush_gtp_u::tun::retired(std::time::Duration::from_secs(30));
+    assert_eq!(left, 0, "{left} devices still to remove after 30 s");
+    !exists(name)
+}
+
 fn rules() -> String {
     let output = std::process::Command::new("ip")
         .args(["-4", "rule", "show"])
@@ -254,7 +262,7 @@ async fn replacing_an_attached_session_closes_its_old_tun() {
     // Reprovisioning the TEID must not carry the old UE's N6 into it.
     upf.set_session(Session::new(1, 4, peer, 9)).unwrap();
     assert!(
-        !exists("oxreplace"),
+        gone("oxreplace"),
         "replacement session inherited the old TUN"
     );
 }
@@ -280,7 +288,7 @@ async fn shutting_down_the_upf_closes_attachments_and_rejects_new_ones() {
     assert!(exists("oxshutdown"));
     other.shutdown().await.unwrap();
     assert!(!other.is_running());
-    assert!(!exists("oxshutdown"));
+    assert!(gone("oxshutdown"));
     assert_eq!(
         other.attach_tun(1, config).unwrap_err().kind(),
         io::ErrorKind::BrokenPipe
@@ -364,7 +372,7 @@ async fn ue_policy_routes_the_ue_s_traffic_through_the_tun() {
         answer_ping(&port, address, destination)
     );
     port.close().unwrap();
-    assert!(!exists("oxp0"));
+    assert!(gone("oxp0"));
     assert!(!rules().contains("15001:"), "{}", rules());
     port.close().unwrap(); // again: nothing to do
 }
@@ -395,7 +403,7 @@ async fn clones_share_the_tun_which_goes_with_the_last_one() {
         answer_ping(&clone, address, destination)
     );
     drop(clone);
-    assert!(!exists("oxk0"));
+    assert!(gone("oxk0"));
     assert!(!rules().contains("15005:"), "{}", rules());
 }
 
@@ -416,8 +424,8 @@ async fn ue_vrf_routes_the_vrf_s_traffic_through_the_tun() {
         answer_ping(&port, address, destination)
     );
     drop(port);
-    assert!(!exists("oxv0"));
-    assert!(!exists("oxr0"));
+    assert!(gone("oxv0"));
+    assert!(gone("oxr0"));
 }
 
 #[tokio::test]
@@ -446,10 +454,10 @@ async fn rejects_names_in_use_and_cleans_up_a_failed_setup() {
     let error =
         TunPort::create(TunConfig::new("oxb0", policy(Ipv4Addr::new(198, 19, 0, 5)))).unwrap_err();
     assert!(error.to_string().contains("table 29003"), "{error}");
-    assert!(!exists("oxb0"));
+    assert!(gone("oxb0"));
     assert!(exists("oxa0"));
     drop(first);
-    assert!(!exists("oxa0"));
+    assert!(gone("oxa0"));
     for (name, routing) in [
         ("", policy(Ipv4Addr::LOCALHOST)),
         ("name-longer-than-15", policy(Ipv4Addr::LOCALHOST)),
@@ -513,7 +521,7 @@ async fn upf_tun_routes_the_kernel_s_reply_back_to_n3() {
         )
         .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
-    assert!(!exists("oxn1"));
+    assert!(gone("oxn1"));
     let addresses = (ue_address, Ipv4Addr::new(198, 18, 0, 1));
     let request = icmp::echo(addresses, icmp::REQUEST, 0x1234, 1, b"upf-tun");
     gnb.send(1, 1, request).await.unwrap();
@@ -534,7 +542,7 @@ async fn upf_tun_routes_the_kernel_s_reply_back_to_n3() {
     let echo = icmp::parse(&downlink.packet.payload).unwrap();
     assert_eq!(echo.payload, b"upf-tun");
     upf.remove_session(remote.teid);
-    assert!(!exists("oxn0"));
+    assert!(gone("oxn0"));
 }
 
 #[tokio::test]
@@ -595,7 +603,7 @@ async fn upf_routes_32_tun_sessions_without_crossing_teids() {
     // Dropping the last handle closes every TUN.
     drop(upf);
     for i in 1..=32u8 {
-        assert!(!exists(&format!("oxn{i}")));
+        assert!(gone(&format!("oxn{i}")));
     }
 }
 
@@ -624,7 +632,7 @@ async fn an_endpoint_carries_a_tunnel_s_tun_and_closes_it_with_the_tunnel() {
     // A TUN is a tunnel's: without the tunnel none is made.
     let error = gnb.attach_tun(1, 1, ue_tun("oxe1", 1)).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::NotFound);
-    assert!(!exists("oxe1"));
+    assert!(gone("oxe1"));
     let teid = gnb.install(1, 1, remote, Some(9)).unwrap();
     upf.set_session(Session::new(
         remote.teid,
@@ -637,7 +645,7 @@ async fn an_endpoint_carries_a_tunnel_s_tun_and_closes_it_with_the_tunnel() {
     // And a tunnel has one TUN.
     let error = gnb.attach_tun(1, 1, ue_tun("oxe2", 2)).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
-    assert!(exists("oxe1") && !exists("oxe2"));
+    assert!(exists("oxe1") && gone("oxe2"));
 
     // Both ways: the test UPF's echo service answers the ping.
     ping(&["-I", "198.19.1.1", "203.0.113.1"]).await;
@@ -666,7 +674,7 @@ async fn an_endpoint_carries_a_tunnel_s_tun_and_closes_it_with_the_tunnel() {
     assert_eq!(gnb.install(1, 1, remote, Some(5)).unwrap(), teid);
     ping(&["-I", "198.19.1.1", "203.0.113.1"]).await;
     gnb.remove(1, 1);
-    assert!(!exists("oxe1"));
+    assert!(gone("oxe1"));
     assert!(!rules().contains("15101:"), "{}", rules());
 }
 
@@ -686,13 +694,13 @@ async fn an_endpoint_s_tuns_close_with_a_ue_s_tunnels_shutdown_and_the_last_clon
             .unwrap();
     }
     gnb.remove_ran(1);
-    assert!(!exists("oxe1") && !exists("oxe2") && exists("oxe3"));
+    assert!(gone("oxe1") && gone("oxe2") && exists("oxe3"));
     // Shutting a clone down closes the rest, and no TUN is made afterwards.
     gnb.clone().shutdown().await.unwrap();
-    assert!(!exists("oxe3"));
+    assert!(gone("oxe3"));
     let error = gnb.attach_tun(2, 1, ue_tun("oxe3", 3)).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
-    assert!(!exists("oxe3"));
+    assert!(gone("oxe3"));
 
     let (gnb, _received) = Endpoint::bind("127.0.0.2:0".parse().unwrap())
         .await
@@ -703,7 +711,7 @@ async fn an_endpoint_s_tuns_close_with_a_ue_s_tunnels_shutdown_and_the_last_clon
     drop(gnb);
     assert!(exists("oxe4"));
     drop(clone);
-    assert!(!exists("oxe4"));
+    assert!(gone("oxe4"));
     assert!(!rules().contains("15104:"), "{}", rules());
 }
 
@@ -771,5 +779,5 @@ async fn close_wakes_a_reader() {
         .unwrap();
     assert!(read.is_err());
     assert!(port.send(&[0x45; 20]).await.is_err());
-    assert!(!exists("oxw0"));
+    assert!(gone("oxw0"));
 }

@@ -106,6 +106,14 @@ fn exists(name: &str) -> bool {
     unsafe { libc::if_nametoindex(name.as_ptr()) != 0 }
 }
 
+/// Whether device `name` is gone, once the devices that this process
+/// dropped are removed.
+fn gone(name: &str) -> bool {
+    let left = oxirush_gtp_u::tun::retired(std::time::Duration::from_secs(30));
+    assert_eq!(left, 0, "{left} devices still to remove after 30 s");
+    !exists(name)
+}
+
 /// The TCX programs of `interface` in one direction.
 fn programs(interface: &str, direction: TcAttachType) -> usize {
     SchedClassifier::query_tcx(interface, direction)
@@ -475,7 +483,7 @@ async fn a_tunnel_is_carried_in_the_kernel_once_its_tun_sent_through_userspace()
     ip(&["link", "set", "oxs0000cafeb", "up"]);
     let before = stages();
     let fast_path = FastPath::load().unwrap();
-    assert!(!exists("oxs0000deada"));
+    assert!(gone("oxs0000deada"));
     assert!(exists("oxs0000beefa") && exists("oxs0000f00da") && exists("oxs0000cafeb"));
     let stage: Vec<String> = stages()
         .into_iter()
@@ -583,7 +591,7 @@ async fn a_tunnel_is_carried_in_the_kernel_once_its_tun_sent_through_userspace()
     drop(gnb);
     drop(fast_path);
     detached("lo", TcAttachType::Ingress);
-    assert!(!exists(&stage));
+    assert!(gone(&stage));
 }
 
 #[tokio::test]
@@ -2529,7 +2537,7 @@ async fn a_tun_that_the_endpoint_attached_is_short_cut_by_its_index() {
 
     fast_path.remove_tun(tun);
     gnb.remove(1, 1);
-    assert!(!exists("oxu1"));
+    assert!(gone("oxu1"));
     assert_eq!(format!("{fast_path:?}"), "FastPath { tuns: 0 }");
 }
 
