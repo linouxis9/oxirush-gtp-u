@@ -121,6 +121,12 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   which a promiscuous N3 interface receives and Linux drops, and in a frame
   of a VLAN, which Linux gives the VLAN's interface. It carried both, and
   the TUN dropped the second as a frame of a VLAN that it does not have.
+- `deliver` takes from the stage only a frame whose destination address is
+  all zeros, as `decap` writes it. It took any frame whose source address
+  began with `02:00`, which a frame that the far end sends of its own has
+  when Linux draws such an address for it (one in 16,384), and sent it to
+  the device whose index the address spelled. The ends of the stage have
+  fixed addresses, `02:01:00:00:00:01` and `…:02`, and no ARP.
 
 ## 0.3.1 - 2026-12-05
 

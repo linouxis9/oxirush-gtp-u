@@ -85,7 +85,11 @@
 //!   TUNs apart. Where Linux refuses these settings, `load` warns, and the
 //!   TCP packets go to their TUN as they come.
 //! - `deliver`, at the ingress of the stage's near end, sends what `decap`
-//!   sent through the stage, merged, to its TUN.
+//!   sent through the stage, merged, to its TUN: a frame whose destination
+//!   address is all zeros and whose source address is `02:00` and the TUN's
+//!   index. The stage's ends have the addresses `02:01:00:00:00:01` and
+//!   `…:02` and no ARP, so that no frame of their own is taken for one of
+//!   `decap`.
 //!
 //! The N3 interface of a tunnel is the one Linux routes it through, from the
 //! endpoint's address to the peer's: the loopback interface for a peer on the

@@ -1511,6 +1511,60 @@ async fn a_g_pdu_in_a_frame_that_is_not_for_this_host_is_not_carried() {
     assert_eq!(fast_path.stats().downlink_packets, 0);
 }
 
+/// `deliver` takes from the stage what `decap` sent through it, whose
+/// destination address is all zeros, and nothing else: not a frame of the
+/// far end's own, which Linux sends to a group or to a neighbour, whatever
+/// its source address.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn the_stage_delivers_only_what_decap_sent_through_it() {
+    isolate();
+    let fast_path = FastPath::load().unwrap();
+    let (_gnb, _peer, port, _) = short_cut_tunnel(&fast_path, 0x6201).await;
+    let application = UdpSocket::bind((UE, 4000)).await.unwrap();
+    let server = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 9);
+    let packet = ip::udp(server, SocketAddrV4::new(UE, 4000), b"merged").unwrap();
+    let far = CString::new(stages()[1].clone()).unwrap();
+    // The source address that `decap` writes: 02:00 and the TUN's index.
+    let source = [&[2, 0][..], &port.index().to_be_bytes()].concat();
+    let frame = |destination: [u8; 6]| [&destination[..], &source, &[0x08, 0x00], &packet].concat();
+    let mut datagram = [0; 64];
+
+    inject_on(&far, &frame([0; 6]));
+    let size = timeout(SECOND, application.recv(&mut datagram))
+        .await
+        .expect("the stage did not deliver what decap sends through it")
+        .unwrap();
+    assert_eq!(&datagram[..size], b"merged");
+
+    // To a neighbour: the near end takes the frame for another host's.
+    inject_on(&far, &frame([2, 0x42, 0, 0, 0, 1]));
+    let quiet = timeout(Duration::from_millis(300), application.recv(&mut datagram)).await;
+    assert!(
+        quiet.is_err(),
+        "the stage delivered a frame that decap did not send"
+    );
+}
+
+/// The ends of the stage have addresses of their own, whose first two
+/// octets are not those that `decap` writes, and no ARP.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn the_ends_of_the_stage_have_addresses_apart_from_decap_s_and_no_arp() {
+    isolate();
+    let _fast_path = FastPath::load().unwrap();
+    let ends = stages();
+    let addresses: Vec<String> = (ends.iter())
+        .map(|end| std::fs::read_to_string(format!("/sys/class/net/{end}/address")).unwrap())
+        .collect();
+    assert_eq!(addresses, ["02:01:00:00:00:01\n", "02:01:00:00:00:02\n"]);
+    for end in &ends {
+        let flags = std::fs::read_to_string(format!("/sys/class/net/{end}/flags")).unwrap();
+        let flags = u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16).unwrap();
+        assert_ne!(flags & libc::IFF_NOARP as u32, 0, "{end} has ARP");
+    }
+}
+
 /// The ones' complement sum of `octets`, as a checksum.
 fn internet_checksum(octets: &[u8]) -> u16 {
     let sum = octets

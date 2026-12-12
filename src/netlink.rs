@@ -329,19 +329,23 @@ impl Netlink {
     }
 
     /// Create veth `name` with its other end `peer`, both with the largest
-    /// MTU: whatever enters one end must be let through the other.
+    /// MTU: whatever enters one end must be let through the other. They
+    /// have no ARP, and the addresses `02:01:00:00:00:01` and `…:02`.
     #[cfg(fast_path)]
     pub fn add_veth(&mut self, name: &str, peer: &str) -> io::Result<()> {
         use netlink_packet_route::link::InfoVeth;
         let mtu = u32::from(u16::MAX);
-        let mut far = LinkMessage::default();
-        far.attributes.push(LinkAttribute::IfName(peer.to_owned()));
-        far.attributes.push(LinkAttribute::Mtu(mtu));
-        let mut message = LinkMessage::default();
-        message
-            .attributes
-            .push(LinkAttribute::IfName(name.to_owned()));
-        message.attributes.push(LinkAttribute::Mtu(mtu));
+        let end = |name: &str, last: u8| {
+            let mut end = LinkMessage::default();
+            end.header.flags = LinkFlags::Noarp;
+            end.header.change_mask = LinkFlags::Noarp;
+            end.attributes.push(LinkAttribute::IfName(name.to_owned()));
+            end.attributes.push(LinkAttribute::Mtu(mtu));
+            (end.attributes).push(LinkAttribute::Address(vec![2, 1, 0, 0, 0, last]));
+            end
+        };
+        let far = end(peer, 2);
+        let mut message = end(name, 1);
         message.attributes.push(LinkAttribute::LinkInfo(vec![
             LinkInfo::Kind(InfoKind::Veth),
             LinkInfo::Data(InfoData::Veth(InfoVeth::Peer(far))),

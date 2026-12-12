@@ -472,13 +472,14 @@ pub fn decap(ctx: TcContext) -> i32 {
 
 /// Ingress of the stage's near end: the TCP packets that `decap` sent
 /// through the stage, merged, go to the TUN whose index their source
-/// address holds.
+/// address holds. Their destination address is all zeros, which no frame
+/// that Linux sends has.
 #[classifier]
 pub fn deliver(ctx: TcContext) -> i32 {
     let Some(header) = at::<ETH>(&ctx, 0) else {
         return NEXT;
     };
-    if header[6..8] != MERGED {
+    if header[..6] != [0; 6] || header[6..8] != MERGED {
         return NEXT;
     }
     let tun = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
