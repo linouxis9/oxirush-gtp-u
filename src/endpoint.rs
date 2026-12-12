@@ -9,10 +9,10 @@ use std::time::Duration;
 
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::{AbortHandle, JoinHandle};
-use tracing::{debug, trace};
+use tracing::{debug, trace, warn};
 
 use crate::ReceiveStats;
-use crate::datagram::DatagramSocket;
+use crate::datagram::{DatagramSocket, Received};
 #[cfg(all(target_os = "linux", feature = "tun"))]
 use crate::tun::{TunConfig, TunPort};
 use crate::types::Teid;
@@ -172,6 +172,14 @@ pub struct ReceivedPacket {
 /// [`suppressed_replies`](ReceiveStats::suppressed_replies), and one flooding
 /// peer can use up the replies owed to the others. What a peer causes is
 /// logged at the `debug` level.
+///
+/// The tunnels carry the ECN field of their packets as RFC 6040 has a
+/// tunnel endpoint carry it, on Linux: a G-PDU that the endpoint sends has
+/// its packet's ECN field (§4.1), and the Congestion Experienced mark of a
+/// G-PDU that it receives goes down to an ECN-capable packet (§4.2). A
+/// marked G-PDU around an IP packet that is not ECN-capable is dropped,
+/// counted in [`ce_on_not_ect`](ReceiveStats::ce_on_not_ect), and logged as
+/// a warning once for its tunnel.
 #[derive(Clone)]
 pub struct Endpoint {
     shared: Arc<Shared>,
@@ -682,7 +690,12 @@ async fn receive(
 ) -> io::Result<()> {
     let mut buffer = vec![0; 65536];
     loop {
-        let Some((packet, from)) = socket.receive(&mut buffer).await? else {
+        let Some(Received {
+            packet,
+            from,
+            congested_not_ect,
+        }) = socket.receive(&mut buffer).await?
+        else {
             continue;
         };
         trace!(
@@ -740,6 +753,19 @@ async fn receive(
                 continue;
             }
         };
+        if congested_not_ect {
+            socket.congested_not_ect();
+            if routes.first_congested_not_ect(key) {
+                let (ran_id, session_id) = key;
+                warn!(
+                    "N3 tunnel of RAN UE {ran_id} session {session_id}: {from} marked a G-PDU \
+                     Congestion Experienced around a packet that is not ECN-capable, which the \
+                     endpoint drops (RFC 6040 §4.2); the next ones of the tunnel are counted \
+                     (ce_on_not_ect)"
+                );
+            }
+            continue;
+        }
         // A tunnel's IP packets go to its TUN, if it has one. A G-PDU
         // without a T-PDU has only its extension headers to give, such as
         // a frame of a RAN protocol: it goes to the receiver.

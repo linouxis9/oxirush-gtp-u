@@ -24,6 +24,9 @@ All notable changes to `oxirush-gtp-u` are recorded here.
 - The feature `tree`: an `Icmpv6` converts to a tree whose members are named
   as the RFCs name the fields, and back, on the engine of oxirush-utils,
   which `oxirush_gtp_u::tree` re-exports.
+- `ReceiveStats::ce_on_not_ect`: the G-PDUs marked Congestion Experienced
+  around an IP packet that is not ECN-capable, which an endpoint drops
+  (RFC 6040 §4.2).
 - `Error::AddressFamilies`; the `Part`s of an IPv6 packet, of an ICMPv6
   message and of an option; the `Expected` of IPv6, ICMPv6 and Neighbor
   Discovery.
@@ -132,11 +135,16 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   turns the merges off. The G-PDUs of a peer share their addresses and
   ports: Linux merged them, `decap` left what it merged to userspace, and
   the downlink went through userspace with no word.
-- The fast path carries the ECN field of a tunnel's packets as RFC 6040 has
-  a tunnel carry it: `encap` copies the inner packet's ECN field into the
-  G-PDU's IPv4 header (§4.1), and `decap` passes a Congestion Experienced
-  mark of a G-PDU down to an inner packet that is ECT(0) or ECT(1) (§4.2),
-  IPv4 or IPv6. `encap` wrote 0, and `decap` lost the mark.
+- The tunnels carry the ECN field of their packets as RFC 6040 has a tunnel
+  carry it, on the fast path and in userspace alike: a G-PDU has its inner
+  packet's ECN field (§4.1), and the Congestion Experienced mark of a G-PDU
+  goes down to an inner packet that is ECT(0) or ECT(1), IPv4 or IPv6
+  (§4.2). A marked G-PDU around an IP packet that is not ECN-capable is
+  dropped and counted in `ReceiveStats::ce_on_not_ect`, and the endpoint
+  logs it once for its tunnel: `decap` leaves it to the endpoint. The
+  G-PDUs had the ECN field 0 and lost the mark. The endpoint and the
+  user-plane test peer read the outer ECN field by ancillary data on Linux,
+  and the feature `endpoint` needs `libc` there.
 
 ## 0.3.1 - 2026-12-05
 

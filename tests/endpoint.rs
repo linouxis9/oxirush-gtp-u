@@ -869,3 +869,75 @@ async fn releases_the_socket_when_dropped() {
     tokio::task::yield_now().await; // let the aborted task release its socket
     Endpoint::bind(address).await.unwrap();
 }
+
+/// The ECN field of a tunnel's packets, as RFC 6040 has a tunnel endpoint
+/// treat it: the uplink G-PDU has its packet's ECN field (§4.1); the
+/// Congestion Experienced mark of a downlink G-PDU goes down to an
+/// ECN-capable packet, and a packet that is not ECN-capable is dropped and
+/// counted (§4.2).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_ecn_field_crosses_the_tunnel_both_ways() {
+    use std::os::fd::AsRawFd;
+    let (endpoint, mut received, peer, local_teid) = setup().await;
+    let option = |name: libc::c_int, value: libc::c_int| {
+        // SAFETY: an int and its length.
+        let status = unsafe {
+            libc::setsockopt(
+                peer.as_raw_fd(),
+                libc::IPPROTO_IP,
+                name,
+                (&raw const value).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(status, 0, "{}", io::Error::last_os_error());
+    };
+    // An IPv4 packet of ECN field `ecn`, with its header checksum.
+    let packet = |ecn: u8| {
+        let mut packet = vec![0x45, 0xb8 | ecn, 0, 20, 0, 0, 0, 0, 64, 59, 0, 0];
+        packet.extend_from_slice(&[203, 0, 113, 9, 198, 18, 0, 2]);
+        let sum = (packet.chunks(2))
+            .map(|word| u32::from(u16::from_be_bytes([word[0], word[1]])))
+            .sum::<u32>();
+        let sum = (sum & 0xffff) + (sum >> 16);
+        let sum = !((sum & 0xffff) + (sum >> 16)) as u16;
+        packet[10..12].copy_from_slice(&sum.to_be_bytes());
+        packet
+    };
+
+    // The peer reads the TOS octet of what it receives.
+    option(libc::IP_RECVTOS, 1);
+    for ecn in 0..4 {
+        endpoint.send(7, 1, packet(ecn)).await.unwrap();
+        let mut buffer = [0u8; 256];
+        let mut control = [0u64; 8];
+        let mut part = libc::iovec {
+            iov_base: buffer.as_mut_ptr().cast(),
+            iov_len: buffer.len(),
+        };
+        // SAFETY: plain data, for which all zeros is valid.
+        let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+        message.msg_iov = &raw mut part;
+        message.msg_iovlen = 1;
+        message.msg_control = control.as_mut_ptr().cast();
+        message.msg_controllen = size_of_val(&control);
+        timeout(WAIT, peer.readable()).await.unwrap().unwrap();
+        // SAFETY: the message points to buffers that outlive the call.
+        assert!(unsafe { libc::recvmsg(peer.as_raw_fd(), &raw mut message, 0) } > 0);
+        // SAFETY: the control message that recvmsg wrote: one octet.
+        let tos = unsafe { *libc::CMSG_DATA(libc::CMSG_FIRSTHDR(&raw const message)) };
+        assert_eq!(tos, ecn, "the uplink G-PDU of a packet of ECN field {ecn}");
+    }
+
+    // The peer marks what it sends Congestion Experienced.
+    option(libc::IP_TOS, 0b11);
+    let downlink = |ecn| Packet::downlink(local_teid, 9, packet(ecn));
+    send(&peer, &endpoint, &downlink(0b10)).await;
+    assert_eq!(delivered(&mut received).await.packet.payload, packet(0b11));
+    send(&peer, &endpoint, &downlink(0)).await;
+    send(&peer, &endpoint, &downlink(0b01)).await;
+    // The second goes, the first was dropped.
+    assert_eq!(delivered(&mut received).await.packet.payload, packet(0b11));
+    assert_eq!(endpoint.stats().ce_on_not_ect, 1);
+}

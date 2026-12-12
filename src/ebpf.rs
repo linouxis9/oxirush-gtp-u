@@ -63,8 +63,8 @@
 //!   identification of 0, and its UDP header port 2152 at both ends, as
 //!   what the endpoint's socket sends but for the identification; its mark
 //!   is 0 as theirs, whatever the inner packet's. Its ECN field is the inner
-//!   packet's, as RFC 6040 §4.1 has a tunnel copy it, where the endpoint's
-//!   socket sends 0. Its UDP checksum is 0,
+//!   packet's, as RFC 6040 §4.1 has a tunnel copy it, as the endpoint's
+//!   socket does. Its UDP checksum is 0,
 //!   where the socket's has one: IPv4 allows it, and TS 29.281 §4.4.2.0
 //!   asks for a checksum over IPv6 only.
 //! - `decap`, at the ingress of the N3 interface, delivers the G-PDUs of
@@ -75,8 +75,9 @@
 //!   and a frame of a VLAN, which Linux gives the VLAN's interface. A
 //!   G-PDU marked Congestion Experienced passes the mark down to an inner
 //!   packet that is ECN-capable, ECT(0) or ECT(1), as RFC 6040 §4.2 has a
-//!   tunnel do; an inner packet that is not keeps its field, as the
-//!   endpoint in userspace leaves every inner packet. It does not check the UDP
+//!   tunnel do, and the endpoint in userspace does too. It leaves to
+//!   userspace an inner packet that is not ECN-capable, which the endpoint
+//!   drops. It does not check the UDP
 //!   checksum, which a TCX program cannot: it is not told whether Linux or
 //!   the network card checked it, and that of a G-PDU from a socket of the
 //!   same host, on loopback or a veth, is still to be completed there. The

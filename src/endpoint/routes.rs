@@ -1,7 +1,7 @@
 //! The indexes of the endpoint's tunnel registry, and the tunnels' TUNs.
 
 use std::collections::hash_map::RandomState;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::io;
 use std::net::IpAddr;
@@ -77,6 +77,9 @@ struct Routes {
     teids: Teids,
     /// The TUNs of the tunnels that have one.
     tuns: HashMap<SessionKey, TunAttachment>,
+    /// The tunnels whose drop of a G-PDU marked Congestion Experienced
+    /// around a packet that is not ECN-capable was said.
+    congested_not_ect: HashSet<SessionKey>,
 }
 
 /// Where local TEIDs come from. The TEID alone identifies a tunnel, so one
@@ -218,6 +221,13 @@ impl RouteTable {
         Ok(())
     }
 
+    /// Whether tunnel `key` drops a G-PDU marked Congestion Experienced
+    /// around a packet that is not ECN-capable for the first time since it
+    /// was installed.
+    pub(super) fn first_congested_not_ect(&self, key: SessionKey) -> bool {
+        lock(&self.routes).congested_not_ect.insert(key)
+    }
+
     pub(super) fn route(&self, key: SessionKey) -> Option<Route> {
         lock(&self.routes).by_session.get(&key).copied()
     }
@@ -231,6 +241,7 @@ impl RouteTable {
         // The TUN closes once the lock is released: that is netlink I/O.
         let (route, _tun) = {
             let mut routes = lock(&self.routes);
+            routes.congested_not_ect.remove(&key);
             (routes.remove(key), routes.tuns.remove(&key))
         };
         route.map(|route| route.local_teid)
@@ -249,6 +260,9 @@ impl RouteTable {
             .iter()
             .filter_map(|key| routes.tuns.remove(key))
             .collect();
+        for key in &keys {
+            routes.congested_not_ect.remove(key);
+        }
         let teids: Vec<u32> = keys
             .into_iter()
             .filter_map(|key| routes.remove(key))

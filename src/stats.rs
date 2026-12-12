@@ -27,6 +27,10 @@ pub struct ReceiveStats {
     /// Responses not sent: past 1,000 a second from the socket, after a burst
     /// of 1,000.
     pub suppressed_replies: u64,
+    /// G-PDUs of a tunnel that the network marked Congestion Experienced
+    /// around an IP packet that is not ECN-capable, which a tunnel endpoint
+    /// drops (RFC 6040 §4.2): the network's marking, not a local drop.
+    pub ce_on_not_ect: u64,
 }
 
 #[derive(Default)]
@@ -40,6 +44,7 @@ pub(crate) struct Counters {
     pub(crate) unmatched_error_indications: AtomicU64,
     pub(crate) ignored_messages: AtomicU64,
     pub(crate) suppressed_replies: AtomicU64,
+    pub(crate) ce_on_not_ect: AtomicU64,
 }
 
 impl Counters {
@@ -54,6 +59,7 @@ impl Counters {
             unmatched_error_indications: self.unmatched_error_indications.load(Ordering::Relaxed),
             ignored_messages: self.ignored_messages.load(Ordering::Relaxed),
             suppressed_replies: self.suppressed_replies.load(Ordering::Relaxed),
+            ce_on_not_ect: self.ce_on_not_ect.load(Ordering::Relaxed),
         }
     }
 }

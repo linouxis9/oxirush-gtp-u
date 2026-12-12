@@ -28,7 +28,7 @@ use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinHandle};
 use tracing::{debug, warn};
 
-use crate::datagram::DatagramSocket;
+use crate::datagram::{DatagramSocket, Received};
 use crate::path::{self, lock};
 #[cfg(all(target_os = "linux", feature = "tun"))]
 use crate::tun::{TunConfig, TunPort};
@@ -525,7 +525,11 @@ async fn receive(
 ) -> io::Result<()> {
     let mut buffer = vec![0; 65536];
     loop {
-        let (packet, from) = match socket.receive(&mut buffer).await {
+        let Received {
+            packet,
+            from,
+            congested_not_ect,
+        } = match socket.receive(&mut buffer).await {
             Ok(Some(received)) => received,
             Ok(None) => continue,
             Err(error) => {
@@ -557,6 +561,15 @@ async fn receive(
                 packet.teid
             );
             socket.unknown_teid(packet.teid, from).await;
+            continue;
+        }
+        if congested_not_ect {
+            socket.congested_not_ect();
+            debug!(
+                "UPF dropped a G-PDU of TEID {:#010x} from {from} marked Congestion Experienced \
+                 around a packet that is not ECN-capable (RFC 6040 §4.2)",
+                packet.teid
+            );
             continue;
         }
         if !write_to_tun(&sessions, packet.teid, packet.payload).await

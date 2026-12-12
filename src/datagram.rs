@@ -12,7 +12,19 @@ use tracing::debug;
 
 use crate::path::{self, lock};
 use crate::stats::Counters;
-use crate::{Packet, ReceiveStats};
+use crate::{MessageType, Packet, ReceiveStats};
+
+mod ecn;
+
+/// A datagram that a socket received and that its role takes.
+pub(crate) struct Received<'a> {
+    pub(crate) packet: Packet<&'a [u8]>,
+    pub(crate) from: SocketAddr,
+    /// A G-PDU marked Congestion Experienced around an IP packet that is not
+    /// ECN-capable, which the role drops once it has found its tunnel
+    /// (RFC 6040 §4.2).
+    pub(crate) congested_not_ect: bool,
+}
 
 /// The socket and protocol processing, without a role's registry or task owner.
 /// Receive tasks may retain this value without retaining their own join handle.
@@ -77,6 +89,8 @@ impl DatagramSocket {
         }
         let socket = UdpSocket::bind(address).await?;
         let ipv6 = socket.local_addr()?.is_ipv6();
+        #[cfg(target_os = "linux")]
+        ecn::receive_ecn(&socket, ipv6)?;
         Ok(Self {
             socket,
             ipv6,
@@ -100,12 +114,16 @@ impl DatagramSocket {
     /// Receive one datagram. Malformed and path-management messages are handled
     /// here and return `None`; the role handles the remaining message types.
     /// The payload borrows the caller's buffer until it is forwarded or observed.
+    ///
+    /// The inner packet of a G-PDU that the network marked Congestion
+    /// Experienced takes the mark where it is ECN-capable, as RFC 6040 §4.2
+    /// has a tunnel endpoint do.
     pub(crate) async fn receive<'a>(
         &self,
         buffer: &'a mut [u8],
-    ) -> io::Result<Option<(Packet<&'a [u8]>, SocketAddr)>> {
-        let (size, from) = loop {
-            match self.socket.recv_from(buffer).await {
+    ) -> io::Result<Option<Received<'a>>> {
+        let (size, from, outer) = loop {
+            match self.receive_ecn(buffer).await {
                 Ok(received) => break received,
                 Err(error) if path::transient(&error) => continue,
                 Err(error) => return Err(error),
@@ -114,6 +132,8 @@ impl DatagramSocket {
         self.counters
             .received_datagrams
             .fetch_add(1, Ordering::Relaxed);
+        let congested_not_ect = outer == ecn::CE && ecn::congested(&mut buffer[..size]);
+        let buffer: &'a [u8] = buffer;
         let packet = match Packet::decode_borrowed(&buffer[..size]) {
             Ok(packet) => packet,
             Err(error) => {
@@ -129,10 +149,24 @@ impl DatagramSocket {
             self.counters.path_messages.fetch_add(1, Ordering::Relaxed);
             return Ok(None);
         }
-        Ok(Some((packet, path::canonical(from))))
+        Ok(Some(Received {
+            packet,
+            from: path::canonical(from),
+            congested_not_ect,
+        }))
     }
 
-    /// Encode `packet` and send it to `to`.
+    /// A datagram into `buffer`: its length, its source and its outer ECN
+    /// field.
+    async fn receive_ecn(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr, u8)> {
+        #[cfg(target_os = "linux")]
+        return ecn::receive(&self.socket, buffer).await;
+        #[cfg(not(target_os = "linux"))]
+        return (self.socket.recv_from(buffer).await).map(|(size, from)| (size, from, 0));
+    }
+
+    /// Encode `packet` and send it to `to`. A G-PDU's outer ECN field is
+    /// its inner packet's, as RFC 6040 §4.1 has a tunnel endpoint copy it.
     pub(crate) async fn send<P: AsRef<[u8]>>(
         &self,
         packet: &Packet<P>,
@@ -141,8 +175,23 @@ impl DatagramSocket {
         let bytes = packet
             .encode()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        self.socket.send_to(&bytes, self.destination(to)).await?;
+        let to = self.destination(to);
+        let ecn = match packet.message_type {
+            MessageType::G_PDU => ecn::of(packet.payload.as_ref()),
+            _ => 0,
+        };
+        #[cfg(target_os = "linux")]
+        if ecn != 0 {
+            return ecn::send(&self.socket, &bytes, to, ecn).await;
+        }
+        self.socket.send_to(&bytes, to).await?;
         Ok(())
+    }
+
+    /// Count a G-PDU that the role drops for RFC 6040 §4.2
+    /// ([`Received::congested_not_ect`]).
+    pub(crate) fn congested_not_ect(&self) {
+        (self.counters.ce_on_not_ect).fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn destination(&self, address: SocketAddr) -> SocketAddr {
@@ -235,7 +284,7 @@ mod tests {
             .unwrap();
         let mut buffer = [0; 64];
         let payload_start = buffer.as_ptr().wrapping_add(8);
-        let (packet, from) = socket.receive(&mut buffer).await.unwrap().unwrap();
+        let Received { packet, from, .. } = socket.receive(&mut buffer).await.unwrap().unwrap();
         assert_eq!(packet.payload, b"payload");
         assert_eq!(packet.payload.as_ptr(), payload_start);
         assert_eq!(from, peer.local_addr().unwrap());

@@ -405,7 +405,9 @@ pub fn decap(ctx: TcContext) -> i32 {
     // its flow dissector for it on this CPU, which carries all of a UPF's
     // downlink.
     // Congestion Experienced in the G-PDU's ECN field, which goes down to an
-    // inner packet that is ECN-capable (RFC 6040 §4.2).
+    // inner packet that is ECN-capable (RFC 6040 §4.2). An inner packet that
+    // is not, Not-ECT, goes to userspace, which drops it, counts it and says
+    // so once for its tunnel.
     let congested = h[ip + 1] & 0b11 == 0b11;
     // The first two octets of an inner packet that takes the mark.
     let (flags, hash, tcp, marked) = match inner[0] >> 4 {
@@ -431,8 +433,12 @@ pub fn decap(ctx: TcContext) -> i32 {
             let tcp = protocol == IPPROTO_TCP
                 && fragment == 0
                 && has_payload(&ctx, ETH + size + header, segment);
-            // ECT(1) or ECT(0) in the last two bits of the TOS octet.
-            let capable = matches!(inner[1] & 0b11, 0b01 | 0b10);
+            // The ECN field, the last two bits of the TOS octet.
+            let ecn = inner[1] & 0b11;
+            if congested && ecn == 0 {
+                return pass;
+            }
+            let capable = matches!(ecn, 0b01 | 0b10);
             let marked = (congested && capable).then_some([inner[0], inner[1]]);
             (BPF_F_ADJ_ROOM_DECAP_L3_IPV4, hash, tcp, marked)
         }
@@ -479,9 +485,13 @@ pub fn decap(ctx: TcContext) -> i32 {
             }
             let segment = u32::from(inner[4]) << 8 | u32::from(inner[5]);
             let tcp = protocol == IPPROTO_TCP && has_payload(&ctx, ETH + size + IPV6, segment);
-            // ECT(1) or ECT(0) in the last two bits of the traffic class,
-            // the fifth and sixth bits of the second octet.
-            let capable = matches!(inner[1] >> 4 & 0b11, 0b01 | 0b10);
+            // The ECN field, the last two bits of the traffic class: the
+            // fifth and sixth bits of the second octet.
+            let ecn = inner[1] >> 4 & 0b11;
+            if congested && ecn == 0 {
+                return pass;
+            }
+            let capable = matches!(ecn, 0b01 | 0b10);
             let marked = (congested && capable).then_some([inner[0], inner[1]]);
             (BPF_F_ADJ_ROOM_DECAP_L3_IPV6, hash, tcp, marked)
         }

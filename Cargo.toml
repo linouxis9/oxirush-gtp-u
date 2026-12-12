@@ -15,7 +15,7 @@ exclude = ["/.cargo", "/.github", "/.gitignore", "/benches", "/ebpf/.gitignore",
 [features]
 default = ["endpoint"]
 # The Tokio N3 endpoint and the user-plane test peer.
-endpoint = ["dep:tokio", "dep:tracing"]
+endpoint = ["dep:tokio", "dep:tracing", "dep:libc"]
 # Linux TUN devices and their routing, set up over rtnetlink.
 tun = [
     "endpoint",

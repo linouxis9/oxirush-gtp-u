@@ -1337,6 +1337,19 @@ async fn a_packet_whose_short_cut_ends_on_its_way_is_left_to_userspace() {
     assert_eq!(stats.uplink_packets + read, sent);
 }
 
+/// Have Linux deliver to the sockets of this namespace an injected frame
+/// from a loopback address ([`inject`]): it drops one that does not come
+/// from this host's own output otherwise, as a local source
+/// (`accept_local`) and as one of 127.0.0.0/8 (`route_localnet`).
+fn deliver_injected_frames() {
+    for device in ["all", "lo"] {
+        for setting in ["accept_local", "route_localnet"] {
+            let path = format!("/proc/sys/net/ipv4/conf/{device}/{setting}");
+            std::fs::write(path, "1").unwrap();
+        }
+    }
+}
+
 /// Send `frame` out of the loopback interface, which receives it as from a
 /// peer, with whatever its headers have.
 fn inject(frame: &[u8]) {
@@ -1578,13 +1591,17 @@ async fn the_ends_of_the_stage_have_addresses_apart_from_decap_s_and_no_arp() {
 /// endpoint treat it in its normal mode: `encap` copies the inner packet's
 /// into the G-PDU's IPv4 header (§4.1), whose DSCP stays 0, and `decap`
 /// passes a Congestion Experienced mark of the G-PDU down to an inner packet
-/// that is ECN-capable (§4.2), whose IPv4 checksum it brings up to date.
+/// that is ECN-capable (§4.2), whose IPv4 checksum it brings up to date. It
+/// leaves to the endpoint a packet that is not, which the endpoint drops
+/// and counts.
 #[tokio::test]
 #[ignore = "needs root"]
 async fn the_ecn_field_crosses_the_tunnel_both_ways() {
     isolate();
     let fast_path = FastPath::load().unwrap();
-    let (_gnb, peer, _port, teid) = short_cut_tunnel(&fast_path, 0x6301).await;
+    let (gnb, peer, _port, teid) = short_cut_tunnel(&fast_path, 0x6301).await;
+    // The G-PDUs that `decap` leaves reach the endpoint.
+    deliver_injected_frames();
     let application = UdpSocket::bind((UE, 4000)).await.unwrap();
     let server = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 9);
     let mut datagram = [0; 256];
@@ -1626,7 +1643,7 @@ async fn the_ecn_field_crosses_the_tunnel_both_ways() {
         SocketAddrV4::new(Ipv4Addr::LOCALHOST, 2152),
     );
     let tun = capture("oxu1");
-    let mut sent = 0;
+    let mut carried = 0;
     for outer in 0..4u8 {
         for inner in 0..4u8 {
             let mut packet = ip::udp(server, SocketAddrV4::new(UE, 4000), b"downlink").unwrap();
@@ -1637,12 +1654,14 @@ async fn the_ecn_field_crosses_the_tunnel_both_ways() {
             let mut g_pdu = ip::udp(from, to, &gtp).unwrap();
             g_pdu[1] = outer;
             inject(&[&[0; 12][..], &[0x08, 0x00], &checksummed(g_pdu)].concat());
-            // The UE takes each, so its IPv4 checksum adds up.
-            timeout(SECOND, application.recv(&mut datagram))
-                .await
-                .expect("the UE did not get the packet")
-                .unwrap();
-            sent += 1;
+            let taken = timeout(Duration::from_millis(300), application.recv(&mut datagram)).await;
+            if outer == 0b11 && inner == 0 {
+                assert!(taken.is_err(), "the UE got a Not-ECT packet under CE");
+                continue;
+            }
+            // The UE takes the others, so their IPv4 checksum adds up.
+            taken.expect("the UE did not get the packet").unwrap();
+            carried += 1;
         }
     }
     // An IPv6 packet of each ECN field in a G-PDU of CE, which no socket
@@ -1654,7 +1673,7 @@ async fn the_ecn_field_crosses_the_tunnel_both_ways() {
         let mut g_pdu = ip::udp(from, to, &gtp).unwrap();
         g_pdu[1] = 0b11;
         inject(&[&[0; 12][..], &[0x08, 0x00], &checksummed(g_pdu)].concat());
-        sent += 1;
+        carried += u64::from(inner != 0);
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
     let inner: Vec<u8> = (captured(&tun).iter())
@@ -1664,16 +1683,18 @@ async fn the_ecn_field_crosses_the_tunnel_both_ways() {
             _ => None,
         })
         .collect();
-    // Not-ECT stays Not-ECT; CE goes down to ECT(1) and ECT(0).
-    let expected = [
-        [0, 1, 2, 3],
-        [0, 1, 2, 3],
-        [0, 1, 2, 3],
-        [0, 3, 3, 3],
-        [0, 3, 3, 3],
+    // CE goes down to ECT(1) and ECT(0); a Not-ECT packet under CE is
+    // dropped.
+    let expected: [&[u8]; 5] = [
+        &[0, 1, 2, 3],
+        &[0, 1, 2, 3],
+        &[0, 1, 2, 3],
+        &[3, 3, 3],
+        &[3, 3, 3],
     ];
     assert_eq!(inner, expected.concat());
-    assert_eq!(fast_path.stats().downlink_packets, sent);
+    assert_eq!(fast_path.stats().downlink_packets, carried);
+    assert_eq!(gnb.stats().ce_on_not_ect, 2);
 }
 
 /// The ones' complement sum of `octets`, as a checksum.
