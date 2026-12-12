@@ -965,6 +965,16 @@ async fn only_plain_g_pdus_of_short_cut_tunnels_leave_userspace() {
 /// A UE's tunnel through a TUN on the fast path, to a peer on this host:
 /// the endpoint, the peer's socket and the TUN.
 async fn short_cut_tunnel(fast_path: &FastPath, teid: u32) -> (Endpoint, UdpSocket, TunPort, u32) {
+    short_cut_tunnel_with(fast_path, teid, |config| config).await
+}
+
+/// [`short_cut_tunnel`] through a TUN of the configuration that `tun` makes
+/// of the default.
+async fn short_cut_tunnel_with(
+    fast_path: &FastPath,
+    teid: u32,
+    tun: impl FnOnce(TunConfig) -> TunConfig,
+) -> (Endpoint, UdpSocket, TunPort, u32) {
     let (gnb, received) = Endpoint::bind("127.0.0.1:2152".parse().unwrap())
         .await
         .unwrap();
@@ -984,7 +994,7 @@ async fn short_cut_tunnel(fast_path: &FastPath, teid: u32) -> (Endpoint, UdpSock
         table: 29100,
         priority: 15100,
     };
-    let port = TunPort::create(TunConfig::new("oxu1", routing)).unwrap();
+    let port = TunPort::create(tun(TunConfig::new("oxu1", routing))).unwrap();
     fast_path.add_tun(port.index()).unwrap();
     shortcut(fast_path, &gnb, (1, 1), remote, Some(9), port.index()).unwrap();
     (gnb, peer, port, local_teid)
@@ -1235,6 +1245,36 @@ async fn a_packet_that_no_longer_fits_n3_once_its_mtu_shrank_is_left_to_userspac
     let stats = fast_path.stats();
     assert_eq!((stats.uplink_packets, stats.uplink_oversized), (1, 1));
     fast_path.follows_mtus().unwrap();
+}
+
+/// A packet that a helper refuses to make longer, which leaves it as it
+/// was, is the TUN's reader's: Linux lets a program make a packet that is
+/// not segmented as long as `BPF_SKB_MAX_LEN` (16,064 octets with pages of
+/// 4 KiB), so `uplink` cannot give a frame header to one of 17,000 octets,
+/// and `encap` cannot push the G-PDU's 44 octets of headers onto one of
+/// 16,040. `encap` is refused as well for the packet of a tunnel that the UE
+/// runs over its session, VXLAN or GRE, which Linux marks as encapsulated.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn a_packet_that_the_programs_cannot_make_longer_is_left_to_userspace() {
+    isolate();
+    let fast_path = FastPath::load().unwrap();
+    let mtu = |config: TunConfig| config.with_mtu(20000);
+    let (_gnb, _peer, port, _) = short_cut_tunnel_with(&fast_path, 0x5201, mtu).await;
+    let server = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 9);
+    let application = UdpSocket::bind((UE, 4000)).await.unwrap();
+    let mut packet = vec![0; 1 << 15];
+    for (length, fill) in [(16040, 1), (17000, 2)] {
+        let payload = vec![fill; length - 28];
+        application.send_to(&payload, server).await.unwrap();
+        let size = timeout(SECOND, port.recv(&mut packet))
+            .await
+            .expect("the TUN's reader did not get the packet")
+            .unwrap();
+        assert_eq!(ip::parse_udp(&packet[..size]).unwrap().2, payload);
+    }
+    let stats = fast_path.stats();
+    assert_eq!((stats.uplink_packets, stats.uplink_drops), (0, 0));
 }
 
 /// A packet that left the TUN for the stage while its tunnel's short-cut

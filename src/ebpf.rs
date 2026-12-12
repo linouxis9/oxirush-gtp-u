@@ -99,7 +99,11 @@
 //! G-PDUs, inner packets that are neither IPv4 nor IPv6, G-PDUs longer than
 //! the MTU of N3 (the socket fragments them), and ICMP and ICMPv6 Echo
 //! Replies, which a caller that pings through the endpoint expects on its
-//! receiver. In IPv6 they leave Router Solicitations and Advertisements
+//! receiver. In the uplink they leave a packet that Linux does not let them
+//! make longer: one that is not segmented and is longer than about 16 KiB
+//! (`BPF_SKB_MAX_LEN` less the headers), or one that Linux marks as
+//! encapsulated already, as some packets of a VXLAN or GRE tunnel that the
+//! UE runs over its session are. In IPv6 they leave Router Solicitations and Advertisements
 //! too, which a caller that asks for a prefix expects, and an inner packet
 //! with an extension header (RFC 8200 §4), behind which one of them may be.
 //! A fragment is left only when it is a part of an ICMP or ICMPv6 message,

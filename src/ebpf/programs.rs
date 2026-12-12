@@ -14,7 +14,7 @@ use aya_ebpf::bindings::bpf_adj_room_mode::BPF_ADJ_ROOM_MAC;
 use aya_ebpf::bindings::{
     BPF_F_ADJ_ROOM_DECAP_L3_IPV4, BPF_F_ADJ_ROOM_DECAP_L3_IPV6,
     BPF_F_ADJ_ROOM_ENCAP_L3_IPV4, BPF_F_ADJ_ROOM_ENCAP_L4_UDP, BPF_F_INGRESS, TC_ACT_SHOT,
-    TC_ACT_UNSPEC,
+    TC_ACT_UNSPEC, __sk_buff,
 };
 use aya_ebpf::helpers::{
     bpf_redirect, bpf_redirect_neigh, bpf_set_hash, bpf_skb_change_head, bpf_skb_change_type,
@@ -144,14 +144,29 @@ pub fn uplink(ctx: TcContext) -> i32 {
     // SAFETY: helpers on this program's packet. The helper zeroes the
     // header that it adds, whose addresses no one reads.
     unsafe {
-        if bpf_skb_change_head(skb, ETH as u32, 0) != 0
-            || ctx.store(ETH - 2, &ethertype.to_be_bytes(), 0).is_err()
-        {
+        // A packet that Linux does not let a program make longer, which the
+        // helper leaves as it was, goes to the TUN's reader.
+        if bpf_skb_change_head(skb, ETH as u32, 0) != 0 {
+            return NEXT;
+        }
+        if ctx.store(ETH - 2, &ethertype.to_be_bytes(), 0).is_err() {
             count(UPLINK_DROPS);
             return TC_ACT_SHOT as i32;
         }
         (*skb).mark = tun;
         bpf_redirect(STAGE.load(), 0) as i32
+    }
+}
+
+/// Send the packet of TUN `tun` back to the TUN, whose reader takes it:
+/// `uplink` leaves a packet of that mark alone. Egress of a TUN drops the
+/// Ethernet header.
+#[inline(always)]
+fn to_reader(skb: *mut __sk_buff, tun: u32) -> i32 {
+    // SAFETY: the context's packet, and a helper.
+    unsafe {
+        (*skb).mark = TO_READER;
+        bpf_redirect(tun, 0) as i32
     }
 }
 
@@ -169,12 +184,7 @@ pub fn encap(ctx: TcContext) -> i32 {
         }
         // Its short-cut ended after it left the TUN: the TUN's reader takes
         // it, as it takes what `uplink` leaves.
-        // SAFETY: the context is this program's packet. Egress of a TUN
-        // drops the Ethernet header.
-        return unsafe {
-            (*skb).mark = TO_READER;
-            bpf_redirect(tun, 0) as i32
-        };
+        return to_reader(skb, tun);
     };
     // SAFETY: a map value, valid for this run of the program.
     let up = unsafe { *up };
@@ -183,11 +193,7 @@ pub fn encap(ctx: TcContext) -> i32 {
     let size = (IP + UDP) as u32 + gtp;
     if inner + size > u32::from(up.mtu) {
         count(UPLINK_OVERSIZED);
-        // SAFETY: as above. Egress of a TUN drops the Ethernet header.
-        return unsafe {
-            (*skb).mark = TO_READER;
-            bpf_redirect(tun, 0) as i32
-        };
+        return to_reader(skb, tun);
     }
 
     // The headers as words of 32 bits, each written whole: an array of
@@ -228,10 +234,14 @@ pub fn encap(ctx: TcContext) -> i32 {
     ];
 
     let flags = u64::from(BPF_F_ADJ_ROOM_ENCAP_L3_IPV4 | BPF_F_ADJ_ROOM_ENCAP_L4_UDP);
-    let stored = ctx
-        .adjust_room(size as i32, BPF_ADJ_ROOM_MAC, flags)
-        .is_ok()
-        && if gtp == 8 {
+    // A packet that the helper leaves as it was goes to the TUN's reader:
+    // one that Linux does not let a program make longer, or that it marks
+    // as encapsulated already, as a packet of a VXLAN or GRE tunnel that
+    // the UE runs over its session may be.
+    if ctx.adjust_room(size as i32, BPF_ADJ_ROOM_MAC, flags).is_err() {
+        return to_reader(skb, tun);
+    }
+    let stored = if gtp == 8 {
             // SAFETY: the first 36 octets of `h`.
             ctx.store(ETH, unsafe { &*h.as_ptr().cast::<[u32; (IP + UDP + 8) / 4]>() }, 0)
                 .is_ok()

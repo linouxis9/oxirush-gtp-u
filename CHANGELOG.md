@@ -112,6 +112,11 @@ All notable changes to `oxirush-gtp-u` are recorded here.
 - A packet that left a TUN for the fast path while its short-cut ended goes
   to the TUN's reader. `encap` dropped it, so that a handover could lose an
   uplink packet.
+- A packet that Linux does not let the fast path make longer goes to the
+  TUN's reader: one that is not segmented and is longer than about 16 KiB,
+  and one that Linux marks as encapsulated, as some packets of a VXLAN or
+  GRE tunnel that the UE runs over its session are. `uplink` and `encap`
+  dropped it, though the helper that refused it had left it as it was.
 
 ## 0.3.1 - 2026-12-05
 
