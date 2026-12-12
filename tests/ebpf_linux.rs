@@ -2601,3 +2601,120 @@ fn the_sockets_of_a_bound_cgroup_go_through_its_device() {
     drop(bound);
     assert!(!cgroup.exists(), "{cgroup:?}");
 }
+
+/// Whether socket `socket` is bound to device `name`.
+fn socket_bound_to(socket: libc::c_int, name: &[u8]) -> bool {
+    let mut device = [0u8; libc::IFNAMSIZ];
+    let mut length = device.len() as libc::socklen_t;
+    // SAFETY: a buffer of the call's length.
+    let read = unsafe {
+        libc::getsockopt(
+            socket,
+            libc::SOL_SOCKET,
+            libc::SO_BINDTODEVICE,
+            device.as_mut_ptr().cast(),
+            &mut length,
+        )
+    };
+    let length = (length as usize).min(device.len());
+    read == 0 && device[..length].split(|&octet| octet == 0).next() == Some(name)
+}
+
+/// A socket of `kind` (`SOCK_DGRAM`, `SOCK_STREAM`) that connects to `port`
+/// of 192.0.2.1, or of 2001:db8::1 for `ipv6`.
+fn connected(kind: libc::c_int, ipv6: bool, port: u16) -> libc::c_int {
+    let family = if ipv6 { libc::AF_INET6 } else { libc::AF_INET };
+    // SAFETY: a new socket.
+    let socket = unsafe { libc::socket(family, kind | libc::SOCK_CLOEXEC, 0) };
+    connect(socket, ipv6, port);
+    socket
+}
+
+/// Connect `socket` to `port` of 192.0.2.1, or of 2001:db8::1 for `ipv6`.
+/// The connection fails, as the VRFs have no route, after the program bound
+/// the socket.
+fn connect(socket: libc::c_int, ipv6: bool, port: u16) {
+    // SAFETY: addresses of their length.
+    unsafe {
+        if ipv6 {
+            let mut address: libc::sockaddr_in6 = std::mem::zeroed();
+            address.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            address.sin6_port = port.to_be();
+            address.sin6_addr.s6_addr = [0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+            let length = size_of::<libc::sockaddr_in6>() as libc::socklen_t;
+            libc::connect(socket, (&raw const address).cast(), length);
+        } else {
+            let mut address: libc::sockaddr_in = std::mem::zeroed();
+            address.sin_family = libc::AF_INET as libc::sa_family_t;
+            address.sin_port = port.to_be();
+            address.sin_addr.s_addr = u32::from_be_bytes([192, 0, 2, 1]).to_be();
+            let length = size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            libc::connect(socket, (&raw const address).cast(), length);
+        }
+    }
+}
+
+/// The sockets of a program that connect take the devices of a spreading
+/// cgroup in turn, from the first, over TCP and UDP, IPv4 and IPv6: one to
+/// the DNS port stays on the first and takes no turn, and one that the
+/// program bound itself stays where it is.
+#[test]
+#[ignore = "needs root"]
+fn the_sockets_of_a_spreading_cgroup_take_its_devices_in_turn() {
+    isolate();
+    // The `/sys` of `isolate` hides the cgroups.
+    mount(Some(c"cgroup2"), c"/sys/fs/cgroup", Some(c"cgroup2"), 0);
+    let mut devices = Vec::new();
+    for (name, table) in [("oxv1", "100"), ("oxv2", "101"), ("oxv3", "102")] {
+        ip(&["link", "add", name, "type", "vrf", "table", table]);
+        ip(&["link", "set", name, "up"]);
+        let index = std::fs::read_to_string(format!("/sys/class/net/{name}/ifindex")).unwrap();
+        devices.push(index.trim().parse().unwrap());
+    }
+    let bound = oxirush_gtp_u::ebpf::BoundSockets::spread(&devices).unwrap();
+    let mut command = std::process::Command::new("true");
+    bound.enter(&mut command);
+    // SAFETY: the checks allocate nothing, and _exit is safe to call between
+    // a fork and an exec.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut command, || {
+            let (udp, tcp) = (libc::SOCK_DGRAM, libc::SOCK_STREAM);
+            // A socket that the program binds itself, before it connects.
+            let own = libc::socket(libc::AF_INET, udp | libc::SOCK_CLOEXEC, 0);
+            let name = b"oxv3\0";
+            let length = name.len() as libc::socklen_t;
+            libc::setsockopt(
+                own,
+                libc::SOL_SOCKET,
+                libc::SO_BINDTODEVICE,
+                name.as_ptr().cast(),
+                length,
+            );
+            let checks: [(libc::c_int, &[u8]); 8] = [
+                (connected(udp, false, 9), b"oxv1"),
+                (connected(udp, false, 53), b"oxv1"),
+                (connected(tcp, false, 5201), b"oxv2"),
+                (
+                    {
+                        connect(own, false, 9);
+                        own
+                    },
+                    b"oxv3",
+                ),
+                (connected(udp, true, 9), b"oxv3"),
+                (connected(tcp, true, 53), b"oxv1"),
+                (connected(udp, false, 9), b"oxv1"),
+                (connected(tcp, false, 9), b"oxv2"),
+            ];
+            let failed = checks
+                .iter()
+                .position(|&(socket, name)| !socket_bound_to(socket, name));
+            libc::_exit(failed.map_or(0, |check| check as i32 + 1))
+        });
+    }
+    assert_eq!(
+        command.status().unwrap().code(),
+        Some(0),
+        "the first check that failed"
+    );
+}

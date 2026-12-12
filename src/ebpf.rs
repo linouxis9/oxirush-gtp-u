@@ -13,7 +13,8 @@
 //!
 //! [`BoundSockets`] binds the sockets of a program, and of its children, to
 //! a TUN or to the VRF of TUNs, so that a program that knows nothing of
-//! them sends through a tunnel.
+//! them sends through a tunnel, or spreads them over the TUNs or the VRFs of
+//! several tunnels, in turn.
 //!
 //! ```no_run
 //! use oxirush_gtp_u::ebpf::FastPath;

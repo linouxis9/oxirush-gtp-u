@@ -1,5 +1,5 @@
 //! [`BoundSockets`]: a cgroup whose processes have their sockets bound to
-//! one device.
+//! one device, or spread over several.
 
 use std::fs::File;
 use std::io;
@@ -9,10 +9,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use aya::programs::{CgroupAttachMode, CgroupSock};
+use aya::maps::Array;
+use aya::programs::{CgroupAttachMode, CgroupSock, CgroupSockAddr};
 use aya::{Ebpf, EbpfLoader};
 
-/// The program of the cgroup, built from `src/ebpf/sockets.rs`.
+/// The programs of the cgroup, built from `src/ebpf/sockets.rs`.
 static OBJECT: &[u8] = aya::include_bytes_aligned!("sockets.o");
 
 /// A cgroup in which each socket that a process makes is bound to one
@@ -40,8 +41,32 @@ static OBJECT: &[u8] = aya::include_bytes_aligned!("sockets.o");
 /// # }
 /// ```
 ///
+/// [`spread`](Self::spread) gives the sockets of a program several devices,
+/// in turn: each socket that connects, over TCP or UDP, is bound to the
+/// next device. A socket that the program bound to another device stays
+/// there, and a socket to port 53, DNS, stays on the first device and takes
+/// no turn. So the first connection that a program makes, as the control
+/// connection of `iperf3`, goes through the first device, and the next
+/// ones through the others:
+///
+/// ```no_run
+/// use std::process::Command;
+/// use oxirush_gtp_u::ebpf::BoundSockets;
+///
+/// # fn main() -> std::io::Result<()> {
+/// // The indexes of the VRFs of five UEs' TUNs.
+/// let vrfs = [7, 9, 11, 13, 15];
+/// let bound = BoundSockets::spread(&vrfs)?;
+/// let mut iperf3 = Command::new("iperf3");
+/// // The control connection through the first, a stream through each other.
+/// iperf3.args(["-c", "198.18.0.1", "-P", "4"]);
+/// let status = bound.enter(&mut iperf3).status()?;
+/// # Ok(())
+/// # }
+/// ```
+///
 /// It needs `CAP_BPF` and `CAP_NET_ADMIN`, and the right to make a cgroup
-/// under the caller's own, which root has.
+/// under the caller's own, which root has; `spread` needs Linux 5.12.
 pub struct BoundSockets {
     cgroup: PathBuf,
     procs: File,
@@ -53,6 +78,26 @@ impl BoundSockets {
     /// Make a cgroup whose processes have their sockets bound to the device
     /// of index `device`.
     pub fn new(device: u32) -> io::Result<Self> {
+        Self::make(&[device])
+    }
+
+    /// Make a cgroup whose processes have their sockets spread over the
+    /// devices of indexes `devices`, in turn, from the first.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidInput`](io::ErrorKind::InvalidInput) for no device.
+    pub fn spread(devices: &[u32]) -> io::Result<Self> {
+        if devices.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "no device to spread over",
+            ));
+        }
+        Self::make(devices)
+    }
+
+    fn make(devices: &[u32]) -> io::Result<Self> {
         static MADE: AtomicU32 = AtomicU32::new(0);
         let name = format!(
             "oxirush-gtp-u-{}-{}",
@@ -77,23 +122,48 @@ impl BoundSockets {
             procs,
             ebpf: None,
         };
+        let count = u32::try_from(devices.len()).map_err(io::Error::other)?;
         let mut ebpf = EbpfLoader::new()
-            .override_global("DEVICE", &device, true)
+            .override_global("DEVICE", &devices[0], true)
+            .override_global("COUNT", &count, true)
+            .map_max_entries("DEVICES", count)
             .load(OBJECT)
             .map_err(load)?;
+        let mut table: Array<_, u32> = ebpf
+            .map_mut("DEVICES")
+            .ok_or_else(|| io::Error::other("no eBPF map DEVICES"))?
+            .try_into()
+            .map_err(load)?;
+        for (index, device) in (0..).zip(devices) {
+            table.set(index, device, 0).map_err(load)?;
+        }
+        let directory = File::open(&bound.cgroup)?;
+        let attached = |error: &dyn std::fmt::Display| {
+            let cgroup = bound.cgroup.display();
+            io::Error::other(format!("attach the socket programs to {cgroup}: {error}"))
+        };
         let program: &mut CgroupSock = ebpf
             .program_mut("bind_socket")
             .ok_or_else(|| io::Error::other("no eBPF program bind_socket"))?
             .try_into()
             .map_err(load)?;
         program.load().map_err(load)?;
-        let directory = File::open(&bound.cgroup)?;
         program
             .attach(&directory, CgroupAttachMode::Single)
-            .map_err(|error| {
-                let cgroup = bound.cgroup.display();
-                io::Error::other(format!("attach the socket program to {cgroup}: {error}"))
-            })?;
+            .map_err(|error| attached(&error))?;
+        if count > 1 {
+            for name in ["spread_connect4", "spread_connect6"] {
+                let program: &mut CgroupSockAddr = ebpf
+                    .program_mut(name)
+                    .ok_or_else(|| io::Error::other(format!("no eBPF program {name}")))?
+                    .try_into()
+                    .map_err(load)?;
+                program.load().map_err(load)?;
+                program
+                    .attach(&directory, CgroupAttachMode::Single)
+                    .map_err(|error| attached(&error))?;
+            }
+        }
         bound.ebpf = Some(ebpf);
         Ok(bound)
     }
@@ -172,7 +242,15 @@ mod tests {
         assert_eq!(&OBJECT[..4], b"\x7fELF");
         assert_eq!(OBJECT[5], 1);
         assert_eq!(u16::from_le_bytes([OBJECT[18], OBJECT[19]]), 247);
-        for name in ["bind_socket", "DEVICE"] {
+        for name in [
+            "bind_socket",
+            "spread_connect4",
+            "spread_connect6",
+            "DEVICE",
+            "COUNT",
+            "DEVICES",
+            "TURN",
+        ] {
             let symbol = format!("\0{name}\0");
             assert!(
                 OBJECT

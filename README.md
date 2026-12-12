@@ -525,6 +525,27 @@ fn main() -> std::io::Result<()> {
 
 The cgroup and its program go when `bound` does.
 
+`BoundSockets::spread` gives the sockets of a program several devices: each
+socket that connects is bound to the next one, in turn from the first. A
+socket to the DNS port stays on the first and takes no turn. So the
+control connection of `iperf3` goes through the first UE's VRF, and its
+streams through the others:
+
+```rust,no_run
+use std::process::Command;
+use oxirush_gtp_u::ebpf::BoundSockets;
+
+fn main() -> std::io::Result<()> {
+    let vrfs = [7, 9, 11, 13, 15]; // the indexes of five UEs' VRFs
+    let bound = BoundSockets::spread(&vrfs)?;
+    let mut iperf3 = Command::new("iperf3");
+    iperf3.args(["-c", "198.18.0.1", "-P", "4"]);
+    let status = bound.enter(&mut iperf3).status()?;
+    println!("{status}");
+    Ok(())
+}
+```
+
 ## Limits
 
 - It has no control plane: no NGAP, S1AP or PFCP.

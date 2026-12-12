@@ -10,6 +10,9 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   is bound to one device, a TUN or the VRF of TUNs, by an eBPF program of
   its own (`src/ebpf/sockets.rs`, built into `src/ebpf/sockets.o`). A
   `Command` that `enter` gives joins it before it runs its program.
+  `BoundSockets::spread` spreads the sockets that connect over several
+  devices, in turn from the first; a socket to the DNS port stays on the
+  first and takes no turn (Linux 5.12).
 - `icmp::Icmpv6`: an ICMPv6 message in its IPv6 packet, which encodes,
   decodes and checks its checksum over the pseudo-header. It has a type for
   the Router Solicitation and Advertisement and the Neighbor Solicitation
