@@ -68,7 +68,9 @@
 //! - `decap`, at the ingress of the N3 interface, delivers the G-PDUs of
 //!   short-cut tunnels to their TUN. It checks their IPv4 header as Linux
 //!   does before it delivers a datagram, its checksum and its total length,
-//!   and leaves to Linux one that Linux drops. It does not check the UDP
+//!   and leaves to Linux one that Linux drops. It leaves to Linux a frame
+//!   for another host's address, which a promiscuous interface receives,
+//!   and a frame of a VLAN, which Linux gives the VLAN's interface. It does not check the UDP
 //!   checksum, which a TCX program cannot: it is not told whether Linux or
 //!   the network card checked it, and that of a G-PDU from a socket of the
 //!   same host, on loopback or a veth, is still to be completed there. The

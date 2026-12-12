@@ -42,6 +42,7 @@ const IPPROTO_TCP: u8 = 6;
 const IPPROTO_UDP: u8 = 17;
 const IPPROTO_SCTP: u8 = 132;
 const PACKET_HOST: u32 = 0;
+const PACKET_OTHERHOST: u32 = 3;
 const GTPU_PORT: u16 = 2152;
 const G_PDU: u8 = 255;
 /// PDU Session Container extension header, TS 38.415.
@@ -268,9 +269,17 @@ pub fn decap(ctx: TcContext) -> i32 {
     let skb = ctx.skb.skb;
     let pass = NEXT;
     // SAFETY: the context is this program's packet.
-    let (protocol, segments) = unsafe { ((*skb).protocol, (*skb).gso_segs) };
-    // Up to an inner IPv4 header behind the shortest GTP-U header.
-    if protocol != u32::from(ETH_P_IP.to_be()) || segments > 1 {
+    let (protocol, segments, kind, vlan) =
+        unsafe { ((*skb).protocol, (*skb).gso_segs, (*skb).pkt_type, (*skb).vlan_present) };
+    // Linux delivers to no socket of this host a frame for another host's
+    // address, which a promiscuous interface receives, and gives a frame of
+    // a VLAN to the VLAN's interface, whose programs and routes apply: the
+    // TUN would drop the frame as one of a VLAN that it does not have.
+    if protocol != u32::from(ETH_P_IP.to_be())
+        || segments > 1
+        || kind == PACKET_OTHERHOST
+        || vlan != 0
+    {
         return pass;
     }
     // The headers are read where they are, in the linear part of the

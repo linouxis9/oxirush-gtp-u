@@ -117,6 +117,10 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   and one that Linux marks as encapsulated, as some packets of a VXLAN or
   GRE tunnel that the UE runs over its session are. `uplink` and `encap`
   dropped it, though the helper that refused it had left it as it was.
+- `decap` leaves to Linux a G-PDU in a frame for another host's address,
+  which a promiscuous N3 interface receives and Linux drops, and in a frame
+  of a VLAN, which Linux gives the VLAN's interface. It carried both, and
+  the TUN dropped the second as a frame of a VLAN that it does not have.
 
 ## 0.3.1 - 2026-12-05
 

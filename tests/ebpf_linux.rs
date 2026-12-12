@@ -1331,6 +1331,11 @@ async fn a_packet_whose_short_cut_ends_on_its_way_is_left_to_userspace() {
 /// Send `frame` out of the loopback interface, which receives it as from a
 /// peer, with whatever its headers have.
 fn inject(frame: &[u8]) {
+    inject_on(c"lo", frame);
+}
+
+/// Send `frame` out of interface `name`.
+fn inject_on(name: &CStr, frame: &[u8]) {
     // SAFETY: a new descriptor, closed below.
     let socket = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW, 0) };
     assert!(socket >= 0, "packet socket: {}", io::Error::last_os_error());
@@ -1339,7 +1344,7 @@ fn inject(frame: &[u8]) {
     address.sll_family = libc::AF_PACKET as u16;
     address.sll_protocol = (libc::ETH_P_IP as u16).to_be();
     // SAFETY: a C string.
-    address.sll_ifindex = unsafe { libc::if_nametoindex(c"lo".as_ptr()) } as i32;
+    address.sll_ifindex = unsafe { libc::if_nametoindex(name.as_ptr()) } as i32;
     address.sll_halen = 6;
     // SAFETY: the frame and the address outlive the call.
     let sent = unsafe {
@@ -1469,6 +1474,41 @@ async fn a_g_pdu_whose_ipv4_header_linux_refuses_is_not_carried() {
         assert!(quiet.is_err(), "the UE got what Linux refuses");
     }
     assert_eq!(fast_path.stats().downlink_packets, 1);
+}
+
+/// A G-PDU in a frame that is not for the N3 interface's own sockets is left
+/// to Linux: one for another host's address, which a promiscuous N3
+/// receives and Linux drops, and one of a VLAN, which Linux gives the VLAN's
+/// interface. `decap` carried both; the TUN dropped the second as a frame of
+/// a VLAN that it does not have.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn a_g_pdu_in_a_frame_that_is_not_for_this_host_is_not_carried() {
+    isolate();
+    let fast_path = FastPath::load().unwrap();
+    let (_gnb, _peer, _port, teid) = short_cut_tunnel(&fast_path, 0x6101).await;
+    let application = UdpSocket::bind((UE, 4000)).await.unwrap();
+    let server = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 9);
+    let inner = ip::udp(server, SocketAddrV4::new(UE, 4000), b"downlink").unwrap();
+    let gtp = Packet::downlink(teid, 9, inner).encode().unwrap();
+    let (peer, local) = (
+        SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 9), 2152),
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, 2152),
+    );
+    let outer = ip::udp(peer, local, &gtp).unwrap();
+    // The loopback interface's address is all zeros.
+    let other_host = [&[2, 0x42, 0, 0, 0, 1][..], &[0; 6], &[0x08, 0x00], &outer].concat();
+    let vlan = [&[0; 12][..], &[0x81, 0x00, 0x00, 0x05, 0x08, 0x00], &outer].concat();
+    let mut datagram = [0; 64];
+    for frame in [other_host, vlan] {
+        inject(&frame);
+        let quiet = timeout(Duration::from_millis(300), application.recv(&mut datagram)).await;
+        assert!(
+            quiet.is_err(),
+            "the UE got a G-PDU of a frame for another host"
+        );
+    }
+    assert_eq!(fast_path.stats().downlink_packets, 0);
 }
 
 /// The ones' complement sum of `octets`, as a checksum.
