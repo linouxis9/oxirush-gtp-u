@@ -1574,6 +1574,108 @@ async fn the_ends_of_the_stage_have_addresses_apart_from_decap_s_and_no_arp() {
     }
 }
 
+/// The ECN field of the packets of a tunnel, as RFC 6040 has a tunnel
+/// endpoint treat it in its normal mode: `encap` copies the inner packet's
+/// into the G-PDU's IPv4 header (§4.1), whose DSCP stays 0, and `decap`
+/// passes a Congestion Experienced mark of the G-PDU down to an inner packet
+/// that is ECN-capable (§4.2), whose IPv4 checksum it brings up to date.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn the_ecn_field_crosses_the_tunnel_both_ways() {
+    isolate();
+    let fast_path = FastPath::load().unwrap();
+    let (_gnb, peer, _port, teid) = short_cut_tunnel(&fast_path, 0x6301).await;
+    let application = UdpSocket::bind((UE, 4000)).await.unwrap();
+    let server = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 9);
+    let mut datagram = [0; 256];
+
+    // Not-ECT, ECT(1), ECT(0) and CE, each with a DSCP that stays inside.
+    let n3 = capture("lo");
+    for ecn in 0..4 {
+        let tos: libc::c_int = 0xb8 | ecn;
+        // SAFETY: an int and its length.
+        let status = unsafe {
+            libc::setsockopt(
+                std::os::fd::AsRawFd::as_raw_fd(&application),
+                libc::IPPROTO_IP,
+                libc::IP_TOS,
+                (&raw const tos).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(status, 0, "{}", io::Error::last_os_error());
+        application.send_to(b"uplink", server).await.unwrap();
+        timeout(SECOND, peer.recv(&mut datagram))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let mut outer: Vec<u8> = (captured(&n3).iter())
+        .filter(|frame| frame[12..14] == [0x08, 0x00] && frame[14 + 9] == 17)
+        .filter(|frame| frame[14 + 22..14 + 24] == [0x08, 0x68])
+        .map(|frame| frame[14 + 1])
+        .collect();
+    // The loopback interface shows each frame as sent and as received.
+    outer.dedup();
+    assert_eq!(outer, [0, 1, 2, 3]);
+    assert_eq!(fast_path.stats().uplink_packets, 4);
+
+    // A G-PDU of each ECN field around an inner packet of each.
+    let (from, to) = (
+        SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 9), 2152),
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, 2152),
+    );
+    let tun = capture("oxu1");
+    let mut sent = 0;
+    for outer in 0..4u8 {
+        for inner in 0..4u8 {
+            let mut packet = ip::udp(server, SocketAddrV4::new(UE, 4000), b"downlink").unwrap();
+            packet[1] = inner;
+            let gtp = Packet::downlink(teid, 9, checksummed(packet))
+                .encode()
+                .unwrap();
+            let mut g_pdu = ip::udp(from, to, &gtp).unwrap();
+            g_pdu[1] = outer;
+            inject(&[&[0; 12][..], &[0x08, 0x00], &checksummed(g_pdu)].concat());
+            // The UE takes each, so its IPv4 checksum adds up.
+            timeout(SECOND, application.recv(&mut datagram))
+                .await
+                .expect("the UE did not get the packet")
+                .unwrap();
+            sent += 1;
+        }
+    }
+    // An IPv6 packet of each ECN field in a G-PDU of CE, which no socket
+    // takes: the TUN has no IPv6.
+    for inner in 0..4u8 {
+        let mut packet = ipv6(SERVER6.ip().to_owned(), UE6, 59, &[]);
+        packet[1] = inner << 4;
+        let gtp = Packet::downlink(teid, 9, packet).encode().unwrap();
+        let mut g_pdu = ip::udp(from, to, &gtp).unwrap();
+        g_pdu[1] = 0b11;
+        inject(&[&[0; 12][..], &[0x08, 0x00], &checksummed(g_pdu)].concat());
+        sent += 1;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let inner: Vec<u8> = (captured(&tun).iter())
+        .filter_map(|packet| match packet[0] >> 4 {
+            4 if packet[22..24] == 4000u16.to_be_bytes() => Some(packet[1] & 0b11),
+            6 => Some(packet[1] >> 4 & 0b11),
+            _ => None,
+        })
+        .collect();
+    // Not-ECT stays Not-ECT; CE goes down to ECT(1) and ECT(0).
+    let expected = [
+        [0, 1, 2, 3],
+        [0, 1, 2, 3],
+        [0, 1, 2, 3],
+        [0, 3, 3, 3],
+        [0, 3, 3, 3],
+    ];
+    assert_eq!(inner, expected.concat());
+    assert_eq!(fast_path.stats().downlink_packets, sent);
+}
+
 /// The ones' complement sum of `octets`, as a checksum.
 fn internet_checksum(octets: &[u8]) -> u16 {
     let sum = octets

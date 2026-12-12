@@ -14,7 +14,7 @@ use aya_ebpf::bindings::bpf_adj_room_mode::BPF_ADJ_ROOM_MAC;
 use aya_ebpf::bindings::{
     BPF_F_ADJ_ROOM_DECAP_L3_IPV4, BPF_F_ADJ_ROOM_DECAP_L3_IPV6,
     BPF_F_ADJ_ROOM_ENCAP_L3_IPV4, BPF_F_ADJ_ROOM_ENCAP_L4_UDP, BPF_F_INGRESS, TC_ACT_SHOT,
-    TC_ACT_UNSPEC, __sk_buff,
+    BPF_F_RECOMPUTE_CSUM, TC_ACT_UNSPEC, __sk_buff,
 };
 use aya_ebpf::helpers::{
     bpf_redirect, bpf_redirect_neigh, bpf_set_hash, bpf_skb_change_head, bpf_skb_change_type,
@@ -197,12 +197,22 @@ pub fn encap(ctx: TcContext) -> i32 {
         return to_reader(skb, tun);
     }
 
+    // The ECN field of the inner packet, which the G-PDU's IPv4 header
+    // copies (RFC 6040 §4.1): the last two bits of the IPv4 TOS octet, or of
+    // the IPv6 traffic class, which spans the first two octets.
+    let ecn = match at::<2>(&ctx, ETH) {
+        Some(first) if first[0] >> 4 == 4 => u32::from(first[1] & 0b11),
+        Some(first) => u32::from(first[1] >> 4 & 0b11),
+        None => 0,
+    };
+
     // The headers as words of 32 bits, each written whole: an array of
     // octets would be zeroed first, a loop of an instruction an octet.
     let local = u32::from_be_bytes(up.local);
     let peer = u32::from_be_bytes(up.peer);
     let ip = [
-        0x4500 << 16 | (inner + size),
+        // Version 4, a header of 5 words, DSCP 0 and the inner ECN.
+        0x45 << 24 | ecn << 16 | (inner + size),
         // Don't fragment.
         0x4000,
         64 << 24 | u32::from(IPPROTO_UDP) << 16,
@@ -362,7 +372,11 @@ pub fn decap(ctx: TcContext) -> i32 {
     // TCP, UDP and SCTP, for the RPS of the TUN: Linux would otherwise run
     // its flow dissector for it on this CPU, which carries all of a UPF's
     // downlink.
-    let (flags, hash, tcp) = match inner[0] >> 4 {
+    // Congestion Experienced in the G-PDU's ECN field, which goes down to an
+    // inner packet that is ECN-capable (RFC 6040 §4.2).
+    let congested = h[ip + 1] & 0b11 == 0b11;
+    // The first two octets of an inner packet that takes the mark.
+    let (flags, hash, tcp, marked) = match inner[0] >> 4 {
         4 => {
             let header = usize::from(inner[0] & 0x0f) * 4;
             let protocol = inner[9];
@@ -385,7 +399,10 @@ pub fn decap(ctx: TcContext) -> i32 {
             let tcp = protocol == IPPROTO_TCP
                 && fragment == 0
                 && has_payload(&ctx, ETH + size + header, segment);
-            (BPF_F_ADJ_ROOM_DECAP_L3_IPV4, hash, tcp)
+            // ECT(1) or ECT(0) in the last two bits of the TOS octet.
+            let capable = matches!(inner[1] & 0b11, 0b01 | 0b10);
+            let marked = (congested && capable).then_some([inner[0], inner[1]]);
+            (BPF_F_ADJ_ROOM_DECAP_L3_IPV4, hash, tcp, marked)
         }
         6 => {
             let protocol = inner[6];
@@ -430,10 +447,34 @@ pub fn decap(ctx: TcContext) -> i32 {
             }
             let segment = u32::from(inner[4]) << 8 | u32::from(inner[5]);
             let tcp = protocol == IPPROTO_TCP && has_payload(&ctx, ETH + size + IPV6, segment);
-            (BPF_F_ADJ_ROOM_DECAP_L3_IPV6, hash, tcp)
+            // ECT(1) or ECT(0) in the last two bits of the traffic class,
+            // the fifth and sixth bits of the second octet.
+            let capable = matches!(inner[1] >> 4 & 0b11, 0b01 | 0b10);
+            let marked = (congested && capable).then_some([inner[0], inner[1]]);
+            (BPF_F_ADJ_ROOM_DECAP_L3_IPV6, hash, tcp, marked)
         }
         _ => return pass,
     };
+    let ipv4 = flags == BPF_F_ADJ_ROOM_DECAP_L3_IPV4;
+    if let Some([first, second]) = marked {
+        // An IPv4 header's checksum follows its TOS octet, and the sum of
+        // the header, which a network card's sum of the packet counts, is
+        // the same. An IPv6 header has no checksum: the card's sum follows
+        // the traffic class.
+        let at = ETH + size;
+        let mark = if ipv4 { 0b11 } else { 0b11 << 4 };
+        let new = [first, second | mark];
+        let (old, word) = (u16::from_ne_bytes([first, second]), u16::from_ne_bytes(new));
+        let changed = if ipv4 {
+            ctx.store(at + 1, &new[1], 0).is_ok()
+                && (ctx.l3_csum_replace(at + 10, old.into(), word.into(), 2)).is_ok()
+        } else {
+            ctx.store(at + 1, &new[1], u64::from(BPF_F_RECOMPUTE_CSUM)).is_ok()
+        };
+        if !changed {
+            return pass;
+        }
+    }
     let flags = u64::from(flags);
     if ctx
         .adjust_room(-(size as i32), BPF_ADJ_ROOM_MAC, flags)
@@ -455,7 +496,7 @@ pub fn decap(ctx: TcContext) -> i32 {
         // `deliver` did not take. A packet whose header could not be
         // written goes unmerged.
         let [a, b, c, d] = tun.to_be_bytes();
-        let [e, f] = if flags == u64::from(BPF_F_ADJ_ROOM_DECAP_L3_IPV4) {
+        let [e, f] = if ipv4 {
             ETH_P_IP.to_be_bytes()
         } else {
             ETH_P_IPV6.to_be_bytes()

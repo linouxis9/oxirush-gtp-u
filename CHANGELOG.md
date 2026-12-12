@@ -132,6 +132,11 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   turns the merges off. The G-PDUs of a peer share their addresses and
   ports: Linux merged them, `decap` left what it merged to userspace, and
   the downlink went through userspace with no word.
+- The fast path carries the ECN field of a tunnel's packets as RFC 6040 has
+  a tunnel carry it: `encap` copies the inner packet's ECN field into the
+  G-PDU's IPv4 header (§4.1), and `decap` passes a Congestion Experienced
+  mark of a G-PDU down to an inner packet that is ECT(0) or ECT(1) (§4.2),
+  IPv4 or IPv6. `encap` wrote 0, and `decap` lost the mark.
 
 ## 0.3.1 - 2026-12-05
 
