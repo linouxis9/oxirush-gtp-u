@@ -47,6 +47,28 @@ const GTPU_PORT: u16 = 2152;
 const G_PDU: u8 = 255;
 /// PDU Session Container extension header, TS 38.415.
 const PSC: u8 = 0x85;
+
+// The fields of a GTP-U header (TS 29.281 §5.1), by their offset.
+/// The flags: the version, the protocol type and the E, S and PN flags.
+const GTP_FLAGS: usize = 0;
+/// The message type.
+const GTP_TYPE: usize = 1;
+/// The length of what follows the first 8 octets.
+const GTP_LENGTH: usize = 2;
+const GTP_TEID: usize = 4;
+/// The type of the first extension header, the last of the optional fields
+/// that any of the E, S and PN flags brings.
+const GTP_NEXT_TYPE: usize = 11;
+/// The first extension header: its length in words of 4 octets, its
+/// contents, and the type of the next one in its last octet.
+const GTP_EXTENSION: usize = 12;
+
+/// The flags of version 1 and the protocol type GTP.
+const GTP_V1: u8 = 0x30;
+/// The flag of an extension header, which brings the optional fields.
+const GTP_E: u8 = 0x04;
+/// The E, S and PN flags, any of which brings the optional fields.
+const GTP_OPTIONAL: u8 = 0x07;
 /// The mark of a packet `encap` returns to its TUN, for the TUN's reader.
 const TO_READER: u32 = u32::MAX;
 /// What a program does not handle goes on to the next TCX program and to the
@@ -179,7 +201,7 @@ pub fn encap(ctx: TcContext) -> i32 {
     // SAFETY: the context is this program's packet.
     let tun = unsafe { (*skb).mark };
     let Some(up) = UPLINKS.get_ptr(&tun) else {
-        // Unmarked frames are the stage's own.
+        // A frame without a mark is one that the stage sends of its own.
         if tun == 0 {
             return TC_ACT_SHOT as i32;
         }
@@ -229,6 +251,7 @@ pub fn encap(ctx: TcContext) -> i32 {
     sum = !((sum & 0xffff) + (sum >> 16)) & 0xffff;
     // TS 29.281 §5.1: version 1, GTP; with the E flag, the three optional
     // fields and the container: UL PDU SESSION INFORMATION and the QFI.
+    let gtp_flags = u32::from(if gtp == 8 { GTP_V1 } else { GTP_V1 | GTP_E });
     let h: [u32; (IP + UDP + 16) / 4] = [
         ip[0].to_be(),
         ip[1].to_be(),
@@ -237,8 +260,7 @@ pub fn encap(ctx: TcContext) -> i32 {
         peer.to_be(),
         (u32::from(GTPU_PORT) << 16 | u32::from(GTPU_PORT)).to_be(),
         ((inner + UDP as u32 + gtp) << 16).to_be(),
-        (if gtp == 8 { 0x30u32 } else { 0x34 } << 24 | u32::from(G_PDU) << 16 | (inner + gtp - 8))
-            .to_be(),
+        (gtp_flags << 24 | u32::from(G_PDU) << 16 | (inner + gtp - 8)).to_be(),
         u32::from_ne_bytes(up.teid),
         u32::from(PSC).to_be(),
         (1 << 24 | 0x10 << 16 | u32::from(up.qfi) << 8).to_be(),
@@ -259,8 +281,9 @@ pub fn encap(ctx: TcContext) -> i32 {
         } else {
             ctx.store(ETH, &h, 0).is_ok()
         };
-    // SAFETY: helpers on this program's packet. The stage's far end took the
-    // frame for another host's: a loopback N3 would drop it as such.
+    // SAFETY: helpers on this program's packet. The far end of the stage
+    // took the frame for another host's, as its destination address is all
+    // zeros: a loopback N3 would drop it as such.
     unsafe {
         if !stored || bpf_skb_change_type(skb, PACKET_HOST) != 0 {
             count(UPLINK_DROPS);
@@ -308,33 +331,35 @@ pub fn decap(ctx: TcContext) -> i32 {
         return pass;
     }
     // Version 1, GTP. With any of the E, S and PN flags the three optional
-    // fields are present; the only extension header handled here is a PDU
-    // Session Container.
-    let flags = h[g];
-    if flags & 0xf0 != 0x30 || h[g + 1] != G_PDU {
+    // fields are present; the only extension header handled here is one PDU
+    // Session Container of one word, which no other follows.
+    let flags = h[g + GTP_FLAGS];
+    if flags & 0xf0 != GTP_V1 || h[g + GTP_TYPE] != G_PDU {
         return pass;
     }
-    let gtp = if flags & 0x07 == 0 {
+    let container = g + GTP_EXTENSION;
+    let gtp = if flags & GTP_OPTIONAL == 0 {
         8
-    } else if flags & 0x04 == 0 {
+    } else if flags & GTP_E == 0 {
         12
-    } else if h[g + 11] == PSC && h[g + 12] == 1 && h[g + 15] == 0 {
+    } else if h[g + GTP_NEXT_TYPE] == PSC && h[container] == 1 && h[container + 3] == 0 {
         16
     } else {
         return pass;
     };
-    // The decoder in userspace judges a message that is not as long as it says.
+    // A message that is not as long as its header says goes to userspace,
+    // whose decoder reports it.
     let datagram = u32::from(h[udp + 4]) << 8 | u32::from(h[udp + 5]);
-    let message = u32::from(h[g + 2]) << 8 | u32::from(h[g + 3]);
+    let message = u32::from(h[g + GTP_LENGTH]) << 8 | u32::from(h[g + GTP_LENGTH + 1]);
     if message + 8 + UDP as u32 != datagram {
         return pass;
     }
-    // The IPv4 header as Linux checks it before it delivers a datagram
-    // (ip_rcv), which it then does for one that is not as below: its
-    // checksum, and a total length that the frame holds and that is the
-    // UDP datagram's. The UDP checksum cannot be checked here: a TCX program
-    // is not told whether Linux checked it, and that of a G-PDU from a
-    // socket of this host is still to be completed.
+    // Linux checks the IPv4 header before it delivers a datagram (ip_rcv),
+    // and a G-PDU that fails these checks goes to Linux, which drops it: the
+    // header's checksum, and a total length that the frame holds and that is
+    // the UDP datagram's. The UDP checksum cannot be checked here: a TCX
+    // program is not told whether Linux checked it, and a G-PDU from a
+    // socket of this host may still have its checksum to complete.
     let mut sum = 0u32;
     let mut word = ip;
     while word < ip + IP {
@@ -349,7 +374,12 @@ pub fn decap(ctx: TcContext) -> i32 {
     }
     let key = DownlinkKey {
         local: [h[ip + 16], h[ip + 17], h[ip + 18], h[ip + 19]],
-        teid: [h[g + 4], h[g + 5], h[g + 6], h[g + 7]],
+        teid: [
+            h[g + GTP_TEID],
+            h[g + GTP_TEID + 1],
+            h[g + GTP_TEID + 2],
+            h[g + GTP_TEID + 3],
+        ],
     };
     let Some(tun) = DOWNLINKS.get_ptr(&key) else {
         return pass;
@@ -357,13 +387,15 @@ pub fn decap(ctx: TcContext) -> i32 {
     // SAFETY: a map value, valid for this run of the program.
     let tun = unsafe { *tun };
 
-    // ICMP Echo Replies stay in userspace, which hands them to the TUN and to
-    // whoever pings through the endpoint, and so does every fragment of an
-    // ICMP message, which userspace reassembles to read; in IPv6 the Router
-    // Solicitations and Advertisements too, for the words of a router, a
-    // packet with an extension header, behind which one of them may be, and
-    // a fragment of an ICMPv6 message or of a packet that begins with an
-    // extension header.
+    // These inner packets stay in userspace, which hands them to the TUN and
+    // to the callers of the endpoint that wait for them:
+    // - an ICMP or ICMPv6 Echo Reply, for a caller that pings through the
+    //   endpoint, and every fragment of an ICMP or ICMPv6 message, which
+    //   userspace reassembles to read;
+    // - an IPv6 Router Solicitation or Advertisement, for a caller that asks
+    //   for a prefix;
+    // - an IPv6 packet with an extension header, behind which one of these
+    //   may be, and a fragment of a packet that begins with one.
     let size = IP + UDP + gtp;
     let Some(inner) = at::<IP>(&ctx, ETH + size) else {
         return pass;
@@ -491,10 +523,10 @@ pub fn decap(ctx: TcContext) -> i32 {
     if tcp && far != 0 {
         // Through the stage, to be merged. GRO merges the packets of a flow
         // whose Ethernet headers are the same: the TUN's index in the
-        // source address keeps the flows of two TUNs apart. A destination
-        // that is not the near end's has Linux drop a packet there that
-        // `deliver` did not take. A packet whose header could not be
-        // written goes unmerged.
+        // source address keeps the flows of two TUNs apart. The destination
+        // address, all zeros, is not the near end's, so Linux drops there a
+        // packet that `deliver` did not take. A packet whose header could
+        // not be written goes unmerged.
         let [a, b, c, d] = tun.to_be_bytes();
         let [e, f] = if ipv4 {
             ETH_P_IP.to_be_bytes()
