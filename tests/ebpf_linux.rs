@@ -2927,3 +2927,67 @@ async fn tuns_and_vrfs_keep_off_the_chains_of_the_stage_and_n3() {
         );
     }
 }
+
+/// A UE's program that sends ten datagrams and a short one in one message
+/// of UDP_SEGMENT gets eleven G-PDUs on N3, each with its datagram and with
+/// its lengths and checksums right: Linux splits the message as it leaves
+/// the stage, before `encap`.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn the_datagrams_of_a_udp_segment_send_leave_as_g_pdus_each() {
+    isolate();
+    let fast_path = FastPath::load().unwrap();
+    let (_gnb, peer, _port, _teid) = short_cut_tunnel(&fast_path, 0x7301).await;
+    let application = UdpSocket::bind((UE, 4000)).await.unwrap();
+    let segment: libc::c_int = 100;
+    // SAFETY: an int and its length.
+    let status = unsafe {
+        libc::setsockopt(
+            std::os::fd::AsRawFd::as_raw_fd(&application),
+            libc::SOL_UDP,
+            libc::UDP_SEGMENT,
+            (&raw const segment).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(status, 0, "{}", io::Error::last_os_error());
+    let server = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 9);
+    let payload: Vec<u8> = (0..1050u32).map(|octet| (octet % 251) as u8).collect();
+    application.send_to(&payload, server).await.unwrap();
+    let mut datagram = [0; 2048];
+    for (index, expected) in payload.chunks(100).enumerate() {
+        let length = timeout(SECOND, peer.recv(&mut datagram))
+            .await
+            .unwrap_or_else(|_| panic!("G-PDU {index} did not come"))
+            .unwrap();
+        let g_pdu = &datagram[..length];
+        assert_eq!(g_pdu[..2], [0x34, 0xff]);
+        assert_eq!(
+            usize::from(u16::from_be_bytes([g_pdu[2], g_pdu[3]])),
+            length - 8
+        );
+        assert_eq!(g_pdu[4..8], 0x7301u32.to_be_bytes());
+        let inner = &g_pdu[16..];
+        assert_eq!(
+            usize::from(u16::from_be_bytes([inner[2], inner[3]])),
+            inner.len()
+        );
+        assert_eq!(
+            internet_checksum(&inner[..20]),
+            0,
+            "the IPv4 checksum of {index}"
+        );
+        let udp = &inner[20..];
+        assert_eq!(usize::from(u16::from_be_bytes([udp[4], udp[5]])), udp.len());
+        assert_eq!(&udp[8..], expected, "the datagram of G-PDU {index}");
+        let pseudo = [
+            &inner[12..20],
+            &[0, 17],
+            &(udp.len() as u16).to_be_bytes(),
+            udp,
+        ]
+        .concat();
+        assert_eq!(internet_checksum(&pseudo), 0, "the UDP checksum of {index}");
+    }
+    assert_eq!(fast_path.stats().uplink_packets, 11);
+}
