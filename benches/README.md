@@ -238,10 +238,13 @@ takes its device, with address 4, and is either:
   in one direction: the uplink's goodput is what the server acknowledged,
   the octets that the UE's program sent less those that its socket still
   holds, and the far side says what it received or sent (`far`);
-- or the generators of the downlink of one UPF, on `--far-gen-cpus` of the
-  far host, which this side asks for each trial's rate. The `rate` line
-  says the share of the far host's busiest CPU in the kernel at the rate
-  found (`far_busiest_cpu`), and `far_bound` where it is over 90 % or the
+- or, for the datagrams of one UPF, the UPF's port, which takes the
+  uplink's G-PDUs unread, and the generators of the downlink, on
+  `--far-gen-cpus` of the far host, which this side asks for each trial's
+  rate. The uplink is counted as the packets that the near side's device
+  transmitted, as with one host. The downlink's `rate` line says the share
+  of the far host's busiest CPU in the kernel at the rate found
+  (`far_busiest_cpu`), and `far_bound` where it is over 90 % or the
   generators offered under 95 % of the rate asked: the far host then bounds
   the rate, and the line gives no verdict on the path.
 

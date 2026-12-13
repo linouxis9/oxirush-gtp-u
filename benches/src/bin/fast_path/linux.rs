@@ -74,7 +74,8 @@ fn gnb_address() -> Ipv4Addr {
     n3_host(1)
 }
 
-/// The address of the uplink's G-PDUs, which the far side drops.
+/// The address of the uplink's G-PDUs on one host, which the far side
+/// drops.
 fn sink() -> Ipv4Addr {
     n3_host(2)
 }
@@ -84,7 +85,8 @@ fn peer() -> Ipv4Addr {
     n3_host(3)
 }
 
-/// The UPF of the TCP stream's tunnel, on the far side.
+/// The UPF on the far side: that of the TCP stream's tunnel, and with two
+/// hosts that of every tunnel.
 fn stream_upf() -> Ipv4Addr {
     n3_host(4)
 }
@@ -414,12 +416,12 @@ fn parse() -> Args {
             || if args.tcp {
                 args.tuns != 1
             } else {
-                args.directions[0] != Direction::Downlink || args.upfs != 1
+                args.upfs != 1
             })
     {
         usage(
             "two hosts need --n3, --far and --far-n3, and measure one direction: one TCP \
-             stream through one TUN, or the datagrams of one UPF downlink",
+             stream through one TUN, or the datagrams of one UPF",
         );
     }
     args
@@ -507,7 +509,13 @@ pub fn main() {
         for &direction in &args.directions {
             for &size in &args.sizes {
                 let case = match direction {
-                    Direction::Uplink => uplink(&args, &gnb, &far, &topology, size),
+                    Direction::Uplink => uplink(
+                        &args,
+                        &gnb,
+                        Some(far.net()),
+                        || topology.transmitted(),
+                        size,
+                    ),
                     Direction::Downlink => downlink(&args, &gnb, &far, &sink, size),
                 };
                 println!("{case}");
@@ -578,6 +586,12 @@ fn two_hosts(args: &Args, host: Far, started: SystemTime) {
     let mut far = FarHost::start(&n3.host, args, &gnb.teids[..args.tuns]);
     if args.tcp {
         println!("{}", remote_stream(args, &gnb, &mut far));
+    } else if args.directions[0] == Direction::Uplink {
+        // What N3 sent, as with one host: the far side's UPF takes it.
+        let sent = format!("/sys/class/net/{}/statistics/tx_packets", args.n3_name());
+        for &size in &args.sizes {
+            println!("{}", uplink(args, &gnb, None, || counter(&sent), size));
+        }
     } else {
         // The UEs' sockets of the downlink listen in every VRF, as with one
         // host.
@@ -746,10 +760,11 @@ fn far_stream(args: &Args, far: &Far, teid: u32) {
     far.run(move || drop(upf));
 }
 
-/// The far side of the downlink of one UPF: at each line `gen SIZE RATE
-/// SECONDS` of its input, its generators send the G-PDUs of every tunnel
-/// for SECONDS at RATE packets a second (`max`: as fast as they can) from
-/// the UPF's address, and it says `generated OFFERED`.
+/// The far side of the datagrams of one UPF: its sockets hold the UPF's
+/// port, where the uplink's G-PDUs stay unread. At each line `gen SIZE RATE
+/// SECONDS` of its input, its generators send the downlink's G-PDUs of
+/// every tunnel for SECONDS at RATE packets a second (`max`: as fast as
+/// they can) from the UPF's address, and it says `generated OFFERED`.
 fn far_generators(args: &Args, far: &Far, teids: &[u32]) {
     use std::io::Write;
     let threads = args.far_gen_cpus.len();
@@ -1309,7 +1324,7 @@ impl Gnb {
         for index in 0..=args.tuns {
             let peer = if index == args.tuns {
                 peer()
-            } else if args.tcp && index == 0 {
+            } else if args.n3.is_some() || args.tcp && index == 0 {
                 stream_upf()
             } else {
                 sink()
@@ -2286,8 +2301,16 @@ impl Meter<'_> {
     }
 }
 
-/// The uplink: the UE's programs send UDP datagrams through their TUNs.
-fn uplink(args: &Args, gnb: &Gnb, far: &Far, topology: &Topology, size: usize) -> String {
+/// The uplink: the UE's programs send UDP datagrams through their TUNs, and
+/// `transmitted` counts the G-PDUs that N3 sent. `far` is the `net`
+/// directory of the far namespace, where it is on this host.
+fn uplink(
+    args: &Args,
+    gnb: &Gnb,
+    far: Option<String>,
+    transmitted: impl Fn() -> u64,
+    size: usize,
+) -> String {
     let (sockets, datagram) = if args.backend == Backend::Direct {
         // The G-PDUs as the fast path sends them, from one gNB socket.
         let sockets: Vec<OwnedFd> = (0..args.app_cpus.len())
@@ -2325,11 +2348,7 @@ fn uplink(args: &Args, gnb: &Gnb, far: &Far, topology: &Topology, size: usize) -
             .collect();
         (sockets, vec![0x5a; payload * args.udp_segment])
     };
-    let meter = Meter {
-        args,
-        gnb,
-        far: Some(far.net()),
-    };
+    let meter = Meter { args, gnb, far };
     let threads = args.app_cpus.len();
     let run = |rate: Option<f64>, seconds: f64| {
         meter.trial(
@@ -2355,7 +2374,7 @@ fn uplink(args: &Args, gnb: &Gnb, far: &Far, topology: &Topology, size: usize) -
                     })
                     .collect()
             },
-            || topology.transmitted(),
+            &transmitted,
         )
     };
     meter.search(Direction::Uplink, size, run)
