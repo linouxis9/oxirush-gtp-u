@@ -153,8 +153,10 @@ carry, which must be more than the tunnels carry.
 Each case is one line of JSON:
 
 - `setup`: the time to make the TUNs and their tunnels, and to put them on
-  the fast path, and what the host's slab memory grew by meanwhile, per TUN
-  (`slab_kb_per_tun`, from `/proc/meminfo`);
+  the fast path (`seconds`), the time until the last TUN's `uplink` was on
+  (`uplinks_seconds`: `add_tun` returns before), and what the host's slab
+  memory grew by meanwhile, per TUN (`slab_kb_per_tun`, from
+  `/proc/meminfo`);
 - `teardown`: the time from the drop of the tunnels and the TUNs to the end
   of the removal of the TUNs and their VRFs (`tun::retired`);
 - `program`: each program's verified instructions, its translated and

@@ -117,9 +117,13 @@
 //! to it on a thread of its own, which blocks for milliseconds: until it is
 //! there, the downlink through that interface goes through userspace;
 //! `steer` comes after `decap`, on the same thread.
-//! `add_tun` attaches `uplink` to its TUN, in the caller's thread. Neither
-//! attach holds what `shortcut` and `end_shortcut` wait for, so a task that
-//! short-cuts tunnels never waits for a program being attached.
+//! `add_tun` returns at once, and a thread of the fast path attaches
+//! `uplink` to the TUNs, one after another in their order: Linux waits for
+//! RCU readers in each attach while it holds RTNL. Until a TUN has it, the
+//! TUN's reader takes its uplink, while `decap` carries its downlink
+//! ([`FastPathStats::uplinks_waiting`]). Neither attach holds what
+//! `shortcut` and `end_shortcut` wait for, so a task that short-cuts tunnels
+//! never waits for a program being attached.
 //!
 //! The programs leave to userspace: other messages than G-PDUs, unknown
 //! TEIDs, extension headers other than one PDU Session Container, fragmented
@@ -249,6 +253,15 @@ pub struct FastPathStats {
     pub steered_seconds: u64,
     /// The times that `steer` began or stopped to steer.
     pub steering_turns: u64,
+    /// TUNs on the fast path whose `uplink` program is not on yet
+    /// ([`FastPath::add_tun`]): their readers take their uplink.
+    pub uplinks_waiting: u64,
+    /// TUNs whose `uplink` program could not be attached: their readers
+    /// take their uplink for as long as they are on the fast path.
+    pub uplink_attach_failures: u64,
+    /// TUNs that [`FastPath::remove_tun`] took off before their `uplink`
+    /// was on: their readers took all their uplink.
+    pub uplinks_removed_waiting: u64,
 }
 
 /// What [`FastPath::load_with`] sets up besides the programs.
@@ -318,6 +331,11 @@ struct Inner {
     stop: Arc<AtomicBool>,
     /// The error that ended that thread, if one did.
     mtus: Arc<Mutex<Option<(io::ErrorKind, String)>>>,
+    /// The TUNs whose `uplink` program the thread of the TUNs' attaches is
+    /// to attach, in their order, each with the number of its `add_tun`.
+    uplinks: std::sync::mpsc::Sender<(u32, u64)>,
+    /// The attaches of `uplink` that failed.
+    uplink_attach_failures: AtomicU64,
 }
 
 impl Drop for Inner {
@@ -376,8 +394,15 @@ struct State {
     stats: PerCpuArray<MapData, u64>,
     /// The N3 interfaces that have the `decap` program, or are getting it.
     n3s: HashSet<u32>,
-    /// The TUN interfaces with the `uplink` program.
+    /// The TUN interfaces on the fast path, with their `uplink` program or
+    /// waiting for it.
     tuns: HashMap<u32, Tun>,
+    /// The `add_tun` calls that put a TUN on.
+    added: u64,
+    /// The TUNs of `tuns` whose `uplink` is not on yet.
+    waiting: u64,
+    /// The TUNs that went while they waited.
+    removed_waiting: u64,
     /// Whether `/sys` shows this network namespace: its devices are then
     /// ours to steer.
     steering: bool,
@@ -385,9 +410,21 @@ struct State {
 }
 
 struct Tun {
-    uplink: SchedClassifierLinkId,
+    uplink: UplinkProgram,
     /// Its short-cut tunnel.
     key: Option<DownlinkKey>,
+    /// The number of the `add_tun` that put it on: a TUN that Linux gives
+    /// the index of a former one has another.
+    added: u64,
+}
+
+/// The `uplink` program of a TUN.
+enum UplinkProgram {
+    /// The thread of the TUNs' attaches is to attach it.
+    Waiting,
+    On(SchedClassifierLinkId),
+    /// Its attach failed.
+    Failed,
 }
 
 struct Stage {
@@ -537,21 +574,30 @@ impl FastPath {
             stats: PerCpuArray::try_from(stats).map_err(io::Error::other)?,
             n3s: HashSet::new(),
             tuns: HashMap::new(),
+            added: 0,
+            waiting: 0,
+            removed_waiting: 0,
             steering,
             stage,
         };
-        Ok(Self {
-            inner: Arc::new(Inner {
-                programs: Mutex::new(ebpf),
-                options,
-                state: Mutex::new(state),
-                switching: AtomicBool::new(false),
-                steered_seconds: AtomicU64::new(0),
-                steering_turns: AtomicU64::new(0),
-                stop,
-                mtus,
-            }),
-        })
+        let (uplinks, to_attach) = std::sync::mpsc::channel();
+        let inner = Arc::new(Inner {
+            programs: Mutex::new(ebpf),
+            options,
+            state: Mutex::new(state),
+            switching: AtomicBool::new(false),
+            steered_seconds: AtomicU64::new(0),
+            steering_turns: AtomicU64::new(0),
+            stop,
+            mtus,
+            uplinks,
+            uplink_attach_failures: AtomicU64::new(0),
+        });
+        let attaching = Arc::downgrade(&inner);
+        std::thread::Builder::new()
+            .name("gtp-u fast path TUNs".into())
+            .spawn(move || attach_uplinks(&attaching, &to_attach))?;
+        Ok(Self { inner })
     }
 
     /// Whether the thread that follows the MTU of the N3 interfaces still
@@ -582,6 +628,9 @@ impl FastPath {
             downlink_packets: sum(DOWNLINK_PACKETS),
             steered_seconds: self.inner.steered_seconds.load(Ordering::Relaxed),
             steering_turns: self.inner.steering_turns.load(Ordering::Relaxed),
+            uplinks_waiting: state.waiting,
+            uplinks_removed_waiting: state.removed_waiting,
+            uplink_attach_failures: self.inner.uplink_attach_failures.load(Ordering::Relaxed),
         }
     }
 
@@ -589,21 +638,33 @@ impl FastPath {
     /// ([`TunPort::index`](crate::tun::TunPort::index), or what
     /// [`Endpoint::attach_tun`](crate::Endpoint::attach_tun) returns): the
     /// programs carry its packets once [`shortcut`](Self::shortcut) gives it
-    /// a tunnel. Attaching its program blocks for milliseconds: call it once,
-    /// when the TUN is created. The short-cuts of other TUNs do not wait for
-    /// it.
+    /// a tunnel. It returns at once: a thread of the fast path attaches the
+    /// TUN's `uplink` program, after the TUNs added before it, each in about
+    /// a grace period of RCU (milliseconds). Until then the TUN's reader
+    /// takes its uplink ([`FastPathStats::uplinks_waiting`]). Call it once,
+    /// when the TUN is created.
     pub fn add_tun(&self, tun: u32) -> io::Result<()> {
-        let mut programs = lock(&self.inner.programs);
-        if lock(&self.inner.state).tuns.contains_key(&tun) {
-            return Ok(());
-        }
         let name = name_of(tun)?;
-        let uplink = attach(&mut programs, "uplink", &name, TcAttachType::Egress)?;
-        let steering = {
+        let (steering, added) = {
             let mut state = lock(&self.inner.state);
-            state.tuns.insert(tun, Tun { uplink, key: None });
-            state.steering
+            if state.tuns.contains_key(&tun) {
+                return Ok(());
+            }
+            state.added += 1;
+            state.waiting += 1;
+            let added = state.added;
+            state.tuns.insert(
+                tun,
+                Tun {
+                    uplink: UplinkProgram::Waiting,
+                    key: None,
+                    added,
+                },
+            );
+            (state.steering, added)
         };
+        // The thread ends only with the last clone, which this is not.
+        let _ = self.inner.uplinks.send((tun, added));
         if steering {
             steer(&name);
         }
@@ -612,18 +673,46 @@ impl FastPath {
 
     /// Take TUN interface `tun` off the fast path, with its tunnel's
     /// short-cut. Call it before the TUN is closed, whose index another
-    /// interface may then get.
+    /// interface may then get. A TUN whose `uplink` is not on yet goes at
+    /// once, and never gets it; one that has it waits for the attach of
+    /// another TUN that the thread of the attaches is in, and for its own
+    /// detach.
     pub fn remove_tun(&self, tun: u32) {
+        {
+            let mut state = lock(&self.inner.state);
+            if !matches!(
+                state.tuns.get(&tun),
+                Some(Tun {
+                    uplink: UplinkProgram::On(_),
+                    ..
+                })
+            ) {
+                state.end_shortcut(tun);
+                if let Some(Tun {
+                    uplink: UplinkProgram::Waiting,
+                    ..
+                }) = state.tuns.remove(&tun)
+                {
+                    state.waiting -= 1;
+                    state.removed_waiting += 1;
+                }
+                return;
+            }
+        }
+        // Its program is on, and only a remove takes it off.
         let mut programs = lock(&self.inner.programs);
         let removed = {
             let mut state = lock(&self.inner.state);
             state.end_shortcut(tun);
             state.tuns.remove(&tun)
         };
-        if let Some(removed) = removed
+        if let Some(Tun {
+            uplink: UplinkProgram::On(uplink),
+            ..
+        }) = removed
             && let Ok(program) = program(&mut programs, "uplink")
         {
-            let _ = program.detach(removed.uplink);
+            let _ = program.detach(uplink);
         }
     }
 
@@ -1360,6 +1449,63 @@ fn irq_cpus(name: &str) -> BTreeSet<u32> {
     cpus
 }
 
+/// The thread of the TUNs' attaches: attach the `uplink` program of each
+/// TUN that `to_attach` names and that waits for it, in their order, until
+/// the fast path goes. Linux waits for a grace period of RCU in each attach
+/// while it holds RTNL, which serializes them whatever the threads.
+fn attach_uplinks(inner: &Weak<Inner>, to_attach: &std::sync::mpsc::Receiver<(u32, u64)>) {
+    while let Ok((tun, added)) = to_attach.recv() {
+        let Some(inner) = inner.upgrade() else {
+            return;
+        };
+        let mut programs = lock(&inner.programs);
+        // Whether the TUN of that `add_tun` is on the fast path and waits:
+        // `remove_tun` may take it off meanwhile, and `add_tun` put on
+        // another TUN of the same index.
+        let waits = |state: &State| {
+            state.tuns.get(&tun).is_some_and(|tun| {
+                tun.added == added && matches!(tun.uplink, UplinkProgram::Waiting)
+            })
+        };
+        if !waits(&lock(&inner.state)) {
+            continue;
+        }
+        let attached = name_of(tun)
+            .and_then(|name| attach(&mut programs, "uplink", &name, TcAttachType::Egress));
+        let mut state = lock(&inner.state);
+        let waited = waits(&state);
+        if waited {
+            state.waiting -= 1;
+        }
+        match attached {
+            Ok(link) if waited => {
+                if let Some(entry) = state.tuns.get_mut(&tun) {
+                    entry.uplink = UplinkProgram::On(link);
+                }
+            }
+            // The program of a TUN that went meanwhile.
+            Ok(link) => {
+                drop(state);
+                if let Ok(program) = program(&mut programs, "uplink") {
+                    let _ = program.detach(link);
+                }
+            }
+            Err(_) if !waited => {}
+            Err(error) => {
+                if inner.uplink_attach_failures.fetch_add(1, Ordering::Relaxed) == 0 {
+                    tracing::warn!(
+                        "the uplink of TUN {tun} stays in userspace (further ones are only \
+                         counted): {error}"
+                    );
+                }
+                if let Some(entry) = state.tuns.get_mut(&tun) {
+                    entry.uplink = UplinkProgram::Failed;
+                }
+            }
+        }
+    }
+}
+
 /// Attach program `name` to `interface` through TCX: the link goes with the
 /// process, whatever ends it.
 fn attach(
@@ -1813,6 +1959,93 @@ mod tests {
             while decap("n3") == 0 {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
+        });
+    }
+
+    /// `add_tun` returns before the TUN's `uplink` is on, and until it is,
+    /// the TUN's reader takes what the TUN sends, short-cut or not: then the
+    /// program carries it. A TUN that `remove_tun` takes off while it waits
+    /// goes at once, while another TUN's attach is under way, and never gets
+    /// its program.
+    #[test]
+    #[ignore = "needs root"]
+    fn a_tun_waits_in_userspace_for_its_uplink() {
+        crate::bounded(|| {
+            isolate();
+            let status = std::process::Command::new("ip")
+                .args(["link", "set", "lo", "up"])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let fast_path = FastPath::load().unwrap();
+            let tun = |name: &str, last: u8| {
+                let _runtime = runtime.enter();
+                let routing = crate::tun::Routing::UePolicy {
+                    addresses: crate::tun::Addresses::ipv4(Ipv4Addr::new(198, 18, 0, last)),
+                    table: 29100 + u32::from(last),
+                    priority: 15100 + u32::from(last),
+                };
+                crate::tun::TunPort::create(crate::tun::TunConfig::new(name, routing)).unwrap()
+            };
+            let uplinks = |name: &str| {
+                SchedClassifier::query_tcx(name, TcAttachType::Egress)
+                    .unwrap()
+                    .1
+                    .len()
+            };
+            let (first, second) = (tun("oxw1", 2), tun("oxw2", 3));
+            ATTACHES.close("oxw1");
+            let start = Instant::now();
+            fast_path.add_tun(first.index()).unwrap();
+            fast_path.add_tun(second.index()).unwrap();
+            assert!(start.elapsed() < Duration::from_secs(1));
+            ATTACHES.held("oxw1");
+            assert_eq!(fast_path.stats().uplinks_waiting, 2);
+
+            let peer = std::net::UdpSocket::bind("127.0.0.8:2152").unwrap();
+            peer.set_read_timeout(Some(Duration::from_millis(300)))
+                .unwrap();
+            let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x1001);
+            let local = "127.0.0.1:2152".parse().unwrap();
+            fast_path
+                .shortcut(first.index(), local, 1, remote, Some(9))
+                .unwrap();
+            let application = std::net::UdpSocket::bind("198.18.0.2:4000").unwrap();
+            let server = "203.0.113.9:9";
+            let mut packet = [0; 2048];
+            application.send_to(b"waiting", server).unwrap();
+            let read = runtime
+                .block_on(async {
+                    tokio::time::timeout(Duration::from_secs(2), first.recv(&mut packet)).await
+                })
+                .expect("the reader did not take the packet of a TUN that waits")
+                .unwrap();
+            assert!(packet[..read].ends_with(b"waiting"));
+
+            let start = Instant::now();
+            fast_path.remove_tun(second.index());
+            assert!(start.elapsed() < Duration::from_secs(1));
+            let stats = fast_path.stats();
+            assert_eq!(stats.uplinks_waiting, 1);
+            assert_eq!(stats.uplinks_removed_waiting, 1);
+            ATTACHES.open("oxw1");
+            until("the uplink of oxw1 came on", || {
+                fast_path.stats().uplinks_waiting == 0 && uplinks("oxw1") == 1
+            });
+
+            application.send_to(b"carried", server).unwrap();
+            let (length, _) = peer.recv_from(&mut packet).expect("no G-PDU on N3");
+            assert!(packet[..length].ends_with(b"carried"));
+            let reader = runtime.block_on(async {
+                tokio::time::timeout(Duration::from_millis(200), first.recv(&mut packet)).await
+            });
+            assert!(reader.is_err(), "the reader took a packet of the program");
+            assert_eq!(uplinks("oxw2"), 0);
+            assert_eq!(fast_path.stats().uplink_attach_failures, 0);
         });
     }
 

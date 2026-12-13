@@ -494,6 +494,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tun = gnb.attach_tun(1, 5, TunConfig::new("ue0", routing))?;
     fast_path.add_tun(tun)?;
     fast_path.shortcut(tun, local, teid, remote, Some(9))?;
+    // `add_tun` returns before the TUN has its program, and the endpoint
+    // carries the TUN's packets until then.
+    while fast_path.stats().uplinks_waiting > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
 
     let socket = tokio::net::UdpSocket::bind((ue, 0)).await?;
     for _ in 0..5 {

@@ -198,12 +198,44 @@ fn ue_tun(fast_path: &FastPath, addresses: Addresses) -> TunPort {
         metric: 1,
     };
     let port = TunPort::create(TunConfig::new("oxu1", routing)).unwrap();
-    fast_path.add_tun(port.index()).unwrap();
+    add_tun(fast_path, port.index());
     // The VRF's table goes before the namespace's own addresses, N6 among
     // them, as Documentation/networking/vrf.rst has it.
     ip(&["rule", "add", "pref", "32765", "table", "local"]);
     ip(&["rule", "del", "pref", "0"]);
     port
+}
+
+/// Put TUN interface `tun` on the fast path, and wait until its `uplink`
+/// is on, which `add_tun` does not.
+fn add_tun(fast_path: &FastPath, tun: u32) {
+    fast_path.add_tun(tun).unwrap();
+    let until = std::time::Instant::now() + 5 * SECOND;
+    while fast_path.stats().uplinks_waiting > 0 {
+        assert!(
+            std::time::Instant::now() < until,
+            "the uplink of TUN {tun} is not on"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// The time of one RCU grace period, which `membarrier(MEMBARRIER_CMD_GLOBAL)`
+/// waits for: the median of five. None where the call is refused.
+fn grace_period() -> Option<Duration> {
+    let mut times: Vec<Duration> = Vec::new();
+    for _ in 0..5 {
+        let start = std::time::Instant::now();
+        // SAFETY: membarrier takes no pointer.
+        let status =
+            unsafe { libc::syscall(libc::SYS_membarrier, libc::MEMBARRIER_CMD_GLOBAL, 0, 0) };
+        if status != 0 {
+            return None;
+        }
+        times.push(start.elapsed());
+    }
+    times.sort();
+    Some(times[2])
 }
 
 /// Short-cut the tunnel of RAN UE `ran_id` and session `session_id`
@@ -688,7 +720,7 @@ async fn tunnels_keep_their_teids_and_qfis_apart_and_match_the_encoder() {
         let key = (u32::from(i), 1);
         let error = shortcut(&fast_path, &gnb, key, remote, qfi, port.index()).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
-        fast_path.add_tun(port.index()).unwrap();
+        add_tun(&fast_path, port.index());
         shortcut(&fast_path, &gnb, key, remote, qfi, port.index()).unwrap();
         ports.push((port, address, address6, remote.teid, teid, qfi));
     }
@@ -828,7 +860,7 @@ async fn only_plain_g_pdus_of_short_cut_tunnels_leave_userspace() {
         priority: 15100,
     };
     let port = TunPort::create(TunConfig::new("oxu1", routing)).unwrap();
-    fast_path.add_tun(port.index()).unwrap();
+    add_tun(&fast_path, port.index());
     shortcut(&fast_path, &gnb, (1, 1), remote, Some(9), port.index()).unwrap();
 
     let inner = ip::udp(SocketAddrV4::new(N6, 9), SocketAddrV4::new(UE, 9), b"x").unwrap();
@@ -1003,7 +1035,7 @@ async fn short_cut_tunnel_with(
         priority: 15100,
     };
     let port = TunPort::create(tun(TunConfig::new("oxu1", routing))).unwrap();
-    fast_path.add_tun(port.index()).unwrap();
+    add_tun(fast_path, port.index());
     shortcut(fast_path, &gnb, (1, 1), remote, Some(9), port.index()).unwrap();
     (gnb, peer, port, local_teid)
 }
@@ -1087,7 +1119,7 @@ async fn a_tcp_stream_crosses_a_jumbo_n3(fast: bool) {
     let _port = match &fast_path {
         Some(fast_path) => {
             let port = TunPort::create(config).unwrap();
-            fast_path.add_tun(port.index()).unwrap();
+            add_tun(fast_path, port.index());
             shortcut(fast_path, &gnb, (1, 1), remote, Some(9), port.index()).unwrap();
             Some(port)
         }
@@ -1829,7 +1861,7 @@ async fn the_tcp_segments_of_a_tunnel_reach_its_tun_merged() {
             metric: 1,
         };
         let port = TunPort::create(TunConfig::new(format!("oxu{ue}"), routing)).unwrap();
-        fast_path.add_tun(port.index()).unwrap();
+        add_tun(&fast_path, port.index());
         let session = (u32::from(ue), 1);
         shortcut(&fast_path, &gnb, session, remote, Some(9), port.index()).unwrap();
         tunnels.push((teid, capture(port.name()), port));
@@ -2012,7 +2044,7 @@ async fn a_peer_on_this_host_is_reached_through_loopback_whatever_its_address() 
         priority: 15100,
     };
     let port = TunPort::create(TunConfig::new("oxu1", routing)).unwrap();
-    fast_path.add_tun(port.index()).unwrap();
+    add_tun(&fast_path, port.index());
     shortcut(&fast_path, &gnb, (1, 1), remote, Some(9), port.index()).unwrap();
 
     let server = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 9);
@@ -2083,7 +2115,7 @@ async fn a_peer_on_another_host_is_reached_through_the_interface_of_its_route() 
         priority: 15100,
     };
     let port = TunPort::create(TunConfig::new("oxu1", routing)).unwrap();
-    fast_path.add_tun(port.index()).unwrap();
+    add_tun(&fast_path, port.index());
     shortcut(&fast_path, &gnb, (1, 1), remote, Some(9), port.index()).unwrap();
     let decap = ["oxn3a", "oxdummy", "lo"].map(ingress_programs);
     assert_eq!(decap, [1, 0, 0]);
@@ -2142,7 +2174,7 @@ async fn two_fast_paths_share_an_n3_interface() {
             priority: 15100 + u32::from(i),
         };
         let port = TunPort::create(TunConfig::new(format!("oxm{i}"), routing)).unwrap();
-        fast_path.add_tun(port.index()).unwrap();
+        add_tun(fast_path, port.index());
         shortcut(fast_path, &gnb, (1, 1), remote, Some(9), port.index()).unwrap();
         let application = UdpSocket::bind((address, 4000)).await.unwrap();
         applications.push((gnb, port, teid, address, application));
@@ -2175,7 +2207,7 @@ fn policy_tun(fast_path: &FastPath, name: &str, address: Ipv4Addr, table: u32) -
         priority: 15100 + (table - 29100),
     };
     let port = TunPort::create(TunConfig::new(name, routing)).unwrap();
-    fast_path.add_tun(port.index()).unwrap();
+    add_tun(fast_path, port.index());
     port
 }
 
@@ -2505,7 +2537,7 @@ async fn a_tun_that_the_endpoint_attached_is_short_cut_by_its_index() {
     let tun = gnb
         .attach_tun(1, 1, TunConfig::new("oxu1", routing))
         .unwrap();
-    fast_path.add_tun(tun).unwrap();
+    add_tun(&fast_path, tun);
     assert_eq!(programs("oxu1", TcAttachType::Egress), 1);
     shortcut(&fast_path, &gnb, (1, 1), remote, Some(9), tun).unwrap();
 
@@ -2725,4 +2757,64 @@ fn the_sockets_of_a_spreading_cgroup_take_its_devices_in_turn() {
         Some(0),
         "the first check that failed"
     );
+}
+
+/// `add_tun` returns before the TUN's `uplink` is on: a thread of the fast
+/// path attaches the programs, one TUN after another, and Linux waits for a
+/// grace period of RCU in each attach while it holds its lock of the network
+/// configuration. Twenty TUNs go on in less than half the grace periods
+/// that their attaches wait for, and get their programs after.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn add_tun_returns_before_the_uplink_of_its_tun_is_on() {
+    isolate();
+    if std::fs::read_to_string("/sys/kernel/rcu_expedited").is_ok_and(|value| value.trim() == "1") {
+        eprintln!("skipped: the host expedites RCU, which shortens every wait");
+        return;
+    }
+    let Some(grace) = grace_period() else {
+        eprintln!("skipped: membarrier cannot wait for a grace period here");
+        return;
+    };
+    let fast_path = FastPath::load().unwrap();
+    const TUNS: u32 = 20;
+    let ports: Vec<TunPort> = (0..TUNS)
+        .map(|n| {
+            let routing = Routing::UePolicy {
+                addresses: Addresses::ipv4(Ipv4Addr::new(198, 18, 1, n as u8 + 1)),
+                table: 29200 + n,
+                priority: 15200 + n,
+            };
+            TunPort::create(TunConfig::new(format!("oxg{n}"), routing)).unwrap()
+        })
+        .collect();
+    let start = std::time::Instant::now();
+    for port in &ports {
+        fast_path.add_tun(port.index()).unwrap();
+    }
+    let added = start.elapsed();
+    let waiting = fast_path.stats().uplinks_waiting;
+    let bound = grace * TUNS / 2;
+    assert!(
+        added < bound,
+        "{TUNS} TUNs took {added:?} to go on the fast path, against {bound:?}: a grace period \
+         is {grace:?}"
+    );
+    assert!(waiting > 0, "every uplink was on when add_tun returned");
+    let until = std::time::Instant::now() + 4 * grace * TUNS + 5 * SECOND;
+    while fast_path.stats().uplinks_waiting > 0 {
+        assert!(
+            std::time::Instant::now() < until,
+            "the uplinks did not come on"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    for port in &ports {
+        assert_eq!(programs(port.name(), TcAttachType::Egress), 1);
+        fast_path.remove_tun(port.index());
+        detached(port.name(), TcAttachType::Egress);
+    }
+    let stats = fast_path.stats();
+    assert_eq!(stats.uplink_attach_failures, 0);
+    assert_eq!(stats.uplinks_removed_waiting, 0);
 }

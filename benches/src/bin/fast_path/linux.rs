@@ -1341,6 +1341,14 @@ impl Gnb {
             names.push(name);
         }
         let setup = start.elapsed();
+        // `add_tun` returns before the TUN's `uplink` is on: the setup of
+        // the fast path ends when the last one is.
+        let uplinks = fast_path.as_ref().map(|fast_path| {
+            while fast_path.stats().uplinks_waiting > 0 {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            start.elapsed()
+        });
         if fast_path.is_some() {
             // `decap` is attached on a thread of its own.
             let until = Instant::now() + Duration::from_secs(5);
@@ -1355,13 +1363,14 @@ impl Gnb {
         // The kernel's memory of the TUNs, their VRFs and the tunnels.
         let slab = slab_kb().saturating_sub(slab);
         println!(
-            "{{\"case\":\"setup\",\"backend\":\"{:?}\",\"tuns\":{},\"family\":{},\"seconds\":{:.3},\"tun_seconds\":{:.3},\"fast_path_seconds\":{:.3},\"slab_kb_per_tun\":{:.1}}}",
+            "{{\"case\":\"setup\",\"backend\":\"{:?}\",\"tuns\":{},\"family\":{},\"seconds\":{:.3},\"tun_seconds\":{:.3},\"fast_path_seconds\":{:.3},\"uplinks_seconds\":{:.3},\"slab_kb_per_tun\":{:.1}}}",
             args.backend,
             args.tuns,
             args.family(),
             setup.as_secs_f64(),
             tun_setup.as_secs_f64(),
             fast_setup.as_secs_f64(),
+            uplinks.unwrap_or(setup).as_secs_f64(),
             slab as f64 / args.tuns.max(1) as f64
         );
         Self {

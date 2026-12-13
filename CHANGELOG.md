@@ -89,6 +89,14 @@ All notable changes to `oxirush-gtp-u` are recorded here.
 
 ### Changed
 
+- `FastPath::add_tun` returns at once, and a thread of the fast path
+  attaches the TUN's `uplink` program, one TUN after another: Linux waits
+  for RCU readers in each attach while it holds RTNL, milliseconds each.
+  Until a TUN has its program, its reader takes its uplink, while `decap`
+  carries its downlink. `FastPathStats::uplinks_waiting` counts the TUNs
+  that wait, `uplinks_removed_waiting` those that went before their program
+  was on, and `uplink_attach_failures` those whose attach failed, whose
+  uplink stays in userspace.
 - A TUN that closes and a VRF that goes are removed by a thread of the
   process, in batches: each batch puts its devices in a device group of the
   process and deletes the group, which Linux does in one pass. 1,000 UEs,
