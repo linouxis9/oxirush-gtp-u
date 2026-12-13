@@ -1756,6 +1756,9 @@ impl Messages {
     }
 }
 
+/// The longest that a generator sleeps between two looks at its stop.
+const NAP: Duration = Duration::from_millis(10);
+
 /// Send up to `BATCH` messages from `at`, and return how many went.
 fn send(fd: RawFd, messages: &mut Messages, at: usize) -> usize {
     let count = (messages.headers.len() - at).min(BATCH);
@@ -1817,8 +1820,10 @@ fn generate(
                 let now = Instant::now();
                 if now < next {
                     let gap = next - now;
+                    // A short nap at most: the stop comes at the end of the
+                    // trial, whatever the rate.
                     if gap > Duration::from_micros(200) {
-                        std::thread::sleep(gap - Duration::from_micros(100));
+                        std::thread::sleep((gap - Duration::from_micros(100)).min(NAP));
                     }
                     continue;
                 }
