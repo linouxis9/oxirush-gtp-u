@@ -298,5 +298,6 @@ of one UPF is received by one CPU, as one queue of a network card has it:
 CPUs. With 1,000 TUNs that CPU also walks longer chains: Linux finds the TUN
 of a redirect by its index in a hash table of the namespace's devices, which
 has a VRF for each TUN as well, and the program finds the tunnel in a map of
-1,000. The userspace backend carries each packet through the endpoint's
-tasks.
+1,000. The uplink's redirects find the stage and N3 in the same table, on
+chains that the TUNs and VRFs keep off. The userspace backend carries each
+packet through the endpoint's tasks.

@@ -86,14 +86,16 @@ impl Vrf {
     /// a process that ended while it removed its VRF left, are replaced.
     ///
     /// A device of that name, or a VRF of that table, that this process
-    /// left and that waits to be removed goes first.
+    /// left and that waits to be removed goes first. Where the process has a
+    /// fast path, the VRF takes no index on the chains of the fast path's
+    /// stage and N3 interfaces, as a [`TunPort`](super::TunPort).
     pub fn create(name: impl Into<String>, table: u32) -> io::Result<Self> {
         let name = name.into();
         validate_name(&name)?;
         validate_table(table)?;
         retire::clear(&[&name], Some(table));
         let mut netlink = Netlink::new()?;
-        let index = match netlink.add_vrf(&name, table) {
+        let mut index = match netlink.add_vrf(&name, table) {
             Err(error) if error.raw_os_error() == Some(libc::EEXIST) => {
                 remove_stale(&mut netlink, &name)?;
                 netlink.add_vrf(&name, table)
@@ -101,6 +103,17 @@ impl Vrf {
             result => result,
         }
         .map_err(|e| context(e, format_args!("add VRF {name} for table {table}")))?;
+        // A VRF on a chain that the fast path keeps goes, and Linux gives
+        // the next one the next free index.
+        for _ in 1..crate::netlink::CHAIN_ATTEMPTS {
+            if !crate::netlink::chain_kept(index) {
+                break;
+            }
+            netlink.delete_link(index)?;
+            index = netlink
+                .add_vrf(&name, table)
+                .map_err(|e| context(e, format_args!("add VRF {name} for table {table}")))?;
+        }
         if let Err(error) = own_table(&mut netlink, index, &name, table) {
             let _ = netlink.delete_link(index);
             return Err(error);

@@ -2878,3 +2878,52 @@ async fn a_short_cut_waits_for_no_attach_of_an_uplink() {
          {grace:?}"
     );
 }
+
+/// Once the fast path has its stage and an N3, the TUNs and VRFs made after
+/// take other chains of Linux's table of devices by index than the stage's
+/// near end and N3, which Linux looks up for every packet of the uplink.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn tuns_and_vrfs_keep_off_the_chains_of_the_stage_and_n3() {
+    isolate();
+    let fast_path = FastPath::load().unwrap();
+    let (_gnb, _peer, port, _teid) = short_cut_tunnel(&fast_path, 0x7401).await;
+    let near = stages()
+        .into_iter()
+        .find(|name| name.ends_with('a'))
+        .unwrap();
+    let index = |name: &str| -> u32 {
+        std::fs::read_to_string(format!("/sys/class/net/{name}/ifindex"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    };
+    let kept = [index(&near) % 256, index("lo") % 256];
+    let mut ports = vec![port];
+    let mut vrfs = Vec::new();
+    for n in 0..300u32 {
+        let vrf = Vrf::create(format!("oxkv{n}"), 30000 + n).unwrap();
+        vrfs.push(vrf.clone());
+        let routing = Routing::UeVrf {
+            vrf,
+            addresses: Addresses::ipv4(Ipv4Addr::new(198, 19, (n >> 8) as u8, n as u8)),
+            metric: 1,
+        };
+        ports.push(TunPort::create(TunConfig::new(format!("oxk{n}"), routing)).unwrap());
+    }
+    for port in &ports[1..] {
+        assert!(
+            !kept.contains(&(port.index() % 256)),
+            "TUN {} on a kept chain",
+            port.index()
+        );
+    }
+    for vrf in &vrfs {
+        let vrf_index = index(vrf.name());
+        assert!(
+            !kept.contains(&(vrf_index % 256)),
+            "VRF {vrf_index} on a kept chain"
+        );
+    }
+}

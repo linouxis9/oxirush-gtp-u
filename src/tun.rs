@@ -265,7 +265,10 @@ impl TunPort {
     /// [`AlreadyExists`](io::ErrorKind::AlreadyExists) error. On any error,
     /// what was set up is removed. A device of this process that waits to
     /// be removed, and has the name or the alternative name, or whose
-    /// routes are in the table, goes first.
+    /// routes are in the table, goes first. Where the process has a fast
+    /// path, the TUN takes no index on the chains of Linux's table of
+    /// devices that hold the fast path's stage and N3 interfaces: Linux finds
+    /// those for every packet of the uplink.
     ///
     /// # Panics
     ///
@@ -278,8 +281,21 @@ impl TunPort {
             .collect();
         retire::clear(&names, Some(routing::table_of(&config.routing)));
         let mut netlink = Netlink::new()?;
-        let device = TunDevice::create(&config.name)?;
-        let index = netlink.index_of(&config.name)?;
+        let mut device = TunDevice::create(&config.name)?;
+        let mut index = netlink.index_of(&config.name)?;
+        // A TUN on a chain that the fast path keeps goes, and Linux gives
+        // the next one the next free index.
+        for _ in 1..crate::netlink::CHAIN_ATTEMPTS {
+            if !crate::netlink::chain_kept(index) {
+                break;
+            }
+            // Removed by its index, it goes at once, though a process that
+            // this one starts may hold its descriptor for a while.
+            netlink.delete_link(index)?;
+            drop(device);
+            device = TunDevice::create(&config.name)?;
+            index = netlink.index_of(&config.name)?;
+        }
         let routing = RoutingLease::create(config, netlink, index, device.fd())?;
         Ok(Self {
             inner: Arc::new(Inner {

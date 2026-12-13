@@ -101,6 +101,15 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   N3 interface, to read its MTU: the next ones read the MTU that the fast
   path keeps for the interface, and wait for no attach of `uplink`. They
   waited for the rest of the attach's grace period each.
+- The TUNs and VRFs that the crate makes keep off the chains of Linux's
+  table of devices by index that hold the stage's near end and the N3
+  interfaces of the fast path. Linux looks those up by their index for
+  every packet of the uplink, in a chain of the index's last octet, newest
+  device first: they were last in chains that grew with the UEs. A TUN or a
+  VRF that Linux gives an index of such a chain goes, and the next one
+  takes the next free index. With 10,000 UEs, each a TUN in its own VRF,
+  the uplink of 64 B on one host went from 0.73 Mpps to the 1.9 Mpps that
+  the generators sent, at 2.5 to 2.7 µs of CPU a packet against 9.0 to 9.1.
 - A TUN that closes and a VRF that goes are removed by a thread of the
   process, in batches: each batch puts its devices in a device group of the
   process and deletes the group, which Linux does in one pass. 1,000 UEs,

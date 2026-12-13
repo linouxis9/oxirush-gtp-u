@@ -4,6 +4,7 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use netlink_packet_core::{
@@ -849,6 +850,38 @@ fn rule_message(rule: Rule) -> RuleMessage {
     message
 }
 
+/// The chains of Linux's table of a network namespace's devices by index
+/// (`NETDEV_HASHENTRIES`, net/core/dev.c `dev_index_hash`): Linux finds a
+/// device by its index in the chain of the index's last octet, newest device
+/// first. A device made early, as N3, ends up last in its chain, and every
+/// lookup of it walks the TUNs and VRFs made after it there.
+const CHAINS: u32 = 256;
+
+/// The chains that [`keep_chain`] kept, a bit each.
+static KEPT_CHAINS: [AtomicU64; (CHAINS / 64) as usize] =
+    [const { AtomicU64::new(0) }; (CHAINS / 64) as usize];
+
+/// Keeps the chain of device `index` to it and the devices that it already
+/// has: the TUNs and VRFs that the crate makes from now on take other
+/// chains, so that Linux finds the device in as many steps whatever their
+/// number. The chains are kept for the process, whatever the namespace.
+#[cfg_attr(not(fast_path), allow(dead_code))]
+pub(crate) fn keep_chain(index: u32) {
+    let chain = index % CHAINS;
+    KEPT_CHAINS[(chain / 64) as usize].fetch_or(1 << (chain % 64), Ordering::Relaxed);
+}
+
+/// Whether device `index` is on a chain that [`keep_chain`] kept.
+pub(crate) fn chain_kept(index: u32) -> bool {
+    let chain = index % CHAINS;
+    KEPT_CHAINS[(chain / 64) as usize].load(Ordering::Relaxed) & 1 << (chain % 64) != 0
+}
+
+/// The devices that the crate makes, at most, for one TUN or VRF of a chain
+/// that no one kept: Linux gives each the next free index, and the last
+/// stays on its chain whatever it is.
+pub(crate) const CHAIN_ATTEMPTS: usize = 8;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1009,5 +1042,16 @@ mod tests {
             .expect("still waiting for the kernel");
         assert_eq!(kind, io::ErrorKind::TimedOut);
         assert!(waited >= ANSWER / 2, "{waited:?}");
+    }
+
+    /// A kept chain holds every index of its last octet, and no other.
+    #[test]
+    fn a_kept_chain_is_that_of_the_last_octet_of_an_index() {
+        // An index that no other test keeps: the chains are the process's.
+        keep_chain(4 * 256 + 191);
+        assert!(chain_kept(191));
+        assert!(chain_kept(70 * 256 + 191));
+        assert!(!chain_kept(190));
+        assert!(!chain_kept(192));
     }
 }

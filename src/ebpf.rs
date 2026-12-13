@@ -500,6 +500,9 @@ impl FastPath {
             .add_veth(&near, &far)
             .map_err(|error| context(error, "create the stage"))?;
         let index = netlink.index_of(&near)?;
+        // `uplink` redirects every packet to the near end by its index: the
+        // TUNs and VRFs made from now on keep off its chain.
+        crate::netlink::keep_chain(index);
         let mut stage = Stage { netlink, index };
         let far_index = stage.netlink.index_of(&far)?;
         stage.netlink.set_alias(far_index, STAGE_ALIAS)?;
@@ -789,6 +792,9 @@ impl FastPath {
                 if !state.n3s.insert(n3) {
                     return Ok(());
                 }
+                // `encap` redirects every packet to N3 by its index, and
+                // Linux looks N3 up twice more to route it.
+                crate::netlink::keep_chain(n3);
                 self.attach_decap(n3).inspect_err(|_| {
                     state.n3s.remove(&n3);
                 })
