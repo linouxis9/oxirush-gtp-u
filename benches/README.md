@@ -153,7 +153,10 @@ carry, which must be more than the tunnels carry.
 Each case is one line of JSON:
 
 - `setup`: the time to make the TUNs and their tunnels, and to put them on
-  the fast path;
+  the fast path, and what the host's slab memory grew by meanwhile, per TUN
+  (`slab_kb_per_tun`, from `/proc/meminfo`);
+- `teardown`: the time from the drop of the tunnels and the TUNs to the end
+  of the removal of the TUNs and their VRFs (`tun::retired`);
 - `program`: each program's verified instructions, its translated and
   compiled sizes in octets, and its helper calls and map lookups;
 - `rate`: for each direction and size, the highest rate that loses at most
@@ -161,7 +164,11 @@ Each case is one line of JSON:
   bisection under what the generators reach as fast as they can, with the
   CPU time per packet of each side at that rate and the counters of IP and
   UDP, of both families, that say where the packets went. `generator_bound` says that the
-  generators could not reach a loss: the rate is then theirs;
+  generators could not reach a loss: the rate is then theirs. Each of its
+  `trials` says the rate asked, the rates offered and delivered, the loss,
+  what the CPUs' backlogs dropped, and how many times a CPU ran out of its
+  time or budget for the network cards (`squeezed`, the `time_squeeze` of
+  `/proc/net/softnet_stat`);
 - `round_trip`: the round trips through the reflector at a low rate, their
   median, 99th and 99.9th percentiles and the highest. The UE's program and
   the reflector poll their sockets without sleeping: the time is the
@@ -190,6 +197,76 @@ The busy time of each side and of each CPU is read from `/proc/stat`,
 without the generators' time in user mode, and each trial counts what the
 CPUs' backlogs dropped (`/proc/net/softnet_stat`). The defaults are CPUs 2
 to 17, one NUMA node of the machine below.
+
+The search and the CPU time take these options:
+
+- `--trial S` and `--iterations N`: the seconds of each trial of the
+  search, and the number of its bisections;
+- `--trial-warmup S`: with two hosts, each trial first runs its rate for S
+  seconds unmeasured, so that a fast path that changes what it does by the
+  load (`steer`) is measured in its steady state;
+- `--search-high PPS`: the upper bound of the bisection, where it is above
+  the default, 1.5 times what the trial at the generators' full speed
+  delivered: a path that delivers less under overload than below its limit
+  has its limit above that;
+- `--cpu-rate PPS`: after the search, one trial of `--cpu-trial` seconds at
+  that rate, the same for every variant, gives the CPU time per packet
+  there (`cpu_at_rate`); `--cpu-rate-warmup S` runs the rate S seconds
+  before it;
+- `--hold-rate PPS` and `--hold-seconds S` (60 by default): after the
+  search, the rate is held for S seconds, and the line says the loss and
+  what the steering of the downlink did meanwhile (`hold`: its turns, and
+  the seconds steered);
+- `--no-steer`: the backend `ebpf` loads the fast path without `steer`
+  (`Options::steer_downlink` off).
+
+### Two hosts
+
+With `--n3 DEVICE --far HOST --far-n3 DEVICE`, N3 is a network card of each
+of two hosts, as a UPF's link: the benchmark takes the near host's device
+into its namespace, with address 1 of N3's network, and gives it back up
+when it ends. It copies its own binary to `/root/oxirush-bench/` of the far
+host and starts it there over ssh (`--far root@HOST`, a key and no
+password; `--known-hosts FILE` gives the far host's key). The far side
+takes its device, with address 4, and is either:
+
+- with `--tcp`, the UPF and the server of one TCP stream through one TUN,
+  in one direction: the uplink's goodput is what the server acknowledged,
+  the octets that the UE's program sent less those that its socket still
+  holds, and the far side says what it received or sent (`far`);
+- or the generators of the downlink of one UPF, on `--far-gen-cpus` of the
+  far host, which this side asks for each trial's rate. The `rate` line
+  says the share of the far host's busiest CPU in the kernel at the rate
+  found (`far_busiest_cpu`), and `far_bound` where it is over 90 % or the
+  generators offered under 95 % of the rate asked: the far host then bounds
+  the rate, and the line gives no verdict on the path.
+
+`--n3-net A.B.C` gives N3's network, 10.200.0 by default. Where N3 is a
+virtio_net device, the receive interrupts of the near side go to
+`--n3-cpus`, and those of the far side to CPUs that its generators and
+server do not use. The near side's CPU time is that of every CPU that the
+process started on, wherever Linux ran the work: start it with `numactl
+--cpunodebind=N --membind=N` for one NUMA node. With `--dump DIR`, the
+near side also writes `ethtool -k` of its device before the fast path is
+loaded, after, and at the end (`ethtool-k-WHEN.txt`): an XDP program in
+driver mode turns some offloads of the card off.
+
+```sh
+sudo numactl --cpunodebind=0 --membind=0 target/release/fast_path --backend ebpf --tuns 1000 \
+  --n3 ens19 --far root@HOST --far-n3 ens19 --n3-net 10.33.0 --far-gen-cpus 1,2 --far-cpu 3 \
+  --directions downlink --sizes 64,1400 --trial 10 --trial-warmup 6 --iterations 6 \
+  --search-high 900000 --cpu-rate 150000 --cpu-rate-warmup 8 > steer-1000.jsonl
+```
+
+### Device scale
+
+`--setup-only` makes the TUNs, their VRFs and their tunnels, puts them on
+the fast path with `ebpf`, and removes them, with no traffic in between:
+its lines are `setup`, `program` and `teardown`.
+
+```sh
+sudo target/release/fast_path --backend ebpf --tuns 10000 --setup-only > scale-10000.jsonl
+```
 
 ### Figures of the fast path
 

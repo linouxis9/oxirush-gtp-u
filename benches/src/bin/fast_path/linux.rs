@@ -31,6 +31,18 @@
 //! namespace, so that the far side carries the stream in the kernel too,
 //! and a slow path in userspace for what the fast path leaves.
 //!
+//! With `--n3 DEVICE --far HOST --far-n3 DEVICE`, the two sides run on two
+//! hosts, and N3 is a device of each, a network card, which the benchmark
+//! takes into its namespace and gives back when it ends. The near side
+//! copies this binary to the far host and starts it there over ssh, as the
+//! far side: the UPF and the server of one TCP stream, or the generators of
+//! the downlink of one UPF. `--n3-net A.B.C` gives N3's network, 10.200.0
+//! by default.
+//!
+//! `--setup-only` makes the TUNs and their tunnels and removes them, and
+//! measures nothing in between: the time of each, and the kernel's memory
+//! of a TUN.
+//!
 //! The CPUs are given by role, so that the generators, the far side and the
 //! path each have their own; their busy time comes from `/proc/stat`.
 
@@ -40,7 +52,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use aya::programs::{SchedClassifier, TcAttachType, loaded_programs};
@@ -48,22 +60,43 @@ use oxirush_gtp_u::ebpf::FastPath;
 use oxirush_gtp_u::tun::{Addresses, Ipv6, Routing, TunConfig, Vrf};
 use oxirush_gtp_u::{Endpoint, RemoteTunnel};
 
+/// The network of N3, a /24: 10.200.0.0 unless `--n3-net` gives another.
+static N3_NET: std::sync::OnceLock<[u8; 3]> = std::sync::OnceLock::new();
+
+/// Host `host` of N3's network.
+fn n3_host(host: u8) -> Ipv4Addr {
+    let [a, b, c] = *N3_NET.get_or_init(|| [10, 200, 0]);
+    Ipv4Addr::new(a, b, c, host)
+}
+
 /// The near end of N3, the gNB's address.
-const GNB: Ipv4Addr = Ipv4Addr::new(10, 200, 0, 1);
+fn gnb_address() -> Ipv4Addr {
+    n3_host(1)
+}
+
 /// The address of the uplink's G-PDUs, which the far side drops.
-const SINK: Ipv4Addr = Ipv4Addr::new(10, 200, 0, 2);
+fn sink() -> Ipv4Addr {
+    n3_host(2)
+}
+
 /// The far end of N3: the downlink's generator and the reflector.
-const PEER: Ipv4Addr = Ipv4Addr::new(10, 200, 0, 3);
+fn peer() -> Ipv4Addr {
+    n3_host(3)
+}
+
 /// The UPF of the TCP stream's tunnel, on the far side.
-const STREAM_UPF: Ipv4Addr = Ipv4Addr::new(10, 200, 0, 4);
+fn stream_upf() -> Ipv4Addr {
+    n3_host(4)
+}
+
 /// The server's port of the TCP stream.
 const STREAM_PORT: u16 = 5201;
 
 /// The address of UPF `index` of the downlink: the first is the peer.
 fn upf(index: usize) -> Ipv4Addr {
     match index {
-        0 => PEER,
-        _ => Ipv4Addr::new(10, 200, 0, 16 + index as u8),
+        0 => peer(),
+        _ => n3_host(16 + index as u8),
     }
 }
 /// Where the UEs send: a host of the data network.
@@ -111,12 +144,32 @@ struct Args {
     flows: usize,
     /// One TCP stream instead of the datagrams.
     tcp: bool,
+    /// Measure the setup and the teardown of the TUNs alone (device scale).
+    setup_only: bool,
     /// The TUNs' MTU; `None` keeps Linux's.
     mtu: Option<u32>,
     sizes: Vec<usize>,
     directions: Vec<Direction>,
     trial: f64,
     cpu_trial: f64,
+    /// A rate at which a trial also measures the CPU time, the same for
+    /// every variant.
+    cpu_rate: Option<f64>,
+    /// The seconds at `cpu_rate` before its trial, for a fast path that
+    /// changes what it does by the load.
+    cpu_rate_warmup: f64,
+    /// A rate held for `hold_seconds` after the search, through which the
+    /// steering of the downlink may turn on and off.
+    hold_rate: Option<f64>,
+    hold_seconds: f64,
+    /// Load the fast path without `steer`.
+    no_steer: bool,
+    /// The seconds at the rate of each trial of two hosts before it is
+    /// measured: a steady load, for a fast path that changes what it does
+    /// by the load.
+    trial_warmup: f64,
+    /// The least upper bound of the search.
+    search_high: f64,
     loss: f64,
     iterations: usize,
     rtt_samples: usize,
@@ -138,6 +191,18 @@ struct Args {
     far_gen_cpus: Vec<usize>,
     far_cpu: usize,
     reflect_cpu: usize,
+    /// Two hosts: N3 is this device of the host, which the near namespace
+    /// takes, and the far side runs on `far` over ssh.
+    n3: Option<String>,
+    /// The far host of two hosts, as ssh names it.
+    far: Option<String>,
+    /// N3's device on the far host.
+    far_n3: Option<String>,
+    /// The known hosts of ssh, with the far host's key.
+    known_hosts: Option<String>,
+    /// This process is the far side of two hosts: the gNB's TEIDs of the
+    /// tunnels, the first that of the stream's.
+    far_side: Option<Vec<u32>>,
 }
 
 impl Args {
@@ -175,6 +240,16 @@ impl Args {
     fn family(&self) -> u8 {
         if self.ipv6 { 6 } else { 4 }
     }
+
+    /// The near side's N3 device.
+    fn n3_name(&self) -> &str {
+        self.n3.as_deref().unwrap_or("n3")
+    }
+
+    /// The far side's N3 device.
+    fn far_n3_name(&self) -> &str {
+        self.far_n3.as_deref().unwrap_or("n3peer")
+    }
 }
 
 fn cpus(text: &str) -> Vec<usize> {
@@ -193,11 +268,19 @@ fn parse() -> Args {
         ipv6: false,
         flows: FLOWS,
         tcp: false,
+        setup_only: false,
         mtu: None,
         sizes: vec![64, 512, 1400],
         directions: vec![Direction::Uplink, Direction::Downlink],
         trial: 1.0,
         cpu_trial: 3.0,
+        cpu_rate: None,
+        cpu_rate_warmup: 0.0,
+        hold_rate: None,
+        hold_seconds: 60.0,
+        no_steer: false,
+        trial_warmup: 0.0,
+        search_high: 0.0,
         loss: 0.001,
         iterations: 8,
         rtt_samples: 5000,
@@ -211,6 +294,11 @@ fn parse() -> Args {
         far_gen_cpus: cpus("13-15"),
         far_cpu: 16,
         reflect_cpu: 17,
+        n3: None,
+        far: None,
+        far_n3: None,
+        known_hosts: None,
+        far_side: None,
     };
     let mut words = std::env::args().skip(1);
     while let Some(word) = words.next() {
@@ -239,6 +327,7 @@ fn parse() -> Args {
             }
             "--flows" => args.flows = value().parse().unwrap(),
             "--tcp" => args.tcp = true,
+            "--setup-only" => args.setup_only = true,
             "--mtu" => args.mtu = Some(value().parse().unwrap()),
             "--sizes" => args.sizes = cpus(&value()),
             "--directions" => {
@@ -253,6 +342,13 @@ fn parse() -> Args {
             }
             "--trial" => args.trial = value().parse().unwrap(),
             "--cpu-trial" => args.cpu_trial = value().parse().unwrap(),
+            "--cpu-rate" => args.cpu_rate = Some(value().parse().unwrap()),
+            "--cpu-rate-warmup" => args.cpu_rate_warmup = value().parse().unwrap(),
+            "--hold-rate" => args.hold_rate = Some(value().parse().unwrap()),
+            "--hold-seconds" => args.hold_seconds = value().parse().unwrap(),
+            "--no-steer" => args.no_steer = true,
+            "--trial-warmup" => args.trial_warmup = value().parse().unwrap(),
+            "--search-high" => args.search_high = value().parse().unwrap(),
             "--loss" => args.loss = value().parse().unwrap(),
             "--iterations" => args.iterations = value().parse().unwrap(),
             "--rtt-samples" => args.rtt_samples = value().parse().unwrap(),
@@ -266,6 +362,26 @@ fn parse() -> Args {
             "--far-gen-cpus" => args.far_gen_cpus = cpus(&value()),
             "--far-cpu" => args.far_cpu = value().parse().unwrap(),
             "--reflect-cpu" => args.reflect_cpu = value().parse().unwrap(),
+            "--n3" => args.n3 = Some(value()),
+            "--far" => args.far = Some(value()),
+            "--far-n3" => args.far_n3 = Some(value()),
+            "--known-hosts" => args.known_hosts = Some(value()),
+            "--far-side" => {
+                args.far_side = Some(
+                    value()
+                        .split(',')
+                        .map(|teid| teid.parse().unwrap())
+                        .collect(),
+                )
+            }
+            "--n3-net" => {
+                let net: Vec<u8> = value()
+                    .split('.')
+                    .map(|part| part.parse().unwrap())
+                    .collect();
+                let net: [u8; 3] = net.try_into().unwrap_or_else(|_| usage("--n3-net A.B.C"));
+                N3_NET.set(net).unwrap();
+            }
             other => usage(&format!("unknown argument {other}")),
         }
     }
@@ -278,6 +394,24 @@ fn parse() -> Args {
     if args.backend == Backend::GoGtp && (args.relay.is_none() || args.ipv6) {
         usage("the backend go-gtp needs --relay, and carries IPv4");
     }
+    let two_hosts = args.n3.is_some() || args.far.is_some();
+    if two_hosts
+        && (args.n3.is_none()
+            || args.far.is_none()
+            || args.far_n3.is_none()
+            || args.directions.len() != 1
+            || matches!(args.backend, Backend::GoGtp | Backend::Direct)
+            || if args.tcp {
+                args.tuns != 1
+            } else {
+                args.directions[0] != Direction::Downlink || args.upfs != 1
+            })
+    {
+        usage(
+            "two hosts need --n3, --far and --far-n3, and measure one direction: one TCP \
+             stream through one TUN, or the datagrams of one UPF downlink",
+        );
+    }
     args
 }
 
@@ -288,12 +422,35 @@ fn usage(error: &str) -> ! {
          \x20 [--sizes 64,512,1400] [--flows N] [--upfs N] [--tcp] [--mtu N] [--relay PATH]\n\
          \x20 [--directions uplink,downlink] [--trial S] [--cpu-trial S] [--loss F] [--iterations N]\n\
          \x20 [--rtt-samples N] [--rtt-rate PPS] [--dump DIR] [--app-cpus L] [--path-cpus L]\n\
-         \x20 [--n3-cpus L] [--far-gen-cpus L] [--far-cpu C] [--reflect-cpu C]"
+         \x20 [--n3-cpus L] [--far-gen-cpus L] [--far-cpu C] [--reflect-cpu C]\n\
+         \x20 [--n3-net A.B.C] [--n3 DEVICE --far HOST --far-n3 DEVICE [--known-hosts FILE]]\n\
+         \x20 [--trial-warmup S] [--search-high PPS] [--cpu-rate PPS [--cpu-rate-warmup S]]\n\
+         \x20 [--hold-rate PPS [--hold-seconds S]] [--no-steer] [--setup-only]"
     );
     std::process::exit(2);
 }
 
+/// The CPUs that the process may run on when it starts (`numactl`), before
+/// it pins its threads: the near host's, with two hosts.
+static STARTED_ON: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+
+/// The CPUs that this thread may run on.
+fn allowed_cpus() -> Vec<usize> {
+    // SAFETY: the set is plain data, which sched_getaffinity fills, and
+    // CPU_ISSET reads within its size.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &mut set) != 0 {
+            return Vec::new();
+        }
+        (0..libc::CPU_SETSIZE as usize)
+            .filter(|&cpu| libc::CPU_ISSET(cpu, &set))
+            .collect()
+    }
+}
+
 pub fn main() {
+    STARTED_ON.get_or_init(allowed_cpus);
     let args = parse();
     // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } != 0 {
@@ -309,24 +466,27 @@ pub fn main() {
     // SAFETY: a plain value, which the call reads.
     let status = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &files) };
     assert_eq!(status, 0, "setrlimit: {}", io::Error::last_os_error());
+    // Two hosts: a thread that stays in the host's namespaces moves N3's
+    // device and reaches the far host.
+    let host = (args.n3.is_some() || args.far_side.is_some()).then(|| Far::spawn(false));
     isolate();
+    if let Some(host) = host {
+        match &args.far_side {
+            Some(teids) => far_side(&args, host, teids),
+            None => two_hosts(&args, host, started),
+        }
+        return;
+    }
     pin(&args.path_cpus);
-    let far = Far::spawn();
+    let far = Far::spawn(true);
     let topology = Topology::create(&far, &args);
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(args.path_cpus.len().min(4))
-        .on_thread_start({
-            let cpus = args.path_cpus.clone();
-            move || pin(&cpus)
-        })
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = runtime(&args);
     let gnb = runtime.block_on(Gnb::create(&args));
     if args.backend == Backend::Ebpf {
         programs(started, args.dump.as_deref());
     }
-    if args.tcp {
+    if args.setup_only {
+    } else if args.tcp {
         let upf = StreamUpf::create(&args, &far, gnb.teids[0]);
         for &direction in &args.directions {
             println!("{}", stream(&args, &gnb, &far, direction));
@@ -350,8 +510,493 @@ pub fn main() {
         }
         sink.stop();
     }
+    // The time that the TUNs, their VRFs and the tunnels take to go.
+    let at = Instant::now();
+    drop(gnb);
+    let left = oxirush_gtp_u::tun::retired(Duration::from_secs(3600));
+    assert_eq!(left, 0, "{left} devices left after an hour");
+    println!(
+        "{{\"case\":\"teardown\",\"backend\":\"{:?}\",\"tuns\":{},\"seconds\":{:.3}}}",
+        args.backend,
+        args.tuns,
+        at.elapsed().as_secs_f64()
+    );
+    drop(runtime);
+}
+
+/// The kernel's slab memory, in KiB (`Slab` of /proc/meminfo).
+fn slab_kb() -> u64 {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    (meminfo.lines())
+        .find_map(|line| line.strip_prefix("Slab:"))
+        .and_then(|value| value.trim().trim_end_matches("kB").trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// The endpoint's runtime, on the path's CPUs.
+fn runtime(args: &Args) -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(args.path_cpus.len().min(4))
+        .on_thread_start({
+            let cpus = args.path_cpus.clone();
+            move || pin(&cpus)
+        })
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// The near side of two hosts: N3 is a device of this host, and the far
+/// side runs on the far host, to which this binary is copied.
+fn two_hosts(args: &Args, host: Far, started: SystemTime) {
+    pin(&args.path_cpus);
+    // N3's receive interrupts on N3's CPUs, which the near side's CPU time
+    // counts: `decap` runs there unless the downlink is steered.
+    let name = args.n3_name().to_owned();
+    let irqs = host.run(move || receive_irqs(&name));
+    let pinned = IrqPins::new(&irqs, &args.n3_cpus, "near");
+    let n3 = Device::take(host, args.n3_name(), gnb_address(), None);
+    features(args, "before");
+    let runtime = runtime(args);
+    let gnb = runtime.block_on(Gnb::create(args));
+    if args.backend == Backend::Ebpf {
+        programs(started, args.dump.as_deref());
+    }
+    // The programs on N3 are attached on a thread of their own.
+    std::thread::sleep(Duration::from_millis(500));
+    features(args, "after");
+    let mut far = FarHost::start(&n3.host, args, &gnb.teids[..args.tuns]);
+    if args.tcp {
+        println!("{}", remote_stream(args, &gnb, &mut far));
+    } else {
+        // The UEs' sockets of the downlink listen in every VRF, as with one
+        // host.
+        write("/proc/sys/net/ipv4/udp_l3mdev_accept", "1");
+        let sink = Sink::start(args);
+        for &size in &args.sizes {
+            println!("{}", remote_downlink(args, &gnb, &far, &sink, size));
+        }
+        sink.stop();
+    }
+    // Once the downlink ran: a steering program on N3 is attached by then.
+    features(args, "end");
+    println!("{}", far.stop());
     drop(gnb);
     drop(runtime);
+    drop(n3);
+    drop(pinned);
+}
+
+/// Write `ethtool -k` of N3 to `ethtool-k-WHEN.txt` in the directory of
+/// `--dump`: a native XDP program turns some of a card's offloads off.
+fn features(args: &Args, when: &str) {
+    let Some(directory) = &args.dump else {
+        return;
+    };
+    let shown = std::process::Command::new("ethtool")
+        .args(["-k", args.n3_name()])
+        .output();
+    if let Ok(shown) = shown {
+        let _ = std::fs::write(format!("{directory}/ethtool-k-{when}.txt"), shown.stdout);
+    }
+}
+
+/// The far side of two hosts, which the near side starts: N3's device of
+/// this host, and either the stream's UPF and its server, or the generators
+/// of the downlink's G-PDUs. It ends when its input does, and says how many
+/// octets the server received or sent.
+fn far_side(args: &Args, host: Far, teids: &[u32]) {
+    let far = Far::spawn(true);
+    // The receive interrupts of N3 on CPUs of their own, away from the
+    // generators, the UPF's RPS and the server: the far side is then not
+    // the bound of what it measures.
+    let name = args.far_n3_name().to_owned();
+    let irqs = host.run(move || receive_irqs(&name));
+    let mut taken: Vec<usize> = args.far_gen_cpus.clone();
+    taken.push(args.far_cpu);
+    let free: Vec<usize> = (0..std::thread::available_parallelism().map_or(1, |n| n.get()))
+        .filter(|cpu| !taken.contains(cpu))
+        .collect();
+    let pinned = IrqPins::new(&irqs, &free, "far");
+    let n3 = Device::take(host, args.far_n3_name(), stream_upf(), Some(&far));
+    if args.tcp {
+        far_stream(args, &far, teids[0]);
+    } else {
+        far_generators(args, &far, teids);
+    }
+    drop(n3);
+    drop(pinned);
+}
+
+/// The receive interrupts of virtio_net device `name`: those of its input
+/// queues, as /proc/interrupts names them. None for another device.
+fn receive_irqs(name: &str) -> Vec<u32> {
+    let device = std::fs::read_link(format!("/sys/class/net/{name}/device")).ok();
+    let Some(virtio) = device.and_then(|device| Some(device.file_name()?.to_str()?.to_owned()))
+    else {
+        return Vec::new();
+    };
+    let prefix = format!("{virtio}-input.");
+    let interrupts = std::fs::read_to_string("/proc/interrupts").unwrap_or_default();
+    (interrupts.lines())
+        .filter(|line| {
+            line.split_whitespace()
+                .last()
+                .is_some_and(|last| last.starts_with(&prefix))
+        })
+        .filter_map(|line| line.split(':').next()?.trim().parse().ok())
+        .collect()
+}
+
+/// Interrupts spread over CPUs, given back their former CPUs when it
+/// goes.
+struct IrqPins {
+    former: Vec<(u32, String)>,
+}
+
+impl IrqPins {
+    fn new(irqs: &[u32], free: &[usize], side: &str) -> Self {
+        let mut former = Vec::new();
+        for (at, &irq) in irqs.iter().enumerate() {
+            let path = format!("/proc/irq/{irq}/smp_affinity_list");
+            let Ok(was) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            if let Some(cpu) = free.get(at % free.len().max(1))
+                && std::fs::write(&path, cpu.to_string()).is_ok()
+            {
+                former.push((irq, was.trim().to_owned()));
+            }
+        }
+        eprintln!("{side} side: N3's receive interrupts {irqs:?} on CPUs {free:?}");
+        Self { former }
+    }
+}
+
+impl Drop for IrqPins {
+    fn drop(&mut self) {
+        for (irq, was) in &self.former {
+            let _ = std::fs::write(format!("/proc/irq/{irq}/smp_affinity_list"), was);
+        }
+    }
+}
+
+/// The far side of a stream: its UPF and its server, which receives the
+/// stream uplink and sends it downlink.
+fn far_stream(args: &Args, far: &Far, teid: u32) {
+    let upf = StreamUpf::create(args, far, teid);
+    let listener = listen(far, SocketAddr::new(args.server(), STREAM_PORT));
+    println!("ready");
+    let accepted = accept(&listener);
+    let (done, counted) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicU64::new(0)),
+    );
+    let fd = accepted.as_raw_fd();
+    let working = if args.directions[0] == Direction::Uplink {
+        receive(fd, args.far_cpu, done.clone(), counted.clone())
+    } else {
+        option(fd, libc::SOL_SOCKET, libc::SO_SNDTIMEO, &TIMEOUT);
+        let (done, counted, cpu) = (done.clone(), counted.clone(), args.far_cpu);
+        std::thread::spawn(move || {
+            pin(&[cpu]);
+            send_stream(fd, &done, &counted);
+        })
+    };
+    // The near side marks the start and the end of its measurement, a line
+    // each, and closes the input at the end.
+    let mut marks = Vec::new();
+    for _ in io::stdin().lines().map_while(Result::ok) {
+        marks.push((Instant::now(), counted.load(Ordering::Relaxed), cpu_times()));
+    }
+    done.store(true, Ordering::Relaxed);
+    let _ = working.join();
+    let measured = match &marks[..] {
+        [before, after, ..] => {
+            let seconds = (after.0 - before.0).as_secs_f64();
+            let (busy, cpus) = busy_cpus(&before.2, &after.2, seconds);
+            let busiest = busiest_cpu(&before.2, &after.2, seconds);
+            format!(
+                ",\"seconds\":{seconds:.3},\"gbps\":{:.3},\"cpus_busy\":{busy:.3},\"busiest_cpu\":{busiest:.3},\"far_bound\":{},\"cpus\":{cpus}",
+                (after.1 - before.1) as f64 * 8.0 / seconds / 1e9,
+                busiest > FAR_BOUND
+            )
+        }
+        _ => String::new(),
+    };
+    let what = match args.directions[0] {
+        Direction::Uplink => "received",
+        Direction::Downlink => "sent",
+    };
+    println!(
+        "{{\"case\":\"far\",\"{what}\":{}{measured}}}",
+        counted.load(Ordering::Relaxed)
+    );
+    drop(accepted);
+    far.run(move || drop(upf));
+}
+
+/// The far side of the downlink of one UPF: at each line `gen SIZE RATE
+/// SECONDS` of its input, its generators send the G-PDUs of every tunnel
+/// for SECONDS at RATE packets a second (`max`: as fast as they can) from
+/// the UPF's address, and it says `generated OFFERED`.
+fn far_generators(args: &Args, far: &Far, teids: &[u32]) {
+    use std::io::Write;
+    let threads = args.far_gen_cpus.len();
+    let sockets: Vec<OwnedFd> = far.run(move || {
+        (0..threads)
+            .map(|_| shared_socket(SocketAddrV4::new(stream_upf(), PORT), None))
+            .collect()
+    });
+    println!("ready");
+    for line in io::stdin().lines().map_while(Result::ok) {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let ["gen", size, rate, seconds] = words[..] else {
+            continue;
+        };
+        let (size, seconds): (usize, f64) = (size.parse().unwrap(), seconds.parse().unwrap());
+        let rate: Option<f64> = rate.parse().ok();
+        let flows = args.flows.max(args.tuns);
+        let datagrams: Vec<Vec<u8>> = (0..flows.max(BATCH))
+            .map(|index| {
+                let flow = index % flows;
+                let server = SocketAddr::new(args.server(), 20000 + (flow % 64) as u16);
+                let tunnel = flow % args.tuns;
+                let ue = SocketAddr::new(args.ue(tunnel), SERVER_PORT);
+                g_pdu(teids[tunnel], &udp_packet(server, ue, size))
+            })
+            .collect();
+        let stop = Arc::new(AtomicBool::new(false));
+        // The generators wait in a loop: their CPUs' time in the kernel says
+        // whether the far host bounds the rate.
+        let (before, at) = (kernel_times(), Instant::now());
+        let generators: Vec<_> = (0..threads)
+            .map(|thread| {
+                let mut rotated = datagrams.clone();
+                rotated.rotate_left(thread * datagrams.len() / threads);
+                generate(
+                    vec![sockets[thread].as_raw_fd()],
+                    Messages::to(rotated, Some(SocketAddrV4::new(gnb_address(), PORT))),
+                    rate.map(|rate| rate / threads as f64),
+                    stop.clone(),
+                    vec![args.far_gen_cpus[thread]],
+                )
+            })
+            .collect();
+        std::thread::sleep(Duration::from_secs_f64(seconds));
+        stop.store(true, Ordering::Relaxed);
+        let offered: u64 = (generators.into_iter())
+            .map(|generator| generator.join().unwrap().offered)
+            .sum();
+        let busiest = busiest_cpu(&before, &kernel_times(), at.elapsed().as_secs_f64());
+        println!("generated {offered} {busiest:.3}");
+        io::stdout().flush().unwrap();
+    }
+    println!("{{\"case\":\"far\"}}");
+}
+
+/// Where the far host keeps this binary.
+const FAR_BINARY: &str = "/root/oxirush-bench/fast_path";
+
+/// A device of the host that a namespace of this process holds as N3 of
+/// two hosts, up, with an address of N3's network. Dropped, it goes back to
+/// the host's namespace, up as it was there: at the end of the namespace
+/// Linux would give it back down.
+struct Device {
+    host: Far,
+    name: String,
+    namespace: String,
+}
+
+impl Device {
+    /// Take device `name` of the host into the namespace of `into`, or of
+    /// this thread, with `address`.
+    fn take(host: Far, name: &str, address: Ipv4Addr, into: Option<&Far>) -> Self {
+        let namespace = into.map_or_else(
+            // SAFETY: gettid has no preconditions.
+            || {
+                format!("/proc/{}/task/{}/ns/net", std::process::id(), unsafe {
+                    libc::gettid()
+                })
+            },
+            Far::namespace,
+        );
+        let (device, to) = (name.to_owned(), namespace.clone());
+        host.run(move || ip(&["link", "set", &device, "netns", &to]));
+        let device = name.to_owned();
+        let set_up = move || {
+            write(
+                &format!("/proc/sys/net/ipv6/conf/{device}/disable_ipv6"),
+                "1",
+            );
+            ip(&["addr", "add", &format!("{address}/24"), "dev", &device]);
+            ip(&["link", "set", &device, "up"]);
+        };
+        match into {
+            Some(far) => far.run(set_up),
+            None => set_up(),
+        }
+        Self {
+            host,
+            name: name.to_owned(),
+            namespace,
+        }
+    }
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        let (name, namespace, home) = (
+            self.name.clone(),
+            self.namespace.clone(),
+            self.host.namespace(),
+        );
+        self.host.run(move || {
+            let back = std::process::Command::new("nsenter")
+                .arg(format!("--net={namespace}"))
+                .args(["ip", "link", "set", &name, "netns", &home])
+                .status();
+            match back {
+                Ok(status) if status.success() => ip(&["link", "set", &name, "up"]),
+                _ => eprintln!("{name} goes back to the host down, at the end of the benchmark"),
+            }
+        });
+    }
+}
+
+/// The far side of two hosts: this binary on the far host, started over
+/// ssh with the gNB's TEIDs of the tunnels. It says `ready` once its server
+/// listens or its generators are ready, reads the CPUs at each line `mark`
+/// of its input or runs its generators at each line `gen`, and ends when
+/// its input does.
+struct FarHost {
+    child: std::process::Child,
+    io: Arc<Mutex<FarIo>>,
+}
+
+/// What the near side writes to the far side, and reads of it.
+struct FarIo {
+    input: std::process::ChildStdin,
+    output: io::BufReader<std::process::ChildStdout>,
+}
+
+impl FarHost {
+    fn start(host: &Far, args: &Args, teids: &[u32]) -> Self {
+        use std::io::BufRead;
+        let far = args.far.clone().unwrap();
+        let mut ssh = vec!["-o".to_owned(), "BatchMode=yes".to_owned()];
+        if let Some(known) = &args.known_hosts {
+            ssh.extend(["-o".to_owned(), format!("UserKnownHostsFile={known}")]);
+        }
+        let list = |cpus: &[usize]| {
+            let cpus: Vec<String> = cpus.iter().map(usize::to_string).collect();
+            cpus.join(",")
+        };
+        let [a, b, c, _] = gnb_address().octets();
+        let teids: Vec<String> = teids.iter().map(u32::to_string).collect();
+        let direction = match args.directions[0] {
+            Direction::Uplink => "uplink",
+            Direction::Downlink => "downlink",
+        };
+        let mut command = vec![
+            FAR_BINARY.to_owned(),
+            format!(
+                "--far-side {} --far-n3 {}",
+                teids.join(","),
+                args.far_n3_name()
+            ),
+            format!("--n3-net {a}.{b}.{c} --family {}", args.family()),
+            format!(
+                "--directions {direction} --tuns {} --flows {}",
+                args.tuns, args.flows
+            ),
+            format!(
+                "--far-gen-cpus {} --far-cpu {}",
+                list(&args.far_gen_cpus),
+                args.far_cpu
+            ),
+        ];
+        if let Some(mtu) = args.mtu {
+            command.push(format!("--mtu {mtu}"));
+        }
+        if args.tcp {
+            command.push("--tcp".to_owned());
+        }
+        let mut child = host.run(move || {
+            let binary = std::fs::read_link("/proc/self/exe").unwrap();
+            let directory = FAR_BINARY.rsplit_once('/').unwrap().0;
+            let status = std::process::Command::new("ssh")
+                .args(&ssh)
+                .arg(&far)
+                .arg(format!("mkdir -p {directory}"))
+                .status()
+                .unwrap();
+            assert!(status.success(), "ssh {far}");
+            let status = std::process::Command::new("scp")
+                .arg("-q")
+                .args(&ssh)
+                .arg(&binary)
+                .arg(format!("{far}:{FAR_BINARY}"))
+                .status()
+                .unwrap();
+            assert!(status.success(), "scp to {far}");
+            std::process::Command::new("ssh")
+                .args(&ssh)
+                .arg(&far)
+                .arg(command.join(" "))
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        });
+        let mut output = io::BufReader::new(child.stdout.take().unwrap());
+        let mut ready = String::new();
+        output.read_line(&mut ready).unwrap();
+        assert_eq!(ready.trim(), "ready", "the far side did not start");
+        let input = child.stdin.take().unwrap();
+        Self {
+            child,
+            io: Arc::new(Mutex::new(FarIo { input, output })),
+        }
+    }
+
+    /// Mark the start or the end of the measurement on the far side.
+    fn mark(&mut self) {
+        use std::io::Write;
+        let mut io = self.io.lock().unwrap();
+        io.input.write_all(b"mark\n").unwrap();
+        io.input.flush().unwrap();
+    }
+
+    /// Have the far side's generators send datagrams of `size` octets for
+    /// `seconds` at `rate`: the packets that they offered, and the busy
+    /// share of the far host's busiest CPU in the kernel meanwhile.
+    fn generate(io: &Mutex<FarIo>, size: usize, rate: Option<f64>, seconds: f64) -> (u64, f64) {
+        use std::io::{BufRead, Write};
+        let mut io = io.lock().unwrap();
+        // A packet a second at least: the generators pace by the rate.
+        let rate = rate.map_or("max".to_owned(), |rate| format!("{:.0}", rate.max(1.0)));
+        writeln!(io.input, "gen {size} {rate} {seconds}").unwrap();
+        io.input.flush().unwrap();
+        let mut line = String::new();
+        io.output.read_line(&mut line).unwrap();
+        let said: Vec<&str> = line.split_whitespace().collect();
+        let ["generated", offered, busiest] = said[..] else {
+            panic!("the far side said {line:?}");
+        };
+        (offered.parse().unwrap(), busiest.parse().unwrap())
+    }
+
+    /// End the far side: what it says of the stream.
+    fn stop(self) -> String {
+        let Self { mut child, io } = self;
+        let FarIo { input, mut output } = Arc::into_inner(io).unwrap().into_inner().unwrap();
+        drop(input);
+        let mut said = String::new();
+        io::Read::read_to_string(&mut output, &mut said).unwrap();
+        let _ = child.wait();
+        said.trim().to_owned()
+    }
 }
 
 /// Move this thread to new network and mount namespaces, with loopback up
@@ -467,11 +1112,15 @@ struct Far {
 }
 
 impl Far {
-    fn spawn() -> Self {
+    /// The thread, in namespaces of its own where `isolated`, else in this
+    /// thread's.
+    fn spawn(isolated: bool) -> Self {
         let (jobs, received) = mpsc::channel::<Job>();
         let (thread, id) = mpsc::channel();
         std::thread::spawn(move || {
-            isolate();
+            if isolated {
+                isolate();
+            }
             // SAFETY: gettid has no preconditions.
             thread.send(unsafe { libc::gettid() }).unwrap();
             for job in received {
@@ -482,6 +1131,11 @@ impl Far {
             jobs,
             thread: id.recv().unwrap(),
         }
+    }
+
+    /// The network namespace of the thread, as a file.
+    fn namespace(&self) -> String {
+        format!("/proc/{}/task/{}/ns/net", std::process::id(), self.thread)
     }
 
     /// The `net` directory of the far namespace in procfs.
@@ -529,7 +1183,7 @@ impl Topology {
             write("/proc/sys/net/ipv6/conf/n3peer/disable_ipv6", "1");
             let mut addresses: Vec<Ipv4Addr> = (0..upfs).map(upf).collect();
             if tcp {
-                addresses.push(STREAM_UPF);
+                addresses.push(stream_upf());
             }
             for address in addresses {
                 ip(&["addr", "add", &format!("{address}/24"), "dev", "n3peer"]);
@@ -538,7 +1192,7 @@ impl Topology {
             ip(&[
                 "neigh",
                 "replace",
-                "10.200.0.1",
+                &gnb_address().to_string(),
                 "lladdr",
                 gnb_mac.trim(),
                 "dev",
@@ -553,14 +1207,14 @@ impl Topology {
             std::fs::read_to_string("/sys/class/net/n3peer/address").unwrap()
         });
         write("/proc/sys/net/ipv6/conf/n3/disable_ipv6", "1");
-        ip(&["addr", "add", "10.200.0.1/24", "dev", "n3"]);
+        ip(&["addr", "add", &format!("{}/24", gnb_address()), "dev", "n3"]);
         ip(&["link", "set", "n3", "up"]);
         // The uplink's G-PDUs reach `n3peer` for a MAC address that is not
         // its own: Linux drops them at the start of IPv4, the least that it
         // costs the far side.
-        let mut neighbours = vec![(SINK, "02:00:00:00:00:02"), (PEER, peer_mac.trim())];
+        let mut neighbours = vec![(sink(), "02:00:00:00:00:02"), (peer(), peer_mac.trim())];
         if args.tcp {
-            neighbours.push((STREAM_UPF, peer_mac.trim()));
+            neighbours.push((stream_upf(), peer_mac.trim()));
         }
         for (address, mac) in neighbours {
             ip(&[
@@ -629,21 +1283,26 @@ impl Gnb {
         if args.backend == Backend::GoGtp {
             return Self::relay(args);
         }
-        let local = SocketAddrV4::new(GNB, PORT);
+        let local = SocketAddrV4::new(gnb_address(), PORT);
         let (endpoint, _received) = Endpoint::bind(SocketAddr::V4(local)).await.unwrap();
         // Its receiver is dropped: the endpoint then drops what it would
         // have given it.
-        let fast_path = (args.backend == Backend::Ebpf).then(|| FastPath::load().unwrap());
+        let fast_path = (args.backend == Backend::Ebpf).then(|| {
+            let mut options = oxirush_gtp_u::ebpf::Options::default();
+            options.steer_downlink = !args.no_steer;
+            FastPath::load_with(options).unwrap()
+        });
         let (mut teids, mut names) = (Vec::new(), Vec::new());
         let (mut tun_setup, mut fast_setup) = (Duration::ZERO, Duration::ZERO);
+        let slab = slab_kb();
         let start = Instant::now();
         for index in 0..=args.tuns {
             let peer = if index == args.tuns {
-                PEER
+                peer()
             } else if args.tcp && index == 0 {
-                STREAM_UPF
+                stream_upf()
             } else {
-                SINK
+                sink()
             };
             let remote = RemoteTunnel::new(
                 SocketAddr::V4(SocketAddrV4::new(peer, PORT)),
@@ -685,7 +1344,7 @@ impl Gnb {
         if fast_path.is_some() {
             // `decap` is attached on a thread of its own.
             let until = Instant::now() + Duration::from_secs(5);
-            while SchedClassifier::query_tcx("n3", TcAttachType::Ingress)
+            while SchedClassifier::query_tcx(args.n3_name(), TcAttachType::Ingress)
                 .map_or(0, |(_, programs)| programs.len())
                 == 0
             {
@@ -693,14 +1352,17 @@ impl Gnb {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
+        // The kernel's memory of the TUNs, their VRFs and the tunnels.
+        let slab = slab_kb().saturating_sub(slab);
         println!(
-            "{{\"case\":\"setup\",\"backend\":\"{:?}\",\"tuns\":{},\"family\":{},\"seconds\":{:.3},\"tun_seconds\":{:.3},\"fast_path_seconds\":{:.3}}}",
+            "{{\"case\":\"setup\",\"backend\":\"{:?}\",\"tuns\":{},\"family\":{},\"seconds\":{:.3},\"tun_seconds\":{:.3},\"fast_path_seconds\":{:.3},\"slab_kb_per_tun\":{:.1}}}",
             args.backend,
             args.tuns,
             args.family(),
             setup.as_secs_f64(),
             tun_setup.as_secs_f64(),
-            fast_setup.as_secs_f64()
+            fast_setup.as_secs_f64(),
+            slab as f64 / args.tuns.max(1) as f64
         );
         Self {
             endpoint: Some(endpoint),
@@ -719,11 +1381,11 @@ impl Gnb {
         let (mut teids, mut names, mut lines) = (Vec::new(), Vec::new(), String::new());
         for index in 0..=args.tuns {
             let peer = if index == args.tuns {
-                PEER
+                peer()
             } else if args.tcp && index == 0 {
-                STREAM_UPF
+                stream_upf()
             } else {
-                SINK
+                sink()
             };
             let (teid, name) = (0x2000_0000 + index as u32, format!("oxb{index:08x}"));
             let remote = 0x4000_0000 + index as u32;
@@ -733,7 +1395,7 @@ impl Gnb {
         }
         // It inherits this thread's namespace and CPUs, the path's.
         let mut child = std::process::Command::new(args.relay.as_deref().unwrap())
-            .arg(format!("{GNB}:{PORT}"))
+            .arg(format!("{}:{PORT}", gnb_address()))
             .arg(args.path_cpus.len().to_string())
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -1074,6 +1736,9 @@ struct Generated {
     /// Its time in user mode, in nanoseconds: its loop and its waits, which
     /// are not the path's work.
     user: f64,
+    /// The busy share of the busiest CPU of the far host, for generators
+    /// there.
+    far_busiest: Option<f64>,
 }
 
 /// The time in user mode of this thread, in nanoseconds.
@@ -1126,12 +1791,23 @@ fn generate(
         Generated {
             offered,
             user: user_time() - user,
+            far_busiest: None,
         }
     })
 }
 
 /// The busy and the stolen nanoseconds of each CPU, from `/proc/stat`.
 fn cpu_times() -> HashMap<usize, (f64, f64)> {
+    stat_times(false)
+}
+
+/// The nanoseconds of each CPU in the kernel, and the stolen ones: the
+/// work of generators that wait in a loop between their sends.
+fn kernel_times() -> HashMap<usize, (f64, f64)> {
+    stat_times(true)
+}
+
+fn stat_times(kernel: bool) -> HashMap<usize, (f64, f64)> {
     // SAFETY: sysconf has no preconditions.
     let tick = 1e9 / unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
     let stat = std::fs::read_to_string("/proc/stat").unwrap();
@@ -1147,7 +1823,8 @@ fn cpu_times() -> HashMap<usize, (f64, f64)> {
         };
         let values: Vec<u64> = fields.map(|value| value.parse().unwrap()).collect();
         // user nice system idle iowait irq softirq steal
-        let busy = values[0] + values[1] + values[2] + values[5] + values[6];
+        let user = if kernel { 0 } else { values[0] + values[1] };
+        let busy = user + values[2] + values[5] + values[6];
         times.insert(cpu, (busy as f64 * tick, values[7] as f64 * tick));
     }
     times
@@ -1156,7 +1833,7 @@ fn cpu_times() -> HashMap<usize, (f64, f64)> {
 /// The packets that each CPU received from a device's queue or its
 /// backlog, and those that its backlog dropped for want of room
 /// (`netdev_max_backlog`), from `/proc/net/softnet_stat`.
-fn softnet() -> HashMap<usize, (u64, u64)> {
+fn softnet() -> HashMap<usize, (u64, u64, u64)> {
     std::fs::read_to_string("/proc/net/softnet_stat")
         .unwrap()
         .lines()
@@ -1168,7 +1845,7 @@ fn softnet() -> HashMap<usize, (u64, u64)> {
                 .collect();
             // The 13th is the CPU, where there are as many.
             let cpu = counters.get(12).map_or(line, |&cpu| cpu as usize);
-            (cpu, (counters[0], counters[1]))
+            (cpu, (counters[0], counters[1], counters[2]))
         })
         .collect()
 }
@@ -1193,12 +1870,17 @@ struct Trial {
     /// and the packets that it received and that its backlog dropped.
     cpus: Vec<(usize, f64, u64, u64)>,
     backlog_drops: u64,
+    /// The times that a CPU ran out of its time or budget for the network
+    /// cards (`time_squeeze`), on every CPU.
+    squeezed: u64,
     /// What the programs carried, for the backend `ebpf`.
     fast_up: u64,
     fast_down: u64,
     /// The counters of `COUNTERS` on each side.
     near_counters: [u64; COUNTERS.len()],
     far_counters: [u64; COUNTERS.len()],
+    /// The busy share of the far host's busiest CPU, for generators there.
+    far_busiest: Option<f64>,
 }
 
 impl Trial {
@@ -1225,13 +1907,14 @@ impl Trial {
 
     fn json(&self) -> String {
         format!(
-            "{{\"rate\":{},\"offered_pps\":{:.0},\"delivered_pps\":{:.0},\"loss\":{:.6},\"backlog_drops\":{}}}",
+            "{{\"rate\":{},\"offered_pps\":{:.0},\"delivered_pps\":{:.0},\"loss\":{:.6},\"backlog_drops\":{},\"squeezed\":{}}}",
             self.rate
                 .map_or("null".to_owned(), |rate| format!("{rate:.0}")),
             self.offered as f64 / self.seconds,
             self.delivered_rate(),
             self.loss(),
-            self.backlog_drops
+            self.backlog_drops,
+            self.squeezed
         )
     }
 }
@@ -1301,12 +1984,20 @@ fn counters_json(values: &[u64; COUNTERS.len()]) -> String {
 struct Meter<'a> {
     args: &'a Args,
     gnb: &'a Gnb,
-    /// The `net` directory of the far namespace in procfs.
-    far: String,
+    /// The `net` directory of the far namespace in procfs, where it is on
+    /// this host.
+    far: Option<String>,
 }
 
 impl Meter<'_> {
     fn near_cpus(&self) -> Vec<usize> {
+        // With two hosts, this host is the near side alone: every CPU that
+        // the process started on counts (its NUMA node, which `numactl`
+        // gives it), wherever Linux ran the work (an interrupt, RPS), and
+        // not those of other programs of the host.
+        if self.args.n3.is_some() {
+            return STARTED_ON.get().cloned().unwrap_or_default();
+        }
         let mut cpus = self.args.app_cpus.clone();
         cpus.extend(&self.args.path_cpus);
         cpus.extend(&self.args.n3_cpus);
@@ -1316,6 +2007,9 @@ impl Meter<'_> {
     }
 
     fn far_cpus(&self) -> Vec<usize> {
+        if self.far.is_none() {
+            return Vec::new();
+        }
         let mut cpus = self.args.far_gen_cpus.clone();
         cpus.push(self.args.far_cpu);
         cpus
@@ -1338,7 +2032,10 @@ impl Meter<'_> {
         };
         let (near, far) = (self.near_cpus(), self.far_cpus());
         let stop = Arc::new(AtomicBool::new(false));
-        let snmp = || (counters("/proc/thread-self/net"), counters(&self.far));
+        let snmp = || {
+            let far = self.far.as_deref().map_or([0; COUNTERS.len()], counters);
+            (counters("/proc/thread-self/net"), far)
+        };
         let before = (delivered(), cpu_times(), softnet(), fast(), snmp());
         let at = Instant::now();
         let threads = start(rate, stop.clone());
@@ -1350,6 +2047,9 @@ impl Meter<'_> {
             .collect();
         let offered = generated.iter().map(|generated| generated.offered).sum();
         let user: f64 = generated.iter().map(|generated| generated.user).sum();
+        let far_busiest = (generated.iter())
+            .filter_map(|generated| generated.far_busiest)
+            .reduce(f64::max);
         let elapsed = at.elapsed().as_secs_f64();
         // What is in flight arrives.
         std::thread::sleep(Duration::from_millis(200));
@@ -1403,10 +2103,16 @@ impl Meter<'_> {
                 .iter()
                 .map(|(cpu, after)| after.1.wrapping_sub(before.2.get(cpu).map_or(0, |b| b.1)))
                 .sum(),
+            squeezed: after
+                .2
+                .iter()
+                .map(|(cpu, after)| after.2.wrapping_sub(before.2.get(cpu).map_or(0, |b| b.2)))
+                .sum(),
             fast_up: after.3.0 - before.3.0,
             fast_down: after.3.1 - before.3.1,
             near_counters: delta(after.4.0, before.4.0),
             far_counters: delta(after.4.1, before.4.1),
+            far_busiest,
         }
     }
 
@@ -1426,7 +2132,10 @@ impl Meter<'_> {
         if top.loss() <= args.loss {
             best = Some(top.clone());
         } else {
-            let (mut low, mut high) = (top.delivered_rate() * 0.25, top.delivered_rate() * 1.5);
+            // A path that delivers less under overload than below it has a
+            // higher bound of its own (`--search-high`).
+            let high = (top.delivered_rate() * 1.5).max(args.search_high);
+            let (mut low, mut high) = (top.delivered_rate() * 0.25, high);
             for _ in 0..args.iterations {
                 let middle = (low + high) / 2.0;
                 let trial = run(Some(middle), args.trial);
@@ -1459,6 +2168,20 @@ impl Meter<'_> {
             top.offered as f64 / top.seconds,
             top.delivered_rate()
         );
+        // Generators on a far host: its busiest CPU in the kernel at the
+        // rate found, and whether it bounds that rate: that CPU is busy, or
+        // the generators offered less than they were asked.
+        let found = best.as_ref().unwrap_or(&top);
+        if let Some(busiest) = found.far_busiest {
+            let behind = found
+                .rate
+                .is_some_and(|rate| (found.offered as f64 / found.seconds) < 0.95 * rate);
+            let _ = write!(
+                line,
+                ",\"far_busiest_cpu\":{busiest:.3},\"far_bound\":{}",
+                busiest > FAR_BOUND || behind
+            );
+        }
         if let Some(measured) = measured {
             let per = |busy: f64| busy / measured.delivered.max(1) as f64;
             let _ = write!(
@@ -1492,6 +2215,42 @@ impl Meter<'_> {
                 counters_json(&measured.far_counters)
             );
         }
+        if let Some(rate) = args.cpu_rate {
+            if args.cpu_rate_warmup > 0.0 {
+                run(Some(rate), args.cpu_rate_warmup);
+            }
+            let fixed = run(Some(rate), args.cpu_trial);
+            let _ = write!(
+                line,
+                ",\"cpu_at_rate\":{{\"rate\":{rate:.0},\"pps\":{:.0},\"loss\":{:.6},\"near_ns_per_packet\":{:.1},\"near_cpus_busy\":{:.3},\"far_busiest_cpu\":{:.3},\"cpus\":{}}}",
+                fixed.delivered_rate(),
+                fixed.loss(),
+                fixed.near_busy / fixed.delivered.max(1) as f64,
+                fixed.near_busy / (fixed.window * 1e9),
+                fixed.far_busiest.unwrap_or(0.0),
+                fixed.cpus_json()
+            );
+        }
+        if let Some(rate) = args.hold_rate {
+            let steering = || {
+                self.gnb.fast_path.as_ref().map_or((0, 0), |fast_path| {
+                    let stats = fast_path.stats();
+                    (stats.steering_turns, stats.steered_seconds)
+                })
+            };
+            let before = steering();
+            let held = run(Some(rate), args.hold_seconds);
+            let after = steering();
+            let _ = write!(
+                line,
+                ",\"hold\":{{\"rate\":{rate:.0},\"seconds\":{:.1},\"pps\":{:.0},\"loss\":{:.6},\"turns\":{},\"steered_seconds\":{}}}",
+                held.seconds,
+                held.delivered_rate(),
+                held.loss(),
+                after.0 - before.0,
+                after.1 - before.1
+            );
+        }
         let trials: Vec<String> = trials.iter().map(Trial::json).collect();
         let _ = write!(line, ",\"trials\":[{}]}}", trials.join(","));
         line
@@ -1505,8 +2264,8 @@ fn uplink(args: &Args, gnb: &Gnb, far: &Far, topology: &Topology, size: usize) -
         let sockets: Vec<OwnedFd> = (0..args.app_cpus.len())
             .map(|_| {
                 shared_socket(
-                    SocketAddrV4::new(GNB, PORT),
-                    Some(SocketAddrV4::new(SINK, PORT)),
+                    SocketAddrV4::new(gnb_address(), PORT),
+                    Some(SocketAddrV4::new(sink(), PORT)),
                 )
             })
             .collect();
@@ -1534,7 +2293,7 @@ fn uplink(args: &Args, gnb: &Gnb, far: &Far, topology: &Topology, size: usize) -
     let meter = Meter {
         args,
         gnb,
-        far: far.net(),
+        far: Some(far.net()),
     };
     let threads = args.app_cpus.len();
     let run = |rate: Option<f64>, seconds: f64| {
@@ -1781,8 +2540,8 @@ fn downlink(args: &Args, gnb: &Gnb, far: &Far, sink: &Sink, size: usize) -> Stri
             .map(|index| {
                 if direct {
                     shared_socket(
-                        SocketAddrV4::new(PEER, 20000 + index as u16),
-                        Some(SocketAddrV4::new(GNB, SERVER_PORT)),
+                        SocketAddrV4::new(peer(), 20000 + index as u16),
+                        Some(SocketAddrV4::new(gnb_address(), SERVER_PORT)),
                     )
                 } else {
                     // Not connected: a connected socket gives its packets a
@@ -1798,7 +2557,7 @@ fn downlink(args: &Args, gnb: &Gnb, far: &Far, sink: &Sink, size: usize) -> Stri
     let meter = Meter {
         args,
         gnb,
-        far: far.net(),
+        far: Some(far.net()),
     };
     let run = |rate: Option<f64>, seconds: f64| {
         meter.trial(
@@ -1821,7 +2580,7 @@ fn downlink(args: &Args, gnb: &Gnb, far: &Far, sink: &Sink, size: usize) -> Stri
                             fds,
                             Messages::to(
                                 rotated,
-                                (!direct).then_some(SocketAddrV4::new(GNB, PORT)),
+                                (!direct).then_some(SocketAddrV4::new(gnb_address(), PORT)),
                             ),
                             rate.map(|rate| rate / threads as f64),
                             stop.clone(),
@@ -1847,8 +2606,8 @@ fn round_trips(args: &Args, gnb: &Gnb, far: &Far, size: usize) -> String {
     // is the path's and not the time a sleeping thread takes to wake.
     let reflector = far.run(move || {
         let fd = socket(libc::AF_INET, false);
-        bind(fd.as_raw_fd(), SocketAddrV4::new(PEER, PORT));
-        connect(fd.as_raw_fd(), SocketAddrV4::new(GNB, PORT));
+        bind(fd.as_raw_fd(), SocketAddrV4::new(peer(), PORT));
+        connect(fd.as_raw_fd(), SocketAddrV4::new(gnb_address(), PORT));
         fd
     });
     let reflecting = {
@@ -2009,8 +2768,10 @@ struct StreamUpf {
 impl StreamUpf {
     fn create(args: &Args, far: &Far, downlink_teid: u32) -> Self {
         let (ue, server, mtu) = (args.ue(0), args.server(), args.mtu);
-        let mut cpus = args.far_gen_cpus.clone();
-        cpus.push(args.far_cpu);
+        let n3 = args.far_n3_name().to_owned();
+        // The fast path spreads what its TUN receives over these CPUs, which
+        // the server's own CPU is not one of.
+        let cpus = args.far_gen_cpus.clone();
         let slow = [
             args.far_gen_cpus[0],
             args.far_gen_cpus[1 % args.far_gen_cpus.len()],
@@ -2032,23 +2793,25 @@ impl StreamUpf {
             assert_ne!(index, 0, "{name}: {}", io::Error::last_os_error());
             let fast_path = FastPath::load().unwrap();
             fast_path.add_tun(index).unwrap();
-            let remote =
-                RemoteTunnel::new(SocketAddr::V4(SocketAddrV4::new(GNB, PORT)), downlink_teid);
+            let remote = RemoteTunnel::new(
+                SocketAddr::V4(SocketAddrV4::new(gnb_address(), PORT)),
+                downlink_teid,
+            );
             fast_path
                 .shortcut(
                     index,
-                    SocketAddrV4::new(STREAM_UPF, PORT),
+                    SocketAddrV4::new(stream_upf(), PORT),
                     0x4000_0000,
                     remote,
                     Some(QFI),
                 )
                 .unwrap();
             let until = Instant::now() + Duration::from_secs(5);
-            while SchedClassifier::query_tcx("n3peer", TcAttachType::Ingress)
+            while SchedClassifier::query_tcx(&n3, TcAttachType::Ingress)
                 .map_or(0, |(_, programs)| programs.len())
                 == 0
             {
-                assert!(Instant::now() < until, "n3peer did not get decap");
+                assert!(Instant::now() < until, "{n3} did not get decap");
                 std::thread::sleep(Duration::from_millis(10));
             }
             let socket = socket(libc::AF_INET, true);
@@ -2068,8 +2831,8 @@ impl StreamUpf {
                 libc::SO_RCVTIMEO,
                 &timeout,
             );
-            bind(socket.as_raw_fd(), SocketAddrV4::new(STREAM_UPF, PORT));
-            connect(socket.as_raw_fd(), SocketAddrV4::new(GNB, PORT));
+            bind(socket.as_raw_fd(), SocketAddrV4::new(stream_upf(), PORT));
+            connect(socket.as_raw_fd(), SocketAddrV4::new(gnb_address(), PORT));
             let (socket, tun) = (Arc::new(socket), Arc::new(tun));
             let stop = Arc::new(AtomicBool::new(false));
             let uplink = {
@@ -2204,27 +2967,29 @@ fn tcp_socket(domain: libc::c_int) -> OwnedFd {
     }
 }
 
-/// One TCP stream through the first TUN, `direction` the way of its data:
-/// the UE's program connects to the server and sends, or receives what the
-/// server sends. After a second of start, it runs `--cpu-trial` seconds and
-/// gives the goodput, the segments that `n3` carried each way, the sender's
-/// retransmissions and the CPUs.
-fn stream(args: &Args, gnb: &Gnb, far: &Far, direction: Direction) -> String {
-    let server = SocketAddr::new(args.server(), STREAM_PORT);
-    let listener = far.run(move || {
+/// How long a socket of the stream waits to send or receive, so that its
+/// thread sees that it is done.
+const TIMEOUT: libc::timeval = libc::timeval {
+    tv_sec: 0,
+    tv_usec: 100_000,
+};
+
+/// A TCP socket of the far side that listens at `server`.
+fn listen(far: &Far, server: SocketAddr) -> OwnedFd {
+    far.run(move || {
         let fd = tcp_socket(domain(server.ip()));
         option(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_REUSEADDR, &1);
         bind(fd.as_raw_fd(), server);
         // SAFETY: a socket of this process.
         assert_eq!(unsafe { libc::listen(fd.as_raw_fd(), 1) }, 0);
         fd
-    });
-    let client = tcp_socket(domain(server.ip()));
-    bind_device(client.as_raw_fd(), &gnb.names[0]);
-    bind(client.as_raw_fd(), SocketAddr::new(args.ue(0), 0));
-    connect(client.as_raw_fd(), server);
+    })
+}
+
+/// The first connection that `listener` takes.
+fn accept(listener: &OwnedFd) -> OwnedFd {
     // SAFETY: a listening socket of this process; the address is not read.
-    let accepted = unsafe {
+    unsafe {
         let fd = libc::accept4(
             listener.as_raw_fd(),
             std::ptr::null_mut(),
@@ -2233,49 +2998,272 @@ fn stream(args: &Args, gnb: &Gnb, far: &Far, direction: Direction) -> String {
         );
         assert!(fd >= 0, "accept: {}", io::Error::last_os_error());
         OwnedFd::from_raw_fd(fd)
+    }
+}
+
+/// The UE's TCP socket through the first TUN, connected to `server`.
+fn ue_client(args: &Args, gnb: &Gnb, server: SocketAddr) -> OwnedFd {
+    let client = tcp_socket(domain(server.ip()));
+    bind_device(client.as_raw_fd(), &gnb.names[0]);
+    bind(client.as_raw_fd(), SocketAddr::new(args.ue(0), 0));
+    connect(client.as_raw_fd(), server);
+    client
+}
+
+/// A thread on CPU `cpu` that counts into `received` what socket `fd`
+/// receives, until `done`.
+fn receive(
+    fd: RawFd,
+    cpu: usize,
+    done: Arc<AtomicBool>,
+    received: Arc<AtomicU64>,
+) -> std::thread::JoinHandle<()> {
+    option(fd, libc::SOL_SOCKET, libc::SO_RCVTIMEO, &TIMEOUT);
+    std::thread::spawn(move || {
+        pin(&[cpu]);
+        let mut buffer = vec![0u8; 1 << 18];
+        while !done.load(Ordering::Relaxed) {
+            // SAFETY: the buffer and its length.
+            let length = unsafe { libc::recv(fd, buffer.as_mut_ptr().cast(), buffer.len(), 0) };
+            if length > 0 {
+                received.fetch_add(length as u64, Ordering::Relaxed);
+            }
+        }
+    })
+}
+
+/// Send on socket `fd` as fast as it takes, until `stop`, adding what it
+/// took to `offered`.
+fn send_stream(fd: RawFd, stop: &AtomicBool, offered: &AtomicU64) {
+    let buffer = vec![0x5a_u8; 1 << 17];
+    while !stop.load(Ordering::Relaxed) {
+        // SAFETY: the buffer and its length.
+        let sent =
+            unsafe { libc::send(fd, buffer.as_ptr().cast(), buffer.len(), libc::MSG_NOSIGNAL) };
+        offered.fetch_add(sent.max(0) as u64, Ordering::Relaxed);
+    }
+}
+
+/// What TCP says of socket `fd`.
+fn tcp_info(fd: RawFd) -> libc::tcp_info {
+    // SAFETY: tcp_info is plain data, which the call fills.
+    unsafe {
+        let mut info: libc::tcp_info = std::mem::zeroed();
+        let mut length = size_of::<libc::tcp_info>() as libc::socklen_t;
+        libc::getsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            (&raw mut info).cast(),
+            &mut length,
+        );
+        info
+    }
+}
+
+/// One TCP stream through the first TUN with the far host's server,
+/// measured from this side alone. Uplink, the goodput is what the server
+/// acknowledged, the octets that the UE's program sent less those that its
+/// socket still holds; downlink, what the UE's program received. After a
+/// second of start, it runs `--cpu-trial` seconds and gives what `stream`
+/// gives, the busy share of every CPU that the process started on that
+/// worked. It marks the window on the far side.
+fn remote_stream(args: &Args, gnb: &Gnb, far: &mut FarHost) -> String {
+    let client = ue_client(args, gnb, SocketAddr::new(args.server(), STREAM_PORT));
+    let fd = client.as_raw_fd();
+    option(fd, libc::SOL_SOCKET, libc::SO_SNDTIMEO, &TIMEOUT);
+    let (stop, offered) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicU64::new(0)),
+    );
+    let direction = args.directions[0];
+    let sending = if direction == Direction::Uplink {
+        let (stop, offered, cpu) = (stop.clone(), offered.clone(), args.app_cpus[0]);
+        std::thread::spawn(move || {
+            pin(&[cpu]);
+            send_stream(fd, &stop, &offered);
+        })
+    } else {
+        receive(fd, args.app_cpus[0], stop.clone(), offered.clone())
     };
+    let n3 = args.n3_name();
+    let snapshot = || {
+        let mut queued: libc::c_int = 0;
+        if direction == Direction::Uplink {
+            // SAFETY: an int, which the call fills.
+            unsafe { libc::ioctl(fd, libc::TIOCOUTQ, &mut queued) };
+        }
+        let acked = offered
+            .load(Ordering::Relaxed)
+            .saturating_sub(queued as u64);
+        let fast = gnb.fast_path.as_ref().map_or(0, |fast| {
+            let stats = fast.stats();
+            match direction {
+                Direction::Uplink => stats.uplink_packets,
+                Direction::Downlink => stats.downlink_packets,
+            }
+        });
+        let (data, acks) = match direction {
+            Direction::Uplink => ("tx_packets", "rx_packets"),
+            Direction::Downlink => ("rx_packets", "tx_packets"),
+        };
+        (
+            Instant::now(),
+            acked,
+            tcp_info(fd).tcpi_total_retrans,
+            cpu_times(),
+            counter(&format!("/sys/class/net/{n3}/statistics/{data}")),
+            counter(&format!("/sys/class/net/{n3}/statistics/{acks}")),
+            fast,
+        )
+    };
+    std::thread::sleep(Duration::from_secs(1));
+    far.mark();
+    let before = snapshot();
+    std::thread::sleep(Duration::from_secs_f64(args.cpu_trial));
+    far.mark();
+    let after = snapshot();
+    stop.store(true, Ordering::Relaxed);
+    let _ = sending.join();
+    let seconds = (after.0 - before.0).as_secs_f64();
+    let per_second = |count: u64| count as f64 / seconds;
+    // The CPUs that the process started on, as `Meter::near_cpus` counts
+    // them with two hosts: not those of other programs of the host.
+    let near = |times: &HashMap<usize, (f64, f64)>| -> HashMap<usize, (f64, f64)> {
+        let started_on = STARTED_ON.get().map_or(&[][..], Vec::as_slice);
+        (times.iter())
+            .filter(|(cpu, _)| started_on.contains(cpu))
+            .map(|(&cpu, &time)| (cpu, time))
+            .collect()
+    };
+    let (busy, cpus) = busy_cpus(&near(&before.3), &near(&after.3), seconds);
+    format!(
+        "{{\"case\":\"tcp\",\"hosts\":2,\"backend\":\"{:?}\",\"family\":{},\"direction\":\"{direction:?}\",\"mtu\":{},\"seconds\":{seconds:.3},\"gbps\":{:.3},\"data_pps\":{:.0},\"ack_pps\":{:.0},\"mss\":{},\"retransmits\":{},\"near_cpus_busy\":{busy:.3},\"cpus\":{},\"fast_path_packets\":{}}}",
+        args.backend,
+        args.family(),
+        args.mtu.unwrap_or(1500),
+        per_second(after.1 - before.1) * 8.0 / 1e9,
+        per_second(after.4 - before.4),
+        per_second(after.5 - before.5),
+        match direction {
+            Direction::Uplink => tcp_info(fd).tcpi_snd_mss,
+            Direction::Downlink => tcp_info(fd).tcpi_rcv_mss,
+        },
+        after.2 - before.2,
+        cpus,
+        after.6 - before.6
+    )
+}
+
+/// The datagrams of `size` octets that the far host's UPF sends down every
+/// tunnel, as `downlink` measures them: the generators run on the far host,
+/// at a rate that this side asks for, and the UEs' sockets count here.
+fn remote_downlink(args: &Args, gnb: &Gnb, far: &FarHost, sink: &Sink, size: usize) -> String {
+    let meter = Meter {
+        args,
+        gnb,
+        far: None,
+    };
+    let run = |rate: Option<f64>, seconds: f64| {
+        if args.trial_warmup > 0.0 {
+            FarHost::generate(&far.io, size, rate, args.trial_warmup);
+        }
+        meter.trial(
+            Direction::Downlink,
+            rate,
+            seconds,
+            |rate, _| {
+                let io = far.io.clone();
+                vec![std::thread::spawn(move || {
+                    let (offered, busiest) = FarHost::generate(&io, size, rate, seconds);
+                    Generated {
+                        offered,
+                        user: 0.0,
+                        far_busiest: Some(busiest),
+                    }
+                })]
+            },
+            || sink.delivered(),
+        )
+    };
+    meter.search(Direction::Downlink, size, run)
+}
+
+/// The share of its busiest CPU above which the far side bounds what a
+/// round measures: such a round gives no verdict.
+const FAR_BOUND: f64 = 0.9;
+
+/// The share of the busiest CPU between `before` and `after`.
+fn busiest_cpu(
+    before: &HashMap<usize, (f64, f64)>,
+    after: &HashMap<usize, (f64, f64)>,
+    seconds: f64,
+) -> f64 {
+    (after.iter())
+        .map(|(&cpu, &(busy, _))| {
+            let was = before.get(&cpu).map_or(busy, |&(busy, _)| busy);
+            (busy - was) / (seconds * 1e9)
+        })
+        .fold(0.0, f64::max)
+}
+
+/// The busy share of each CPU that worked at least 1 % between two
+/// readings of `cpu_times`, `seconds` apart, as a JSON object, and their
+/// sum.
+fn busy_cpus(
+    before: &HashMap<usize, (f64, f64)>,
+    after: &HashMap<usize, (f64, f64)>,
+    seconds: f64,
+) -> (f64, String) {
+    let mut cpus: Vec<(usize, f64)> = (after.iter())
+        .map(|(&cpu, &(busy, _))| {
+            let was = before.get(&cpu).map_or(busy, |&(busy, _)| busy);
+            (cpu, (busy - was) / (seconds * 1e9))
+        })
+        .filter(|&(_, busy)| busy >= 0.01)
+        .collect();
+    cpus.sort_by_key(|&(cpu, _)| cpu);
+    let busy = cpus.iter().map(|(_, busy)| busy).sum();
+    let cpus: Vec<String> = (cpus.iter())
+        .map(|(cpu, busy)| format!("\"{cpu}\":{busy:.3}"))
+        .collect();
+    (busy, format!("{{{}}}", cpus.join(",")))
+}
+
+/// One TCP stream through the first TUN, `direction` the way of its data:
+/// the UE's program connects to the server and sends, or receives what the
+/// server sends. After a second of start, it runs `--cpu-trial` seconds and
+/// gives the goodput, the segments that `n3` carried each way, the sender's
+/// retransmissions and the CPUs.
+fn stream(args: &Args, gnb: &Gnb, far: &Far, direction: Direction) -> String {
+    let server = SocketAddr::new(args.server(), STREAM_PORT);
+    let listener = listen(far, server);
+    let client = ue_client(args, gnb, server);
+    let accepted = accept(&listener);
     let (sender, receiver, sender_cpu, receiver_cpu) = match direction {
         Direction::Uplink => (client, accepted, args.app_cpus[0], args.far_cpu),
         Direction::Downlink => (accepted, client, args.far_cpu, args.app_cpus[0]),
-    };
-    let timeout = libc::timeval {
-        tv_sec: 0,
-        tv_usec: 100_000,
     };
     option(
         sender.as_raw_fd(),
         libc::SOL_SOCKET,
         libc::SO_SNDTIMEO,
-        &timeout,
-    );
-    option(
-        receiver.as_raw_fd(),
-        libc::SOL_SOCKET,
-        libc::SO_RCVTIMEO,
-        &timeout,
+        &TIMEOUT,
     );
     let (done, received) = (
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicU64::new(0)),
     );
-    let reading = {
-        let (done, received, fd) = (done.clone(), received.clone(), receiver.as_raw_fd());
-        std::thread::spawn(move || {
-            pin(&[receiver_cpu]);
-            let mut buffer = vec![0u8; 1 << 18];
-            while !done.load(Ordering::Relaxed) {
-                // SAFETY: the buffer and its length.
-                let length = unsafe { libc::recv(fd, buffer.as_mut_ptr().cast(), buffer.len(), 0) };
-                if length > 0 {
-                    received.fetch_add(length as u64, Ordering::Relaxed);
-                }
-            }
-        })
-    };
+    let reading = receive(
+        receiver.as_raw_fd(),
+        receiver_cpu,
+        done.clone(),
+        received.clone(),
+    );
     let meter = Meter {
         args,
         gnb,
-        far: far.net(),
+        far: Some(far.net()),
     };
     let sending = sender.as_raw_fd();
     let run = |seconds: f64| {
@@ -2287,23 +3275,12 @@ fn stream(args: &Args, gnb: &Gnb, far: &Far, direction: Direction) -> String {
                 vec![std::thread::spawn(move || {
                     pin(&[sender_cpu]);
                     let user = user_time();
-                    let buffer = vec![0x5a_u8; 1 << 17];
-                    let mut offered = 0;
-                    while !stop.load(Ordering::Relaxed) {
-                        // SAFETY: the buffer and its length.
-                        let sent = unsafe {
-                            libc::send(
-                                sending,
-                                buffer.as_ptr().cast(),
-                                buffer.len(),
-                                libc::MSG_NOSIGNAL,
-                            )
-                        };
-                        offered += sent.max(0) as u64;
-                    }
+                    let offered = AtomicU64::new(0);
+                    send_stream(sending, &stop, &offered);
                     Generated {
-                        offered,
+                        offered: offered.into_inner(),
                         user: user_time() - user,
+                        far_busiest: None,
                     }
                 })]
             },
@@ -2320,19 +3297,7 @@ fn stream(args: &Args, gnb: &Gnb, far: &Far, direction: Direction) -> String {
     let before = n3();
     let trial = run(args.cpu_trial);
     let after = n3();
-    // SAFETY: tcp_info is plain data, which the call fills.
-    let info = unsafe {
-        let mut info: libc::tcp_info = std::mem::zeroed();
-        let mut length = size_of::<libc::tcp_info>() as libc::socklen_t;
-        libc::getsockopt(
-            sending,
-            libc::IPPROTO_TCP,
-            libc::TCP_INFO,
-            (&raw mut info).cast(),
-            &mut length,
-        );
-        info
-    };
+    let info = tcp_info(sending);
     done.store(true, Ordering::Relaxed);
     let _ = reading.join();
     let (sent, received) = (after.0 - before.0, after.1 - before.1);
