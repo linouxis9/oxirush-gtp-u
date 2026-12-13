@@ -351,18 +351,44 @@ impl Drop for Inner {
 struct Uplinks {
     map: Map<MapData, u32, Uplink>,
     entries: HashMap<u32, Uplink>,
+    /// The N3 interfaces of `entries`, with their last MTU and the number
+    /// of entries through each. A short-cut through one of them reads its
+    /// MTU here: a request to Linux would take the lock of the network
+    /// configuration (RTNL), which each attach of `uplink` holds through a
+    /// grace period.
+    n3s: HashMap<u32, (u16, usize)>,
 }
 
 impl Uplinks {
     fn insert(&mut self, tun: u32, uplink: Uplink) -> io::Result<()> {
         self.map.insert(tun, uplink, 0).map_err(io::Error::other)?;
-        self.entries.insert(tun, uplink);
+        if let Some(former) = self.entries.insert(tun, uplink) {
+            self.forget(former.n3);
+        }
+        let n3 = self.n3s.entry(uplink.n3).or_insert((uplink.mtu, 0));
+        *n3 = (uplink.mtu, n3.1 + 1);
         Ok(())
     }
 
     fn remove(&mut self, tun: u32) {
         let _ = self.map.remove(&tun);
-        self.entries.remove(&tun);
+        if let Some(former) = self.entries.remove(&tun) {
+            self.forget(former.n3);
+        }
+    }
+
+    fn forget(&mut self, n3: u32) {
+        if let Some((_, count)) = self.n3s.get_mut(&n3) {
+            *count -= 1;
+            if *count == 0 {
+                self.n3s.remove(&n3);
+            }
+        }
+    }
+
+    /// The MTU of N3 interface `n3`, if a short-cut goes through it.
+    fn mtu_of(&self, n3: u32) -> Option<u16> {
+        self.n3s.get(&n3).map(|(mtu, _)| *mtu)
     }
 
     /// Give the short-cuts through N3 interface `n3` its MTU, `mtu`.
@@ -371,6 +397,9 @@ impl Uplinks {
             if self.map.insert(tun, uplink, 0).is_ok() {
                 self.entries.insert(tun, uplink);
             }
+        }
+        if let Some((former, _)) = self.n3s.get_mut(&n3) {
+            *former = u16::try_from(mtu).unwrap_or(u16::MAX);
         }
     }
 }
@@ -547,6 +576,7 @@ impl FastPath {
         let uplinks = Arc::new(Mutex::new(Uplinks {
             map: Map::try_from(uplinks).map_err(io::Error::other)?,
             entries: HashMap::new(),
+            n3s: HashMap::new(),
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let mtus = Arc::new(Mutex::new(None));
@@ -721,8 +751,10 @@ impl FastPath {
     /// S1-U), through TUN interface `tun`, which [`add_tun`](Self::add_tun)
     /// put on the fast path. It replaces the TUN's former tunnel, and the
     /// tunnel's former TUN, if any. It asks Linux for the route to the peer
-    /// and writes two map entries, and waits for no program being attached:
-    /// the first short-cut through an N3 interface has `decap` attached to
+    /// and writes two map entries, and waits for no program being attached,
+    /// nor for the lock of the network configuration (RTNL), which an attach
+    /// holds: only the first short-cut through an N3 interface takes it, to
+    /// read the interface's MTU. That first short-cut has `decap` attached to
     /// it on a thread of its own, and the downlink through that interface
     /// goes through userspace until it is there. If that attach fails, a
     /// warning says so, and the next short-cut through the interface tries
@@ -897,16 +929,20 @@ impl State {
             let _ = self.downlinks.remove(&former);
         }
         // The MTU is read with the uplinks locked: a change of it that
-        // comes meanwhile is applied after, by `follow_mtus`.
+        // comes meanwhile is applied after, by `follow_mtus`. Linux is asked
+        // only for the first short-cut through `n3`.
         let uplinks = self.uplinks.clone();
         let mut uplinks = lock(&uplinks);
-        let mtu = self.stage.netlink.mtu_of(n3)?;
+        let mtu = match uplinks.mtu_of(n3) {
+            Some(mtu) => mtu,
+            None => u16::try_from(self.stage.netlink.mtu_of(n3)?).unwrap_or(u16::MAX),
+        };
         let uplink = Uplink {
             local: key.local,
             peer: peer.octets(),
             teid: remote_teid.to_be_bytes(),
             n3,
-            mtu: u16::try_from(mtu).unwrap_or(u16::MAX),
+            mtu,
             qfi: qfi.unwrap_or(NO_CONTAINER),
             padding: 0,
         };
@@ -965,11 +1001,7 @@ impl Links for Rtnetlink {
 
 impl N3Mtus for Mutex<Uplinks> {
     fn n3s(&self) -> BTreeSet<u32> {
-        lock(self)
-            .entries
-            .values()
-            .map(|uplink| uplink.n3)
-            .collect()
+        lock(self).n3s.keys().copied().collect()
     }
 
     fn apply(&self, changed: Vec<(u32, u32)>) {
@@ -1781,9 +1813,20 @@ mod tests {
                 qfi: NO_CONTAINER,
                 padding: 0,
             };
-            lock(&uplinks).entries.insert(9, uplink);
+            lock(&uplinks).insert(9, uplink).unwrap();
+            lock(&uplinks).insert(10, uplink).unwrap();
             assert_eq!(uplinks.n3s(), BTreeSet::from([5]));
-            lock(&uplinks).entries.clear();
+            lock(&uplinks)
+                .insert(9, Uplink { n3: 6, ..uplink })
+                .unwrap();
+            assert_eq!(uplinks.n3s(), BTreeSet::from([5, 6]));
+            lock(&uplinks).apply_mtu(5, 1400);
+            assert_eq!(lock(&uplinks).mtu_of(5), Some(1400));
+            assert_eq!(lock(&uplinks).mtu_of(6), Some(1500));
+            lock(&uplinks).remove(10);
+            assert_eq!(uplinks.n3s(), BTreeSet::from([6]));
+            lock(&uplinks).remove(9);
+            assert_eq!(uplinks.n3s(), BTreeSet::new());
 
             let stop = fast_path.inner.stop.clone();
             drop(fast_path);

@@ -97,6 +97,10 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   that wait, `uplinks_removed_waiting` those that went before their program
   was on, and `uplink_attach_failures` those whose attach failed, whose
   uplink stays in userspace.
+- `FastPath::shortcut` takes RTNL only for the first short-cut through an
+  N3 interface, to read its MTU: the next ones read the MTU that the fast
+  path keeps for the interface, and wait for no attach of `uplink`. They
+  waited for the rest of the attach's grace period each.
 - A TUN that closes and a VRF that goes are removed by a thread of the
   process, in batches: each batch puts its devices in a device group of the
   process and deletes the group, which Linux does in one pass. 1,000 UEs,

@@ -2818,3 +2818,63 @@ async fn add_tun_returns_before_the_uplink_of_its_tun_is_on() {
     assert_eq!(stats.uplink_attach_failures, 0);
     assert_eq!(stats.uplinks_removed_waiting, 0);
 }
+
+/// A short-cut takes no lock of the network configuration (RTNL) but the
+/// first through its N3 interface: the thread of the attaches holds that
+/// lock through a grace period in each attach of `uplink`, and a RAN node
+/// that short-cuts a tunnel would wait for it. Ten short-cuts, each made
+/// while that thread attaches, take less than one grace period in all.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn a_short_cut_waits_for_no_attach_of_an_uplink() {
+    isolate();
+    if std::fs::read_to_string("/sys/kernel/rcu_expedited").is_ok_and(|value| value.trim() == "1") {
+        eprintln!("skipped: the host expedites RCU, which shortens every wait");
+        return;
+    }
+    let Some(grace) = grace_period() else {
+        eprintln!("skipped: membarrier cannot wait for a grace period here");
+        return;
+    };
+    let fast_path = FastPath::load().unwrap();
+    let local: SocketAddrV4 = "127.0.0.1:2152".parse().unwrap();
+    let remote = RemoteTunnel::new("127.0.0.8:2152".parse().unwrap(), 0x1001);
+    let ports: Vec<TunPort> = (0..40u8)
+        .map(|n| {
+            let routing = Routing::UePolicy {
+                addresses: Addresses::ipv4(Ipv4Addr::new(198, 18, 2, n + 1)),
+                table: 29300 + u32::from(n),
+                priority: 15300 + u32::from(n),
+            };
+            TunPort::create(TunConfig::new(format!("oxs{n}"), routing)).unwrap()
+        })
+        .collect();
+    // The first short-cut through loopback attaches `decap` to it, and reads
+    // its MTU.
+    add_tun(&fast_path, ports[0].index());
+    fast_path
+        .shortcut(ports[0].index(), local, 1, remote, None)
+        .unwrap();
+    for port in &ports[1..] {
+        fast_path.add_tun(port.index()).unwrap();
+    }
+    let mut shortcuts = Duration::ZERO;
+    for (teid, port) in (2..).zip(&ports[1..11]) {
+        // The thread of the attaches takes the lock again meanwhile.
+        std::thread::sleep(Duration::from_millis(2));
+        let start = std::time::Instant::now();
+        fast_path
+            .shortcut(port.index(), local, teid, remote, None)
+            .unwrap();
+        shortcuts += start.elapsed();
+    }
+    assert!(
+        fast_path.stats().uplinks_waiting > 0,
+        "the attaches ended before the short-cuts"
+    );
+    assert!(
+        shortcuts < grace,
+        "10 short-cuts took {shortcuts:?} while the uplinks were attached: a grace period is \
+         {grace:?}"
+    );
+}
