@@ -515,6 +515,43 @@ cargo build --features ebpf --example fast_path
 sudo unshare --net sh -c 'ip link set lo up && target/debug/examples/fast_path'
 ```
 
+The G-PDUs of one UPF share their addresses and ports, so N3 takes them on
+one queue, and the CPU of that queue decapsulates all of them: without
+help, one CPU bounds the downlink of one UPF. Where N3's driver runs XDP in
+driver mode (virtio_net or a network card, never a veth or loopback),
+`load` attaches the program `steer` to it. While the CPU that receives N3
+cannot keep up, `steer` hands each G-PDU to one of two CPUs by the flow
+that it carries, and `decap` runs there. A thread of the loader turns it on
+from the second second in a row in which that CPU runs out of its time or
+budget for the card (`time_squeeze` of `/proc/net/softnet_stat`), as it
+does near its limit, or spends 80 % of the second in interrupts and
+softirqs, as it does far past it. It turns it off from the fifth second in
+a row in which the downlink is under 0.85 of the highest rate that one CPU
+carried before. Below that load `steer` passes every frame, since steering
+would cost two to four times the CPU per packet there.
+`FastPathStats::steered_seconds` and `steering_turns` say what it did, and
+`FastPath::load_with` with `Options::steer_downlink` off attaches no
+`steer`.
+
+The downlink of one UPF over two KVM guests of one host, linked by
+virtio_net, Linux 7.0: UDP, 3 rounds, medians and their ranges. Each trial
+held its rate for 6 s, then was measured for 10 s. The CPU is that of the
+guest's NUMA node, per packet delivered, against no `steer`:
+
+| UEs, packet | Without `steer` | With `steer` | CPU, each at its no-drop rate | CPU at 150 kpps |
+|-------------|-----------------|--------------|-------------------------------|-----------------|
+| 1, 64 B     | 257 (230-271) kpps | 521 (479-604) kpps, 2.0x | 2.3x | 1.1x |
+| 1, 1400 B   | 265 (226-281) kpps | 511 (424-517) kpps, 1.9x | 1.8x | 2.7x |
+| 1000, 64 B  | 177 (176-200) kpps | 463 (444-464) kpps, 2.6x | 2.4x | 3.7x |
+| 1000, 1400 B | 180 (179-181) kpps | 422 (378-467) kpps, 2.3x | 1.9x | 2.5x |
+
+At 150 kpps, below the limit of one CPU, a downlink that was steered under
+a heavier load stays steered where 150 kpps is more than 0.85 of what one
+CPU carried, as with 1,000 UEs here; with 1 UE at 64 B it is not. Two
+minutes at 160 kpps with 1,000 UEs, 0.9 of one CPU's limit, lost nothing:
+`steer` steered throughout one of them, and in the other it stopped and
+began again once, when the load dropped to 160 kpps.
+
 ## Run a program through a tunnel
 
 `ebpf::BoundSockets` makes a cgroup in which each socket of a process is
@@ -577,6 +614,11 @@ fn main() -> std::io::Result<()> {
   payload.
 - Off Linux, `tun` and `ebpf` add nothing; `ebpf` also adds nothing on 32-bit
   x86 and on big-endian targets.
+- A downlink that rises past what one CPU receives loses packets for about
+  2 to 3 seconds before `steer` begins to steer. Each turn of the steering
+  may reorder a few packets of a flow, and attaching XDP changes what some
+  drivers do: virtio_net turns off the offloads that its host gives it on
+  receive, which `ethtool -k` does not show.
 - Linux waits for RCU readers twice for each VRF that it removes
   (`vrf_dev_uninit`, drivers/net/vrf.c), even when it removes many at
   once: about 25 ms a VRF, unless the host expedites RCU.

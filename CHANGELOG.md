@@ -6,6 +6,20 @@ All notable changes to `oxirush-gtp-u` are recorded here.
 
 ### Added
 
+- `ebpf::Options` and `FastPath::load_with`: `steer_downlink`, on by
+  default, attaches the program `steer` (XDP in driver mode) to an N3
+  interface whose driver runs it, never to a veth or loopback. While the
+  CPU that runs `decap` cannot keep up, `steer` hands each G-PDU of a
+  short-cut tunnel to one of two CPUs by the flow that it carries, and
+  `decap` runs there: the downlink of one UPF is no longer bounded by the
+  CPU of the queue that it arrives on. A thread of the loader turns it on
+  from the second second in a row in which that CPU runs out of its time
+  or budget for the card (`time_squeeze`) or is 80 % busy in interrupts and
+  softirqs, and off from the fifth second in a row in which the downlink is
+  under 0.85 of the highest rate that one CPU carried before.
+  `FastPathStats::steered_seconds` and `steering_turns` count the seconds
+  steered and the turns. Over virtio_net, one UPF's downlink to 1,000 UEs
+  went from 177 to 463 kpps of 64 B and from 180 to 422 kpps of 1400 B.
 - `ebpf::BoundSockets`: a cgroup in which each socket that a process makes
   is bound to one device, a TUN or the VRF of TUNs, by an eBPF program of
   its own (`src/ebpf/sockets.rs`, built into `src/ebpf/sockets.o`). A

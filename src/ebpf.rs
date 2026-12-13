@@ -98,12 +98,25 @@
 //!   index. The stage's ends have the addresses `02:01:00:00:00:01` and
 //!   `…:02` and no ARP, so that no frame of their own is taken for one of
 //!   `decap`.
+//! - `steer`, XDP in driver mode on an N3 interface whose driver runs it,
+//!   hands each G-PDU of a short-cut tunnel to a CPU by the flow that it
+//!   carries (a cpumap) while the CPU that runs `decap` does not keep up:
+//!   Linux makes its sk_buff there, and `decap` runs there. The G-PDUs of a
+//!   UPF share their addresses and ports, so a network card puts them on one
+//!   queue, whose CPU would otherwise run `decap` for all of them. It takes
+//!   them by the rules of `decap`, and picks the CPU by the hash that `decap`
+//!   gives the packet, among two CPUs after the first of N3's receive
+//!   interrupts, as RPS picks one. A thread of the loader turns it on and off
+//!   once a second ([`Options::steer_downlink`]). A veth, whose XDP in driver
+//!   mode would lose the partial checksums of the packets of this host, and an
+//!   interface without a driver, as loopback, have no `steer`.
 //!
 //! The N3 interface of a tunnel is the one Linux routes it through, from the
 //! endpoint's address to the peer's: the loopback interface for a peer on the
 //! same host. The first `shortcut` through an interface has `decap` attached
 //! to it on a thread of its own, which blocks for milliseconds: until it is
-//! there, the downlink through that interface goes through userspace.
+//! there, the downlink through that interface goes through userspace;
+//! `steer` comes after `decap`, on the same thread.
 //! `add_tun` attaches `uplink` to its TUN, in the caller's thread. Neither
 //! attach holds what `shortcut` and `end_shortcut` wait for, so a task that
 //! short-cuts tunnels never waits for a program being attached.
@@ -180,12 +193,13 @@ use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
-use aya::maps::{HashMap as Map, MapData, PerCpuArray};
+use aya::maps::{Array, CpuMap, HashMap as Map, MapData, PerCpuArray};
 use aya::programs::tc::{SchedClassifierLinkId, TcAttachOptions};
-use aya::programs::{LinkOrder, SchedClassifier, TcAttachType};
+use aya::programs::{LinkOrder, SchedClassifier, TcAttachType, Xdp, XdpMode};
 use aya::{Ebpf, EbpfLoader, Pod};
 
 use crate::RemoteTunnel;
@@ -230,6 +244,55 @@ pub struct FastPathStats {
     pub uplink_drops: u64,
     /// Downlink packets decapsulated into their TUN.
     pub downlink_packets: u64,
+    /// The seconds that `steer` handed the downlink of N3 to the CPUs of
+    /// its flows ([`Options::steer_downlink`]).
+    pub steered_seconds: u64,
+    /// The times that `steer` began or stopped to steer.
+    pub steering_turns: u64,
+}
+
+/// What [`FastPath::load_with`] sets up besides the programs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Options {
+    /// While the CPU that receives an N3 interface cannot keep up, hand each
+    /// G-PDU of a short-cut tunnel that it receives to one of two CPUs, by
+    /// the flow that it carries, with the program `steer` (XDP in driver
+    /// mode) where the interface's driver runs XDP: Linux then makes its
+    /// sk_buff and `decap` runs there. Otherwise one CPU, that of the queue
+    /// that the G-PDUs of a UPF arrive on, runs `decap` for all of that
+    /// UPF's downlink. On by default.
+    ///
+    /// `steer` stays attached, and passes every frame until the CPU that
+    /// runs `decap` cannot keep up in two seconds in a row: it runs out of
+    /// its time or budget for the network card (`time_squeeze` of
+    /// `/proc/net/softnet_stat`), or is 80 % busy in interrupts and
+    /// softirqs. It steers from then on, until the downlink is under 0.85 of
+    /// the highest rate that one CPU carried before for five seconds in a
+    /// row. At a rate that one
+    /// CPU carries, steering would cost two to four times the CPU per
+    /// packet. A downlink that rises past what one CPU receives loses
+    /// packets for about 2 to 3 seconds before `steer` begins to steer.
+    /// [`FastPathStats::steering_turns`] counts the turns, each of which may
+    /// reorder a few packets of a flow.
+    ///
+    /// A veth, whose XDP in driver mode would lose the partial checksums of
+    /// the packets of this host, and an interface without a driver, as
+    /// loopback, are never steered. Attaching XDP changes what some drivers
+    /// do: virtio_net turns off the offloads that its host gives it on
+    /// receive (merged TCP and UDP segments, and the checksum that the host
+    /// checked), which `ethtool -k` does not show, and takes queues for
+    /// XDP's own sends. [`FastPathStats::steered_seconds`] counts the
+    /// seconds that it steered.
+    pub steer_downlink: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            steer_downlink: true,
+        }
+    }
 }
 
 /// The loaded programs and their stage. Clones share them; dropping the last
@@ -243,7 +306,14 @@ struct Inner {
     /// The programs and their links, which go before the stage. An attach
     /// holds this lock alone; whoever takes both takes it first.
     programs: Mutex<Ebpf>,
+    options: Options,
     state: Mutex<State>,
+    /// Whether the thread that turns `steer` on and off runs.
+    switching: AtomicBool,
+    /// The seconds that `steer` steered.
+    steered_seconds: AtomicU64,
+    /// The times that `steer` began or stopped to steer.
+    steering_turns: AtomicU64,
     /// Tells the thread that follows the MTU of the N3 interfaces to end.
     stop: Arc<AtomicBool>,
     /// The error that ended that thread, if one did.
@@ -344,7 +414,15 @@ impl FastPath {
     /// namespace: an `oxs` veth that is up and whose far end has the
     /// stage's alias and no TCX program. Everything else the fast path does must happen in the
     /// network namespace of this call.
+    ///
+    /// It steers the downlink of each N3 interface whose driver runs XDP
+    /// ([`Options::steer_downlink`]).
     pub fn load() -> io::Result<Self> {
+        Self::load_with(Options::default())
+    }
+
+    /// [`load`](Self::load), with `options`.
+    pub fn load_with(options: Options) -> io::Result<Self> {
         let mut netlink = Netlink::new()?;
         // Before anything is read of the links: a change of an MTU from
         // now on is announced to it.
@@ -394,13 +472,21 @@ impl FastPath {
             })
             .map_or(0, |()| far_index);
 
+        let cpus = aya::util::nr_cpus().map_err(|(_, error)| error)? as u32;
         let mut ebpf = EbpfLoader::new()
             .override_global("STAGE", &index, true)
             .override_global("FAR", &merging, true)
+            .map_max_entries("CPUS", cpus)
+            .map_max_entries("TARGETS", cpus + 1)
             .load(OBJECT)
             .map_err(|error| other("load the eBPF programs", error))?;
         for name in ["uplink", "encap", "decap", "deliver"] {
             program(&mut ebpf, name)?
+                .load()
+                .map_err(|error| other("load the eBPF programs", error))?;
+        }
+        if options.steer_downlink {
+            xdp(&mut ebpf, "steer")?
                 .load()
                 .map_err(|error| other("load the eBPF programs", error))?;
         }
@@ -457,7 +543,11 @@ impl FastPath {
         Ok(Self {
             inner: Arc::new(Inner {
                 programs: Mutex::new(ebpf),
+                options,
                 state: Mutex::new(state),
+                switching: AtomicBool::new(false),
+                steered_seconds: AtomicU64::new(0),
+                steering_turns: AtomicU64::new(0),
                 stop,
                 mtus,
             }),
@@ -490,6 +580,8 @@ impl FastPath {
             uplink_oversized: sum(UPLINK_OVERSIZED),
             uplink_drops: sum(UPLINK_DROPS),
             downlink_packets: sum(DOWNLINK_PACKETS),
+            steered_seconds: self.inner.steered_seconds.load(Ordering::Relaxed),
+            steering_turns: self.inner.steering_turns.load(Ordering::Relaxed),
         }
     }
 
@@ -614,10 +706,21 @@ impl FastPath {
                     &name,
                     TcAttachType::Ingress,
                 )
+                .map(|_| name)
             });
-            if let Err(error) = attached {
-                tracing::warn!("the downlink through interface {n3} stays in userspace: {error}");
-                lock(&inner.state).n3s.remove(&n3);
+            match attached {
+                Err(error) => {
+                    tracing::warn!(
+                        "the downlink through interface {n3} stays in userspace: {error}"
+                    );
+                    lock(&inner.state).n3s.remove(&n3);
+                }
+                Ok(name) => {
+                    let ours = lock(&inner.state).steering;
+                    if let Err(error) = steer_downlink(&inner, &name, ours) {
+                        tracing::warn!("the downlink of interface {name} is not steered: {error}");
+                    }
+                }
             }
         };
         std::thread::Builder::new()
@@ -883,6 +986,380 @@ fn program<'a>(ebpf: &'a mut Ebpf, name: &str) -> io::Result<&'a mut SchedClassi
         .map_err(io::Error::other)
 }
 
+/// XDP program `name`.
+fn xdp<'a>(ebpf: &'a mut Ebpf, name: &str) -> io::Result<&'a mut Xdp> {
+    ebpf.program_mut(name)
+        .ok_or_else(|| io::Error::other(format!("no eBPF program {name}")))?
+        .try_into()
+        .map_err(io::Error::other)
+}
+
+/// Whether the downlink of an N3 interface whose driver is `driver` is
+/// steered, with `options`: a veth, whose XDP in driver mode would lose the
+/// partial checksums of the packets of this host, and an interface without
+/// a driver, as loopback, are not. Another driver that runs no XDP refuses
+/// the attach.
+fn steers(options: &Options, driver: Option<&str>) -> bool {
+    options.steer_downlink && driver.is_some_and(|driver| driver != "veth")
+}
+
+/// Steer the downlink of N3 interface `name` with `steer`, in driver mode,
+/// over the CPUs of this thread but those of the interface's receive
+/// interrupts, which run `steer` itself. `ours`: whether `/sys` shows this
+/// network namespace, where those interrupts are read.
+fn steer_downlink(inner: &Arc<Inner>, name: &str, ours: bool) -> io::Result<()> {
+    if !steers(&inner.options, driver_of(name).as_deref()) {
+        return Ok(());
+    }
+    let targets = targets(name, ours);
+    if targets.len() < 2 {
+        return Ok(());
+    }
+    let mut ebpf = lock(&inner.programs);
+    {
+        let cpus = ebpf
+            .map_mut("CPUS")
+            .ok_or_else(|| io::Error::other("no eBPF map CPUS"))?;
+        let mut cpus: CpuMap<&mut MapData> = CpuMap::try_from(cpus).map_err(io::Error::other)?;
+        for &cpu in &targets {
+            cpus.set(cpu, CPU_QUEUE, None, 0)
+                .map_err(io::Error::other)?;
+        }
+    }
+    {
+        let list =
+            (ebpf.map_mut("TARGETS")).ok_or_else(|| io::Error::other("no eBPF map TARGETS"))?;
+        let mut list: Array<&mut MapData, u32> = Array::try_from(list).map_err(io::Error::other)?;
+        for (at, &cpu) in targets.iter().enumerate() {
+            list.set(1 + at as u32, cpu, 0).map_err(io::Error::other)?;
+        }
+        list.set(0, targets.len() as u32, 0)
+            .map_err(io::Error::other)?;
+    }
+    xdp(&mut ebpf, "steer")?
+        .attach(name, XdpMode::Driver)
+        .map_err(|error| other(&format!("attach steer to {name}"), error))?;
+    drop(ebpf);
+    tracing::info!(
+        "the downlink of interface {name} goes to the CPU of its inner flow, over {} CPUs, \
+         while the CPU that runs `decap` does not keep up",
+        targets.len()
+    );
+    if !inner.switching.swap(true, Ordering::Relaxed) {
+        let weak = Arc::downgrade(inner);
+        std::thread::Builder::new()
+            .name("gtp-u steering".into())
+            .spawn(move || switch(&weak))?;
+    }
+    Ok(())
+}
+
+/// The seconds in a row in which the CPU that runs `decap` cannot keep up
+/// with what N3 receives before `steer` steers: it runs out of its time or
+/// budget for the card (`time_squeeze` of `/proc/net/softnet_stat`), which
+/// it does in bursts near its limit, or spends [`BUSY`] of the second in
+/// interrupts and softirqs, as it does under a load far past its limit,
+/// where it squeezes no more.
+const BURST_SECONDS: u32 = 2;
+/// The share of a second in interrupts and softirqs at which the CPU that
+/// runs `decap` cannot keep up.
+const BUSY: f64 = 0.8;
+/// The share of the rate at which `steer` began to steer under which the
+/// downlink must stay for [`QUIET_SECONDS`] for it to stop.
+const QUIET_SHARE: f64 = 0.85;
+/// The seconds in a row that the downlink is under [`QUIET_SHARE`] of the
+/// rate at which `steer` began to steer before it stops. Each turn moves the
+/// packets of a flow to another CPU, which may reorder a few of them, so
+/// the turns stay rare.
+const QUIET_SECONDS: u32 = 5;
+
+/// When `steer` steers, from one reading of the load of `decap` a second:
+/// from the second second in a row in which the CPU that ran the most of
+/// it could not keep up ([`BURST_SECONDS`]), until the fifth second in a row
+/// in which the downlink is under [`QUIET_SHARE`] of the rate at that start:
+/// the highest that one CPU carried before it, which a load far past its
+/// limit can lower at the start itself. The receive CPU
+/// cannot keep up in bursts before it is busy: on a virtio N3, the queue
+/// overflows at a rate at which that CPU is a few percent busy. The rate
+/// does not change when the downlink is steered, where the squeezes do:
+/// `decap` then runs on other CPUs.
+#[derive(Debug, Default)]
+struct Switch {
+    on: bool,
+    /// The seconds in a row toward a turn.
+    seconds: u32,
+    /// The highest rate of the downlink while `steer` passed, since it
+    /// last stopped: what one CPU carried.
+    peak: f64,
+    /// The downlink's rate when `steer` began to steer: the peak, or the
+    /// rate of that second, whichever is higher.
+    rate_on: f64,
+    /// The turns, on and off.
+    turns: u64,
+}
+
+impl Switch {
+    /// One second: `squeezed`, whether the CPU that ran the most of `decap`
+    /// ran out of its time or budget for the network card, and `rate`, the
+    /// packets that `decap` carried a second on every CPU. Whether `steer`
+    /// steers from now on.
+    fn second(&mut self, squeezed: bool, rate: f64) -> bool {
+        let toward = if self.on {
+            rate < self.rate_on * QUIET_SHARE
+        } else {
+            self.peak = self.peak.max(rate);
+            squeezed
+        };
+        self.seconds = if toward { self.seconds + 1 } else { 0 };
+        let turn = if self.on {
+            QUIET_SECONDS
+        } else {
+            BURST_SECONDS
+        };
+        if self.seconds >= turn {
+            self.on = !self.on;
+            self.seconds = 0;
+            self.rate_on = self.peak.max(rate);
+            self.peak = 0.0;
+            self.turns += 1;
+        }
+        self.on
+    }
+}
+
+/// What `decap` carried on each CPU, and the times that each CPU ran out of
+/// its time or budget for the network card (`time_squeeze`), at `at`.
+struct Load {
+    at: Instant,
+    packets: Vec<u64>,
+    squeezes: HashMap<usize, u64>,
+    /// The clock ticks (`USER_HZ`) that each CPU spent in interrupts and
+    /// softirqs.
+    softirq: HashMap<usize, u64>,
+}
+
+impl Load {
+    fn read(inner: &Inner) -> Self {
+        let packets = (lock(&inner.state).stats.get(&DOWNLINK_PACKETS, 0))
+            .map_or(Vec::new(), |values| values.to_vec());
+        let softnet = std::fs::read_to_string("/proc/net/softnet_stat").unwrap_or_default();
+        let stat = std::fs::read_to_string("/proc/stat").unwrap_or_default();
+        Self {
+            at: Instant::now(),
+            packets,
+            squeezes: squeezes(&softnet),
+            softirq: softirq(&stat),
+        }
+    }
+
+    /// Since `before`: whether the CPU that ran the most of `decap` ran out
+    /// of its time or budget for the network card, and the packets that
+    /// `decap` carried a second.
+    fn since(&self, before: &Self) -> (bool, f64) {
+        let seconds = (self.at - before.at).as_secs_f64().max(0.001);
+        let carried: Vec<u64> = (self.packets.iter().enumerate())
+            .map(|(cpu, &now)| now.saturating_sub(before.packets.get(cpu).copied().unwrap_or(0)))
+            .collect();
+        let rate = carried.iter().sum::<u64>() as f64 / seconds;
+        let busiest = (carried.iter().enumerate())
+            .filter(|&(_, &packets)| packets > 0)
+            .max_by_key(|&(_, &packets)| packets)
+            .map(|(cpu, _)| cpu);
+        // SAFETY: sysconf has no preconditions.
+        let hertz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
+        let short = busiest.is_some_and(|cpu| {
+            let delta = |now: &HashMap<usize, u64>, then: &HashMap<usize, u64>| {
+                let now = now.get(&cpu).copied().unwrap_or(0);
+                now.saturating_sub(then.get(&cpu).copied().unwrap_or(0))
+            };
+            let busy = delta(&self.softirq, &before.softirq) as f64 / hertz / seconds;
+            delta(&self.squeezes, &before.squeezes) > 0 || busy >= BUSY
+        });
+        (short, rate)
+    }
+}
+
+/// The clock ticks that each CPU spent in interrupts and softirqs, from
+/// `/proc/stat`.
+fn softirq(stat: &str) -> HashMap<usize, u64> {
+    (stat.lines())
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let cpu = fields.next()?.strip_prefix("cpu")?.parse().ok()?;
+            // user nice system idle iowait irq softirq
+            let times: Vec<u64> = fields.take(7).filter_map(|t| t.parse().ok()).collect();
+            Some((cpu, times.get(5)? + times.get(6)?))
+        })
+        .collect()
+}
+
+/// The `time_squeeze` of each CPU, the third counter of its line of
+/// `/proc/net/softnet_stat` (in hexadecimal), whose thirteenth counter is
+/// the CPU.
+fn squeezes(stat: &str) -> HashMap<usize, u64> {
+    (stat.lines().enumerate())
+        .filter_map(|(line, counters)| {
+            let counters: Vec<u64> = (counters.split_whitespace())
+                .map(|counter| u64::from_str_radix(counter, 16).ok())
+                .collect::<Option<_>>()?;
+            let cpu = counters.get(12).map_or(line, |&cpu| cpu as usize);
+            Some((cpu, *counters.get(2)?))
+        })
+        .collect()
+}
+
+/// Turn `steer` on and off once a second ([`Switch`]), and count the
+/// seconds that it steers, until the fast path goes.
+fn switch(inner: &Weak<Inner>) {
+    let mut switch = Switch::default();
+    let Some(mut before) = inner.upgrade().map(|inner| Load::read(&inner)) else {
+        return;
+    };
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let Some(inner) = inner.upgrade() else {
+            return;
+        };
+        if inner.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let now = Load::read(&inner);
+        let (squeezed, rate) = now.since(&before);
+        before = now;
+        let was = switch.on;
+        let on = switch.second(squeezed, rate);
+        inner.steering_turns.store(switch.turns, Ordering::Relaxed);
+        if on != was {
+            match set_steering(&inner, on) {
+                Ok(()) if on => tracing::info!(
+                    "the CPU that runs `decap` does not keep up with N3: the downlink goes \
+                     to the CPUs of its flows, from {rate:.0} packets a second"
+                ),
+                Ok(()) => tracing::info!(
+                    "the downlink is under {QUIET_SHARE} of the rate at which it was steered: \
+                     `decap` runs on the CPU that receives it again, from {rate:.0} packets a \
+                     second"
+                ),
+                Err(error) => tracing::warn!("steer the downlink: {error}"),
+            }
+        }
+        if on {
+            inner.steered_seconds.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Have `steer` steer, or pass every frame.
+fn set_steering(inner: &Inner, on: bool) -> io::Result<()> {
+    let mut ebpf = lock(&inner.programs);
+    let map = (ebpf.map_mut("STEERING")).ok_or_else(|| io::Error::other("no eBPF map STEERING"))?;
+    let mut flag: Array<&mut MapData, u32> = Array::try_from(map).map_err(io::Error::other)?;
+    flag.set(0, u32::from(on), 0).map_err(io::Error::other)
+}
+
+/// The packets that each CPU of `steer` queues before Linux makes their
+/// sk_buff there.
+const CPU_QUEUE: u32 = 2048;
+
+/// The driver of interface `name`, as `ethtool -i` names it: none for an
+/// interface that names none, as loopback.
+fn driver_of(name: &str) -> Option<String> {
+    // The command, then the driver's name of 32 octets, its version, its
+    // firmware's, the bus, the expansion ROM's (32 octets each), 12 reserved
+    // octets and five counts.
+    let mut info = [0u32; 49];
+    info[0] = ETHTOOL_GDRVINFO;
+    ethtool(name, &mut info, "read the device's driver").ok()?;
+    let octets: Vec<u8> = info[1..9]
+        .iter()
+        .flat_map(|word| word.to_ne_bytes())
+        .collect();
+    let driver = octets.split(|&octet| octet == 0).next()?;
+    (!driver.is_empty()).then(|| String::from_utf8_lossy(driver).into_owned())
+}
+
+/// The CPUs that `steer` spreads the downlink over: few, so that each
+/// takes many packets a wake-up (a CPU of a cpumap wakes for each batch).
+/// Two cost about what one CPU costs per packet near its limit, and carry
+/// two to three times as much; four carry 10 to 25 % more, at more CPU.
+const STEER_CPUS: usize = 2;
+
+/// The [`STEER_CPUS`] CPUs that this thread may run on after the first that
+/// takes the receive interrupts of interface `name`, but those that take
+/// them, when others remain; from the first CPU where `/sys` is not of this
+/// network namespace (`ours`).
+fn targets(name: &str, ours: bool) -> Vec<u32> {
+    // SAFETY: the set is plain data, which sched_getaffinity fills.
+    let set = unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &mut set) != 0 {
+            return Vec::new();
+        }
+        set
+    };
+    // SAFETY: CPU_ISSET reads the set within its size.
+    let allowed: Vec<u32> = (0..libc::CPU_SETSIZE as usize)
+        .filter(|&cpu| unsafe { libc::CPU_ISSET(cpu, &set) })
+        .map(|cpu| cpu as u32)
+        .collect();
+    let interrupts = if ours {
+        irq_cpus(name)
+    } else {
+        BTreeSet::new()
+    };
+    let mut rest: Vec<u32> = (allowed.iter().copied())
+        .filter(|cpu| !interrupts.contains(cpu))
+        .collect();
+    if rest.is_empty() {
+        rest = allowed;
+    }
+    // Those after the interrupts' first CPU, which are often of its core
+    // and its node.
+    let first = interrupts.first().copied().unwrap_or(0);
+    let after = rest.iter().position(|&cpu| cpu > first).unwrap_or(0);
+    rest.rotate_left(after);
+    rest.truncate(STEER_CPUS);
+    rest.sort_unstable();
+    rest
+}
+
+/// The CPUs of the receive interrupts of interface `name`: those of the
+/// input queues of a virtio device, the MSI interrupts of another.
+fn irq_cpus(name: &str) -> BTreeSet<u32> {
+    let Ok(device) = std::fs::read_link(format!("/sys/class/net/{name}/device")) else {
+        return BTreeSet::new();
+    };
+    let device = (device.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let irqs: Vec<u32> = if device.starts_with("virtio") {
+        let input = format!("{device}-input.");
+        (std::fs::read_to_string("/proc/interrupts").unwrap_or_default())
+            .lines()
+            .filter(|line| line.contains(&input))
+            .filter_map(|line| line.split(':').next()?.trim().parse().ok())
+            .collect()
+    } else {
+        (std::fs::read_dir(format!("/sys/class/net/{name}/device/msi_irqs")).into_iter())
+            .flatten()
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+            .collect()
+    };
+    let mut cpus = BTreeSet::new();
+    for irq in irqs {
+        let list = std::fs::read_to_string(format!("/proc/irq/{irq}/effective_affinity_list"))
+            .unwrap_or_default();
+        for range in list.trim().split(',').filter(|range| !range.is_empty()) {
+            let (first, last) = range.split_once('-').unwrap_or((range, range));
+            if let (Ok(first), Ok(last)) = (first.parse::<u32>(), last.parse::<u32>()) {
+                cpus.extend(first..=last);
+            }
+        }
+    }
+    cpus
+}
+
 /// Attach program `name` to `interface` through TCX: the link goes with the
 /// process, whatever ends it.
 fn attach(
@@ -990,6 +1467,7 @@ fn name_of(index: u32) -> io::Result<String> {
         .into_owned())
 }
 
+const ETHTOOL_GDRVINFO: u32 = 0x03;
 const ETHTOOL_STXCSUM: u32 = 0x17;
 const ETHTOOL_GSTRINGS: u32 = 0x1b;
 const ETHTOOL_STSO: u32 = 0x1f;
@@ -1735,6 +2213,276 @@ mod tests {
                     .route_interface(Ipv4Addr::new(192, 0, 2, 77), peer)
                     .is_err()
             );
+        });
+    }
+
+    /// The downlink of an N3 interface is steered where its driver runs XDP
+    /// in driver mode, never on a veth or an interface without a driver
+    /// (loopback), and never with the option off.
+    #[test]
+    fn the_downlink_is_steered_by_the_driver_of_n3_unless_the_option_is_off() {
+        let on = Options::default();
+        let off = Options {
+            steer_downlink: false,
+        };
+        assert!(on.steer_downlink);
+        for driver in ["virtio_net", "mlx5_core", "ixgbe"] {
+            assert!(steers(&on, Some(driver)), "{driver}");
+            assert!(!steers(&off, Some(driver)), "{driver}");
+        }
+        assert!(!steers(&on, Some("veth")));
+        assert!(!steers(&on, None));
+    }
+
+    /// Run XDP program `fd` once on `frame` (BPF_PROG_TEST_RUN): its verdict.
+    fn test_run(fd: i32, frame: &[u8]) -> u32 {
+        // The fields of `test` in union bpf_attr, up to `batch_size`.
+        #[repr(C, align(8))]
+        struct TestRun {
+            prog_fd: u32,
+            retval: u32,
+            data_size_in: u32,
+            data_size_out: u32,
+            data_in: u64,
+            data_out: u64,
+            repeat: u32,
+            duration: u32,
+            ctx_size_in: u32,
+            ctx_size_out: u32,
+            ctx_in: u64,
+            ctx_out: u64,
+            flags: u32,
+            cpu: u32,
+            batch_size: u32,
+            /// The kernel refuses an attribute whose octets past the fields
+            /// that it knows are not zero: the padding is written.
+            padding: u32,
+        }
+        const BPF_PROG_TEST_RUN: libc::c_long = 10;
+        let mut attr = TestRun {
+            prog_fd: fd as u32,
+            retval: 0,
+            data_size_in: frame.len() as u32,
+            data_size_out: 0,
+            data_in: frame.as_ptr() as u64,
+            data_out: 0,
+            repeat: 1,
+            duration: 0,
+            ctx_size_in: 0,
+            ctx_size_out: 0,
+            ctx_in: 0,
+            ctx_out: 0,
+            flags: 0,
+            cpu: 0,
+            batch_size: 0,
+            padding: 0,
+        };
+        // SAFETY: the attribute and the frame outlive the call, which
+        // writes the attribute's out fields alone.
+        let done = unsafe {
+            libc::syscall(
+                libc::SYS_bpf,
+                BPF_PROG_TEST_RUN,
+                &raw mut attr,
+                size_of::<TestRun>(),
+            )
+        };
+        assert_eq!(done, 0, "{}", io::Error::last_os_error());
+        attr.retval
+    }
+
+    /// A G-PDU from 192.0.2.2 to 192.0.2.1 for TEID `teid`, around an IPv4
+    /// UDP packet from 198.51.100.7:`port` to the UE; `fragment` sets the
+    /// outer header's More Fragments flag.
+    fn g_pdu(teid: u32, port: u16, fragment: bool) -> Vec<u8> {
+        let mut inner = vec![
+            0x45, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0, 0, 198, 51, 100, 7, 10, 45, 0, 2,
+        ];
+        inner.extend(port.to_be_bytes());
+        inner.extend([0x30, 0x39, 0, 8, 0, 0]);
+        let mut gtp = vec![0x30, 0xff];
+        gtp.extend((inner.len() as u16).to_be_bytes());
+        gtp.extend(teid.to_be_bytes());
+        gtp.extend(inner);
+        let mut udp = vec![0x08, 0x68, 0x08, 0x68];
+        udp.extend((8 + gtp.len() as u16).to_be_bytes());
+        udp.extend([0, 0]);
+        udp.extend(gtp);
+        let flags = if fragment { 0x20 } else { 0 };
+        let mut ip = vec![
+            0x45, 0, 0, 0, 0, 0, flags, 0, 64, 17, 0, 0, 192, 0, 2, 2, 192, 0, 2, 1,
+        ];
+        ip[2..4].copy_from_slice(&(20 + udp.len() as u16).to_be_bytes());
+        ip.extend(udp);
+        let mut frame = vec![2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 2, 0x08, 0x00];
+        frame.extend(ip);
+        frame
+    }
+
+    /// `steer` hands a G-PDU of a short-cut tunnel to a CPU of `TARGETS`,
+    /// and passes any other frame: a G-PDU of another TEID or in a fragment,
+    /// a frame of a VLAN, a datagram to another port.
+    #[test]
+    #[ignore = "needs root"]
+    fn steer_hands_the_g_pdus_of_the_short_cut_tunnels_to_a_cpu() {
+        crate::bounded(|| {
+            isolate();
+            let fast_path = FastPath::load().unwrap();
+            let key = DownlinkKey {
+                local: [192, 0, 2, 1],
+                teid: 0x1001_u32.to_be_bytes(),
+            };
+            (lock(&fast_path.inner.state).downlinks)
+                .insert(key, 9, 0)
+                .unwrap();
+            let mut ebpf = lock(&fast_path.inner.programs);
+            {
+                let cpus = ebpf.map_mut("CPUS").unwrap();
+                let mut cpus: CpuMap<&mut MapData> = CpuMap::try_from(cpus).unwrap();
+                cpus.set(0, CPU_QUEUE, None, 0).unwrap();
+                let list = ebpf.map_mut("TARGETS").unwrap();
+                let mut list: Array<&mut MapData, u32> = Array::try_from(list).unwrap();
+                list.set(1, 0, 0).unwrap();
+                list.set(0, 1, 0).unwrap();
+            }
+            let fd = {
+                use std::os::fd::AsFd as _;
+                let steer = xdp(&mut ebpf, "steer").unwrap();
+                steer.fd().unwrap().as_fd().as_raw_fd()
+            };
+            const XDP_PASS: u32 = 2;
+            const XDP_REDIRECT: u32 = 4;
+            // Until the loader turns it on, everything passes.
+            assert_eq!(test_run(fd, &g_pdu(0x1001, 53, false)), XDP_PASS);
+            drop(ebpf);
+            set_steering(&fast_path.inner, true).unwrap();
+            let ebpf = lock(&fast_path.inner.programs);
+            for port in [53, 5001, 40000] {
+                assert_eq!(test_run(fd, &g_pdu(0x1001, port, false)), XDP_REDIRECT);
+            }
+            assert_eq!(test_run(fd, &g_pdu(0x1002, 53, false)), XDP_PASS);
+            assert_eq!(test_run(fd, &g_pdu(0x1001, 53, true)), XDP_PASS);
+            let mut tagged = g_pdu(0x1001, 53, false);
+            tagged.splice(12..12, [0x81, 0x00, 0x00, 0x07]);
+            assert_eq!(test_run(fd, &tagged), XDP_PASS);
+            let mut other = g_pdu(0x1001, 53, false);
+            other[14 + 20 + 2..14 + 20 + 4].copy_from_slice(&2153_u16.to_be_bytes());
+            assert_eq!(test_run(fd, &other), XDP_PASS);
+            drop(ebpf);
+            set_steering(&fast_path.inner, false).unwrap();
+            assert_eq!(test_run(fd, &g_pdu(0x1001, 53, false)), XDP_PASS);
+        });
+    }
+
+    /// `steer` steers from the second second in a row in which the CPU of
+    /// `decap` cannot keep up with N3, and stops at the fifth in a row under
+    /// 0.85 of the rate at which it began: a CPU that the steering relieves,
+    /// or a rate that dips for less than five seconds, does not turn it
+    /// off, and one second of squeezes at a time does not turn it on.
+    #[test]
+    fn steering_turns_on_after_two_seconds_of_squeezes_and_off_under_the_rate() {
+        let mut switch = Switch::default();
+        // (squeezed, packets a second), and the state after it.
+        let seconds = [
+            (false, 100e3, false),
+            (true, 300e3, false),
+            (false, 300e3, false),
+            (true, 320e3, false),
+            (true, 330e3, true),
+            // Steered: the CPU of `decap` no longer runs short.
+            (false, 600e3, true),
+            (false, 270e3, true),
+            (false, 270e3, true),
+            (false, 300e3, true),
+            (false, 270e3, true),
+            (false, 260e3, true),
+            (false, 200e3, true),
+            (false, 200e3, true),
+            (false, 200e3, false),
+            // Off again, and squeezed one second at a time.
+            (true, 300e3, false),
+            (false, 100e3, false),
+            (true, 300e3, false),
+            (false, 100e3, false),
+        ];
+        for (at, &(squeezed, rate, on)) in seconds.iter().enumerate() {
+            assert_eq!(switch.second(squeezed, rate), on, "second {at}");
+        }
+        assert_eq!(switch.turns, 2);
+        // A load far past the limit: one CPU carried 200,000 packets a
+        // second, then 150,000 once overrun. Steering stops under 0.85 of
+        // the higher.
+        let mut switch = Switch::default();
+        for (rate, squeezed, on) in [
+            (200e3, false, false),
+            (150e3, true, false),
+            (150e3, true, true),
+            (600e3, false, true),
+            (165e3, false, true),
+            (160e3, false, true),
+            (160e3, false, true),
+            (160e3, false, true),
+            (160e3, false, false),
+        ] {
+            assert_eq!(switch.second(squeezed, rate), on, "{rate}");
+        }
+    }
+
+    /// The load since a reading: the CPU that carried the most of `decap`
+    /// says whether it ran short, squeezed or busy, every CPU gives the
+    /// rate.
+    #[test]
+    fn the_load_is_that_of_the_cpu_that_carried_the_most_of_decap() {
+        let at = Instant::now();
+        // SAFETY: sysconf has no preconditions.
+        let hertz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as u64;
+        let before = Load {
+            at,
+            packets: vec![0, 100, 0],
+            squeezes: HashMap::from([(0, 5), (1, 7), (2, 0)]),
+            softirq: HashMap::from([(0, 0), (1, 10), (2, 0)]),
+        };
+        let mut now = Load {
+            at: at + Duration::from_secs(2),
+            packets: vec![1000, 400_100, 0],
+            squeezes: HashMap::from([(0, 9), (1, 7), (2, 3)]),
+            // CPU 1, which carried the most, half busy; CPU 0 busy.
+            softirq: HashMap::from([(0, 2 * hertz), (1, 10 + hertz), (2, 2 * hertz)]),
+        };
+        let (short, rate) = now.since(&before);
+        assert!(!short);
+        assert!((rate - 200_500.0).abs() < 1.0, "{rate}");
+        now.squeezes.insert(1, 8);
+        assert!(now.since(&before).0, "squeezed");
+        now.squeezes.insert(1, 7);
+        now.softirq.insert(1, 10 + 2 * hertz * 9 / 10);
+        assert!(now.since(&before).0, "busy");
+        // Linux 7.0's line: 13 counters, the thirteenth the CPU.
+        let stat = "00000010 00000000 00000003 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000\n\
+                    00000020 00000000 0000000a 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000002\n";
+        assert_eq!(squeezes(stat), HashMap::from([(0, 3), (2, 10)]));
+    }
+
+    /// With the option on, a veth N3 is not steered: no XDP program on it.
+    #[test]
+    #[ignore = "needs root"]
+    fn a_veth_n3_is_not_steered() {
+        crate::bounded(|| {
+            isolate();
+            let status = std::process::Command::new("ip")
+                .args("link add n3s type veth peer name n3s-peer".split(' '))
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let fast_path = FastPath::load().unwrap();
+            assert_eq!(driver_of("n3s").as_deref(), Some("veth"));
+            steer_downlink(&fast_path.inner, "n3s", true).unwrap();
+            let shown = std::process::Command::new("ip")
+                .args("-d link show n3s".split(' '))
+                .output()
+                .unwrap();
+            let shown = String::from_utf8_lossy(&shown.stdout);
+            assert!(!shown.contains("xdp"), "{shown}");
         });
     }
 }

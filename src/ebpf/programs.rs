@@ -19,9 +19,10 @@ use aya_ebpf::bindings::{
 use aya_ebpf::helpers::{
     bpf_redirect, bpf_redirect_neigh, bpf_set_hash, bpf_skb_change_head, bpf_skb_change_type,
 };
-use aya_ebpf::macros::{classifier, map};
-use aya_ebpf::maps::{HashMap, PerCpuArray};
-use aya_ebpf::programs::TcContext;
+use aya_ebpf::bindings::xdp_action::XDP_PASS;
+use aya_ebpf::macros::{classifier, map, xdp};
+use aya_ebpf::maps::{Array, CpuMap, HashMap, PerCpuArray};
+use aya_ebpf::programs::{TcContext, XdpContext};
 
 #[path = "layout.rs"]
 mod layout;
@@ -86,6 +87,22 @@ static DOWNLINKS: HashMap<DownlinkKey, u32> = HashMap::with_max_entries(MAX_TUNN
 #[map]
 static STATS: PerCpuArray<u64> = PerCpuArray::with_max_entries(DOWNLINK_PACKETS + 1, 0);
 
+/// The CPUs that `steer` sends the G-PDUs of the short-cut tunnels to, each
+/// with its queue. The loader sizes it to the CPUs of the host.
+#[map]
+static CPUS: CpuMap = CpuMap::with_max_entries(1, 0);
+
+/// How many CPUs `steer` spreads over, then each of them, in ascending
+/// order, as RPS lists the CPUs of a mask. The loader sizes it.
+#[map]
+static TARGETS: Array<u32> = Array::with_max_entries(1, 0);
+
+/// 1 while `steer` steers; with 0 it passes every frame. The loader turns
+/// it on when the CPU that runs `decap` is busy, and off when the downlink
+/// is back to half of the rate at which it turned it on.
+#[map]
+static STEERING: Array<u32> = Array::with_max_entries(1, 0);
+
 /// A veth without checksum offload: the kernel splits the large segments of
 /// the UE's TCP stack and completes their checksums when it transmits
 /// through it.
@@ -122,7 +139,7 @@ fn mix(hash: u32, octets: &[u8], at: usize) -> u32 {
 /// a payload. A segment without one, an ACK alone, has nothing for GRO to
 /// merge: the stage would only delay it.
 #[inline(always)]
-fn has_payload(ctx: &TcContext, offset: usize, length: u32) -> bool {
+fn has_payload(ctx: &impl Linear, offset: usize, length: u32) -> bool {
     at::<13>(ctx, offset).is_some_and(|tcp| length > u32::from(tcp[12] >> 4) * 4)
 }
 
@@ -133,10 +150,38 @@ fn has_ports(protocol: u8) -> bool {
     matches!(protocol, IPPROTO_TCP | IPPROTO_UDP | IPPROTO_SCTP)
 }
 
+/// A context whose packet's linear part a program reads where it is.
+trait Linear {
+    fn data(&self) -> usize;
+    fn data_end(&self) -> usize;
+}
+
+impl Linear for TcContext {
+    #[inline(always)]
+    fn data(&self) -> usize {
+        TcContext::data(self)
+    }
+    #[inline(always)]
+    fn data_end(&self) -> usize {
+        TcContext::data_end(self)
+    }
+}
+
+impl Linear for XdpContext {
+    #[inline(always)]
+    fn data(&self) -> usize {
+        XdpContext::data(self)
+    }
+    #[inline(always)]
+    fn data_end(&self) -> usize {
+        XdpContext::data_end(self)
+    }
+}
+
 /// The `N` octets of the packet at `offset`, read where they are, or
 /// `None` where the packet's linear part ends before them.
 #[inline(always)]
-fn at<const N: usize>(ctx: &TcContext, offset: usize) -> Option<&[u8; N]> {
+fn at<const N: usize>(ctx: &impl Linear, offset: usize) -> Option<&[u8; N]> {
     let start = ctx.data() + offset;
     if start + N > ctx.data_end() {
         return None;
@@ -321,32 +366,13 @@ pub fn decap(ctx: TcContext) -> i32 {
     if ctx.data() + want as usize > ctx.data_end() && ctx.pull_data(want).is_err() {
         return pass;
     }
+    let Some((gtp, tun)) = short_cut(&ctx, ETH) else {
+        return pass;
+    };
     let Some(h) = at::<{ ETH + IP + UDP + 8 + IP }>(&ctx, 0) else {
         return pass;
     };
     let (ip, udp, g) = (ETH, ETH + IP, ETH + IP + UDP);
-    let fragment = (u16::from(h[ip + 6]) << 8 | u16::from(h[ip + 7])) & 0x3fff;
-    let port = u16::from(h[udp + 2]) << 8 | u16::from(h[udp + 3]);
-    if h[ip] != 0x45 || h[ip + 9] != IPPROTO_UDP || fragment != 0 || port != GTPU_PORT {
-        return pass;
-    }
-    // Version 1, GTP. With any of the E, S and PN flags the three optional
-    // fields are present; the only extension header handled here is one PDU
-    // Session Container of one word, which no other follows.
-    let flags = h[g + GTP_FLAGS];
-    if flags & 0xf0 != GTP_V1 || h[g + GTP_TYPE] != G_PDU {
-        return pass;
-    }
-    let container = g + GTP_EXTENSION;
-    let gtp = if flags & GTP_OPTIONAL == 0 {
-        8
-    } else if flags & GTP_E == 0 {
-        12
-    } else if h[g + GTP_NEXT_TYPE] == PSC && h[container] == 1 && h[container + 3] == 0 {
-        16
-    } else {
-        return pass;
-    };
     // A message that is not as long as its header says goes to userspace,
     // whose decoder reports it.
     let datagram = u32::from(h[udp + 4]) << 8 | u32::from(h[udp + 5]);
@@ -372,20 +398,6 @@ pub fn decap(ctx: TcContext) -> i32 {
     if sum != 0xffff || total != IP as u32 + datagram || ETH as u32 + total > ctx.len() {
         return pass;
     }
-    let key = DownlinkKey {
-        local: [h[ip + 16], h[ip + 17], h[ip + 18], h[ip + 19]],
-        teid: [
-            h[g + GTP_TEID],
-            h[g + GTP_TEID + 1],
-            h[g + GTP_TEID + 2],
-            h[g + GTP_TEID + 3],
-        ],
-    };
-    let Some(tun) = DOWNLINKS.get_ptr(&key) else {
-        return pass;
-    };
-    // SAFETY: a map value, valid for this run of the program.
-    let tun = unsafe { *tun };
 
     // These inner packets stay in userspace, which hands them to the TUN and
     // to the callers of the endpoint that wait for them:
@@ -400,17 +412,13 @@ pub fn decap(ctx: TcContext) -> i32 {
     let Some(inner) = at::<IP>(&ctx, ETH + size) else {
         return pass;
     };
-    // The hash of the inner packet's flow, its addresses and the ports of
-    // TCP, UDP and SCTP, for the RPS of the TUN: Linux would otherwise run
-    // its flow dissector for it on this CPU, which carries all of a UPF's
-    // downlink.
     // Congestion Experienced in the G-PDU's ECN field, which goes down to an
     // inner packet that is ECN-capable (RFC 6040 §4.2). An inner packet that
     // is not, Not-ECT, goes to userspace, which drops it, counts it and says
     // so once for its tunnel.
     let congested = h[ip + 1] & 0b11 == 0b11;
     // The first two octets of an inner packet that takes the mark.
-    let (flags, hash, tcp, marked) = match inner[0] >> 4 {
+    let (flags, tcp, marked) = match inner[0] >> 4 {
         4 => {
             let header = usize::from(inner[0] & 0x0f) * 4;
             let protocol = inner[9];
@@ -420,13 +428,6 @@ pub fn decap(ctx: TcContext) -> i32 {
                     || at::<1>(&ctx, ETH + size + header).is_none_or(|kind| kind[0] == 0))
             {
                 return pass;
-            }
-            let mut hash = mix(mix(0, inner, 12), inner, 16);
-            if has_ports(protocol)
-                && fragment == 0
-                && let Some(ports) = at::<4>(&ctx, ETH + size + header)
-            {
-                hash = mix(hash, ports, 0);
             }
             let total = u32::from(inner[2]) << 8 | u32::from(inner[3]);
             let segment = total.saturating_sub(header as u32);
@@ -440,7 +441,7 @@ pub fn decap(ctx: TcContext) -> i32 {
             }
             let capable = matches!(ecn, 0b01 | 0b10);
             let marked = (congested && capable).then_some([inner[0], inner[1]]);
-            (BPF_F_ADJ_ROOM_DECAP_L3_IPV4, hash, tcp, marked)
+            (BPF_F_ADJ_ROOM_DECAP_L3_IPV4, tcp, marked)
         }
         6 => {
             let protocol = inner[6];
@@ -450,8 +451,6 @@ pub fn decap(ctx: TcContext) -> i32 {
             match protocol {
                 // Every fragment names in its Fragment header the first
                 // header of the packet that it is a part of (RFC 8200 §4.5).
-                // It is hashed on its addresses alone, as an IPv4 fragment
-                // is, so that the fragments of a packet share a CPU.
                 44 => {
                     let next = at::<1>(&ctx, ETH + size + IPV6);
                     if next.is_none_or(|next| next[0] == IPPROTO_ICMPV6 || extension(next[0])) {
@@ -469,20 +468,6 @@ pub fn decap(ctx: TcContext) -> i32 {
                 }
                 _ => {}
             }
-            let Some(addresses) = at::<32>(&ctx, ETH + size + 8) else {
-                return pass;
-            };
-            let mut hash = 0;
-            let mut word = 0;
-            while word < 32 {
-                hash = mix(hash, addresses, word);
-                word += 4;
-            }
-            if has_ports(protocol)
-                && let Some(ports) = at::<4>(&ctx, ETH + size + IPV6)
-            {
-                hash = mix(hash, ports, 0);
-            }
             let segment = u32::from(inner[4]) << 8 | u32::from(inner[5]);
             let tcp = protocol == IPPROTO_TCP && has_payload(&ctx, ETH + size + IPV6, segment);
             // The ECN field, the last two bits of the traffic class: the
@@ -493,9 +478,15 @@ pub fn decap(ctx: TcContext) -> i32 {
             }
             let capable = matches!(ecn, 0b01 | 0b10);
             let marked = (congested && capable).then_some([inner[0], inner[1]]);
-            (BPF_F_ADJ_ROOM_DECAP_L3_IPV6, hash, tcp, marked)
+            (BPF_F_ADJ_ROOM_DECAP_L3_IPV6, tcp, marked)
         }
         _ => return pass,
+    };
+    // The hash of the inner packet's flow, for the RPS of the TUN: Linux
+    // would otherwise run its flow dissector for it on this CPU, which
+    // carries all of a UPF's downlink.
+    let Some(hash) = flow_hash(&ctx, ETH + size) else {
+        return pass;
     };
     let ipv4 = flags == BPF_F_ADJ_ROOM_DECAP_L3_IPV4;
     if let Some([first, second]) = marked {
@@ -528,7 +519,7 @@ pub fn decap(ctx: TcContext) -> i32 {
     // SAFETY: a helper. The hash of the G-PDU is that of its outer flow: all
     // of a UPF's downlink would go to one of the CPUs that the TUN's RPS
     // spreads over. RPS takes no hash of 0.
-    unsafe { bpf_set_hash(skb, (hash ^ hash >> 16) | 1) };
+    unsafe { bpf_set_hash(skb, hash) };
     let far = FAR.load();
     if tcp && far != 0 {
         // Through the stage, to be merged. GRO merges the packets of a flow
@@ -568,6 +559,121 @@ pub fn deliver(ctx: TcContext) -> i32 {
     let tun = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
     // SAFETY: a helper.
     unsafe { bpf_redirect(tun, u64::from(BPF_F_INGRESS)) as i32 }
+}
+
+/// The G-PDU of a short-cut tunnel whose IPv4 header starts at `ip`: the
+/// length of its GTP-U header, and the TUN of the tunnel. These are the
+/// rules of `decap` and `steer`: an IPv4 header without options, of a UDP
+/// datagram that is not a fragment, to the GTP-U port; version 1, GTP, a
+/// G-PDU. With any of the E, S and PN flags the three optional fields are
+/// present; the only extension header taken is one PDU Session Container
+/// of one word, which no other follows. `decap` checks the lengths and the
+/// checksum besides.
+#[inline(always)]
+fn short_cut(ctx: &impl Linear, ip: usize) -> Option<(usize, u32)> {
+    let h = at::<{ IP + UDP + GTP_EXTENSION + 4 }>(ctx, ip)?;
+    let (udp, g) = (IP, IP + UDP);
+    let fragment = (u16::from(h[6]) << 8 | u16::from(h[7])) & 0x3fff;
+    let port = u16::from(h[udp + 2]) << 8 | u16::from(h[udp + 3]);
+    if h[0] != 0x45 || h[9] != IPPROTO_UDP || fragment != 0 || port != GTPU_PORT {
+        return None;
+    }
+    let flags = h[g + GTP_FLAGS];
+    if flags & 0xf0 != GTP_V1 || h[g + GTP_TYPE] != G_PDU {
+        return None;
+    }
+    let container = g + GTP_EXTENSION;
+    let gtp = if flags & GTP_OPTIONAL == 0 {
+        8
+    } else if flags & GTP_E == 0 {
+        12
+    } else if h[g + GTP_NEXT_TYPE] == PSC && h[container] == 1 && h[container + 3] == 0 {
+        16
+    } else {
+        return None;
+    };
+    let key = DownlinkKey {
+        local: [h[16], h[17], h[18], h[19]],
+        teid: [
+            h[g + GTP_TEID],
+            h[g + GTP_TEID + 1],
+            h[g + GTP_TEID + 2],
+            h[g + GTP_TEID + 3],
+        ],
+    };
+    let tun = DOWNLINKS.get_ptr(&key)?;
+    // SAFETY: a map value, valid for this run of the program.
+    Some((gtp, unsafe { *tun }))
+}
+
+/// The hash of the flow of the IPv4 or IPv6 packet at `inner`, which `decap`
+/// gives the packet and `steer` picks its CPU by: its addresses, and the
+/// ports of TCP, UDP and SCTP but in a fragment. A fragment of IPv6 is
+/// hashed on its addresses alone, as one of IPv4 is, so that the fragments
+/// of a packet share a CPU. Never 0, which RPS takes for no hash.
+#[inline(always)]
+fn flow_hash(ctx: &impl Linear, inner: usize) -> Option<u32> {
+    let first = at::<1>(ctx, inner)?;
+    let hash = if first[0] >> 4 == 4 {
+        let h = at::<IP>(ctx, inner)?;
+        let header = usize::from(h[0] & 0x0f) * 4;
+        let fragment = (u16::from(h[6]) << 8 | u16::from(h[7])) & 0x3fff;
+        let mut hash = mix(mix(0, h, 12), h, 16);
+        if has_ports(h[9])
+            && fragment == 0
+            && let Some(ports) = at::<4>(ctx, inner + header)
+        {
+            hash = mix(hash, ports, 0);
+        }
+        hash
+    } else {
+        let h = at::<IPV6>(ctx, inner)?;
+        let mut hash = 0;
+        let mut word = 8;
+        while word < IPV6 {
+            hash = mix(hash, h, word);
+            word += 4;
+        }
+        if has_ports(h[6])
+            && let Some(ports) = at::<4>(ctx, inner + IPV6)
+        {
+            hash = mix(hash, ports, 0);
+        }
+        hash
+    };
+    Some((hash ^ hash >> 16) | 1)
+}
+
+/// XDP on an N3 interface: the G-PDUs of the short-cut tunnels go to the
+/// CPU of the flow that they carry, of those in `TARGETS`, where Linux
+/// makes their sk_buff and `decap` runs. What it does not take passes. It
+/// reads the headers alone, in the first buffer of a frame: an interface
+/// whose MTU takes several buffers a frame runs it too.
+#[xdp(frags)]
+pub fn steer(ctx: XdpContext) -> u32 {
+    if STEERING.get(0) != Some(&1) {
+        return XDP_PASS;
+    }
+    let Some(ethernet) = at::<ETH>(&ctx, 0) else {
+        return XDP_PASS;
+    };
+    if ethernet[12..14] != ETH_P_IP.to_be_bytes() {
+        return XDP_PASS;
+    }
+    let Some(hash) = short_cut(&ctx, ETH).and_then(|(gtp, _)| flow_hash(&ctx, ETH + IP + UDP + gtp))
+    else {
+        return XDP_PASS;
+    };
+    let Some(&count) = TARGETS.get(0) else {
+        return XDP_PASS;
+    };
+    // The CPU that RPS takes for that hash among the same CPUs
+    // (reciprocal_scale).
+    let index = (u64::from(hash) * u64::from(count) >> 32) as u32;
+    match TARGETS.get(1 + index) {
+        Some(&cpu) if count > 0 => CPUS.redirect(cpu, u64::from(XDP_PASS)).unwrap_or(XDP_PASS),
+        _ => XDP_PASS,
+    }
 }
 
 #[panic_handler]
