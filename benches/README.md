@@ -132,6 +132,8 @@ reflector sends back, in its tunnel, each packet of one more UE.
 The datagrams of each way are spread over 32 inner flows, or one a TUN.
 `--flows N` gives their number: with `--flows 1`, every generator sends
 the same inner 5-tuple, and one socket of the UE receives it.
+`--udp-segment N` has each message of the uplink carry N datagrams by
+UDP_SEGMENT, which Linux splits before the endpoint or `encap` sees them.
 
 `--tcp` measures one TCP stream through the first TUN instead of the
 datagrams, each way of `--directions`. A UE's program connects to a server

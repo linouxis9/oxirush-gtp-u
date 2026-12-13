@@ -144,6 +144,9 @@ struct Args {
     flows: usize,
     /// One TCP stream instead of the datagrams.
     tcp: bool,
+    /// The uplink's datagrams that a UE's program sends in one message,
+    /// by UDP_SEGMENT.
+    udp_segment: usize,
     /// Measure the setup and the teardown of the TUNs alone (device scale).
     setup_only: bool,
     /// The TUNs' MTU; `None` keeps Linux's.
@@ -268,6 +271,7 @@ fn parse() -> Args {
         ipv6: false,
         flows: FLOWS,
         tcp: false,
+        udp_segment: 1,
         setup_only: false,
         mtu: None,
         sizes: vec![64, 512, 1400],
@@ -327,6 +331,7 @@ fn parse() -> Args {
             }
             "--flows" => args.flows = value().parse().unwrap(),
             "--tcp" => args.tcp = true,
+            "--udp-segment" => args.udp_segment = value().parse().unwrap(),
             "--setup-only" => args.setup_only = true,
             "--mtu" => args.mtu = Some(value().parse().unwrap()),
             "--sizes" => args.sizes = cpus(&value()),
@@ -385,6 +390,11 @@ fn parse() -> Args {
             other => usage(&format!("unknown argument {other}")),
         }
     }
+    if args.udp_segment == 0
+        || args.udp_segment > 1 && (args.tcp || args.backend == Backend::Direct)
+    {
+        usage("--udp-segment needs one datagram at least, and the datagrams of a UE");
+    }
     if args.flows == 0 {
         usage("--flows needs one flow at least");
     }
@@ -425,7 +435,7 @@ fn usage(error: &str) -> ! {
          \x20 [--n3-cpus L] [--far-gen-cpus L] [--far-cpu C] [--reflect-cpu C]\n\
          \x20 [--n3-net A.B.C] [--n3 DEVICE --far HOST --far-n3 DEVICE [--known-hosts FILE]]\n\
          \x20 [--trial-warmup S] [--search-high PPS] [--cpu-rate PPS [--cpu-rate-warmup S]]\n\
-         \x20 [--hold-rate PPS [--hold-seconds S]] [--no-steer] [--setup-only]"
+         \x20 [--hold-rate PPS [--hold-seconds S]] [--no-steer] [--setup-only] [--udp-segment N]"
     );
     std::process::exit(2);
 }
@@ -1665,6 +1675,8 @@ fn shared_socket(from: SocketAddrV4, to: Option<SocketAddrV4>) -> OwnedFd {
 
 /// The datagrams that a generator sends, each its own message.
 struct Messages {
+    /// The datagrams of each message.
+    each: usize,
     _datagrams: Vec<Vec<u8>>,
     _vectors: Vec<libc::iovec>,
     _destination: Box<libc::sockaddr_in>,
@@ -1709,6 +1721,7 @@ impl Messages {
             })
             .collect();
         Self {
+            each: 1,
             _datagrams: datagrams,
             _vectors: vectors,
             _destination: name,
@@ -1719,6 +1732,12 @@ impl Messages {
     /// `count` copies of one datagram.
     fn repeated(datagram: &[u8], count: usize) -> Self {
         Self::new(vec![datagram.to_vec(); count])
+    }
+
+    /// Messages of `each` datagrams, which a socket of UDP_SEGMENT splits.
+    fn each(mut self, each: usize) -> Self {
+        self.each = each;
+        self
     }
 }
 
@@ -1773,7 +1792,8 @@ fn generate(
     std::thread::spawn(move || {
         pin(&cpus);
         let user = user_time();
-        let interval = rate.map(|rate| Duration::from_secs_f64(BATCH as f64 / rate));
+        let interval =
+            rate.map(|rate| Duration::from_secs_f64((BATCH * messages.each) as f64 / rate));
         let mut next = Instant::now();
         let (mut offered, mut sent) = (0u64, 0u64);
         let (mut socket, mut at) = (0, 0);
@@ -1792,7 +1812,7 @@ fn generate(
             }
             let count = (messages.headers.len() - at).min(BATCH);
             sent += send(fds[socket], &mut messages, at) as u64;
-            offered += count as u64;
+            offered += (count * messages.each) as u64;
             at = (at + count) % messages.headers.len();
             socket = (socket + 1) % fds.len();
         }
@@ -2291,13 +2311,19 @@ fn uplink(args: &Args, gnb: &Gnb, far: &Far, topology: &Topology, size: usize) -
         // A socket a flow, and one a generator at least: generators that
         // share a flow have sockets of the same 5-tuple.
         let to = SocketAddr::new(args.server(), SERVER_PORT);
+        let payload = size - args.headers();
         let sockets = (0..flows.len().max(args.app_cpus.len()))
             .map(|index| {
                 let (name, from) = flows[index % flows.len()];
-                ue_socket(name, from, to, false)
+                let fd = ue_socket(name, from, to, false);
+                if args.udp_segment > 1 {
+                    let segment = payload as libc::c_int;
+                    option(fd.as_raw_fd(), libc::SOL_UDP, libc::UDP_SEGMENT, &segment);
+                }
+                fd
             })
             .collect();
-        (sockets, vec![0x5a; size - args.headers()])
+        (sockets, vec![0x5a; payload * args.udp_segment])
     };
     let meter = Meter {
         args,
@@ -2321,7 +2347,7 @@ fn uplink(args: &Args, gnb: &Gnb, far: &Far, topology: &Topology, size: usize) -
                             .collect();
                         generate(
                             fds,
-                            Messages::repeated(&datagram, BATCH),
+                            Messages::repeated(&datagram, BATCH).each(args.udp_segment),
                             rate.map(|rate| rate / threads as f64),
                             stop.clone(),
                             vec![args.app_cpus[thread]],
