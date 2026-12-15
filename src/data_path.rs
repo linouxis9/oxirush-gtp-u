@@ -571,6 +571,9 @@ struct Worker {
     coalescer: offload::Coalescer,
     /// The TUN of each datagram of a read, and where its packet starts.
     found: Vec<Option<(u32, usize)>>,
+    /// When the uplink sends of the thread's round stop waiting for room in
+    /// a full socket, once one waited.
+    send_until: Option<std::time::Instant>,
     /// Whether the data path stopped the thread, or it has not run yet: a
     /// thread that ends otherwise is counted, and gives the endpoints
     /// every datagram.
@@ -664,6 +667,7 @@ impl Worker {
             messages: Vec::new(),
             coalescer: offload::Coalescer::new(),
             found: Vec::with_capacity(crate::datagram::DATAGRAMS),
+            send_until: None,
             // A worker whose thread does not start did not end by a fault.
             stopped: true,
         };
@@ -730,6 +734,7 @@ impl Worker {
                 warn!("data path thread: {error}");
                 return;
             }
+            self.send_until = None;
             for event in &events[..ready as usize] {
                 let token = event.u64;
                 if token == WAKE {
@@ -1033,7 +1038,14 @@ impl Worker {
                 start += length;
             }
         }
-        let (sent, unsent) = send(socket, &self.packets, &self.cut, &self.messages, uplink.to);
+        let (sent, unsent) = send(
+            socket,
+            &self.packets,
+            &self.cut,
+            &self.messages,
+            uplink.to,
+            &mut self.send_until,
+        );
         add(&self.counters.uplink_packets, sent as u64);
         add(&self.counters.uplink_drops, unsent as u64);
     }
@@ -1070,7 +1082,9 @@ impl Worker {
 }
 
 /// Send `messages` to `to` with `sendmmsg`, each with its ECN field: the
-/// G-PDUs that went, and those that did not.
+/// G-PDUs that went, and those that did not. A full socket's waits end at
+/// `until`, which the first wait of the sends that share it sets 10 ms
+/// ahead.
 #[allow(unsafe_code)]
 fn send(
     socket: RawFd,
@@ -1078,6 +1092,7 @@ fn send(
     cut: &[u8],
     messages: &[Message],
     to: SocketAddr,
+    until: &mut Option<std::time::Instant>,
 ) -> (usize, usize) {
     let (name, name_length) = reuse::socket_address(to);
     let count = messages.len();
@@ -1139,10 +1154,9 @@ fn send(
         }
     }
     let (mut next, mut went, mut lost) = (0, 0, 0);
-    // A wait for each message at most, and 10 ms for all: the thread has
-    // its downlink to read too.
+    // A wait for each message at most, and 10 ms from the first wait of
+    // `until`'s sends: the thread has its downlink to read too.
     let mut waited = false;
-    let mut until = None;
     while next < count {
         // SAFETY: the messages point to buffers that outlive the call.
         let sent = unsafe {
@@ -1536,11 +1550,55 @@ mod tests {
                 .collect();
             let to = "10.98.0.2:2152".parse().unwrap();
             let started = std::time::Instant::now();
-            let (went, lost) = send(socket.as_raw_fd(), &[], &cut, &messages, to);
+            let (went, lost) = send(socket.as_raw_fd(), &[], &cut, &messages, to, &mut None);
             let took = started.elapsed();
             assert_eq!(went + lost, 32);
             assert!(lost > 0, "{went} went");
             assert!(took < Duration::from_millis(50), "{took:?}");
+        });
+    }
+
+    /// A socket whose buffer stays full holds up the sends of a thread's
+    /// round, one for each TUN that it reads, for 10 ms in all: the thread
+    /// has its downlink to read too.
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN"]
+    fn a_full_socket_holds_up_the_sends_of_a_round_for_a_bounded_time() {
+        crate::bounded(|| {
+            namespace(
+                "link add d0 type dummy
+                 addr add 10.98.0.1/24 dev d0
+                 link set d0 up",
+            );
+            // A queue that sends nothing: what the socket sent stays in it.
+            let output = std::process::Command::new("tc")
+                .args("qdisc add dev d0 root tbf rate 1kbit burst 1600 limit 1000000".split(' '))
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let socket = std::net::UdpSocket::bind("10.98.0.1:2152").unwrap();
+            socket.set_nonblocking(true).unwrap();
+            reuse::set_int(&socket, libc::SOL_SOCKET, libc::SO_SNDBUF, 4096).unwrap();
+            let cut = vec![0x30; 4 * 1000];
+            let messages: Vec<Message> = (0..4)
+                .map(|index| Message {
+                    room: None,
+                    start: index * 1000,
+                    length: 1000,
+                    segment: 0,
+                    count: 1,
+                    ecn: 0,
+                })
+                .collect();
+            let to = "10.98.0.2:2152".parse().unwrap();
+            let mut until = None;
+            let started = std::time::Instant::now();
+            // The sends of eight TUNs, in one round.
+            for _ in 0..8 {
+                send(socket.as_raw_fd(), &[], &cut, &messages, to, &mut until);
+            }
+            let took = started.elapsed();
+            assert!(took < Duration::from_millis(30), "{took:?}");
         });
     }
 
@@ -1568,7 +1626,7 @@ mod tests {
                 ecn: 0,
             };
             let to = "10.99.0.2:2152".parse().unwrap();
-            let sent = send(socket.as_raw_fd(), &[], &cut, &[together], to);
+            let sent = send(socket.as_raw_fd(), &[], &cut, &[together], to, &mut None);
             assert_eq!(sent, (3, 0));
         });
     }
