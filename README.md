@@ -255,6 +255,43 @@ A tree has the Traffic Class, the Flow Label and the Hop Limit of the
 IPv6 header where they are not what `Icmpv6::new` writes. Options of no
 member are in `Other Options` as their type and octets.
 
+## Class a UE's uplink packets
+
+A UE sends each uplink packet of a session with the QFI of the first QoS
+rule whose packet filter it matches, in 5G, or on the bearer of the first
+TFT filter that it matches, in 4G; it discards a packet that no filter
+takes (TS 24.501 §6.2.5.1.3, TS 23.401 §4.7.2.1). `filter` has the packet
+filters and the walk.
+
+```rust
+use std::net::Ipv4Addr;
+
+use oxirush_gtp_u::filter::{Direction, FilterList, PacketFilter};
+use oxirush_gtp_u::ip;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // 4G: the dedicated bearer 6 takes the UE's TCP to 192.0.2.0/24; the
+    // default bearer 5 has no uplink filter and takes the rest
+    let video = PacketFilter::new(Direction::Uplink)
+        .protocol(6)
+        .remote_ipv4(Ipv4Addr::new(192, 0, 2, 0), Ipv4Addr::new(255, 255, 255, 0));
+    let tfts = FilterList::new().with(video, 6).otherwise(5);
+
+    let ue = "10.45.0.2:4000".parse()?;
+    let datagram = ip::udp(ue, "192.0.2.1:53".parse()?, b"query")?;
+    assert_eq!(tfts.uplink(&datagram), Some(&5));
+    let mut segment = datagram.clone();
+    segment[9] = 6;
+    assert_eq!(tfts.uplink(&segment), Some(&6));
+    Ok(())
+}
+```
+
+A filter has the components of an IP packet: the addresses with their
+masks, the protocol or next header, the port ranges, the SPI, the type of
+service or traffic class and the flow label. A port component matches no
+packet whose ports cannot be read, such as a fragment after the first.
+
 ## Answer Echo and Error Indication, and supervise a path
 
 ```rust
@@ -737,6 +774,8 @@ fn main() -> std::io::Result<()> {
 - The test peer is not a UPF or an SGW: it has no PFCP, no QoS, no
   charging and no routing beyond its echo service and its TUNs.
 - It has no GTP' and no versions 0 and 2 of GTP.
+- `filter` reads no Ethernet component, and evaluates no filter of the
+  direction "pre Rel-7 TFT filter" for the uplink.
 - The UDP helpers of `ip` and the test peer's TUN are IPv4 only; a UE's TUN
   has IPv4, IPv6 or both. The fast path carries both in its G-PDUs, whose
   own IP is IPv4. `icmp` has ICMPv6, of the echo
