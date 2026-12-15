@@ -12,7 +12,7 @@ use crate::path::lock;
 use crate::tun::TunPort;
 use crate::{InformationElement, Packet};
 
-use super::RemoteTunnel;
+use super::{LocalTunnel, RemoteTunnel};
 
 pub(super) type SessionKey = (u32, u8);
 
@@ -80,6 +80,8 @@ struct Routes {
     /// The tunnels whose drop of a G-PDU marked Congestion Experienced
     /// around a packet that is not ECN-capable was said.
     congested_not_ect: HashSet<SessionKey>,
+    /// The tunnels whose G-PDUs the tap has, with those that found it full.
+    tapped: HashMap<SessionKey, u64>,
 }
 
 /// Where local TEIDs come from. The TEID alone identifies a tunnel, so one
@@ -232,6 +234,50 @@ impl RouteTable {
         lock(&self.routes).by_session.get(&key).copied()
     }
 
+    /// The endpoint's own end of tunnel `key`.
+    pub(super) fn local_tunnel(&self, key: SessionKey) -> Option<LocalTunnel> {
+        let (ran_id, session_id) = key;
+        let teid = lock(&self.routes).by_session.get(&key)?.local_teid;
+        Some(LocalTunnel {
+            ran_id,
+            session_id,
+            teid,
+        })
+    }
+
+    /// Whether the tap has the G-PDUs of tunnel `key`, which it keeps when
+    /// the tunnel is installed again.
+    pub(super) fn tap_tunnel(&self, key: SessionKey, on: bool) -> io::Result<()> {
+        let mut routes = lock(&self.routes);
+        if !routes.by_session.contains_key(&key) {
+            return Err(no_tunnel(key));
+        }
+        if on {
+            routes.tapped.entry(key).or_insert(0);
+        } else {
+            routes.tapped.remove(&key);
+        }
+        Ok(())
+    }
+
+    /// The G-PDUs of tunnel `key` that found the tap full, where the tap
+    /// has its G-PDUs.
+    pub(super) fn tap_tunnel_drops(&self, key: SessionKey) -> Option<u64> {
+        lock(&self.routes).tapped.get(&key).copied()
+    }
+
+    /// Whether the tap has the G-PDUs of tunnel `key`.
+    pub(super) fn tapped(&self, key: SessionKey) -> bool {
+        lock(&self.routes).tapped.contains_key(&key)
+    }
+
+    /// Count a G-PDU of tunnel `key` that found the tap full.
+    pub(super) fn tap_drop(&self, key: SessionKey) {
+        if let Some(drops) = lock(&self.routes).tapped.get_mut(&key) {
+            *drops += 1;
+        }
+    }
+
     pub(super) fn session(&self, local_teid: u32) -> Option<SessionKey> {
         lock(&self.routes).by_teid.get(&local_teid).copied()
     }
@@ -242,6 +288,7 @@ impl RouteTable {
         let (route, _tun) = {
             let mut routes = lock(&self.routes);
             routes.congested_not_ect.remove(&key);
+            routes.tapped.remove(&key);
             (routes.remove(key), routes.tuns.remove(&key))
         };
         route.map(|route| route.local_teid)
@@ -262,6 +309,7 @@ impl RouteTable {
             .collect();
         for key in &keys {
             routes.congested_not_ect.remove(key);
+            routes.tapped.remove(key);
         }
         let teids: Vec<u32> = keys
             .into_iter()

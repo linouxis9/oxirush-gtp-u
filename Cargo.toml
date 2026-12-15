@@ -81,6 +81,10 @@ name = "paths"
 required-features = ["endpoint"]
 
 [[test]]
+name = "tap"
+required-features = ["endpoint"]
+
+[[test]]
 name = "tun_linux"
 required-features = ["tun"]
 

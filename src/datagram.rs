@@ -12,6 +12,7 @@ use tracing::debug;
 
 use crate::path::{self, lock};
 use crate::stats::Counters;
+use crate::tap::{Disposition, Reason, Reply, TappedDatagram};
 use crate::{MessageType, PORT, Packet, ReceiveStats};
 
 mod batch;
@@ -26,14 +27,64 @@ pub(crate) use batch::DATAGRAMS;
 #[cfg(all(target_os = "linux", feature = "tun"))]
 pub(crate) use ecn::{CE, congested, of as ecn_of};
 
-/// A datagram that a socket received and that its role takes.
-pub(crate) struct Received<'a> {
-    pub(crate) packet: Packet<&'a [u8]>,
+/// A datagram that a socket received, and what the socket did with it.
+pub(crate) struct Taken<'a> {
+    pub(crate) whole: Whole<'a>,
+    pub(crate) outcome: Outcome<'a>,
+}
+
+/// A datagram that a socket received, whole.
+pub(crate) struct Whole<'a> {
+    /// The datagram, whose inner packet took the Congestion Experienced
+    /// mark where its G-PDU had it (RFC 6040 §4.2).
+    pub(crate) datagram: &'a [u8],
+    /// The datagram as it was received, where the mark changed it and a
+    /// tap is open.
+    pub(crate) received: Option<Vec<u8>>,
+    /// Where it came from, IPv4 rather than IPv4-mapped.
     pub(crate) from: SocketAddr,
-    /// A G-PDU marked Congestion Experienced around an IP packet that is not
-    /// ECN-capable, which the role drops once it has found its tunnel
-    /// (RFC 6040 §4.2).
-    pub(crate) congested_not_ect: bool,
+}
+
+impl Whole<'_> {
+    /// The datagram as it was received.
+    pub(crate) fn octets(&self) -> Vec<u8> {
+        (self.received.clone()).unwrap_or_else(|| self.datagram.to_vec())
+    }
+
+    /// The datagram for a tap.
+    pub(crate) fn tapped<T>(
+        &self,
+        tunnel: Option<T>,
+        disposition: Disposition,
+        reply: Option<Reply>,
+    ) -> TappedDatagram<T> {
+        TappedDatagram {
+            octets: self.octets(),
+            from: self.from,
+            tunnel,
+            disposition,
+            reply,
+        }
+    }
+}
+
+/// What the socket did with a datagram.
+pub(crate) enum Outcome<'a> {
+    /// Nothing: its role takes the message.
+    Role {
+        packet: Packet<&'a [u8]>,
+        /// A G-PDU marked Congestion Experienced around an IP packet that
+        /// is not ECN-capable, which the role drops once it has found its
+        /// tunnel (RFC 6040 §4.2).
+        congested_not_ect: bool,
+    },
+    /// All: it answered or discarded the datagram, which is a message
+    /// where it decodes.
+    Socket {
+        packet: Option<Packet<&'a [u8]>>,
+        disposition: Disposition,
+        reply: Option<Reply>,
+    },
 }
 
 /// Have `socket` give the outer ECN field of each datagram, and a large
@@ -62,24 +113,37 @@ pub(crate) struct DatagramSocket {
 /// address.
 pub(crate) const REPLIES_PER_SECOND: u32 = 1000;
 
-/// The replies of a socket, as a bucket of tokens that refills by one each
-/// millisecond, and the port that its Error Indications and Notifications
-/// go to.
+/// The replies of a socket, and the port that its Error Indications and
+/// Notifications go to.
 struct Replies {
-    bucket: Mutex<(u32, Instant)>,
+    bucket: Bucket,
     port: AtomicU16,
 }
 
 impl Replies {
     fn new() -> Self {
         Self {
-            bucket: Mutex::new((REPLIES_PER_SECOND, Instant::now())),
+            bucket: Bucket::new(),
             port: AtomicU16::new(PORT),
         }
     }
+}
 
-    /// Whether a reply goes out now, which then takes a token.
-    fn take(&self) -> bool {
+/// [`REPLIES_PER_SECOND`] as a bucket of tokens that refills by one each
+/// millisecond.
+pub(crate) struct Bucket {
+    bucket: Mutex<(u32, Instant)>,
+}
+
+impl Bucket {
+    pub(crate) fn new() -> Self {
+        Self {
+            bucket: Mutex::new((REPLIES_PER_SECOND, Instant::now())),
+        }
+    }
+
+    /// Whether one more goes now, which then takes a token.
+    pub(crate) fn take(&self) -> bool {
         self.take_at(Instant::now())
     }
 
@@ -153,7 +217,8 @@ impl DatagramSocket {
     pub(crate) async fn receive<'a>(
         &self,
         buffer: &'a mut [u8],
-    ) -> io::Result<Option<Received<'a>>> {
+        tapping: bool,
+    ) -> io::Result<Taken<'a>> {
         let (size, from, outer) = loop {
             match self.receive_ecn(buffer).await {
                 Ok(received) => break received,
@@ -161,7 +226,7 @@ impl DatagramSocket {
                 Err(error) => return Err(error),
             }
         };
-        Ok(self.take(&mut buffer[..size], from, outer).await)
+        Ok(self.take(&mut buffer[..size], from, outer, tapping).await)
     }
 
     /// Read into `batch` the datagrams that wait, at least one; each then
@@ -177,18 +242,30 @@ impl DatagramSocket {
     }
 
     /// Take `datagram`, from `from` with outer ECN field `outer`: as
-    /// [`receive`](Self::receive) does after its read.
+    /// [`receive`](Self::receive) does after its read. Where `tapping`, the
+    /// datagram as it was received is kept for the tap.
     pub(crate) async fn take<'a>(
         &self,
         datagram: &'a mut [u8],
         from: SocketAddr,
         outer: u8,
-    ) -> Option<Received<'a>> {
+        tapping: bool,
+    ) -> Taken<'a> {
         self.counters
             .received_datagrams
             .fetch_add(1, Ordering::Relaxed);
-        let congested_not_ect = outer == ecn::CE && ecn::congested(datagram);
+        let marked = outer == ecn::CE;
+        let received = (tapping && marked).then(|| datagram.to_vec());
+        let congested_not_ect = marked && ecn::congested(datagram);
         let datagram: &'a [u8] = datagram;
+        let taken = |outcome| Taken {
+            whole: Whole {
+                datagram,
+                received,
+                from: path::canonical(from),
+            },
+            outcome,
+        };
         let packet = match Packet::decode_borrowed(datagram) {
             Ok(packet) => packet,
             Err(error) => {
@@ -196,17 +273,24 @@ impl DatagramSocket {
                     .malformed_datagrams
                     .fetch_add(1, Ordering::Relaxed);
                 debug!("GTP-U dropped a malformed message from {from}: {error}");
-                path::answer_length_error(self, datagram, from).await;
-                return None;
+                let reply = path::answer_length_error(self, datagram, from).await;
+                return taken(Outcome::Socket {
+                    packet: None,
+                    disposition: Disposition::Discarded(Reason::Undecodable),
+                    reply,
+                });
             }
         };
-        if path::answer(self, &packet, from).await {
+        if let Some((disposition, reply)) = path::answer(self, &packet, from).await {
             self.counters.path_messages.fetch_add(1, Ordering::Relaxed);
-            return None;
+            return taken(Outcome::Socket {
+                packet: Some(packet),
+                disposition,
+                reply,
+            });
         }
-        Some(Received {
+        taken(Outcome::Role {
             packet,
-            from: path::canonical(from),
             congested_not_ect,
         })
     }
@@ -250,7 +334,7 @@ impl DatagramSocket {
     }
 
     /// Count a G-PDU that the role drops for RFC 6040 §4.2
-    /// ([`Received::congested_not_ect`]).
+    /// ([`Outcome::Role`]).
     pub(crate) fn congested_not_ect(&self) {
         (self.counters.ce_on_not_ect).fetch_add(1, Ordering::Relaxed);
     }
@@ -271,28 +355,27 @@ impl DatagramSocket {
 
     /// A G-PDU on `teid` from `from`, which has no tunnel here: count it,
     /// and answer it with an Error Indication within the limit of replies.
-    pub(crate) async fn unknown_teid(&self, teid: u32, from: SocketAddr) {
+    /// The reply, where one was due.
+    pub(crate) async fn unknown_teid(&self, teid: u32, from: SocketAddr) -> Option<Reply> {
         self.counters
             .unknown_teid_g_pdus
             .fetch_add(1, Ordering::Relaxed);
         let port = self.indication_port();
-        if let Some((indication, to)) =
-            path::error_indication(&self.socket, teid, self.destination(from), port)
-        {
-            self.send_reply(&indication, to).await;
-        }
+        let (indication, to) =
+            path::error_indication(&self.socket, teid, self.destination(from), port)?;
+        Some(self.send_reply(&indication, to).await)
     }
 
     /// Send a reply that a peer causes without a tunnel, unless it is past
     /// the socket's [`REPLIES_PER_SECOND`], where it is counted.
-    pub(crate) async fn send_reply(&self, packet: &Packet, to: SocketAddr) {
-        if self.replies.take() {
-            path::send(&self.socket, packet, to).await;
-        } else {
-            self.counters
-                .suppressed_replies
-                .fetch_add(1, Ordering::Relaxed);
+    pub(crate) async fn send_reply(&self, packet: &Packet, to: SocketAddr) -> Reply {
+        if self.replies.bucket.take() {
+            return path::send(&self.socket, packet, to).await;
         }
+        self.counters
+            .suppressed_replies
+            .fetch_add(1, Ordering::Relaxed);
+        Reply::Suppressed
     }
 
     /// Reserve first so a dropped observation does not copy its borrowed payload.
@@ -322,7 +405,7 @@ mod tests {
 
     #[test]
     fn replies_go_out_after_a_burst_at_one_a_millisecond() {
-        let replies = Replies::new();
+        let replies = Bucket::new();
         let start = lock(&replies.bucket).1;
         let at = |ms| start + Duration::from_millis(ms);
         // The burst, and nothing more within the millisecond.
@@ -356,7 +439,11 @@ mod tests {
             .unwrap();
         let mut buffer = [0; 64];
         let payload_start = buffer.as_ptr().wrapping_add(8);
-        let Received { packet, from, .. } = socket.receive(&mut buffer).await.unwrap().unwrap();
+        let taken = socket.receive(&mut buffer, false).await.unwrap();
+        let Outcome::Role { packet, .. } = taken.outcome else {
+            panic!("a G-PDU for the role");
+        };
+        let from = taken.whole.from;
         assert_eq!(packet.payload, b"payload");
         assert_eq!(packet.payload.as_ptr(), payload_start);
         assert_eq!(from, peer.local_addr().unwrap());
@@ -378,7 +465,7 @@ mod tests {
         let (ended, end) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut buffer = [0; 64];
-            let received = runtime().block_on(socket.receive(&mut buffer));
+            let received = runtime().block_on(socket.receive(&mut buffer, false));
             let _ = ended.send(received.map(|_| ()));
         });
         let received = end.recv_timeout(std::time::Duration::from_secs(10));

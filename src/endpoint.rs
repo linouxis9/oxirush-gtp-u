@@ -12,7 +12,8 @@ use tokio::task::{AbortHandle, JoinHandle};
 use tracing::{debug, trace, warn};
 
 use crate::ReceiveStats;
-use crate::datagram::{Batch, DatagramSocket, Received};
+use crate::datagram::{Batch, DatagramSocket, Outcome, Taken};
+use crate::tap::{Class, Disposition, Reason, Tap, TapStats, TappedDatagram};
 #[cfg(all(target_os = "linux", feature = "tun"))]
 use crate::tun::{TunConfig, TunPort};
 use crate::types::Teid;
@@ -87,6 +88,30 @@ impl fmt::Debug for RemoteTunnel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RemoteTunnel")
             .field("address", &self.address)
+            .field("teid", &Teid(self.teid))
+            .finish()
+    }
+}
+
+/// The endpoint's own end of a tunnel: the RAN UE and the session that it
+/// is installed for, and the TEID that the endpoint receives it on. `Debug`
+/// prints the TEID in hexadecimal.
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub struct LocalTunnel {
+    /// The RAN UE of the tunnel.
+    pub ran_id: u32,
+    /// Its PDU session, or E-RAB.
+    pub session_id: u8,
+    /// The TEID that the endpoint receives the tunnel's packets on.
+    pub teid: u32,
+}
+
+impl fmt::Debug for LocalTunnel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalTunnel")
+            .field("ran_id", &self.ran_id)
+            .field("session_id", &self.session_id)
             .field("teid", &Teid(self.teid))
             .finish()
     }
@@ -204,6 +229,7 @@ struct Shared {
     left_worker: AbortHandle,
     routes: Arc<RouteTable>,
     paths: Arc<Paths>,
+    tap: Arc<Tap<LocalTunnel>>,
     worker: AbortHandle,
     completion: tokio::sync::Mutex<Option<JoinHandle<io::Result<()>>>>,
     stopped: AtomicBool,
@@ -225,7 +251,8 @@ impl Endpoint {
     /// messages; when it lags more than 256 messages behind, newer ones are
     /// dropped, as a full socket buffer would, so that Echo Requests are
     /// still answered. The endpoint keeps working if the receiver is
-    /// dropped.
+    /// dropped. While a [`tap`](Self::tap) is open, the receiver has the
+    /// G-PDUs of the tunnels that the tap does not have, and nothing else.
     ///
     /// Bind port 2152 ([`PORT`](crate::PORT)) to receive the peer's Error
     /// Indications: TS 29.281 §4.4.2.4 sends them there, whatever port the
@@ -257,19 +284,20 @@ impl Endpoint {
         let socket = Arc::new(DatagramSocket::bind(address).await?);
         let routes = Arc::new(RouteTable::default());
         let paths = Arc::new(Paths::new());
+        let tap = Arc::new(Tap::new());
         let (tx, rx) = mpsc::channel(QUEUE);
+        let receiving = Receiving {
+            socket: socket.clone(),
+            routes: routes.clone(),
+            paths: paths.clone(),
+            tap: tap.clone(),
+            tx,
+        };
         #[cfg(all(target_os = "linux", feature = "tun"))]
         let (left, left_rx) = mpsc::channel(LEFT);
         #[cfg(all(target_os = "linux", feature = "tun"))]
-        let left_worker = tokio::spawn(take_left(
-            socket.clone(),
-            routes.clone(),
-            paths.clone(),
-            tx.clone(),
-            left_rx,
-        ))
-        .abort_handle();
-        let completion = tokio::spawn(receive(socket.clone(), routes.clone(), paths.clone(), tx));
+        let left_worker = tokio::spawn(take_left(receiving.clone(), left_rx)).abort_handle();
+        let completion = tokio::spawn(receive(receiving));
         let worker = completion.abort_handle();
         let shared = Shared {
             socket,
@@ -279,6 +307,7 @@ impl Endpoint {
             left_worker,
             routes,
             paths,
+            tap,
             worker,
             completion: tokio::sync::Mutex::new(Some(completion)),
             stopped: AtomicBool::new(false),
@@ -313,6 +342,48 @@ impl Endpoint {
     /// Receive counters, including overload drops. Clones share the counters.
     pub fn stats(&self) -> ReceiveStats {
         self.shared.socket.stats()
+    }
+
+    /// A receiver of the datagrams that the socket receives, as it received
+    /// them, with the tunnel that each names, what the socket did with it
+    /// and the reply that it drew (the [`tap`](crate::tap) module). It has
+    /// every datagram that is no G-PDU, the G-PDUs of the tunnels that
+    /// [`tap_tunnel`](Self::tap_tunnel) asked for, and the G-PDUs that the
+    /// socket delivered to no tunnel and answered. The receiver of
+    /// [`bind`](Self::bind) then has none of them.
+    ///
+    /// The tap holds 1,024 datagrams, of which a G-PDU leaves the last 256
+    /// to the others: what finds no place is dropped and counted in
+    /// [`tap_stats`](Self::tap_stats). The socket does its part before:
+    /// a dropped datagram was answered, and its T-PDU went to its TUN. A
+    /// second call ends the first tap, and dropping the receiver ends it.
+    /// A tunnel that a fast path or a data path carries has its G-PDUs
+    /// there, and the tap has none of them.
+    pub fn tap(&self) -> mpsc::Receiver<TappedDatagram<LocalTunnel>> {
+        self.shared.tap.open()
+    }
+
+    /// Whether the tap has the G-PDUs of the tunnel of RAN UE `ran_id`,
+    /// session `session_id`. The tunnel keeps it when it is installed
+    /// again, and loses it when it is removed.
+    ///
+    /// # Errors
+    ///
+    /// [`NotFound`](io::ErrorKind::NotFound) for no such tunnel.
+    pub fn tap_tunnel(&self, ran_id: u32, session_id: u8, on: bool) -> io::Result<()> {
+        self.shared.routes.tap_tunnel((ran_id, session_id), on)
+    }
+
+    /// The G-PDUs of the tunnel of RAN UE `ran_id`, session `session_id`,
+    /// that found the tap full since [`tap_tunnel`](Self::tap_tunnel) asked
+    /// for them; `None` for a tunnel whose G-PDUs the tap does not have.
+    pub fn tap_tunnel_drops(&self, ran_id: u32, session_id: u8) -> Option<u64> {
+        self.shared.routes.tap_tunnel_drops((ran_id, session_id))
+    }
+
+    /// The datagrams that the taps of the socket dropped, by class.
+    pub fn tap_stats(&self) -> TapStats {
+        self.shared.tap.stats()
     }
 
     /// Whether the background receiver is still running and has not been shut down.
@@ -746,17 +817,22 @@ impl fmt::Debug for Endpoint {
     }
 }
 
-async fn receive(
+/// What the receive tasks of an endpoint share.
+#[derive(Clone)]
+struct Receiving {
     socket: Arc<DatagramSocket>,
     routes: Arc<RouteTable>,
     paths: Arc<Paths>,
+    tap: Arc<Tap<LocalTunnel>>,
     tx: mpsc::Sender<ReceivedPacket>,
-) -> io::Result<()> {
+}
+
+async fn receive(receiving: Receiving) -> io::Result<()> {
     let mut batch = Batch::new();
     loop {
-        socket.read(&mut batch).await?;
+        receiving.socket.read(&mut batch).await?;
         for (datagram, from, outer) in batch.datagrams() {
-            take(&socket, &routes, &paths, &tx, datagram, from, outer).await;
+            take(&receiving, datagram, from, outer).await;
         }
     }
 }
@@ -764,37 +840,43 @@ async fn receive(
 /// Take the datagrams that another reader of the endpoint's address leaves
 /// to it, as the socket's own.
 #[cfg(all(target_os = "linux", feature = "tun"))]
-async fn take_left(
-    socket: Arc<DatagramSocket>,
-    routes: Arc<RouteTable>,
-    paths: Arc<Paths>,
-    tx: mpsc::Sender<ReceivedPacket>,
-    mut left: mpsc::Receiver<Left>,
-) {
+async fn take_left(receiving: Receiving, mut left: mpsc::Receiver<Left>) {
     while let Some((mut datagram, from, outer)) = left.recv().await {
-        take(&socket, &routes, &paths, &tx, &mut datagram, from, outer).await;
+        take(&receiving, &mut datagram, from, outer).await;
     }
 }
 
 /// Take a datagram that the socket read: a tunnel's message goes to its TUN
-/// or to the receiver.
-async fn take(
-    socket: &DatagramSocket,
-    routes: &RouteTable,
-    paths: &Paths,
-    tx: &mpsc::Sender<ReceivedPacket>,
-    datagram: &mut [u8],
-    from: SocketAddr,
-    outer: u8,
-) {
-    let Some(Received {
-        packet,
-        from,
-        congested_not_ect,
-    }) = socket.take(datagram, from, outer).await
-    else {
-        return;
+/// or to the receiver, or to the tap while one is open.
+async fn take(receiving: &Receiving, datagram: &mut [u8], from: SocketAddr, outer: u8) {
+    let Receiving {
+        socket,
+        routes,
+        paths,
+        tap,
+        tx,
+    } = receiving;
+    let tapping = tap.is_open();
+    let Taken { whole, outcome } = socket.take(datagram, from, outer, tapping).await;
+    let (packet, congested_not_ect) = match outcome {
+        Outcome::Role {
+            packet,
+            congested_not_ect,
+        } => (packet, congested_not_ect),
+        Outcome::Socket {
+            packet,
+            disposition,
+            reply,
+        } => {
+            if tapping {
+                let tunnel = packet.as_ref().and_then(|packet| named(routes, packet));
+                let g_pdu = packet.is_some_and(|packet| packet.message_type == MessageType::G_PDU);
+                tap.give_whole(g_pdu, &whole, tunnel, disposition, reply);
+            }
+            return;
+        }
     };
+    let from = whole.from;
     trace!(
         "N3 received {} TEID {:#010x} ({} bytes) from {from}",
         packet.message_type,
@@ -802,6 +884,13 @@ async fn take(
         packet.payload.len()
     );
     let counters = socket.counters();
+    // What the socket does with a message of no tunnel.
+    let none = |disposition, reply| {
+        if tapping {
+            let g_pdu = packet.message_type == MessageType::G_PDU;
+            tap.give_whole(g_pdu, &whole, None, disposition, reply);
+        }
+    };
     let key = match packet.message_type {
         MessageType::G_PDU | MessageType::END_MARKER | MessageType::TUNNEL_STATUS => {
             let found = routes.session(packet.teid);
@@ -812,7 +901,8 @@ async fn take(
                         "N3 G-PDU for unknown TEID {:#010x} from {from}",
                         packet.teid
                     );
-                    socket.unknown_teid(packet.teid, from).await;
+                    let reply = socket.unknown_teid(packet.teid, from).await;
+                    none(Disposition::Discarded(Reason::NoTunnel), reply);
                     return;
                 }
                 // TS 29.281 §7.3.2.1 and §7.3.3: ignored.
@@ -822,6 +912,7 @@ async fn take(
                         "N3 {} for unknown TEID {:#010x} from {from}",
                         packet.message_type, packet.teid
                     );
+                    none(Disposition::Discarded(Reason::NoTunnel), None);
                     return;
                 }
             }
@@ -833,13 +924,18 @@ async fn take(
                     .unmatched_error_indications
                     .fetch_add(1, Ordering::Relaxed);
                 debug!("N3 Error Indication from {from} matches no tunnel");
+                none(Disposition::Discarded(Reason::NamesNoTunnel), None);
                 return;
             }
         },
-        MessageType::ECHO_RESPONSE if paths.echo_response(&packet, from) => return,
+        MessageType::ECHO_RESPONSE if paths.echo_response(&packet, from) => {
+            none(Disposition::Path, None);
+            return;
+        }
         MessageType::SUPPORTED_EXTENSION_HEADERS_NOTIFICATION
             if paths.notification(&packet, from) =>
         {
+            none(Disposition::Path, None);
             return;
         }
         // An Echo Response that answers no request is a duplicate,
@@ -847,7 +943,28 @@ async fn take(
         message_type => {
             counters.ignored_messages.fetch_add(1, Ordering::Relaxed);
             debug!("N3 ignored message type {message_type} from {from}");
+            let reason = match message_type {
+                MessageType::ECHO_RESPONSE => Reason::NoRequest,
+                MessageType::SUPPORTED_EXTENSION_HEADERS_NOTIFICATION => Reason::MissingIe,
+                _ => Reason::UnknownType,
+            };
+            none(Disposition::Discarded(reason), None);
             return;
+        }
+    };
+    let g_pdu = packet.message_type == MessageType::G_PDU;
+    // While a tap is open, it has the tunnel's messages that are no G-PDU,
+    // and its G-PDUs where they were asked for.
+    let tapped = tapping && (!g_pdu || routes.tapped(key));
+    let tunnel = tapped.then(|| routes.local_tunnel(key)).flatten();
+    let give = |disposition| {
+        let class = if g_pdu {
+            Class::TunnelGPdu
+        } else {
+            Class::Other
+        };
+        if !tap.give(class, || whole.tapped(tunnel, disposition, None)) && g_pdu {
+            routes.tap_drop(key);
         }
     };
     if congested_not_ect {
@@ -861,6 +978,9 @@ async fn take(
                  (ce_on_not_ect)"
             );
         }
+        if tapped {
+            give(Disposition::Discarded(Reason::NotEcnCapable));
+        }
         return;
     }
     // A tunnel's IP packets go to its TUN, if it has one. A G-PDU
@@ -873,9 +993,20 @@ async fn take(
     };
     #[cfg(all(target_os = "linux", feature = "tun"))]
     if let Some(port) = tun {
-        if let Err(error) = port.send(packet.payload).await {
+        let written = port.send(packet.payload).await;
+        if let Err(error) = &written {
             debug!("N3 TUN {} write failed: {error}", port.name());
         }
+        if tapped {
+            give(match written {
+                Ok(_) => Disposition::Tunnel,
+                Err(_) => Disposition::Discarded(Reason::TunWrite),
+            });
+        }
+        return;
+    }
+    if tapped {
+        give(Disposition::Tunnel);
         return;
     }
     let (ran_id, session_id) = key;
@@ -885,6 +1016,19 @@ async fn take(
         packet: packet.into_owned(),
         from,
     });
+}
+
+/// The tunnel that a message which the socket discarded names: that of its
+/// TEID, or the far end that an Error Indication names.
+fn named(routes: &RouteTable, packet: &Packet<&[u8]>) -> Option<LocalTunnel> {
+    let key = match packet.message_type {
+        MessageType::G_PDU | MessageType::END_MARKER | MessageType::TUNNEL_STATUS => {
+            routes.session(packet.teid)
+        }
+        MessageType::ERROR_INDICATION => routes.error_indication_session(packet),
+        _ => None,
+    }?;
+    routes.local_tunnel(key)
 }
 
 /// Send what Linux routes into a tunnel's TUN as the tunnel's uplink

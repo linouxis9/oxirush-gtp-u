@@ -314,6 +314,59 @@ second, after a burst of 1,000. `stats()` counts the replies that were not
 sent, the G-PDUs on unknown TEIDs and the Error Indications that name no
 tunnel.
 
+## See every datagram that a socket receives
+
+```rust
+use oxirush_gtp_u::tap::{Disposition, Reason, Reply};
+use oxirush_gtp_u::{Endpoint, Packet, RemoteTunnel};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let (gnb, _received) = Endpoint::bind("127.0.0.1:0".parse()?).await?;
+    let upf = RemoteTunnel::new("127.0.0.1:2152".parse()?, 0x1001);
+    let teid = gnb.install(1, 5, upf, Some(9))?;
+
+    // The tap has every datagram that is no G-PDU, and the G-PDUs of the
+    // tunnels that it asks for
+    let mut tap = gnb.tap();
+    gnb.tap_tunnel(1, 5, true)?;
+    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let g_pdu = Packet::g_pdu(teid, b"an IP packet".as_slice()).encode()?;
+    peer.send_to(&g_pdu, gnb.local_addr()?).await?;
+    peer.send_to(&Packet::echo_request(3).encode()?, gnb.local_addr()?).await?;
+    peer.send_to(&[0x30, 0xff], gnb.local_addr()?).await?;
+
+    // The G-PDU as it came, with its tunnel
+    let tapped = tap.recv().await.expect("the tap is open");
+    let tunnel = tapped.tunnel.expect("the tunnel of the TEID");
+    assert_eq!((tunnel.ran_id, tunnel.session_id), (1, 5));
+    assert_eq!((tapped.octets, tapped.disposition), (g_pdu, Disposition::Tunnel));
+
+    // The Echo Request, with the Echo Response that the endpoint sent
+    let tapped = tap.recv().await.expect("the tap is open");
+    assert_eq!(tapped.disposition, Disposition::Path);
+    assert!(matches!(tapped.reply, Some(Reply::Sent { .. })));
+
+    // And octets that are no message
+    let tapped = tap.recv().await.expect("the tap is open");
+    assert_eq!(tapped.disposition, Disposition::Discarded(Reason::Undecodable));
+    Ok(())
+}
+```
+
+One datagram goes to one receiver: what the tap has, the receiver of
+`bind` does not. The socket does its part first. A T-PDU goes to its TUN,
+and the tap says what the TUN did with it. A G-PDU on a TEID of no tunnel
+is in the tap when the socket answered it with an Error Indication, and is
+counted past the limit of replies.
+
+A tap holds 1,024 datagrams. A G-PDU leaves the last 256 of them to the
+signalling. `tap_stats` counts the drops by class, and `tap_tunnel_drops`
+those of a tunnel. A second call to `tap` ends the first. The test peer has
+the same tap, which names its sessions (`UpfSimulator::tap` and
+`tap_session`). The G-PDUs of a tunnel that the fast path or the data path
+carries never reach the socket, so the tap does not have them.
+
 ## Read and write extension headers
 
 ```rust

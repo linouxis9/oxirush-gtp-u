@@ -51,6 +51,7 @@
 //! | Ping through a tunnel, in IPv4 or IPv6 | [`icmp::echo_request`], [`icmp::parse_echo`], [`icmp::reply_to`] |
 //! | Solicit and advertise a router or a neighbor, in IPv6 | [`icmp::Icmpv6`], [`icmp::RouterSolicitation`], [`icmp::RouterAdvertisement`], [`icmp::NeighborSolicitation`], [`icmp::NeighborAdvertisement`] |
 //! | Answer Echo and Error Indication, and supervise a path | [`Packet::echo_request`], [`InformationElement`], [`Endpoint::echo`], [`Endpoint::supervise`], [`Endpoint::path_state`], [`Endpoint::path_events`], [`PathEvent`] |
+//! | See every datagram that a socket receives | [`Endpoint::tap`], [`Endpoint::tap_tunnel`], [`tap::TappedDatagram`], [`upf_sim::UpfSimulator::tap`] |
 //! | Read and write extension headers | [`ExtensionHeader`], [`ExtensionHeaderType`] |
 //! | The headers of a handover | [`ExtensionHeader::PdcpPduNumber`], [`Packet::end_marker`] |
 //! | Give a tunnel a TUN, on Linux | [`tun::TunConfig`], [`tun::Routing`], [`Endpoint::attach_tun`] |
@@ -73,7 +74,7 @@
 //! | ---- | ------- | ----- |
 //! | The codec ([`Packet`], [`ExtensionHeader`], [`InformationElement`]), the IPv4 helpers of [`ip`], and the ICMP and ICMPv6 messages of [`icmp`] | none | no dependency |
 //! | The tree of an ICMPv6 message ([`icmp::Icmpv6`] as a [`tree::Tree`]) | `tree` | oxirush-utils |
-//! | [`Endpoint`], [`upf_sim`] | `endpoint`, the default | a Tokio runtime |
+//! | [`Endpoint`], [`upf_sim`], [`tap`] | `endpoint`, the default | a Tokio runtime |
 //! | [`tun`], and `attach_tun` of [`Endpoint`] and [`UpfSimulator`](upf_sim::UpfSimulator) | `tun` | Linux, `CAP_NET_ADMIN` |
 //! | [`ebpf`] | `ebpf` | Linux 6.6, `CAP_BPF` and `CAP_NET_ADMIN` |
 //!
@@ -151,6 +152,8 @@ mod netlink;
 mod path;
 #[cfg(feature = "endpoint")]
 mod stats;
+#[cfg(feature = "endpoint")]
+pub mod tap;
 #[cfg(all(target_os = "linux", feature = "tun"))]
 #[allow(unsafe_code)]
 pub mod tun;
@@ -158,7 +161,9 @@ pub mod tun;
 pub mod upf_sim;
 
 #[cfg(feature = "endpoint")]
-pub use endpoint::{Endpoint, PathEvent, PathState, PathTimers, ReceivedPacket, RemoteTunnel};
+pub use endpoint::{
+    Endpoint, LocalTunnel, PathEvent, PathState, PathTimers, ReceivedPacket, RemoteTunnel,
+};
 pub use error::{Error, Part};
 pub use extension::{
     DownlinkPduSessionInformation, ExtensionHeader, PduSessionContainer, UnknownNewIes,

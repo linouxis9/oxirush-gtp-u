@@ -40,6 +40,16 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   `{"message": NAME, "header": {...}, "ies": {...}}`, or `"t-pdu"` for a
   G-PDU, with the names of TS 29.281 and TS 38.415. A message comes back
   from its tree, and the fuzz target `tree` checks it.
+- The tap (module `tap`): `Endpoint::tap` and `UpfSimulator::tap` give
+  each datagram that the socket receives as it came. Each has the tunnel
+  that it names, what the socket did with it (`Disposition`, `Reason`) and
+  the reply that it drew (`Reply`). The tap has every datagram that is no
+  G-PDU. It has the G-PDUs of the tunnels that `Endpoint::tap_tunnel` and
+  `UpfSimulator::tap_session` ask for, and the G-PDUs of no tunnel that the
+  socket answered. The receiver of `bind` then has none of them. A tap
+  holds 1,024 datagrams, of which a G-PDU leaves the last 256 to the
+  others. `tap_stats`, `tap_tunnel_drops` and `tap_session_drops` count
+  what it dropped. `LocalTunnel` names an endpoint's tunnel.
 - `Endpoint::send_octets` and `UpfSimulator::send_octets`: a datagram
   from the socket as it is written, whether or not it is a message.
 - `UpfSimulator::set_indication_and_notification_port`: the port that the

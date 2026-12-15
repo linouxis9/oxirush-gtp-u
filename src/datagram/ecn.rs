@@ -335,7 +335,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn the_socket_sends_and_receives_the_outer_ecn_field() {
-        use crate::datagram::{DatagramSocket, Received};
+        use crate::datagram::{DatagramSocket, Outcome, Taken};
         for address in ["127.0.0.1:0", "[::1]:0"] {
             let socket = DatagramSocket::bind(address.parse().unwrap())
                 .await
@@ -360,16 +360,28 @@ mod tests {
             socket.send(&Packet::echo_request(1), to).await.unwrap();
             assert_eq!(receive(&peer, &mut buffer).await.unwrap().2, 0);
             // A G-PDU marked CE: its ECT(0) packet takes the mark, its Not-ECT
-            // packet is for the role to drop.
+            // packet is for the role to drop. A tap has the datagram as it
+            // was received.
             let at = socket.local_addr().unwrap();
             for (inner, not_ect, payload) in [(0b10, false, ipv4(CE)), (0, true, ipv4(0))] {
-                send(&peer, &g_pdu(ipv4(inner)), at, CE).await.unwrap();
-                let Received {
-                    packet,
-                    congested_not_ect,
-                    ..
-                } = socket.receive(&mut buffer).await.unwrap().unwrap();
-                assert_eq!((packet.payload, congested_not_ect), (&payload[..], not_ect));
+                for tapping in [false, true] {
+                    let sent = g_pdu(ipv4(inner));
+                    send(&peer, &sent, at, CE).await.unwrap();
+                    let Taken { whole, outcome } =
+                        socket.receive(&mut buffer, tapping).await.unwrap();
+                    let Outcome::Role {
+                        packet,
+                        congested_not_ect,
+                    } = outcome
+                    else {
+                        panic!("a G-PDU for the role");
+                    };
+                    assert_eq!((packet.payload, congested_not_ect), (&payload[..], not_ect));
+                    assert_eq!(whole.received.is_some(), tapping);
+                    if tapping {
+                        assert_eq!(whole.octets(), sent);
+                    }
+                }
             }
         }
     }

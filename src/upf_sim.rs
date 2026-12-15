@@ -32,14 +32,15 @@ use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinHandle};
 use tracing::{debug, warn};
 
-use crate::datagram::{DatagramSocket, Received};
+use crate::datagram::{DatagramSocket, Outcome, Taken};
 use crate::icmp::{Icmpv6, Icmpv6Message, NeighborAdvertisement};
 use crate::icmp::{PrefixInformation, RouterAdvertisement};
 use crate::path::{self, lock};
+use crate::tap::{Class, Disposition, Reason, Tap, TapStats, TappedDatagram};
 #[cfg(all(target_os = "linux", feature = "tun"))]
 use crate::tun::{TunConfig, TunPort};
 use crate::types::Teid;
-use crate::{MessageType, Packet, ReceiveStats, icmp, ip};
+use crate::{InformationElement, MessageType, Packet, ReceiveStats, icmp, ip};
 
 /// The link-local address from which the test peer answers, as the gateway
 /// of an IPv6 session, the UE's Router and Neighbor Solicitations. A core
@@ -269,6 +270,7 @@ pub struct UpfSimulator {
 struct Shared {
     socket: Arc<DatagramSocket>,
     sessions: Arc<Sessions>,
+    tap: Arc<Tap<Session>>,
     worker: AbortHandle,
     receiver: tokio::sync::Mutex<Option<JoinHandle<io::Result<()>>>>,
 }
@@ -294,6 +296,9 @@ struct Entry {
     /// The downlink packets dropped since the session was suspended, if it
     /// is.
     suspended: Option<u64>,
+    /// The G-PDUs that found the tap full, where the tap has those of the
+    /// session.
+    tapped: Option<u64>,
     #[cfg(all(target_os = "linux", feature = "tun"))]
     tun: Option<TunAttachment>,
 }
@@ -358,6 +363,58 @@ impl Sessions {
         }
     }
 
+    /// Whether the tap has the G-PDUs of session `uplink_teid`.
+    fn tapped(&self, uplink_teid: u32) -> bool {
+        lock(&self.entries)
+            .get(&uplink_teid)
+            .is_some_and(|entry| entry.tapped.is_some())
+    }
+
+    /// Count a G-PDU of session `uplink_teid` that found the tap full.
+    fn tap_drop(&self, uplink_teid: u32) {
+        if let Some(entry) = lock(&self.entries).get_mut(&uplink_teid)
+            && let Some(drops) = &mut entry.tapped
+        {
+            *drops += 1;
+        }
+    }
+
+    /// The session that `packet`, which the socket discarded, names: that
+    /// of its TEID, or the one whose downlink end an Error Indication names.
+    fn named(&self, packet: &Packet<&[u8]>) -> Option<Session> {
+        match packet.message_type {
+            MessageType::G_PDU | MessageType::END_MARKER | MessageType::TUNNEL_STATUS => {
+                self.get(packet.teid).ok()
+            }
+            MessageType::ERROR_INDICATION => self.indicated(packet),
+            _ => None,
+        }
+    }
+
+    /// The session whose downlink end the Error Indication `packet` names:
+    /// the RAN node's TEID and address. A suspended session has none.
+    fn indicated(&self, packet: &Packet<&[u8]>) -> Option<Session> {
+        let elements = packet.information_elements().ok()?;
+        let teid = elements.iter().find_map(|element| match element {
+            InformationElement::TeidDataI(teid) => Some(*teid),
+            _ => None,
+        })?;
+        let peer = elements.iter().find_map(|element| match element {
+            InformationElement::GtpUPeerAddress(address) => Some(address.to_canonical()),
+            _ => None,
+        })?;
+        let entries = lock(&self.entries);
+        // Of several sessions to that end, the first by uplink TEID.
+        (entries.values())
+            .filter(|entry| {
+                entry.suspended.is_none()
+                    && entry.session.downlink_teid == teid
+                    && entry.session.gnb_address.ip().to_canonical() == peer
+            })
+            .map(|entry| entry.session)
+            .min_by_key(|session| session.uplink_teid)
+    }
+
     /// The TUN of session `uplink_teid`, if it has one.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     fn tun(&self, uplink_teid: u32) -> Option<TunPort> {
@@ -382,7 +439,9 @@ fn stopped() -> io::Error {
 
 impl UpfSimulator {
     /// Bind the N3 socket to `address`. The receiver observes the sessions'
-    /// uplink G-PDUs; it is best effort and never delays forwarding.
+    /// uplink G-PDUs; it is best effort and never delays forwarding. While
+    /// a [`tap`](Self::tap) is open, it has those that the tap does not
+    /// have.
     ///
     /// The address must be specific, so replies leave from the address
     /// the request reached (TS 29.281 §4.4.3). Wildcard addresses return
@@ -390,11 +449,13 @@ impl UpfSimulator {
     pub async fn bind(address: SocketAddr) -> io::Result<(Self, mpsc::Receiver<UplinkPacket>)> {
         let socket = Arc::new(DatagramSocket::bind(address).await?);
         let sessions = Arc::new(Sessions::default());
+        let tap = Arc::new(Tap::new());
         let (tx, rx) = mpsc::channel(256);
-        let task = tokio::spawn(receive(socket.clone(), sessions.clone(), tx));
+        let task = tokio::spawn(receive(socket.clone(), sessions.clone(), tap.clone(), tx));
         let shared = Shared {
             socket,
             sessions,
+            tap,
             worker: task.abort_handle(),
             receiver: tokio::sync::Mutex::new(Some(task)),
         };
@@ -444,6 +505,51 @@ impl UpfSimulator {
         self.shared.socket.stats()
     }
 
+    /// A receiver of the datagrams that the socket receives, as
+    /// [`Endpoint::tap`](crate::Endpoint::tap) has them, with the session
+    /// that each names as it was when the datagram came: a G-PDU, an End
+    /// Marker or a Tunnel Status by its uplink TEID, an Error Indication by
+    /// the session's downlink end, which a suspended session does not have.
+    /// The tap has the G-PDUs of the sessions that
+    /// [`tap_session`](Self::tap_session) asked for.
+    pub fn tap(&self) -> mpsc::Receiver<TappedDatagram<Session>> {
+        self.shared.tap.open()
+    }
+
+    /// Whether the tap has the G-PDUs of session `uplink_teid`. The session
+    /// keeps it when [`set_session`](Self::set_session) gives its uplink
+    /// TEID a session again, and loses it when it is removed.
+    ///
+    /// # Errors
+    ///
+    /// [`NotFound`](io::ErrorKind::NotFound) for no such session.
+    pub fn tap_session(&self, uplink_teid: u32, on: bool) -> io::Result<()> {
+        let mut entries = lock(&self.shared.sessions.entries);
+        let entry = entries
+            .get_mut(&uplink_teid)
+            .ok_or_else(|| unknown_session(uplink_teid))?;
+        if on {
+            entry.tapped.get_or_insert(0);
+        } else {
+            entry.tapped = None;
+        }
+        Ok(())
+    }
+
+    /// The G-PDUs of session `uplink_teid` that found the tap full since
+    /// [`tap_session`](Self::tap_session) asked for them; `None` for a
+    /// session whose G-PDUs the tap does not have.
+    pub fn tap_session_drops(&self, uplink_teid: u32) -> Option<u64> {
+        lock(&self.shared.sessions.entries)
+            .get(&uplink_teid)?
+            .tapped
+    }
+
+    /// The datagrams that the taps of the socket dropped, by class.
+    pub fn tap_stats(&self) -> TapStats {
+        self.shared.tap.stats()
+    }
+
     /// Stop the receive task for all clones, close the TUNs as best it can,
     /// logging what it could not remove, and wait for the task. The UDP
     /// socket stays bound until the last clone is dropped.
@@ -490,14 +596,18 @@ impl UpfSimulator {
             }
             _ => {}
         }
+        let mut entries = lock(&self.shared.sessions.entries);
+        let tapped = (entries.get(&session.uplink_teid)).and_then(|entry| entry.tapped);
         let entry = Entry {
             session,
             suspended: None,
+            tapped,
             #[cfg(all(target_os = "linux", feature = "tun"))]
             tun: None,
         };
         // The TUN of the session it replaces closes once the lock is released.
-        let _replaced = lock(&self.shared.sessions.entries).insert(session.uplink_teid, entry);
+        let _replaced = entries.insert(session.uplink_teid, entry);
+        drop(entries);
         Ok(())
     }
 
@@ -704,24 +814,48 @@ fn echo_service(packet: &[u8]) -> Option<Vec<u8>> {
 async fn receive(
     socket: Arc<DatagramSocket>,
     sessions: Arc<Sessions>,
+    tap: Arc<Tap<Session>>,
     tx: mpsc::Sender<UplinkPacket>,
 ) -> io::Result<()> {
     let mut buffer = vec![0; 65536];
     loop {
-        let Received {
-            packet,
-            from,
-            congested_not_ect,
-        } = match socket.receive(&mut buffer).await {
-            Ok(Some(received)) => received,
-            Ok(None) => continue,
+        let tapping = tap.is_open();
+        let Taken { whole, outcome } = match socket.receive(&mut buffer, tapping).await {
+            Ok(taken) => taken,
             Err(error) => {
                 sessions.stop();
                 warn!("UPF simulator stopped receiving: {error}");
                 return Err(error);
             }
         };
+        let (packet, congested_not_ect) = match outcome {
+            Outcome::Role {
+                packet,
+                congested_not_ect,
+            } => (packet, congested_not_ect),
+            Outcome::Socket {
+                packet,
+                disposition,
+                reply,
+            } => {
+                if tapping {
+                    let tunnel = packet.as_ref().and_then(|packet| sessions.named(packet));
+                    let g_pdu =
+                        packet.is_some_and(|packet| packet.message_type == MessageType::G_PDU);
+                    tap.give_whole(g_pdu, &whole, tunnel, disposition, reply);
+                }
+                continue;
+            }
+        };
+        let from = whole.from;
         let counters = socket.counters();
+        // The tap has every message that is no G-PDU.
+        let give = |tunnel, disposition| {
+            if tapping {
+                tap.give(Class::Other, || whole.tapped(tunnel, disposition, None));
+            }
+        };
+        let discarded = |reason| Disposition::Discarded(reason);
         match packet.message_type {
             MessageType::G_PDU => {}
             MessageType::ERROR_INDICATION => {
@@ -730,11 +864,42 @@ async fn receive(
                     "UPF got an Error Indication from {from}: {:?}",
                     packet.information_elements()
                 );
+                match tapping.then(|| sessions.indicated(&packet)).flatten() {
+                    Some(session) => give(Some(session), Disposition::Tunnel),
+                    None => give(None, discarded(Reason::NamesNoTunnel)),
+                }
                 continue;
             }
             message_type => {
                 counters.ignored_messages.fetch_add(1, Ordering::Relaxed);
                 debug!("UPF ignored message type {message_type} from {from}");
+                if tapping {
+                    let (tunnel, disposition) = match message_type {
+                        MessageType::END_MARKER | MessageType::TUNNEL_STATUS => {
+                            match sessions.get(packet.teid) {
+                                Ok(session) => (Some(session), Disposition::Tunnel),
+                                Err(_) => (None, discarded(Reason::NoTunnel)),
+                            }
+                        }
+                        MessageType::ECHO_RESPONSE => (None, discarded(Reason::NoRequest)),
+                        MessageType::SUPPORTED_EXTENSION_HEADERS_NOTIFICATION => {
+                            let listed = packet.information_elements().is_ok_and(|elements| {
+                                elements.iter().any(|element| {
+                                    matches!(
+                                        element,
+                                        InformationElement::ExtensionHeaderTypeList(_)
+                                    )
+                                })
+                            });
+                            match listed {
+                                true => (None, Disposition::Path),
+                                false => (None, discarded(Reason::MissingIe)),
+                            }
+                        }
+                        _ => (None, discarded(Reason::UnknownType)),
+                    };
+                    give(tunnel, disposition);
+                }
                 continue;
             }
         }
@@ -743,8 +908,18 @@ async fn receive(
                 "UPF G-PDU for unknown TEID {:#010x} from {from}",
                 packet.teid
             );
-            socket.unknown_teid(packet.teid, from).await;
+            let reply = socket.unknown_teid(packet.teid, from).await;
+            if tapping {
+                tap.give_whole(true, &whole, None, discarded(Reason::NoTunnel), reply);
+            }
             continue;
+        };
+        let tapped = tapping && sessions.tapped(packet.teid);
+        let give = |disposition| {
+            let datagram = || whole.tapped(Some(session), disposition, None);
+            if !tap.give(Class::TunnelGPdu, datagram) {
+                sessions.tap_drop(packet.teid);
+            }
         };
         if congested_not_ect {
             socket.congested_not_ect();
@@ -753,6 +928,9 @@ async fn receive(
                  around a packet that is not ECN-capable (RFC 6040 §4.2)",
                 packet.teid
             );
+            if tapped {
+                give(discarded(Reason::NotEcnCapable));
+            }
             continue;
         }
         let gateway = match packet.payload {
@@ -769,7 +947,11 @@ async fn receive(
             }
             payload => (session.ipv6_prefix).and_then(|prefix| neighbor_discovery(payload, prefix)),
         };
+        let mut disposition = Disposition::Tunnel;
         if let Some(answer) = gateway {
+            if !session.carries(packet.payload) {
+                disposition = discarded(Reason::OtherFamily);
+            }
             if let Some(answer) = answer
                 && let Ok(session) = sessions.downlink(packet.teid, true)
                 && let Err(error) = send_downlink(&socket, session, answer).await
@@ -779,16 +961,25 @@ async fn receive(
                     packet.teid
                 );
             }
-        } else if !write_to_tun(&sessions, packet.teid, packet.payload).await
-            && !sessions.no_echo.load(Ordering::Relaxed)
-            && let Some(reply) = echo_service(packet.payload)
-            && let Ok(session) = sessions.downlink(packet.teid, true)
-            && let Err(error) = send_downlink(&socket, session, reply).await
-        {
-            debug!(
-                "UPF echo reply on uplink TEID {:#010x} failed: {error}",
-                packet.teid
-            );
+        } else {
+            let written = write_to_tun(&sessions, packet.teid, packet.payload).await;
+            if let Some(Err(_)) = written {
+                disposition = discarded(Reason::TunWrite);
+            } else if written.is_none()
+                && !sessions.no_echo.load(Ordering::Relaxed)
+                && let Some(reply) = echo_service(packet.payload)
+                && let Ok(session) = sessions.downlink(packet.teid, true)
+                && let Err(error) = send_downlink(&socket, session, reply).await
+            {
+                debug!(
+                    "UPF echo reply on uplink TEID {:#010x} failed: {error}",
+                    packet.teid
+                );
+            }
+        }
+        if tapped {
+            give(disposition);
+            continue;
         }
         socket.observe(&tx, || UplinkPacket {
             uplink_teid: packet.teid,
@@ -849,23 +1040,30 @@ fn neighbor_discovery(packet: &[u8], prefix: Ipv6Addr) -> Option<Option<Vec<u8>>
     Some(answer.encode().ok())
 }
 
-/// Write an uplink T-PDU to its session's TUN; false if it has none.
+/// Write an uplink T-PDU to its session's TUN: `None` if it has none, else
+/// the result of the write.
 #[cfg_attr(
     not(all(target_os = "linux", feature = "tun")),
     allow(unused_variables)
 )]
-async fn write_to_tun(sessions: &Sessions, uplink_teid: u32, packet: &[u8]) -> bool {
+async fn write_to_tun(
+    sessions: &Sessions,
+    uplink_teid: u32,
+    packet: &[u8],
+) -> Option<io::Result<()>> {
     #[cfg(all(target_os = "linux", feature = "tun"))]
     if let Some(port) = sessions.tun(uplink_teid) {
         // A G-PDU without a T-PDU has nothing for Linux.
-        if !packet.is_empty()
-            && let Err(error) = port.send(packet).await
-        {
+        if packet.is_empty() {
+            return Some(Ok(()));
+        }
+        let written = port.send(packet).await.map(drop);
+        if let Err(error) = &written {
             debug!("UPF TUN {} write failed: {error}", port.name());
         }
-        return true;
+        return Some(written);
     }
-    false
+    None
 }
 
 /// Send what Linux routes to a session's TUN as downlink G-PDUs.

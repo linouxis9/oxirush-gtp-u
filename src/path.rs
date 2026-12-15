@@ -7,66 +7,62 @@ use tokio::net::UdpSocket;
 use tracing::debug;
 
 use crate::datagram::DatagramSocket;
+use crate::tap::{Disposition, Reason, Reply};
 use crate::{Cause, ExtensionHeader, InformationElement, MessageType, Packet};
 
 #[derive(Debug)]
 enum PathAction {
     Forward,
-    Discard(&'static str),
+    Discard(Reason),
     /// An Echo Response, within the limit of replies.
     Reply {
         packet: Packet,
         to: SocketAddr,
-        discard_reason: Option<&'static str>,
+        discard_reason: Option<Reason>,
     },
     /// A Supported Extension Headers Notification, within the limit of the
     /// replies that a peer causes without a tunnel.
     Notify {
         packet: Packet,
         to: SocketAddr,
-        discard_reason: &'static str,
+        discard_reason: Reason,
     },
 }
 
 /// Answer an Echo Request, and discard a message with an extension header
 /// that the receiver must understand but does not, answering a request or
 /// G-PDU with a Supported Extension Headers Notification (TS 29.281
-/// §5.2.1). Returns whether `packet` needs nothing else.
+/// §5.2.1). Returns what became of `packet` and its reply, where it needs
+/// nothing else.
 pub(crate) async fn answer<P: AsRef<[u8]>>(
     socket: &DatagramSocket,
     packet: &Packet<P>,
     from: SocketAddr,
-) -> bool {
+) -> Option<(Disposition, Option<Reply>)> {
     let discarded = |reason| {
         debug!("GTP-U: dropped a message from {from}: {reason}");
+        Disposition::Discarded(reason)
     };
-    match classify(packet, from, socket.indication_port()) {
-        PathAction::Forward => false,
-        PathAction::Discard(reason) => {
-            discarded(reason);
-            true
-        }
+    Some(match classify(packet, from, socket.indication_port()) {
+        PathAction::Forward => return None,
+        PathAction::Discard(reason) => (discarded(reason), None),
         PathAction::Reply {
             packet,
             to,
             discard_reason,
         } => {
-            if let Some(reason) = discard_reason {
-                discarded(reason);
-            }
-            socket.send_reply(&packet, to).await;
-            true
+            let disposition = discard_reason.map_or(Disposition::Path, discarded);
+            (disposition, Some(socket.send_reply(&packet, to).await))
         }
         PathAction::Notify {
             packet,
             to,
             discard_reason,
         } => {
-            discarded(discard_reason);
-            socket.send_reply(&packet, to).await;
-            true
+            let disposition = discarded(discard_reason);
+            (disposition, Some(socket.send_reply(&packet, to).await))
         }
-    }
+    })
 }
 
 /// What [`answer`] sends for `packet` from `from`, and where, and whether the packet
@@ -92,7 +88,7 @@ fn classify<P: AsRef<[u8]>>(packet: &Packet<P>, from: SocketAddr, port: u16) -> 
         matches!(header, ExtensionHeader::Other { .. }) && header.comprehension_required()
     });
     if unsupported {
-        let reason = "unsupported comprehension-required extension header";
+        let reason = Reason::ExtensionHeader;
         if matches!(
             packet.message_type,
             MessageType::ECHO_REQUEST | MessageType::G_PDU
@@ -119,7 +115,7 @@ fn classify<P: AsRef<[u8]>>(packet: &Packet<P>, from: SocketAddr, port: u16) -> 
                 .any(|pair| pair[0].kind() > pair[1].kind())
         })
     {
-        let reason = "out-of-sequence information elements";
+        let reason = Reason::IesOutOfOrder;
         if packet.message_type == MessageType::ECHO_REQUEST {
             // TS 29.060 section 11.1.10 requires an error response with
             // Cause 193 (Invalid message format). Retain the mandatory
@@ -147,10 +143,13 @@ fn classify<P: AsRef<[u8]>>(packet: &Packet<P>, from: SocketAddr, port: u16) -> 
 /// A complete Echo Request with an inconsistent GTP length still receives
 /// an error response (TS 29.281 section 9.1, TS 29.060 section 11.1.2).
 /// Truncated headers and unsupported versions are silently discarded.
-pub(crate) async fn answer_length_error(socket: &DatagramSocket, bytes: &[u8], from: SocketAddr) {
-    if let Some(response) = length_error_response(bytes) {
-        socket.send_reply(&response, from).await;
-    }
+pub(crate) async fn answer_length_error(
+    socket: &DatagramSocket,
+    bytes: &[u8],
+    from: SocketAddr,
+) -> Option<Reply> {
+    let response = length_error_response(bytes)?;
+    Some(socket.send_reply(&response, from).await)
 }
 
 pub(crate) fn length_error_response(bytes: &[u8]) -> Option<Packet> {
@@ -220,13 +219,17 @@ fn at_port(mut address: SocketAddr, port: u16) -> SocketAddr {
     address
 }
 
-pub(crate) async fn send(socket: &UdpSocket, packet: &Packet, to: SocketAddr) {
-    let Ok(bytes) = packet.encode() else {
-        return;
+/// Send the reply `packet` to `to`: what became of it.
+pub(crate) async fn send(socket: &UdpSocket, packet: &Packet, to: SocketAddr) -> Reply {
+    let Ok(octets) = packet.encode() else {
+        return Reply::Failed;
     };
-    if let Err(error) = socket.send_to(&bytes, to).await {
+    if let Err(error) = socket.send_to(&octets, to).await {
         debug!("GTP-U: reply to {to} failed: {error}");
+        return Reply::Failed;
     }
+    let to = canonical(to);
+    Reply::Sent { octets, to }
 }
 
 /// `address` in the family of a socket: IPv4-mapped for an IPv6 socket,
