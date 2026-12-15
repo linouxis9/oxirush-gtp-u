@@ -636,6 +636,180 @@ async fn a_session_has_a_family_and_a_prefix_of_64_bits() {
     upf.set_session(ipv4).unwrap();
 }
 
+const UE_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 1];
+const PEER_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 2];
+/// An 802.1Q C-TAG of VID 100, which an answer keeps.
+const C_TAG: [u8; 4] = [0x81, 0x00, 0x00, 100];
+
+/// A frame of the UE to `destination`, with [`C_TAG`].
+fn frame(destination: [u8; 6], ethertype: u16, payload: &[u8]) -> Vec<u8> {
+    [
+        &destination[..],
+        &UE_MAC,
+        &C_TAG,
+        &ethertype.to_be_bytes(),
+        payload,
+    ]
+    .concat()
+}
+
+/// An ARP request (1) or reply (2) of IPv4 over Ethernet.
+fn arp(
+    operation: u8,
+    (sender, sender_ip): ([u8; 6], Ipv4Addr),
+    (target, target_ip): ([u8; 6], Ipv4Addr),
+) -> Vec<u8> {
+    let header = [0, 1, 0x08, 0, 6, 4, 0, operation];
+    [
+        &header[..],
+        &sender,
+        &sender_ip.octets(),
+        &target,
+        &target_ip.octets(),
+    ]
+    .concat()
+}
+
+/// The test peer answers on an Ethernet session the ARP requests and the
+/// Neighbor Solicitations of any address, from its own MAC address, in the
+/// UE's VLAN; it leaves alone those by which the UE checks its own address.
+#[tokio::test]
+async fn an_ethernet_session_answers_arp_and_neighbor_solicitations_of_any_address() {
+    let (upf, mut observed, gnb) = session_of(Session::ethernet).await;
+    let peer = upf_sim::ETHERNET_ADDRESS;
+    let (ue, other) = (Ipv4Addr::new(192, 168, 1, 2), Ipv4Addr::new(192, 168, 1, 9));
+    let request = arp(1, (UE_MAC, ue), ([0; 6], other));
+    uplink(&upf, &gnb, frame([0xff; 6], 0x0806, &request)).await;
+    let answer = reply(&gnb).await;
+    assert_eq!((answer.teid, answer.qfi()), (0x2001, Some(9)));
+    let expected = [
+        &UE_MAC[..],
+        &peer,
+        &C_TAG,
+        &[0x08, 0x06],
+        &arp(2, (peer, other), (UE_MAC, ue)),
+    ]
+    .concat();
+    assert_eq!(answer.payload, expected);
+    // A probe of the UE's address, and an announcement of it
+    let probe = arp(1, (UE_MAC, Ipv4Addr::UNSPECIFIED), ([0; 6], ue));
+    let announcement = arp(1, (UE_MAC, ue), ([0; 6], ue));
+    for request in [probe, announcement] {
+        uplink(&upf, &gnb, frame([0xff; 6], 0x0806, &request)).await;
+    }
+    assert!(quiet(&gnb).await);
+
+    let (ue6, other6) = (
+        Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2),
+        Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 9),
+    );
+    let solicited_node = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 1, 0xff00, 9);
+    let group = [0x33, 0x33, 0xff, 0, 0, 9];
+    let solicitation = Icmpv6::new(ue6, solicited_node, NeighborSolicitation::new(other6));
+    let solicitation = solicitation.encode().unwrap();
+    uplink(&upf, &gnb, frame(group, 0x86dd, &solicitation)).await;
+    let answer = reply_payload(&gnb).await;
+    assert_eq!(
+        answer[..18],
+        [&UE_MAC[..], &peer, &C_TAG, &[0x86, 0xdd]].concat()
+    );
+    let advertisement = Icmpv6::decode(&answer[18..]).unwrap();
+    advertisement.validate().unwrap();
+    assert_eq!(
+        (advertisement.source, advertisement.destination),
+        (other6, ue6)
+    );
+    let mut expected = NeighborAdvertisement::new(other6);
+    (expected.solicited, expected.override_flag) = (true, true);
+    expected.target_link_layer_address = Some(peer.to_vec());
+    assert_eq!(
+        advertisement.message,
+        Icmpv6Message::NeighborAdvertisement(expected)
+    );
+    // The duplicate address detection of the UE's address
+    let duplicate = Icmpv6::new(
+        Ipv6Addr::UNSPECIFIED,
+        solicited_node,
+        NeighborSolicitation::new(ue6),
+    );
+    uplink(
+        &upf,
+        &gnb,
+        frame(group, 0x86dd, &duplicate.encode().unwrap()),
+    )
+    .await;
+    assert!(quiet(&gnb).await);
+    // Each goes to no N6, and is observed
+    for _ in 0..5 {
+        next(&mut observed).await;
+    }
+    assert_eq!(upf.stats().other_family_drops, 0);
+}
+
+/// The echo service of an Ethernet session answers the IP packet of a frame
+/// in a frame back to the UE, with the MAC addresses swapped and its tags,
+/// and leaves alone a frame of another EtherType.
+#[tokio::test]
+async fn an_ethernet_session_echoes_in_frames() {
+    let (upf, _observed, gnb) = session_of(Session::ethernet).await;
+    uplink(&upf, &gnb, frame(PEER_MAC, 0x0800, &udp(b"x"))).await;
+    let answer = reply_payload(&gnb).await;
+    assert_eq!(
+        answer[..18],
+        [&UE_MAC[..], &PEER_MAC, &C_TAG, &[0x08, 0x00]].concat()
+    );
+    let (source, destination, payload) = ip::parse_udp(&answer[18..]).unwrap();
+    assert_eq!(
+        (source, destination, payload),
+        (
+            SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 40900),
+            SocketAddrV4::new(Ipv4Addr::new(10, 60, 0, 2), 1234),
+            &b"x"[..]
+        )
+    );
+    // To a group: from the test peer's own address
+    let (ue6, server6) = (
+        Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2),
+        Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1),
+    );
+    let message = Icmpv6Message::EchoRequest(EchoMessage::new(7, 1, b"ping"));
+    let echo = Icmpv6::new(ue6, server6, message).encode().unwrap();
+    uplink(&upf, &gnb, frame([0x33, 0x33, 0, 0, 0, 1], 0x86dd, &echo)).await;
+    let answer = reply_payload(&gnb).await;
+    assert_eq!(answer[..12], [UE_MAC, upf_sim::ETHERNET_ADDRESS].concat());
+    let reply = Icmpv6::decode(&answer[18..]).unwrap();
+    assert!(matches!(reply.message, Icmpv6Message::EchoReply(_)));
+    // An ARP reply, and a frame of LLDP
+    let ue = Ipv4Addr::new(192, 168, 1, 2);
+    let arp_reply = arp(2, (UE_MAC, ue), (PEER_MAC, ue));
+    uplink(&upf, &gnb, frame(PEER_MAC, 0x0806, &arp_reply)).await;
+    uplink(&upf, &gnb, frame(PEER_MAC, 0x88cc, &[0; 32])).await;
+    assert!(quiet(&gnb).await);
+}
+
+/// An Ethernet session carries frames, of neither family of IP, and has
+/// no TUN.
+#[tokio::test]
+async fn an_ethernet_session_has_no_family_of_ip_and_no_tun() {
+    let (upf, _) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let session = Session::new(1, 2, "127.0.0.1:2152".parse().unwrap(), 9).ethernet();
+    assert!(session.ethernet && !session.ipv4 && !session.ipv6);
+    let error = upf.set_session(session.with_ipv6(PREFIX)).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+    upf.set_session(session).unwrap();
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    {
+        let routing = oxirush_gtp_u::tun::Routing::Upf {
+            ue_address: Ipv4Addr::new(10, 60, 0, 2),
+        };
+        let config = oxirush_gtp_u::tun::TunConfig::new("oxe0", routing);
+        let error = upf.attach_tun(1, config).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{error}");
+    }
+}
+
 #[tokio::test]
 async fn answers_echo_requests() {
     let (upf, _) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap())

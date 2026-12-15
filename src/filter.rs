@@ -49,8 +49,10 @@ use matcher::{
     C_TAG, C_TAG_PCP_DEI, C_TAG_VID, DESTINATION_MAC, ETHERTYPE, EthernetFilter, EthernetKey,
     FLOW_LABEL, Filter, HAS_ETHERTYPE, HAS_SPI, IPV4, IPV6, Key, LOCAL_ADDRESS, LOCAL_PORTS,
     NOT_IP, PORTS, PROTOCOL, REMOTE_ADDRESS, REMOTE_PORTS, S_TAG, S_TAG_PCP_DEI, S_TAG_VID,
-    SOURCE_MAC, SPI, TAGS, TRAFFIC_CLASS,
+    SOURCE_MAC, SPI, TRAFFIC_CLASS,
 };
+
+use crate::ethernet::{self, Frame};
 
 pub(crate) mod matcher;
 
@@ -598,10 +600,10 @@ impl<T> FilterList<T> {
 /// family [`NOT_IP`] where it carries none that can be read, and of its
 /// Ethernet header. `None` where the frame is shorter than its header.
 fn frame_keys(frame: &[u8]) -> Option<(Key, EthernetKey)> {
-    let header = frame.first_chunk::<14>()?;
+    let frame = Frame::parse(frame)?;
     let mut ethernet = EthernetKey {
-        destination: number(header[..6].try_into().ok()?),
-        source: number(header[6..12].try_into().ok()?),
+        destination: number(frame.destination),
+        source: number(frame.source),
         c_tag_vid: 0,
         s_tag_vid: 0,
         ethertype: 0,
@@ -610,26 +612,11 @@ fn frame_keys(frame: &[u8]) -> Option<(Key, EthernetKey)> {
         read: 0,
         padding: [0; 7],
     };
-    let word = |at: usize| {
-        frame
-            .get(at..at + 2)
-            .map(|word| u16::from_be_bytes([word[0], word[1]]))
-    };
-    // The type after the MAC addresses, then after each tag; past `TAGS`
-    // tags the EtherType is not read.
-    let (mut at, mut tags) = (12, 0);
-    while let Some(kind) = word(at) {
-        let tag = match kind {
-            0x8100 => C_TAG,
-            0x88a8 => S_TAG,
-            ethertype => {
-                ethernet.ethertype = ethertype;
-                ethernet.read |= HAS_ETHERTYPE;
-                break;
-            }
-        };
-        let Some(control) = word(at + 2).filter(|_| tags < TAGS) else {
-            break;
+    for (kind, control) in frame.tags() {
+        let tag = if kind == ethernet::C_TAG {
+            C_TAG
+        } else {
+            S_TAG
         };
         // The outermost tag of each kind.
         if ethernet.read & tag == 0 {
@@ -640,12 +627,14 @@ fn frame_keys(frame: &[u8]) -> Option<(Key, EthernetKey)> {
                 _ => (ethernet.s_tag_vid, ethernet.s_tag_pcp_dei) = (vid, pcp_dei),
             }
         }
-        (at, tags) = (at + 4, tags + 1);
     }
-    let payload = frame.get(at + 2..).unwrap_or_default();
-    let ip = match (ethernet.read & HAS_ETHERTYPE != 0, ethernet.ethertype) {
-        (true, 0x0800) => key(payload).filter(|key| key.family == IPV4),
-        (true, 0x86dd) => key(payload).filter(|key| key.family == IPV6),
+    if let Some(ethertype) = frame.ethertype {
+        ethernet.ethertype = ethertype;
+        ethernet.read |= HAS_ETHERTYPE;
+    }
+    let ip = match frame.ethertype {
+        Some(ethernet::ETHERTYPE_IPV4) => key(frame.payload).filter(|key| key.family == IPV4),
+        Some(ethernet::ETHERTYPE_IPV6) => key(frame.payload).filter(|key| key.family == IPV6),
         _ => None,
     };
     let ip = ip.unwrap_or(Key {

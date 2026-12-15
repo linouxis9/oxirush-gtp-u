@@ -126,6 +126,7 @@
 #![warn(missing_docs)]
 
 mod error;
+mod ethernet;
 mod extension;
 pub mod filter;
 mod ie;

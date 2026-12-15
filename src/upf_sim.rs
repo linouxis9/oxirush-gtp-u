@@ -6,11 +6,14 @@
 //! [`UpfSimulator`] is a GTP-U socket whose sessions are set with
 //! [`set_session`](UpfSimulator::set_session): a PDU session of N3
 //! ([`Session::new`]) or an E-RAB of S1-U ([`Session::s1_u`]), of IPv4,
-//! IPv6 or both. Uplink packets go to an echo service, which reflects IPv4
-//! UDP and answers ICMP and ICMPv6 Echo Requests, or to the TUN that
-//! `attach_tun` gives the session. The test peer is the gateway of an IPv6
-//! session: it answers its Router Solicitations and the Neighbor
-//! Solicitations of its own address, from [`ROUTER_ADDRESS`].
+//! IPv6 or both, or of Ethernet. Uplink packets go to an echo service, which
+//! reflects IPv4 UDP and answers ICMP and ICMPv6 Echo Requests, or to the
+//! TUN that `attach_tun` gives the session. The test peer is the gateway of
+//! an IPv6 session: it answers its Router Solicitations and the Neighbor
+//! Solicitations of its own address, from [`ROUTER_ADDRESS`]. On an
+//! Ethernet session it answers ARP and Neighbor Solicitations for any
+//! address from [`ETHERNET_ADDRESS`], and its echo service answers in
+//! frames.
 //! [`set_echo_service`](UpfSimulator::set_echo_service) turns the echo
 //! service off, for a program that answers the UE itself.
 //! [`send_downlink`](UpfSimulator::send_downlink) sends a packet to the UE.
@@ -33,6 +36,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 use tracing::{debug, warn};
 
 use crate::datagram::{DatagramSocket, Outcome, Taken};
+use crate::ethernet::{self, Frame};
 use crate::icmp::{Icmpv6, Icmpv6Message, NeighborAdvertisement};
 use crate::icmp::{PrefixInformation, RouterAdvertisement};
 use crate::path::{self, lock};
@@ -48,6 +52,11 @@ use crate::{InformationElement, MessageType, Packet, ReceiveStats, icmp, ip};
 /// as TS 29.061 §11.2.1.3.2 has it choose one that does not conflict with
 /// the gateway's.
 pub const ROUTER_ADDRESS: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+
+/// The MAC address from which the test peer answers on an Ethernet session,
+/// as the remote end of each address that the UE asks for: a locally
+/// administered unicast address.
+pub const ETHERNET_ADDRESS: [u8; 6] = [0x02, 0, 0, 0, 0, 0xfe];
 
 /// The Router Lifetime of the test peer's Router Advertisements: three
 /// times the MaxRtrAdvInterval that TS 29.061 §11.2.1.3.4 gives, 21,600 s,
@@ -72,7 +81,8 @@ const ROUTER_LIFETIME: u16 = 64_800;
 /// assert_eq!(
 ///     format!("{session:?}"),
 ///     "Session { uplink_teid: 0x00001001, downlink_teid: 0x00002002, \
-///      gnb_address: 127.0.0.1:2152, qfi: Some(9), ipv4: true, ipv6: true, ipv6_prefix: None }"
+///      gnb_address: 127.0.0.1:2152, qfi: Some(9), ipv4: true, ipv6: true, \
+///      ipv6_prefix: None, ethernet: false }"
 /// );
 ///
 /// // A QFI has six bits
@@ -115,6 +125,9 @@ pub struct Session {
     /// advertises the prefix to the UE. None where the peer carries the
     /// session's IPv6 without being its gateway, or the session has none.
     pub ipv6_prefix: Option<Ipv6Addr>,
+    /// Whether the session is an Ethernet PDU session, whose T-PDUs are
+    /// Ethernet frames ([`ethernet`](Self::ethernet)).
+    pub ethernet: bool,
 }
 
 impl Session {
@@ -130,6 +143,7 @@ impl Session {
             ipv4: true,
             ipv6: true,
             ipv6_prefix: None,
+            ethernet: false,
         }
     }
 
@@ -145,6 +159,7 @@ impl Session {
             ipv4: true,
             ipv6: true,
             ipv6_prefix: None,
+            ethernet: false,
         }
     }
 
@@ -174,8 +189,27 @@ impl Session {
         self
     }
 
-    /// Whether the session carries the IP packet `packet`, by its version.
+    /// The session as an Ethernet PDU session (TS 23.501 §5.6.10.2), of
+    /// neither IPv4 nor IPv6: its T-PDUs are Ethernet frames. The test peer
+    /// answers the UE's ARP requests and Neighbor Solicitations for any
+    /// address from [`ETHERNET_ADDRESS`], but those of a UE that checks its
+    /// own address (RFC 5227, RFC 4862 §5.4), and its echo service answers
+    /// the UDP and the Echo Requests of a frame in a frame, with the MAC
+    /// addresses swapped and the tags kept. It has no TUN.
+    pub fn ethernet(mut self) -> Self {
+        self.ipv4 = false;
+        self.ipv6 = false;
+        self.ipv6_prefix = None;
+        self.ethernet = true;
+        self
+    }
+
+    /// Whether the session carries the T-PDU `packet`: an IP packet by its
+    /// version, and any frame of an Ethernet session.
     fn carries(&self, packet: &[u8]) -> bool {
+        if self.ethernet {
+            return true;
+        }
         match packet.first().map(|first| first >> 4) {
             Some(4) => self.ipv4,
             Some(6) => self.ipv6,
@@ -194,6 +228,7 @@ impl fmt::Debug for Session {
             .field("ipv4", &self.ipv4)
             .field("ipv6", &self.ipv6)
             .field("ipv6_prefix", &self.ipv6_prefix)
+            .field("ethernet", &self.ethernet)
             .finish()
     }
 }
@@ -575,8 +610,9 @@ impl UpfSimulator {
     /// [`InvalidInput`](io::ErrorKind::InvalidInput) if `session.qfi` is
     /// above 63, as [`Endpoint::install`](crate::Endpoint::install)
     /// returns, if its IPv6 prefix is no /64 or it has a prefix without
-    /// IPv6, or if it has neither IPv4 nor IPv6: the session that the uplink TEID had, if any, then stays as it
-    /// was. The error for the QFI holds the codec's
+    /// IPv6, or if it has neither IPv4 nor IPv6 and is no Ethernet session,
+    /// or both and is one: the session that the uplink TEID had, if any,
+    /// then stays as it was. The error for the QFI holds the codec's
     /// [`Error::OutOfRange`](crate::Error::OutOfRange), which is what
     /// encoding a G-PDU with it returns.
     pub fn set_session(&self, session: Session) -> io::Result<()> {
@@ -591,8 +627,13 @@ impl UpfSimulator {
             Some(prefix) if !session.ipv6 => {
                 return invalid(format!("a session without IPv6 has the prefix {prefix}"));
             }
-            _ if !session.ipv4 && !session.ipv6 => {
-                return invalid("a session carries IPv4, IPv6 or both".into());
+            _ if session.ethernet && (session.ipv4 || session.ipv6) => {
+                return invalid(
+                    "an Ethernet session carries frames, of neither IPv4 nor IPv6".into(),
+                );
+            }
+            _ if !session.ipv4 && !session.ipv6 && !session.ethernet => {
+                return invalid("a session carries IPv4, IPv6 or both, or Ethernet".into());
             }
             _ => {}
         }
@@ -772,6 +813,12 @@ fn tun_slot(
     let entry = entries
         .get_mut(&uplink_teid)
         .ok_or_else(|| unknown_session(uplink_teid))?;
+    if entry.session.ethernet {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("uplink TEID {uplink_teid:#010x} is of an Ethernet session, which has no TUN"),
+        ));
+    }
     match entry.tun {
         Some(_) => Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -945,6 +992,7 @@ async fn receive(
                 );
                 Some(None)
             }
+            payload if session.ethernet => neighbors(payload),
             payload => (session.ipv6_prefix).and_then(|prefix| neighbor_discovery(payload, prefix)),
         };
         let mut disposition = Disposition::Tunnel;
@@ -967,7 +1015,10 @@ async fn receive(
                 disposition = discarded(Reason::TunWrite);
             } else if written.is_none()
                 && !sessions.no_echo.load(Ordering::Relaxed)
-                && let Some(reply) = echo_service(packet.payload)
+                && let Some(reply) = match session.ethernet {
+                    true => echo_frame(packet.payload),
+                    false => echo_service(packet.payload),
+                }
                 && let Ok(session) = sessions.downlink(packet.teid, true)
                 && let Err(error) = send_downlink(&socket, session, reply).await
             {
@@ -1038,6 +1089,84 @@ fn neighbor_discovery(packet: &[u8], prefix: Ipv6Addr) -> Option<Option<Vec<u8>>
         _ => return Some(None),
     };
     Some(answer.encode().ok())
+}
+
+/// What the test peer does with an uplink frame of an Ethernet session
+/// that asks for the MAC address of an IP address, which goes to no N6:
+/// `None` for another frame, and else its answer, if it has one. An ARP
+/// request of IPv4 over Ethernet (RFC 826) has its reply, and a Neighbor
+/// Solicitation its Neighbor Advertisement (RFC 4861 §7.2.4), of
+/// [`ETHERNET_ADDRESS`] for any address. A probe or an announcement of the
+/// UE's own address (RFC 5227 §2.1, §2.3) and a solicitation of duplicate
+/// address detection (RFC 4862 §5.4) have none, so that the UE never finds
+/// its address in use, and nor has a message that RFC 4861 §7.1 has a node
+/// discard.
+fn neighbors(frame: &[u8]) -> Option<Option<Vec<u8>>> {
+    let frame = Frame::parse(frame)?;
+    match frame.ethertype? {
+        ethernet::ETHERTYPE_ARP => {
+            let request = frame.payload.first_chunk::<28>()?;
+            // Ethernet and IPv4, a request
+            if request[..8] != [0, 1, 0x08, 0, 6, 4, 0, 1] {
+                return None;
+            }
+            let (sender, target) = (&request[8..18], &request[24..28]);
+            if sender[6..] == [0; 4] || sender[6..] == *target {
+                return Some(None);
+            }
+            let mut reply = [0, 1, 0x08, 0, 6, 4, 0, 2].to_vec();
+            reply.extend_from_slice(&ETHERNET_ADDRESS);
+            reply.extend_from_slice(target);
+            reply.extend_from_slice(sender);
+            let to = sender[..6].try_into().ok()?;
+            Some(Some(frame.answer(
+                to,
+                ETHERNET_ADDRESS,
+                ethernet::ETHERTYPE_ARP,
+                &reply,
+            )))
+        }
+        ethernet::ETHERTYPE_IPV6 => {
+            let request = Icmpv6::decode(frame.payload).ok()?;
+            let Icmpv6Message::NeighborSolicitation(solicitation) = &request.message else {
+                return None;
+            };
+            if request.validate().is_err() || request.source.is_unspecified() {
+                return Some(None);
+            }
+            let mut advertisement = NeighborAdvertisement::new(solicitation.target);
+            advertisement.solicited = true;
+            advertisement.override_flag = true;
+            advertisement.target_link_layer_address = Some(ETHERNET_ADDRESS.to_vec());
+            let answer = Icmpv6::new(solicitation.target, request.source, advertisement);
+            let answer = answer.encode().ok()?;
+            let to = frame.source;
+            Some(Some(frame.answer(
+                to,
+                ETHERNET_ADDRESS,
+                ethernet::ETHERTYPE_IPV6,
+                &answer,
+            )))
+        }
+        _ => None,
+    }
+}
+
+/// The echo service's reply to an uplink frame of an Ethernet session, in
+/// a frame back to its source, from its destination, or from
+/// [`ETHERNET_ADDRESS`] where that is a group address, with its tags.
+fn echo_frame(frame: &[u8]) -> Option<Vec<u8>> {
+    let frame = Frame::parse(frame)?;
+    let ethertype = frame.ethertype?;
+    if ![ethernet::ETHERTYPE_IPV4, ethernet::ETHERTYPE_IPV6].contains(&ethertype) {
+        return None;
+    }
+    let reply = echo_service(frame.payload)?;
+    let from = match frame.destination[0] & 1 {
+        0 => frame.destination,
+        _ => ETHERNET_ADDRESS,
+    };
+    Some(frame.answer(frame.source, from, ethertype, &reply))
 }
 
 /// Write an uplink T-PDU to its session's TUN: `None` if it has none, else

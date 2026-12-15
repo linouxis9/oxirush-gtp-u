@@ -68,6 +68,13 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   T-PDUs of an IP version that their session does not have, and counts
   them in `ReceiveStats::other_family_drops`. A session of `Session::new`
   or `Session::s1_u` carries both, as before.
+- `Session::ethernet`, which sets the new field `Session::ethernet`: an
+  Ethernet PDU session of the test peer, whose T-PDUs are frames. The peer
+  answers the UE's ARP requests and Neighbor Solicitations for any address
+  from `upf_sim::ETHERNET_ADDRESS`, but a probe or an announcement of the
+  UE's own address and a solicitation of duplicate address detection, and
+  its echo service answers in frames, with the MAC addresses swapped and
+  the tags kept. Such a session has no TUN: `attach_tun` refuses it.
 - `filter`: the packet filters of a QoS rule or a TFT, with their
   components of IP and of Ethernet, and `FilterList::uplink`, which classes
   a UE's uplink packet by them to a QFI or a bearer, or discards it, as

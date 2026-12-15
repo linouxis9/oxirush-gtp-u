@@ -119,6 +119,12 @@ of the /64, as TS 29.061 §11.2.1.3.2 has a gateway write it, and a
 Neighbor Solicitation of its address `upf_sim::ROUTER_ADDRESS` with a
 Neighbor Advertisement.
 
+`Session::ethernet` makes an Ethernet PDU session, whose T-PDUs are
+frames. The peer answers the UE's ARP requests and Neighbor Solicitations
+for any address from `upf_sim::ETHERNET_ADDRESS`, but those by which the
+UE checks its own address. Its echo service answers in a frame, with the
+MAC addresses swapped and the frame's VLAN tags.
+
 ## Carry an E-RAB on S1-U
 
 On S1-U the tunnel has no QoS flow, and its G-PDUs no PDU Session
