@@ -138,8 +138,8 @@ named_numbers! {
     CAUSE = 1, "Cause";
     /// Recovery, a TV element.
     RECOVERY = 14, "Recovery";
-    /// TEID Data I, a TV element.
-    TEID_DATA_I = 16, "TEID Data I";
+    /// Tunnel Endpoint Identifier Data I, a TV element.
+    TEID_DATA_I = 16, "Tunnel Endpoint Identifier Data I";
     /// GTP-U Peer Address.
     GTP_U_PEER_ADDRESS = 133, "GTP-U Peer Address";
     /// Extension Header Type List, a TLV element with a one-octet length.
@@ -243,7 +243,7 @@ mod tests {
 
         assert_eq!(
             format!("{:?}", InformationElementType::TEID_DATA_I),
-            "TEID Data I (16)"
+            "Tunnel Endpoint Identifier Data I (16)"
         );
         assert_eq!(
             format!("{:?}", Cause::INVALID_MESSAGE_FORMAT),

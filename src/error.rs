@@ -161,7 +161,7 @@ pub enum Part {
     Cause,
     /// The Recovery information element.
     Recovery,
-    /// The TEID Data I information element.
+    /// The Tunnel Endpoint Identifier Data I information element.
     TeidDataI,
     /// The GTP-U Peer Address information element.
     GtpUPeerAddress,
@@ -220,7 +220,7 @@ impl fmt::Display for Part {
             Part::InformationElement => "information element",
             Part::Cause => "Cause",
             Part::Recovery => "Recovery",
-            Part::TeidDataI => "TEID Data I",
+            Part::TeidDataI => "Tunnel Endpoint Identifier Data I",
             Part::GtpUPeerAddress => "GTP-U Peer Address",
             Part::ExtensionHeaderTypeList => "Extension Header Type List",
             Part::PrivateExtension => "Private Extension",

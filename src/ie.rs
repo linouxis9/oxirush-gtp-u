@@ -38,8 +38,8 @@ pub enum InformationElement {
     Cause(Cause),
     /// Recovery: a restart counter, which GTP-U sends as 0 and ignores.
     Recovery(u8),
-    /// TEID Data I: the TEID of the G-PDU that triggered an Error
-    /// Indication.
+    /// Tunnel Endpoint Identifier Data I: the TEID of the G-PDU that
+    /// triggered an Error Indication.
     TeidDataI(u32),
     /// GTP-U Peer Address: the destination address of the G-PDU that
     /// triggered an Error Indication.
@@ -357,7 +357,7 @@ mod tests {
     #[test]
     fn every_known_tv_ie_has_its_specified_length() {
         // TS 29.060 V19.0.0 table 37, excluding the separately typed
-        // Cause (1), Recovery (14) and TEID Data I (16).
+        // Cause (1), Recovery (14) and Tunnel Endpoint Identifier Data I (16).
         let types = [
             (2, 8),
             (3, 6),
