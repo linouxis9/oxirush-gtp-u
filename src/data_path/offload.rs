@@ -290,6 +290,18 @@ fn read(queue: RawFd, packet: &[u8], udp: bool) -> Option<Read> {
     if headers >= packet.len() {
         return None;
     }
+    // Sound checksums, as Linux's GRO checks them before it joins: the
+    // joined packet's are made anew, which Linux then trusts. A UDP
+    // datagram without one (0) does not join either.
+    if start == 20 && fold(add(0, &packet[..20])) != 0xffff
+        || protocol == UDP && packet[start + 6..start + 8] == [0, 0]
+        || fold(add(
+            pseudo(packet, protocol, packet.len() - start),
+            &packet[start..],
+        )) != 0xffff
+    {
+        return None;
+    }
     let mut key = [0; 37];
     let addresses = if start == 20 {
         &packet[12..20]
@@ -626,6 +638,31 @@ mod tests {
             whole[0][36..38].copy_from_slice(&long[36..38]);
             assert_eq!(whole[0], long, "{offset}");
         }
+    }
+
+    /// A segment or a datagram whose checksum is wrong joins no other: it is
+    /// written as it came, which Linux then checks and drops.
+    #[test]
+    fn a_wrong_checksum_joins_nothing() {
+        for wrong in [60usize, 10] {
+            let mut segments: Vec<Vec<u8>> = (0..3u32)
+                .map(|index| tcp(false, 1000 + index * 100, 0x10, &[1; 100]))
+                .collect();
+            // A octet of the payload, or of the IPv4 header's checksum.
+            segments[1][wrong] ^= 0x40;
+            let written = coalesce(&segments, false);
+            assert_eq!(written.len(), 3, "{wrong}");
+            assert_eq!(written[1].0, Vnet::default());
+            assert_eq!(written[1].1, segments[1]);
+        }
+        let mut datagrams = [udp(&[1; 50]), udp(&[2; 50])];
+        datagrams[1][40] ^= 1;
+        assert_eq!(coalesce(&datagrams, true).len(), 2);
+        // A UDP datagram without a checksum (0).
+        let mut datagrams = [udp(&[1; 50]), udp(&[2; 50])];
+        datagrams[0][26..28].fill(0);
+        datagrams[1][26..28].fill(0);
+        assert_eq!(coalesce(&datagrams, true).len(), 2);
     }
 
     /// The segments of a TCP flow come together into one, which cuts back
