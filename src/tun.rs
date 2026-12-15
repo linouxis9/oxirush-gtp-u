@@ -342,6 +342,14 @@ impl TunPort {
         self.inner.device.offloads()
     }
 
+    /// Whether Linux gives the TUN the UDP datagrams of a flow joined, as
+    /// one packet (`TUN_F_USO4`), as it does a TUN of a
+    /// [`DataPath`](crate::data_path::DataPath) from Linux 6.2. Linux then
+    /// counts one drop of the TUN for all the datagrams of such a packet.
+    pub fn takes_joined_udp(&self) -> bool {
+        self.offloads() == Some(true)
+    }
+
     /// The descriptors of the TUN's queues, the device's first.
     pub(crate) fn queues(&self) -> Vec<std::os::fd::RawFd> {
         use std::os::fd::AsRawFd;

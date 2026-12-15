@@ -75,6 +75,8 @@ async fn the_data_path_carries_a_short_cut_tunnel_both_ways() {
     upf.set_session(Session::new(remote.teid, teid, local, 9))
         .unwrap();
     let tun = data_path.create_tun(ue_tun("oxd1", 1)).unwrap();
+    // Linux 6.2 and later give it the datagrams of a flow joined.
+    assert!(tun.takes_joined_udp());
     let error = data_path
         .shortcut(tun.index() + 1000, local, teid, remote, Some(9))
         .unwrap_err();

@@ -1666,6 +1666,7 @@ mod tests {
                 .create_tun_with(TunConfig::new("oxp1", routing), false)
                 .unwrap();
             assert_eq!(tun.queues().len(), 1);
+            assert!(!tun.takes_joined_udp());
             data_path
                 .shortcut(tun.index(), local, teid, remote, Some(9))
                 .unwrap();

@@ -28,8 +28,9 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   `EMSGSIZE`, and `EIO` on a route of IPsec); and the threads give Linux
   the TCP segments of a flow that come together joined, as its GRO does,
   and the UDP datagrams of a flow from Linux 6.2 (`TUN_F_USO4`).
-  `DataPathStats::uplink_joined` and `downlink_joined` count them. Where
-  Linux refuses a TUN of several queues or its offloads (`EINVAL`),
+  `DataPathStats::uplink_joined` and `downlink_joined` count them, and
+  `TunPort::takes_joined_udp` says whether a TUN takes joined datagrams.
+  Where Linux refuses a TUN of several queues or its offloads (`EINVAL`),
   `create_tun` makes it of one queue without offloads, which one thread
   reads, and the log says so once. A TUN takes a descriptor for each
   thread. `DataPathStats::threads_ended` counts a thread that ends before
