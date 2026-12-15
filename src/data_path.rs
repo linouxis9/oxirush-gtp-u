@@ -111,9 +111,11 @@ pub struct DataPathStats {
     pub uplink_packets: u64,
     /// G-PDUs whose packets the threads wrote to TUNs.
     pub downlink_packets: u64,
-    /// Packets of TUNs that the threads left to the TUNs' readers.
+    /// Packets of TUNs that the threads left to the TUNs' readers, but for
+    /// those dropped (`left_drops`).
     pub uplink_left: u64,
-    /// Datagrams that the threads left to the endpoints.
+    /// Datagrams that the threads left to the endpoints, but for those
+    /// dropped (`left_drops`).
     pub downlink_left: u64,
     /// Packets that Linux gave the threads joined (TSO, USO), which they
     /// cut.
@@ -580,23 +582,18 @@ impl Worker {
         tables: Arc<RwLock<Tables>>,
         counters: Arc<Counters>,
     ) -> io::Result<Thread> {
-        // SAFETY: calls that make descriptors, which are checked.
-        let (epoll, wake) = unsafe {
-            (
-                libc::epoll_create1(libc::EPOLL_CLOEXEC),
-                libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK),
-            )
+        let owned = |fd: libc::c_int| {
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: a new descriptor, which nothing else owns.
+            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
         };
-        if epoll < 0 || wake < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: new descriptors, which nothing else owns.
-        let (epoll, wake) = unsafe {
-            (
-                OwnedFd::from_raw_fd(epoll),
-                Arc::new(OwnedFd::from_raw_fd(wake)),
-            )
-        };
+        // SAFETY: calls that make descriptors, which `owned` checks.
+        let epoll = owned(unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) })?;
+        // SAFETY: as above.
+        let wake = owned(unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) })?;
+        let wake = Arc::new(wake);
         let (commands, receiver) = mpsc::channel();
         let worker = Worker {
             epoll,
@@ -805,7 +802,6 @@ impl Worker {
                     _ => match left.try_send((datagram.to_vec(), from, outer)) {
                         Ok(()) => leaving += 1,
                         Err(channel::error::TrySendError::Full(_)) => {
-                            leaving += 1;
                             add(&self.counters.left_drops, 1);
                         }
                         // The endpoint shut down, and reads nothing.
@@ -961,9 +957,9 @@ impl Worker {
             for length in &self.lengths {
                 let packet = self.cut[offset..offset + length].to_vec();
                 offset += length;
-                add(&self.counters.uplink_left, 1);
-                if queue.left.try_send(packet).is_err() {
-                    add(&self.counters.left_drops, 1);
+                match queue.left.try_send(packet) {
+                    Ok(()) => add(&self.counters.uplink_left, 1),
+                    Err(_) => add(&self.counters.left_drops, 1),
                 }
             }
         }
@@ -1269,13 +1265,13 @@ mod tests {
             gnb.shutdown().await.unwrap();
             drop((gnb, received));
             let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-            // A G-PDU for each thread.
-            for teid in 0..2 * data_path.threads() as u32 {
-                let g_pdu = Packet::g_pdu(teid, b"late".to_vec());
-                peer.send_to(&g_pdu.encode().unwrap(), local).unwrap();
-            }
             let deadline = std::time::Instant::now() + Duration::from_secs(3);
             while std::net::UdpSocket::bind(local).is_err() {
+                // A G-PDU for each thread, which closes its socket.
+                for teid in 0..2 * data_path.threads() as u32 {
+                    let g_pdu = Packet::g_pdu(teid, b"late".to_vec());
+                    let _ = peer.send_to(&g_pdu.encode().unwrap(), local);
+                }
                 assert!(std::time::Instant::now() < deadline, "{local} still bound");
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
