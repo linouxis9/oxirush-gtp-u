@@ -11,6 +11,9 @@ use tokio::net::UdpSocket;
 pub(crate) const DATAGRAMS: usize = 32;
 /// The room of each: the largest UDP datagram.
 const ROOM: usize = 65536;
+/// The receive buffer that a socket asks Linux for: a burst of a few
+/// thousand G-PDUs, which Linux's default of about 200 KiB drops.
+pub(crate) const RECEIVE_BUFFER: usize = 8 << 20;
 
 /// The datagrams of the last read: each with its source and its outer ECN
 /// field.
@@ -51,6 +54,9 @@ impl Batch {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) use linux::receive_buffer;
+
+#[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 mod linux {
     use super::{DATAGRAMS, ROOM};
@@ -61,6 +67,46 @@ mod linux {
     use std::os::fd::AsRawFd;
     use tokio::io::Interest;
     use tokio::net::UdpSocket;
+
+    /// Give `socket` a receive buffer of `RECEIVE_BUFFER` octets: past
+    /// `net.core.rmem_max` where the process may (`CAP_NET_ADMIN`), else up
+    /// to it. Returns the size that Linux gave, which it doubles for its own
+    /// accounting.
+    pub(crate) fn receive_buffer(socket: &UdpSocket) -> io::Result<usize> {
+        let fd = socket.as_raw_fd();
+        let size = super::RECEIVE_BUFFER as libc::c_int;
+        let set = |name| {
+            // SAFETY: an int and its length.
+            unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    name,
+                    (&raw const size).cast(),
+                    size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            }
+        };
+        if set(libc::SO_RCVBUFFORCE) != 0 && set(libc::SO_RCVBUF) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut got: libc::c_int = 0;
+        let mut length = size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: an int and its length, which the call writes.
+        let status = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&raw mut got).cast(),
+                &raw mut length,
+            )
+        };
+        if status != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(got as usize)
+    }
 
     /// `recvmmsg` into the rooms of `buffer`, once the socket is readable.
     pub(super) async fn read(
@@ -116,6 +162,27 @@ mod linux {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A socket gets the receive buffer that it asks for, or as much of it
+    /// as `net.core.rmem_max` allows a process without `CAP_NET_ADMIN`.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_socket_gets_a_large_receive_buffer() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let default = linux::receive_buffer(&UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let got = receive_buffer(&socket).unwrap();
+        let most: usize = std::fs::read_to_string("/proc/sys/net/core/rmem_max")
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // Linux doubles what it is given.
+        assert!(
+            got >= 2 * RECEIVE_BUFFER.min(most),
+            "{got}, rmem_max {most}"
+        );
+        assert!(got >= default.unwrap());
+    }
 
     /// One read takes every datagram that waits, up to `DATAGRAMS`, each
     /// whole with its source, in the order that they came.

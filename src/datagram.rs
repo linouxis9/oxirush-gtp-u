@@ -97,6 +97,11 @@ impl DatagramSocket {
         let ipv6 = socket.local_addr()?.is_ipv6();
         #[cfg(target_os = "linux")]
         ecn::receive_ecn(&socket, ipv6)?;
+        #[cfg(target_os = "linux")]
+        {
+            let size = batch::receive_buffer(&socket)?;
+            debug!("GTP-U socket {address}: a receive buffer of {size} octets");
+        }
         Ok(Self {
             socket,
             ipv6,

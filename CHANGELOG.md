@@ -121,6 +121,9 @@ All notable changes to `oxirush-gtp-u` are recorded here.
 
 - An endpoint reads the datagrams that wait on its socket 32 at a time, with
   one `recvmmsg` on Linux, where it read one a system call.
+- An endpoint's socket, and the test peer's, ask Linux for a receive buffer
+  of 8 MiB, past `net.core.rmem_max` with `CAP_NET_ADMIN`, else up to it:
+  Linux's default of about 200 KiB dropped bursts of G-PDUs.
 - `InformationElementType::TEID_DATA_I` is named "Tunnel Endpoint
   Identifier Data I", as TS 29.281 table 8.1-1 names it, where it was
   "TEID Data I"; so are the errors about it.
