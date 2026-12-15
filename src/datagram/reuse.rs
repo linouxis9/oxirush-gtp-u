@@ -9,13 +9,15 @@ use std::net::{SocketAddr, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 /// Bind a socket that others of this process may join (`SO_REUSEPORT`) to
-/// `address`, which no socket may hold: a socket without `SO_REUSEPORT`
-/// tries it first, so that an address that a socket holds is refused as
-/// before, whatever that socket is. Port 0 binds the port that it got.
+/// `address`, which no socket may hold: the socket binds without
+/// `SO_REUSEPORT`, so that an address that a socket holds is refused as
+/// before, whatever that socket is, and takes `SO_REUSEPORT` once bound.
+/// The first [`member`] that binds its address puts the two in a group.
 pub(crate) fn bind_shared(address: SocketAddr) -> io::Result<UdpSocket> {
-    let address = UdpSocket::bind(address)?.local_addr()?;
-    let socket = member(address)?;
-    Ok(UdpSocket::from(socket))
+    let socket = UdpSocket::bind(address)?;
+    set_int(&socket, libc::SOL_SOCKET, libc::SO_REUSEPORT, 1)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket)
 }
 
 /// A socket of `address` with `SO_REUSEPORT`, which joins the sockets of
