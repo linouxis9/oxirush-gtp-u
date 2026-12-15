@@ -507,3 +507,66 @@ async fn the_end_marker_of_a_short_cut_tunnel_comes_after_its_g_pdus_in_the_tun(
         while ue.recv(&mut buffer).is_ok() {}
     }
 }
+
+/// A short-cut TUN of the UE at 198.19.1.1, whose tunnel's G-PDUs a peer
+/// sends: the endpoint's receiver, the data path, the TUN, the peer, the
+/// local TEID, and where the UE's socket is.
+async fn short_cut_downlink() -> (
+    tokio::sync::mpsc::Receiver<oxirush_gtp_u::ReceivedPacket>,
+    Endpoint,
+    DataPath,
+    oxirush_gtp_u::tun::TunPort,
+    std::net::UdpSocket,
+    u32,
+    SocketAddrV4,
+) {
+    let (gnb, received) = Endpoint::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let local = gnb.local_addr().unwrap();
+    let data_path = DataPath::new().unwrap();
+    data_path.add_endpoint(&gnb).unwrap();
+    let peer = std::net::UdpSocket::bind("127.0.0.9:0").unwrap();
+    let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x3001);
+    let teid = gnb.install(1, 1, remote, None).unwrap();
+    let tun = data_path.create_tun(ue_tun("oxd1", 1)).unwrap();
+    data_path
+        .shortcut(tun.index(), local, teid, remote, Some(9))
+        .unwrap();
+    let ue = SocketAddrV4::new(Ipv4Addr::new(198, 19, 1, 1), 9);
+    (received, gnb, data_path, tun, peer, teid, ue)
+}
+
+/// Twenty G-PDUs of one flow to `ue`, which the data path joins.
+fn one_flow(teid: u32, ue: SocketAddrV4) -> Vec<Vec<u8>> {
+    (0..20u8)
+        .map(|index| {
+            let inner = ip::udp(SERVER, ue, &[index; 1200]).unwrap();
+            Packet::g_pdu(teid, inner).encode().unwrap()
+        })
+        .collect()
+}
+
+/// The G-PDUs that a TUN does not take, also those that the data path
+/// joined, are each a drop, and none is carried.
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN"]
+async fn each_packet_that_a_tun_does_not_take_is_a_drop() {
+    isolate();
+    let (_received, gnb, data_path, tun, peer, teid, ue) = short_cut_downlink().await;
+    // A TUN that is down refuses what is written to it (EIO).
+    let output = std::process::Command::new("ip")
+        .args(["link", "set", "oxd1", "down"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    send_together(&peer, &one_flow(teid, ue), gnb.local_addr().unwrap());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let stats = data_path.stats();
+    assert_eq!(
+        (stats.downlink_packets, stats.downlink_drops),
+        (0, 20),
+        "{stats:?}"
+    );
+    data_path.remove_tun(tun.index());
+}

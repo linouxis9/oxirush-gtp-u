@@ -129,7 +129,8 @@ pub struct DataPathStats {
     /// behind.
     pub uplink_drops: u64,
     /// Downlink packets that the threads dropped: a TUN did not take them,
-    /// or the endpoint that they were left to was that far behind.
+    /// or the endpoint that they were left to was that far behind. A packet
+    /// of a TUN that went meanwhile is none.
     pub downlink_drops: u64,
     /// Threads that ended before the data path, by a fault that the log
     /// names. The endpoints then get every datagram, but the queues of the
@@ -195,6 +196,9 @@ enum Command {
     /// A fault of the thread, which a test makes.
     #[cfg(test)]
     Fail,
+    /// A pause of the thread, which a test makes.
+    #[cfg(test)]
+    Pause(std::time::Duration),
 }
 
 struct Thread {
@@ -751,6 +755,8 @@ impl Worker {
                 }
                 #[cfg(test)]
                 Command::Fail => panic!("a fault that a test makes"),
+                #[cfg(test)]
+                Command::Pause(pause) => std::thread::sleep(pause),
             }
         }
         true
@@ -771,10 +777,21 @@ impl Worker {
         let left = left.clone();
         let (mut carried, mut leaving, mut errors) = (0, 0, 0);
         let mut gone = false;
-        let mut write = |queue: RawFd, packet: &[u8]| {
+        // The queues of TUNs that went while the thread had them.
+        let mut went: Vec<RawFd> = Vec::new();
+        // A write of `count` packets, joined or alone.
+        let mut write = |queue: RawFd, packet: &[u8], count: u64| {
             // SAFETY: a packet to a TUN's queue.
-            if unsafe { libc::write(queue, packet.as_ptr().cast(), packet.len()) } < 0 {
-                errors += 1;
+            if unsafe { libc::write(queue, packet.as_ptr().cast(), packet.len()) } >= 0 {
+                carried += count;
+                return;
+            }
+            match io::Error::last_os_error().raw_os_error() {
+                // The TUN went (its device removed): its packets are no
+                // drop, as those of a TUN that the thread no longer has.
+                Some(libc::EBADFD) if !went.contains(&queue) => went.push(queue),
+                Some(libc::EBADFD) => {}
+                _ => errors += count,
             }
         };
         for _ in 0..4 {
@@ -805,13 +822,11 @@ impl Worker {
                 });
                 match queue {
                     Some((queue, true, uso, start)) if mark(datagram, outer) => {
-                        carried += 1;
                         self.coalescer
                             .push(queue, &datagram[start..], uso, &mut write);
                     }
                     Some((queue, false, _, start)) if mark(datagram, outer) => {
-                        carried += 1;
-                        write(queue, &datagram[start..]);
+                        write(queue, &datagram[start..], 1);
                     }
                     _ => {
                         // What the thread joined of the read goes first, so
@@ -832,6 +847,13 @@ impl Worker {
             self.coalescer.flush(&mut write);
             if count < crate::datagram::DATAGRAMS {
                 break;
+            }
+        }
+        for queue in went {
+            let tun =
+                (self.tuns.iter()).find_map(|(tun, known)| (known.fd == queue).then_some(*tun));
+            if let Some(tun) = tun {
+                self.remove_tun(tun);
             }
         }
         if gone {
@@ -1266,6 +1288,63 @@ mod tests {
                 .unwrap();
             assert!(output.status.success(), "ip {line}: {output:?}");
         }
+    }
+
+    /// The G-PDUs of a TUN that went while a thread still had it, as when a
+    /// session's TUN closes as its downlink comes, are no drop: Linux
+    /// refuses them with EBADFD.
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN"]
+    fn the_packets_of_a_tun_that_went_are_no_drop() {
+        crate::bounded(|| {
+            namespace("link set lo up");
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let (gnb, _received) = crate::Endpoint::bind("127.0.0.1:0".parse().unwrap())
+                    .await
+                    .unwrap();
+                let local = gnb.local_addr().unwrap();
+                let data_path = DataPath::new().unwrap();
+                data_path.add_endpoint(&gnb).unwrap();
+                let peer = std::net::UdpSocket::bind("127.0.0.9:0").unwrap();
+                let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x3001);
+                let teid = gnb.install(1, 1, remote, None).unwrap();
+                let ue = std::net::Ipv4Addr::new(198, 19, 1, 1);
+                let routing = crate::tun::Routing::UePolicy {
+                    addresses: crate::tun::Addresses::ipv4(ue),
+                    table: 29100,
+                    priority: 15100,
+                };
+                let tun = data_path
+                    .create_tun(TunConfig::new("oxg1", routing))
+                    .unwrap();
+                data_path
+                    .shortcut(tun.index(), local, teid, remote, None)
+                    .unwrap();
+                // The G-PDUs wait for the threads, and the TUN goes after
+                // they came: each thread reads them before it sees that.
+                for thread in &data_path.threads {
+                    thread.send(Command::Pause(Duration::from_millis(300)));
+                }
+                let server = SocketAddrV4::new([203, 0, 113, 1].into(), 9000);
+                for index in 0..20u8 {
+                    let inner = ip::udp(server, SocketAddrV4::new(ue, 9), &[index; 1200]);
+                    let g_pdu = Packet::g_pdu(teid, inner.unwrap()).encode().unwrap();
+                    peer.send_to(&g_pdu, local).unwrap();
+                }
+                let output = std::process::Command::new("ip")
+                    .args(["link", "del", "oxg1"])
+                    .output()
+                    .unwrap();
+                assert!(output.status.success());
+                std::thread::sleep(Duration::from_millis(600));
+                let stats = data_path.stats();
+                assert_eq!(stats.downlink_drops, 0, "{stats:?}");
+            });
+        });
     }
 
     /// Linux refuses G-PDUs sent together (`UDP_SEGMENT`) on a route of

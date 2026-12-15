@@ -373,13 +373,14 @@ impl Coalescer {
 
     /// Give `packet` of queue `queue` to the coalescer, which writes what
     /// it can no longer join with `write`: the packet itself, or the
-    /// packets of its flow before it, joined.
+    /// packets of its flow before it, joined, with the number of packets
+    /// that it writes.
     pub(super) fn push(
         &mut self,
         queue: RawFd,
         packet: &[u8],
         udp: bool,
-        write: &mut impl FnMut(RawFd, &[u8]),
+        write: &mut impl FnMut(RawFd, &[u8], u64),
     ) {
         let Some(read) = read(queue, packet, udp) else {
             // What another flow of the queue joined may come before it.
@@ -388,7 +389,7 @@ impl Coalescer {
             alone.clear();
             alone.resize(VNET, 0);
             alone.extend_from_slice(packet);
-            write(queue, &alone);
+            write(queue, &alone, 1);
             self.free.push(alone);
             return;
         };
@@ -422,7 +423,7 @@ impl Coalescer {
         });
     }
 
-    fn flush_queue(&mut self, queue: RawFd, write: &mut impl FnMut(RawFd, &[u8])) {
+    fn flush_queue(&mut self, queue: RawFd, write: &mut impl FnMut(RawFd, &[u8], u64)) {
         while let Some(index) = self.open.iter().position(|open| open.flow.queue == queue) {
             let open = self.open.remove(index);
             self.write(open, write);
@@ -430,18 +431,18 @@ impl Coalescer {
     }
 
     /// Write what the coalescer holds.
-    pub(super) fn flush(&mut self, write: &mut impl FnMut(RawFd, &[u8])) {
+    pub(super) fn flush(&mut self, write: &mut impl FnMut(RawFd, &[u8], u64)) {
         for open in std::mem::take(&mut self.open) {
             self.write(open, write);
         }
     }
 
-    fn write(&mut self, mut open: Open, write: &mut impl FnMut(RawFd, &[u8])) {
+    fn write(&mut self, mut open: Open, write: &mut impl FnMut(RawFd, &[u8], u64)) {
         if open.count > 1 {
             open.finish();
             self.joined += 1;
         }
-        write(open.flow.queue, &open.buffer);
+        write(open.flow.queue, &open.buffer, open.count as u64);
         self.free.push(open.buffer);
     }
 }
@@ -583,13 +584,17 @@ mod tests {
     fn coalesce(packets: &[Vec<u8>], udp: bool) -> Vec<(Vnet, Vec<u8>)> {
         let mut coalescer = Coalescer::new();
         let mut written = Vec::new();
-        let mut write = |_: RawFd, bytes: &[u8]| {
+        let mut counted = 0;
+        let mut write = |_: RawFd, bytes: &[u8], count: u64| {
             written.push((Vnet::read(bytes), bytes[VNET..].to_vec()));
+            counted += count;
         };
         for packet in packets {
             coalescer.push(3, packet, udp, &mut write);
         }
         coalescer.flush(&mut write);
+        // Each packet is written once, alone or joined.
+        assert_eq!(counted, packets.len() as u64);
         written
     }
 
