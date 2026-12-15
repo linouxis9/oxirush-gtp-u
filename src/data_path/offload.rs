@@ -155,14 +155,19 @@ pub(super) fn split(
         GSO_UDP_L4 => UDP,
         _ => return whole(out, lengths),
     };
+    // A TCP header of 20 octets at least, as Linux's GSO takes it, after
+    // an IP header.
     let headers = match protocol {
         TCP => packet
             .get(start + 12)
+            .filter(|offset| *offset >> 4 >= 5)
             .map(|offset| start + usize::from(offset >> 4) * 4),
         _ => Some(start + 8),
     };
     let size = usize::from(vnet.gso_size);
-    let Some(headers) = headers.filter(|headers| *headers < packet.len() && size > 0) else {
+    let Some(headers) =
+        headers.filter(|headers| start >= 20 && *headers < packet.len() && size > 0)
+    else {
         return whole(out, lengths);
     };
     let (header, payload) = packet.split_at(headers);
@@ -266,7 +271,8 @@ fn read(queue: RawFd, packet: &[u8], udp: bool) -> Option<Read> {
     let headers = match protocol {
         TCP => {
             let flags = *packet.get(start + 13)?;
-            if flags & !0x18 != 0 || flags & 0x10 == 0 {
+            // A data offset under 5, which Linux's GRO does not join either.
+            if flags & !0x18 != 0 || flags & 0x10 == 0 || packet[start + 12] >> 4 < 5 {
                 return None;
             }
             start + usize::from(packet[start + 12] >> 4) * 4
@@ -579,6 +585,40 @@ mod tests {
                 out[at - length..at].to_vec()
             })
             .collect()
+    }
+
+    /// A TCP segment whose data offset is under 5 joins no other and is not
+    /// cut, as Linux's GRO leaves it: it is written as it came, whatever
+    /// its peer or a program of the host made it.
+    #[test]
+    fn a_tcp_data_offset_under_five_is_written_as_it_came() {
+        for offset in [0u8, 3, 4] {
+            let segments: Vec<Vec<u8>> = (0..2u32)
+                .map(|index| {
+                    let mut segment = tcp(false, 1000 + index * 100, 0x10, &[1; 100]);
+                    segment[32] = offset << 4;
+                    segment
+                })
+                .collect();
+            let written = coalesce(&segments, false);
+            assert_eq!(written.len(), 2, "{offset}");
+            assert_eq!(written[0].1, segments[0]);
+            let vnet = Vnet {
+                flags: NEEDS_CSUM,
+                gso_type: GSO_TCPV4,
+                header_length: 52,
+                gso_size: 40,
+                csum_start: 20,
+                csum_offset: 16,
+            };
+            let mut long = tcp(false, 1000, 0x10, &[1; 100]);
+            long[32] = offset << 4;
+            // Whole, but for the checksum that it finishes.
+            let mut whole = cut(vnet, &long);
+            assert_eq!(whole.len(), 1, "{offset}");
+            whole[0][36..38].copy_from_slice(&long[36..38]);
+            assert_eq!(whole[0], long, "{offset}");
+        }
     }
 
     /// The segments of a TCP flow come together into one, which cuts back
