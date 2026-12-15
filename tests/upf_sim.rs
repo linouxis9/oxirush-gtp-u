@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
 use oxirush_gtp_u::{
-    Endpoint, Error, InformationElement, MessageType, Packet, Part, PduSessionContainer,
-    RemoteTunnel, ip,
+    Endpoint, Error, ExtensionHeader, ExtensionHeaderType, InformationElement, MessageType, Packet,
+    Part, PduSessionContainer, RemoteTunnel, ip,
 };
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
@@ -465,6 +465,130 @@ async fn sends_error_indication_for_an_unknown_uplink_teid() {
             InformationElement::TeidDataI(77),
             InformationElement::GtpUPeerAddress(Ipv4Addr::LOCALHOST.into()),
         ]
+    );
+}
+
+/// The Error Indications and the Notifications of the test peer go to the
+/// port that it is given, and an Echo Response to the port of its request.
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn its_indications_and_notifications_go_to_the_port_that_it_is_given() {
+    let (upf, _) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let gnb_listener = UdpSocket::bind("127.0.0.28:0").await.unwrap();
+    let gnb = UdpSocket::bind("127.0.0.28:0").await.unwrap();
+    upf.set_indication_and_notification_port(gnb_listener.local_addr().unwrap().port());
+    upf.set_session(Session::new(10, 20, gnb.local_addr().unwrap(), 5))
+        .unwrap();
+    let to = upf.local_addr().unwrap();
+    let send = |packet: Packet| {
+        let gnb = &gnb;
+        async move { gnb.send_to(&packet.encode().unwrap(), to).await.unwrap() }
+    };
+    send(Packet::uplink(77, 9, vec![0x45])).await;
+    let indication = reply(&gnb_listener).await;
+    assert_eq!(indication.message_type, MessageType::ERROR_INDICATION);
+    // A G-PDU of the session with a header that the peer must comprehend
+    // and does not
+    let mut unknown = Packet::g_pdu(10, udp(b"x"));
+    unknown.extension_headers.push(ExtensionHeader::Other {
+        kind: ExtensionHeaderType(0xc5),
+        content: vec![0, 0],
+    });
+    send(unknown).await;
+    let notification = reply(&gnb_listener).await;
+    assert_eq!(
+        notification.message_type,
+        MessageType::SUPPORTED_EXTENSION_HEADERS_NOTIFICATION
+    );
+    send(Packet::echo_request(4)).await;
+    assert_eq!(reply(&gnb).await.message_type, MessageType::ECHO_RESPONSE);
+}
+
+/// Octets go from the test peer's socket as they are written, whether or
+/// not they are a message.
+#[tokio::test]
+async fn octets_go_from_the_test_peer_as_written() {
+    let (upf, _) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let gnb = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let octets = [0x32, 0xff, 0, 0, 0, 0, 0, 7];
+    let to = gnb.local_addr().unwrap();
+    upf.send_octets(&octets, to).await.unwrap();
+    let mut buffer = [0; 64];
+    let (size, from) = timeout(WAIT, gnb.recv_from(&mut buffer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (&buffer[..size], from),
+        (&octets[..], upf.local_addr().unwrap())
+    );
+    upf.shutdown().await.unwrap();
+    let error = upf.send_octets(&octets, to).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+}
+
+/// A suspended session takes its uplink, and sends no downlink until it has
+/// a path again: the echo service's replies are dropped and counted, and a
+/// program's send is refused.
+#[tokio::test]
+async fn a_suspended_session_sends_no_downlink() {
+    let (upf, mut observed) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let gnb = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let session = Session::new(10, 20, gnb.local_addr().unwrap(), 5);
+    upf.set_session(session).unwrap();
+    assert_eq!(upf.suspended_downlink_drops(10), None);
+    assert_eq!(
+        upf.suspend_downlink(11).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    upf.suspend_downlink(10).unwrap();
+    assert_eq!(upf.suspended_downlink_drops(10), Some(0));
+    assert_eq!(upf.session(10), Some(session));
+    let to = upf.local_addr().unwrap();
+    for _ in 0..2 {
+        let uplink = Packet::uplink(10, 5, udp(b"x"));
+        gnb.send_to(&uplink.encode().unwrap(), to).await.unwrap();
+        assert_eq!(next(&mut observed).await.packet, uplink);
+    }
+    // A second call changes nothing
+    upf.suspend_downlink(10).unwrap();
+    assert_eq!(upf.suspended_downlink_drops(10), Some(2));
+    assert_eq!(
+        upf.send_downlink(10, udp(b"y")).await.unwrap_err().kind(),
+        io::ErrorKind::NotConnected
+    );
+    assert_eq!(upf.suspended_downlink_drops(10), Some(2));
+    // A path again, with no End Marker: the downlink comes on it
+    let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    upf.switch_downlink(10, target.local_addr().unwrap(), 30)
+        .await
+        .unwrap();
+    assert_eq!(upf.suspended_downlink_drops(10), None);
+    upf.send_downlink(10, udp(b"z")).await.unwrap();
+    assert_eq!(reply(&target).await.teid, 30);
+    let mut buffer = [0; 64];
+    assert!(
+        timeout(Duration::from_millis(200), gnb.recv(&mut buffer))
+            .await
+            .is_err(),
+        "the old path has nothing, End Marker or echo"
+    );
+    // `set_session` gives a path too, and `remove_session` removes it
+    upf.suspend_downlink(10).unwrap();
+    upf.set_session(session).unwrap();
+    assert_eq!(upf.suspended_downlink_drops(10), None);
+    upf.suspend_downlink(10).unwrap();
+    upf.remove_session(10);
+    assert_eq!(upf.suspended_downlink_drops(10), None);
+    assert_eq!(
+        upf.suspend_downlink(10).unwrap_err().kind(),
+        io::ErrorKind::NotFound
     );
 }
 

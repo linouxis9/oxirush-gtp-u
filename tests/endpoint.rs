@@ -51,6 +51,41 @@ async fn custom_packet_send_preserves_fields_and_source_socket() {
     );
 }
 
+/// Octets go from the socket as they are written, whether or not they are a
+/// message, and an IPv6 socket reaches an IPv4 peer.
+#[tokio::test]
+async fn octets_go_from_the_socket_as_written() {
+    let (endpoint, _, peer, _) = setup().await;
+    // A G-PDU whose Length is one octet short, which `send_to` cannot write
+    let octets = [0x30, 0xff, 0, 1, 0, 0, 0, 7, 0x45, 0];
+    let to = peer.local_addr().unwrap();
+    endpoint.send_octets(&octets, to).await.unwrap();
+    let mut buffer = [0; 128];
+    let (size, from) = timeout(WAIT, peer.recv_from(&mut buffer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (&buffer[..size], from),
+        (&octets[..], endpoint.local_addr().unwrap())
+    );
+    #[cfg(target_os = "linux")]
+    {
+        let (mapped, _) = Endpoint::bind("[::ffff:127.0.0.1]:0".parse().unwrap())
+            .await
+            .unwrap();
+        mapped.send_octets(&octets, to).await.unwrap();
+        let size = timeout(WAIT, peer.recv(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buffer[..size], &octets[..]);
+    }
+    endpoint.shutdown().await.unwrap();
+    let error = endpoint.send_octets(&octets, to).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+}
+
 #[tokio::test]
 async fn explicit_local_teids_are_validated_and_replace_routes_atomically() {
     let (endpoint, mut received, peer, original) = setup().await;

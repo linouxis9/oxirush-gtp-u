@@ -212,7 +212,9 @@ impl Endpoint {
     ///
     /// Bind port 2152 ([`PORT`](crate::PORT)) to receive the peer's Error
     /// Indications: TS 29.281 §4.4.2.4 sends them there, whatever port the
-    /// G-PDUs came from. Several endpoints thus need an address each.
+    /// G-PDUs came from. Several endpoints thus need an address each, or a
+    /// peer that sends them elsewhere, as the test peer does after
+    /// [`set_indication_and_notification_port`](crate::upf_sim::UpfSimulator::set_indication_and_notification_port).
     ///
     /// The address must be specific, so replies leave from the address
     /// the request reached (TS 29.281 §4.4.3). Wildcard addresses return
@@ -313,6 +315,20 @@ impl Endpoint {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         self.shared.socket.send(packet, to).await
+    }
+
+    /// Send `octets` from this endpoint's socket as they are, whether or not
+    /// they are a message, as [`send_to`](Self::send_to) sends a message.
+    ///
+    /// # Errors
+    ///
+    /// [`BrokenPipe`](io::ErrorKind::BrokenPipe) once the endpoint is shut
+    /// down.
+    pub async fn send_octets(&self, octets: &[u8], to: SocketAddr) -> io::Result<()> {
+        if !self.is_running() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        self.shared.socket.send_octets(octets, to).await
     }
 
     /// Send an Echo Request to `peer`, and again each T3-RESPONSE with the

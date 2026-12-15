@@ -581,6 +581,44 @@ async fn upf_tun_routes_the_kernel_s_reply_back_to_n3() {
     };
     let echo = icmp::parse(&downlink.packet.payload).unwrap();
     assert_eq!(echo.payload, b"upf-tun");
+    // A suspended session still takes its uplink, and Linux's reply is
+    // dropped and counted, until the session has a path again.
+    upf.suspend_downlink(remote.teid).unwrap();
+    let request = icmp::echo(addresses, icmp::REQUEST, 0x1234, 2, b"suspended");
+    gnb.send(1, 1, request).await.unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(3), upf_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(received.uplink_teid, remote.teid);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while upf.suspended_downlink_drops(remote.teid) == Some(0) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Linux's reply was not dropped"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(upf.suspended_downlink_drops(remote.teid), Some(1));
+    assert!(exists("oxn0"));
+    upf.switch_downlink(remote.teid, gnb.local_addr().unwrap(), downlink_teid)
+        .await
+        .unwrap();
+    let request = icmp::echo(addresses, icmp::REQUEST, 0x1234, 3, b"resumed");
+    gnb.send(1, 1, request).await.unwrap();
+    let downlink = loop {
+        let packet = tokio::time::timeout(Duration::from_secs(3), gnb_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if icmp::parse(&packet.packet.payload).is_some_and(|echo| echo.kind == icmp::REPLY) {
+            break packet;
+        }
+    };
+    assert_eq!(
+        icmp::parse(&downlink.packet.payload).unwrap().payload,
+        b"resumed"
+    );
     upf.remove_session(remote.teid);
     assert!(gone("oxn0"));
 }

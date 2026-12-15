@@ -15,7 +15,8 @@
 //!
 //! [`switch_downlink`](UpfSimulator::switch_downlink) moves a session's
 //! downlink to another gNB address and TEID and sends an End Marker on the old
-//! path.
+//! path. [`suspend_downlink`](UpfSimulator::suspend_downlink) stops a
+//! session's downlink, as the release of its access resources does.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -210,6 +211,9 @@ struct Sessions {
 
 struct Entry {
     session: Session,
+    /// The downlink packets dropped since the session was suspended, if it
+    /// is.
+    suspended: Option<u64>,
     #[cfg(all(target_os = "linux", feature = "tun"))]
     tun: Option<TunAttachment>,
 }
@@ -247,6 +251,31 @@ impl Sessions {
             .get(&uplink_teid)
             .map(|entry| entry.session)
             .ok_or_else(|| unknown_session(uplink_teid))
+    }
+
+    /// The session of `uplink_teid`, which has a downlink path:
+    /// [`NotConnected`](io::ErrorKind::NotConnected) for a suspended
+    /// session, whose packet is counted where `drop` says so.
+    fn downlink(&self, uplink_teid: u32, drop: bool) -> io::Result<Session> {
+        if self.stopped.load(Ordering::Relaxed) {
+            return Err(stopped());
+        }
+        let mut entries = lock(&self.entries);
+        let entry = entries
+            .get_mut(&uplink_teid)
+            .ok_or_else(|| unknown_session(uplink_teid))?;
+        match &mut entry.suspended {
+            None => Ok(entry.session),
+            Some(drops) => {
+                if drop {
+                    *drops += 1;
+                }
+                Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    format!("the downlink of uplink TEID {uplink_teid:#010x} is suspended"),
+                ))
+            }
+        }
     }
 
     /// The TUN of session `uplink_teid`, if it has one.
@@ -302,6 +331,29 @@ impl UpfSimulator {
         self.shared.socket.local_addr()
     }
 
+    /// Send the Error Indications and the Supported Extension Headers
+    /// Notifications to `port` of the peer that drew them. It is 2152 by
+    /// default, as TS 29.281 §4.4.2.4 and §4.4.2.5 have it; another port
+    /// departs from them, for RAN nodes that share an address. An Echo
+    /// Response goes to the port of its request in any case (§4.4.2.2).
+    pub fn set_indication_and_notification_port(&self, port: u16) {
+        self.shared.socket.set_indication_port(port);
+    }
+
+    /// Send `octets` from the test peer's socket as they are, whether or
+    /// not they are a message, without a session.
+    ///
+    /// # Errors
+    ///
+    /// [`BrokenPipe`](io::ErrorKind::BrokenPipe) once the test peer is shut
+    /// down.
+    pub async fn send_octets(&self, octets: &[u8], to: SocketAddr) -> io::Result<()> {
+        if !self.is_running() {
+            return Err(stopped());
+        }
+        self.shared.socket.send_octets(octets, to).await
+    }
+
     /// Whether the receive task is running and shutdown has not been requested.
     pub fn is_running(&self) -> bool {
         !self.shared.sessions.stopped.load(Ordering::Relaxed) && !self.shared.worker.is_finished()
@@ -346,6 +398,7 @@ impl UpfSimulator {
         }
         let entry = Entry {
             session,
+            suspended: None,
             #[cfg(all(target_os = "linux", feature = "tun"))]
             tun: None,
         };
@@ -363,7 +416,8 @@ impl UpfSimulator {
     /// after a handover, and send an End Marker on the old path (TS 23.502
     /// §4.9.1.2.2). The session is switched before the marker is sent, and
     /// stays switched when the send fails, whose error is returned. Switching
-    /// to the path that the session has sends nothing.
+    /// to the path that the session has sends nothing, and so does giving a
+    /// suspended session a path again: it had no path in use.
     pub async fn switch_downlink(
         &self,
         uplink_teid: u32,
@@ -381,6 +435,9 @@ impl UpfSimulator {
             let old = entry.session;
             entry.session.gnb_address = gnb_address;
             entry.session.downlink_teid = downlink_teid;
+            if entry.suspended.take().is_some() {
+                return Ok(());
+            }
             old
         };
         let new = (path::canonical(gnb_address), downlink_teid);
@@ -405,6 +462,39 @@ impl UpfSimulator {
     /// uplink G-PDU.
     pub fn set_echo_service(&self, on: bool) {
         self.shared.sessions.no_echo.store(!on, Ordering::Relaxed);
+    }
+
+    /// Suspend the downlink of a session, as a UPF does when the access
+    /// resources of a PDU session are released (TS 23.502 §4.2.6): the
+    /// session keeps its uplink TEID and its TUN, and its uplink G-PDUs are
+    /// taken as before. The test peer has no buffer: the replies of the
+    /// echo service and what Linux routes to its TUN are dropped, and
+    /// counted in
+    /// [`suspended_downlink_drops`](Self::suspended_downlink_drops), and
+    /// [`send_downlink`](Self::send_downlink) returns
+    /// [`NotConnected`](io::ErrorKind::NotConnected).
+    /// [`switch_downlink`](Self::switch_downlink) gives the session a path
+    /// again; so does [`set_session`](Self::set_session), which closes its
+    /// TUN. A session that is suspended already stays so.
+    ///
+    /// # Errors
+    ///
+    /// [`NotFound`](io::ErrorKind::NotFound) for no such session.
+    pub fn suspend_downlink(&self, uplink_teid: u32) -> io::Result<()> {
+        let mut entries = lock(&self.shared.sessions.entries);
+        let entry = entries
+            .get_mut(&uplink_teid)
+            .ok_or_else(|| unknown_session(uplink_teid))?;
+        entry.suspended.get_or_insert(0);
+        Ok(())
+    }
+
+    /// The downlink packets of a suspended session that were dropped since
+    /// it was suspended; `None` for a session that is not suspended.
+    pub fn suspended_downlink_drops(&self, uplink_teid: u32) -> Option<u64> {
+        lock(&self.shared.sessions.entries)
+            .get(&uplink_teid)?
+            .suspended
     }
 
     /// Remove a session and close its TUN.
@@ -453,18 +543,19 @@ impl UpfSimulator {
     }
 
     /// Send an owned or borrowed IP packet to a session's UE as a downlink G-PDU.
+    ///
+    /// # Errors
+    ///
+    /// [`NotFound`](io::ErrorKind::NotFound) for no such session, and
+    /// [`NotConnected`](io::ErrorKind::NotConnected) for a suspended one
+    /// ([`suspend_downlink`](Self::suspend_downlink)).
     pub async fn send_downlink<P: AsRef<[u8]>>(
         &self,
         uplink_teid: u32,
         packet: P,
     ) -> io::Result<()> {
-        send_downlink(
-            &self.shared.socket,
-            &self.shared.sessions,
-            uplink_teid,
-            packet,
-        )
-        .await
+        let session = self.shared.sessions.downlink(uplink_teid, false)?;
+        send_downlink(&self.shared.socket, session, packet).await
     }
 }
 
@@ -495,14 +586,12 @@ impl fmt::Debug for UpfSimulator {
     }
 }
 
-/// Send `packet` on the downlink of session `uplink_teid`.
+/// Send `packet` on the downlink of `session`.
 async fn send_downlink<P: AsRef<[u8]>>(
     socket: &DatagramSocket,
-    sessions: &Sessions,
-    uplink_teid: u32,
+    session: Session,
     packet: P,
 ) -> io::Result<()> {
-    let session = sessions.get(uplink_teid)?;
     let downlink = match session.qfi {
         Some(qfi) => Packet::downlink(session.downlink_teid, qfi, packet),
         None => Packet::g_pdu(session.downlink_teid, packet),
@@ -575,7 +664,8 @@ async fn receive(
         if !write_to_tun(&sessions, packet.teid, packet.payload).await
             && !sessions.no_echo.load(Ordering::Relaxed)
             && let Some(reply) = echo_service(packet.payload)
-            && let Err(error) = send_downlink(&socket, &sessions, packet.teid, reply).await
+            && let Ok(session) = sessions.downlink(packet.teid, true)
+            && let Err(error) = send_downlink(&socket, session, reply).await
         {
             debug!(
                 "UPF echo reply on uplink TEID {:#010x} failed: {error}",
@@ -626,7 +716,12 @@ async fn forward_tun_downlink(
                 return;
             }
         };
-        if let Err(error) = send_downlink(&socket, &sessions, uplink_teid, &buffer[..size]).await {
+        let sent = match sessions.downlink(uplink_teid, true) {
+            Ok(session) => send_downlink(&socket, session, &buffer[..size]).await,
+            Err(error) if error.kind() == io::ErrorKind::NotConnected => continue,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = sent {
             if matches!(
                 error.kind(),
                 io::ErrorKind::NotFound | io::ErrorKind::BrokenPipe

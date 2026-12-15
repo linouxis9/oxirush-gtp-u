@@ -7,7 +7,7 @@ use tokio::net::UdpSocket;
 use tracing::debug;
 
 use crate::datagram::DatagramSocket;
-use crate::{Cause, ExtensionHeader, InformationElement, MessageType, PORT, Packet};
+use crate::{Cause, ExtensionHeader, InformationElement, MessageType, Packet};
 
 #[derive(Debug)]
 enum PathAction {
@@ -40,7 +40,7 @@ pub(crate) async fn answer<P: AsRef<[u8]>>(
     let discarded = |reason| {
         debug!("GTP-U: dropped a message from {from}: {reason}");
     };
-    match classify(packet, from) {
+    match classify(packet, from, socket.indication_port()) {
         PathAction::Forward => false,
         PathAction::Discard(reason) => {
             discarded(reason);
@@ -76,7 +76,7 @@ pub(crate) fn reply<P: AsRef<[u8]>>(
     packet: &Packet<P>,
     from: SocketAddr,
 ) -> (Option<(Packet, SocketAddr)>, bool) {
-    match classify(packet, from) {
+    match classify(packet, from, crate::PORT) {
         PathAction::Forward => (None, false),
         PathAction::Discard(_) => (None, true),
         PathAction::Reply { packet, to, .. } | PathAction::Notify { packet, to, .. } => {
@@ -85,7 +85,9 @@ pub(crate) fn reply<P: AsRef<[u8]>>(
     }
 }
 
-fn classify<P: AsRef<[u8]>>(packet: &Packet<P>, from: SocketAddr) -> PathAction {
+/// What `packet` from `from` draws, with `port` the port that a
+/// Notification goes to.
+fn classify<P: AsRef<[u8]>>(packet: &Packet<P>, from: SocketAddr, port: u16) -> PathAction {
     let unsupported = packet.extension_headers.iter().any(|header| {
         matches!(header, ExtensionHeader::Other { .. }) && header.comprehension_required()
     });
@@ -101,7 +103,7 @@ fn classify<P: AsRef<[u8]>>(packet: &Packet<P>, from: SocketAddr) -> PathAction 
                 Packet::supported_extension_headers_notification(ExtensionHeader::TYPES);
             return PathAction::Notify {
                 packet: notification,
-                to: user_plane_port(from),
+                to: at_port(from, port),
                 discard_reason: reason,
             };
         }
@@ -184,13 +186,14 @@ fn echo_error_response(sequence: u16) -> Packet {
 }
 
 /// The Error Indication that answers a G-PDU with TEID `teid` from `from`,
-/// which has no tunnel here (TS 29.281 §7.3.1), and where it goes: port
-/// 2152 of the sender (§4.4.2.4), so it carries the G-PDU's UDP source
-/// port. None for TEID 0, which gets none.
+/// which has no tunnel here (TS 29.281 §7.3.1), and where it goes: `port`
+/// of the sender, 2152 as §4.4.2.4 has it, so it carries the G-PDU's UDP
+/// source port. None for TEID 0, which gets none.
 pub(crate) fn error_indication(
     socket: &UdpSocket,
     teid: u32,
     from: SocketAddr,
+    port: u16,
 ) -> Option<(Packet, SocketAddr)> {
     if teid == 0 {
         return None;
@@ -206,14 +209,14 @@ pub(crate) fn error_indication(
     indication
         .extension_headers
         .push(ExtensionHeader::UdpPort(from.port()));
-    Some((indication, user_plane_port(from)))
+    Some((indication, at_port(from, port)))
 }
 
-/// Port 2152 of `address`, where Error Indication and Supported Extension
-/// Headers Notification go whatever the source port of what triggered them
-/// (TS 29.281 §4.4.2.4, §4.4.2.5).
-fn user_plane_port(mut address: SocketAddr) -> SocketAddr {
-    address.set_port(PORT);
+/// `address` at `port`, with its flow information and scope: where an Error
+/// Indication and a Supported Extension Headers Notification go, whatever
+/// the source port of what drew them (TS 29.281 §4.4.2.4, §4.4.2.5).
+fn at_port(mut address: SocketAddr, port: u16) -> SocketAddr {
+    address.set_port(port);
     address
 }
 
@@ -273,6 +276,7 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use super::*;
     use crate::ExtensionHeaderType;
+    use crate::PORT;
     use std::net::{Ipv4Addr, SocketAddrV6};
 
     /// The errors of a receive that concern an earlier datagram, the ICMP
@@ -315,7 +319,7 @@ mod tests {
     #[test]
     fn path_decisions_preserve_reply_ports_and_discard_policy() {
         let from: SocketAddr = "[fe80::1%7]:49152".parse().unwrap();
-        match classify(&Packet::echo_request(42), from) {
+        match classify(&Packet::echo_request(42), from, PORT) {
             PathAction::Reply {
                 packet,
                 to,
@@ -332,9 +336,9 @@ mod tests {
             kind: ExtensionHeaderType(0xc5),
             content: vec![0, 0],
         });
-        match classify(&packet, from) {
+        match classify(&packet, from, 2153) {
             PathAction::Notify { packet, to, .. } => {
-                assert_eq!(to, user_plane_port(from));
+                assert_eq!(to, at_port(from, 2153));
                 assert_eq!(
                     packet.message_type,
                     MessageType::SUPPORTED_EXTENSION_HEADERS_NOTIFICATION
@@ -343,9 +347,12 @@ mod tests {
             other => panic!("unexpected action: {other:?}"),
         }
         packet.message_type = MessageType::END_MARKER;
-        assert!(matches!(classify(&packet, from), PathAction::Discard(_)));
         assert!(matches!(
-            classify(&Packet::g_pdu(1, vec![1]), from),
+            classify(&packet, from, PORT),
+            PathAction::Discard(_)
+        ));
+        assert!(matches!(
+            classify(&Packet::g_pdu(1, vec![1]), from, PORT),
             PathAction::Forward
         ));
     }
@@ -361,7 +368,7 @@ mod tests {
             value: vec![],
         };
         request.payload = InformationElement::encode_all(&[extension(1), extension(2)]).unwrap();
-        match classify(&request, from) {
+        match classify(&request, from, PORT) {
             PathAction::Reply {
                 packet,
                 discard_reason,
@@ -407,7 +414,7 @@ mod tests {
         ));
         let mut expected = address;
         expected.set_port(PORT);
-        assert_eq!(user_plane_port(address), expected);
+        assert_eq!(at_port(address, PORT), expected);
     }
 
     #[test]

@@ -10,6 +10,17 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   `{"message": NAME, "header": {...}, "ies": {...}}`, or `"t-pdu"` for a
   G-PDU, with the names of TS 29.281 and TS 38.415. A message comes back
   from its tree, and the fuzz target `tree` checks it.
+- `Endpoint::send_octets` and `UpfSimulator::send_octets`: a datagram
+  from the socket as it is written, whether or not it is a message.
+- `UpfSimulator::set_indication_and_notification_port`: the port that the
+  test peer's Error Indications and Supported Extension Headers
+  Notifications go to, 2152 by default, for RAN nodes that share an
+  address.
+- `UpfSimulator::suspend_downlink` and `suspended_downlink_drops`: a
+  session whose access resources are released keeps its uplink TEID and
+  its TUN, and drops and counts its downlink until `switch_downlink` or
+  `set_session` gives it a path again; `send_downlink` returns
+  `NotConnected` meanwhile.
 - `MessageType::answers`: the kinds of message that a kind answers. An
   Echo Response answers an Echo Request, an Error Indication a G-PDU, and a
   Supported Extension Headers Notification an Echo Request or a G-PDU.

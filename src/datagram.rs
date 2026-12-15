@@ -3,7 +3,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Mutex;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::net::UdpSocket;
@@ -12,7 +12,7 @@ use tracing::debug;
 
 use crate::path::{self, lock};
 use crate::stats::Counters;
-use crate::{MessageType, Packet, ReceiveStats};
+use crate::{MessageType, PORT, Packet, ReceiveStats};
 
 mod ecn;
 
@@ -43,15 +43,18 @@ pub(crate) struct DatagramSocket {
 pub(crate) const REPLIES_PER_SECOND: u32 = 1000;
 
 /// The replies of a socket, as a bucket of tokens that refills by one each
-/// millisecond.
+/// millisecond, and the port that its Error Indications and Notifications
+/// go to.
 struct Replies {
     bucket: Mutex<(u32, Instant)>,
+    port: AtomicU16,
 }
 
 impl Replies {
     fn new() -> Self {
         Self {
             bucket: Mutex::new((REPLIES_PER_SECOND, Instant::now())),
+            port: AtomicU16::new(PORT),
         }
     }
 
@@ -188,10 +191,26 @@ impl DatagramSocket {
         Ok(())
     }
 
+    /// Send `octets` to `to` as they are.
+    pub(crate) async fn send_octets(&self, octets: &[u8], to: SocketAddr) -> io::Result<()> {
+        self.socket.send_to(octets, self.destination(to)).await?;
+        Ok(())
+    }
+
     /// Count a G-PDU that the role drops for RFC 6040 §4.2
     /// ([`Received::congested_not_ect`]).
     pub(crate) fn congested_not_ect(&self) {
         (self.counters.ce_on_not_ect).fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The port that the socket's Error Indications and Supported Extension
+    /// Headers Notifications go to.
+    pub(crate) fn indication_port(&self) -> u16 {
+        self.replies.port.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_indication_port(&self, port: u16) {
+        self.replies.port.store(port, Ordering::Relaxed);
     }
 
     pub(crate) fn destination(&self, address: SocketAddr) -> SocketAddr {
@@ -204,8 +223,9 @@ impl DatagramSocket {
         self.counters
             .unknown_teid_g_pdus
             .fetch_add(1, Ordering::Relaxed);
+        let port = self.indication_port();
         if let Some((indication, to)) =
-            path::error_indication(&self.socket, teid, self.destination(from))
+            path::error_indication(&self.socket, teid, self.destination(from), port)
         {
             self.send_reply(&indication, to).await;
         }
