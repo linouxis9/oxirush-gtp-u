@@ -56,7 +56,7 @@ tokio = { version = "1", features = ["macros", "rt", "net"] } # for the endpoint
 | Feature | Adds | Needs |
 |---------|------|-------|
 | none | The codec, the IPv4 helpers, and the ICMP and ICMPv6 messages | Nothing |
-| `tree` | The tree of an ICMPv6 message, JSON with the names of the RFCs | oxirush-utils |
+| `tree` | The trees of a GTP-U message and of an ICMPv6 message, JSON with the names of the specifications | oxirush-utils |
 | `endpoint` (default) | `Endpoint` and the test peer, `upf_sim` | A Tokio runtime |
 | `tun` | TUN devices for the tunnels (`attach_tun`) | Linux, `CAP_NET_ADMIN`; turns on `endpoint` |
 | `ebpf` | The eBPF fast path, prebuilt | Linux 6.6, `CAP_BPF` and `CAP_NET_ADMIN`; turns on `tun` |
@@ -347,6 +347,53 @@ another type is kept as its octets, in `Other`. An endpoint rejects a message
 whose unknown header is marked comprehension-required, and answers with a
 Supported Extension Headers Notification. `examples/handover.rs` writes the
 headers of a handover.
+
+## Write a message as a tree
+
+With the `tree` feature, a message converts to a tree that prints as JSON,
+with the names of TS 29.281 and TS 38.415, and back. A program that reads
+messages from a file, or prints them for a person, writes them so.
+
+```rust
+use oxirush_gtp_u::Packet;
+use oxirush_gtp_u::tree;
+use oxirush_gtp_u::tree::Tree;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // An uplink G-PDU: its header, its extension headers, its T-PDU
+    let uplink = Packet::uplink(0x1001, 9, vec![0x45, 0, 0, 0x14]);
+    assert_eq!(uplink.to_tree(), tree!({
+        "message": "G-PDU",
+        "header": {
+            "TEID": 4097,
+            "Extension Headers": [
+                {"PDU Session Container": {"PDU Type": 1, "QoS Flow Identifier": 9}}
+            ]
+        },
+        "t-pdu": "45000014"
+    }));
+
+    // A signalling message has its information elements, by name
+    let written = tree!({
+        "message": "error indication",
+        "header": {"TEID": 0, "Sequence Number": 0},
+        "ies": {
+            "Tunnel Endpoint Identifier Data I": 4097,
+            "GTP-U Peer Address": "10.0.0.1"
+        }
+    });
+    let indication = tree::from_value::<Packet>(&written)?;
+    assert_eq!(indication, Packet::error_indication(0x1001, "10.0.0.1".parse()?));
+    Ok(())
+}
+```
+
+The E, S and PN flags and the Length are the encoder's. An extension header
+of a type that has no variant is `{"type": N, "octets": HEX}`, and an
+information element that the crate keeps as received is `{"octets": HEX}`,
+under its name or its number. Information elements that do not decode, or
+that are out of the order of their types, are `{"octets": HEX}` whole, so
+every message comes back from its tree.
 
 ## Give a tunnel a TUN
 
@@ -1093,8 +1140,8 @@ cargo test --all-features
 Each example of this page checks what it gives with `assert_eq!`, and runs
 as a documentation test. Property tests and fuzz targets check that
 decoding a GTP-U or an ICMPv6 message never panics and that what decodes
-encodes back to the same value, and that an ICMPv6 message comes back from
-its tree; another holds what a node answers, and the test peer's Echo
+encodes back to the same value, and that a GTP-U message and an ICMPv6
+message come back from their trees; another holds what a node answers, and the test peer's Echo
 Reply, to TS 29.281, RFC 792 and RFC 4443. Wireshark's dissectors read what
 the encoders write. The TUN and the fast path have tests of their own,
 which need a network namespace or root, and CI rebuilds the eBPF object from

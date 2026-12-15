@@ -10,6 +10,9 @@ use crate::{
     MessageType, Part, PduSessionContainer,
 };
 
+#[cfg(feature = "tree")]
+mod tree;
+
 /// Version 1, protocol type GTP.
 const VERSION_1_GTP: u8 = 0x30;
 const E: u8 = 0x04;

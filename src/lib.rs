@@ -169,8 +169,8 @@ pub use types::{Cause, ExtensionHeaderType, InformationElementType, MessageType}
 
 /// The trees of oxirush-utils, of the version that this crate is built with:
 /// JSON whose objects keep the order in which their members are written, and
-/// [`tree::Tree`], which [`icmp::Icmpv6`] has. A crate that reads or writes
-/// them takes them from here.
+/// [`tree::Tree`], which [`Packet`] and [`icmp::Icmpv6`] have. A crate that
+/// reads or writes them takes them from here.
 #[cfg(feature = "tree")]
 #[cfg_attr(docsrs, doc(cfg(feature = "tree")))]
 pub use oxirush_utils::tree;

@@ -329,3 +329,55 @@ proptest! {
         let _ = ip::parse_udp(&bytes);
     }
 }
+
+/// Information elements as a signalling message has them: in the ascending
+/// order of their types, each once but the Private Extension.
+#[cfg(feature = "tree")]
+fn elements_in_their_order() -> impl Strategy<Value = Vec<InformationElement>> {
+    vec(information_element(), 0..8).prop_map(|mut elements| {
+        elements.sort_by_key(InformationElement::kind);
+        elements.dedup_by(|later, earlier| {
+            later.kind() == earlier.kind()
+                && later.kind() != InformationElementType::PRIVATE_EXTENSION
+        });
+        elements
+    })
+}
+
+#[cfg(feature = "tree")]
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(2048))]
+
+    /// Every message comes back from its tree, whatever its payload: its
+    /// information elements by their octets where a map does not hold them.
+    #[test]
+    fn a_message_comes_back_from_its_tree(packet in packet(true)) {
+        let written = oxirush_gtp_u::tree::Tree::to_tree(&packet);
+        let read: Packet = oxirush_gtp_u::tree::from_value(&written).unwrap();
+        prop_assert_eq!(read, packet);
+    }
+
+    /// The elements of a signalling message in the order of their types are
+    /// a map, member by member, and come back from it.
+    #[test]
+    fn elements_in_their_order_are_a_map(
+        message_type in (0u8..255),
+        elements in elements_in_their_order(),
+    ) {
+        let mut packet = Packet::new(MessageType(message_type), 0, Vec::new());
+        packet.set_information_elements(&elements).unwrap();
+        let written = oxirush_gtp_u::tree::Tree::to_tree(&packet);
+        let ies = written["ies"].as_object().unwrap();
+        prop_assert!(!ies.contains_key("octets"), "{}", written);
+        let extensions = elements.iter().filter(|element| {
+            element.kind() == InformationElementType::PRIVATE_EXTENSION
+        });
+        let lists = usize::from(extensions.count() > 0);
+        let others = elements.iter().filter(|element| {
+            element.kind() != InformationElementType::PRIVATE_EXTENSION
+        });
+        prop_assert_eq!(ies.len(), others.count() + lists);
+        let read: Packet = oxirush_gtp_u::tree::from_value(&written).unwrap();
+        prop_assert_eq!(read, packet);
+    }
+}

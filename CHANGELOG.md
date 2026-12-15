@@ -6,6 +6,10 @@ All notable changes to `oxirush-gtp-u` are recorded here.
 
 ### Added
 
+- With the feature `tree`, `Packet` has a tree (`tree::Tree`):
+  `{"message": NAME, "header": {...}, "ies": {...}}`, or `"t-pdu"` for a
+  G-PDU, with the names of TS 29.281 and TS 38.415. A message comes back
+  from its tree, and the fuzz target `tree` checks it.
 - `MessageType::answers`: the kinds of message that a kind answers. An
   Echo Response answers an Echo Request, an Error Indication a G-PDU, and a
   Supported Extension Headers Notification an Echo Request or a G-PDU.

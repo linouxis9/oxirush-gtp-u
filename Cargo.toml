@@ -27,8 +27,9 @@ tun = [
 # The eBPF fast path of the tunnels of a gNB or an eNB (Linux 6.6, and a
 # little-endian architecture of aya below).
 ebpf = ["tun", "dep:aya"]
-# The tree of an ICMPv6 message, on the engine of oxirush-utils: JSON whose
-# members are named as the specifications name the fields.
+# The trees of a GTP-U message and of an ICMPv6 message, on the engine of
+# oxirush-utils: JSON whose members are named as the specifications name the
+# fields.
 tree = ["dep:oxirush-utils"]
 
 [dependencies]
