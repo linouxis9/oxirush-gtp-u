@@ -296,10 +296,11 @@ impl Endpoint {
         self.shared.socket.local_addr()
     }
 
-    /// Let the threads of a data path join the endpoint's socket.
+    /// Let the threads of a data path join the endpoint's socket, or no
+    /// longer for `false`.
     #[cfg(all(target_os = "linux", feature = "tun"))]
-    pub(crate) fn share(&self) -> io::Result<()> {
-        self.shared.socket.share()
+    pub(crate) fn share(&self, shared: bool) -> io::Result<()> {
+        self.shared.socket.share(shared)
     }
 
     /// Where another reader of the endpoint's address sends the datagrams

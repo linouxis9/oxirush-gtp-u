@@ -283,11 +283,20 @@ impl DataPath {
                 format!("the data path reads {local} already"),
             ));
         }
-        endpoint.share()?;
-        let sockets: Vec<Arc<OwnedFd>> = (0..self.threads.len())
+        endpoint.share(true)?;
+        let joined = (0..self.threads.len())
             .map(|_| socket(local).map(Arc::new))
-            .collect::<io::Result<_>>()?;
-        reuse::attach(&*sockets[0], &reuse::by_teid(sockets.len() as u32))?;
+            .collect::<io::Result<Vec<_>>>()
+            .and_then(|sockets| {
+                reuse::attach(&*sockets[0], &reuse::by_teid(sockets.len() as u32))?;
+                Ok(sockets)
+            });
+        // The threads' sockets closed: no other socket joins the endpoint's.
+        let sockets = joined.inspect_err(|_| {
+            if let Err(error) = endpoint.share(false) {
+                warn!("endpoint {local}: {error}");
+            }
+        })?;
         let index = addresses.len();
         for (thread, socket) in self.threads.iter().zip(&sockets) {
             thread.send(Command::Socket {
@@ -498,8 +507,18 @@ fn forget(tables: &mut Tables, tun: u32) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Whether the sockets of the threads are refused, which a test makes.
+    static REFUSE_SOCKETS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// A socket of a thread on the address `local`.
 fn socket(local: SocketAddr) -> io::Result<OwnedFd> {
+    #[cfg(test)]
+    if REFUSE_SOCKETS.get() {
+        return Err(io::Error::from_raw_os_error(libc::EMFILE));
+    }
     let socket = reuse::member(local)?;
     crate::datagram::receive_options(&socket, local.is_ipv6())?;
     // Room for the sends of a burst of the uplink: 8 MiB where the process
@@ -1409,6 +1428,32 @@ mod tests {
             let refused = reuse::member(local).unwrap_err();
             assert_eq!(refused.kind(), io::ErrorKind::AddrInUse);
             let data_path = DataPath::new().unwrap();
+            data_path.add_endpoint(&gnb).unwrap();
+            reuse::member(local).unwrap();
+        });
+    }
+
+    /// An endpoint that a data path fails to read is shared with no other
+    /// socket.
+    #[test]
+    fn an_endpoint_that_a_data_path_fails_to_read_is_not_shared() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (gnb, _received) = crate::Endpoint::bind("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
+            let local = gnb.local_addr().unwrap();
+            let data_path = DataPath::new().unwrap();
+            REFUSE_SOCKETS.set(true);
+            let refused = data_path.add_endpoint(&gnb);
+            REFUSE_SOCKETS.set(false);
+            assert!(refused.is_err());
+            let refused = reuse::member(local).unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::AddrInUse);
+            // It is shared once a data path reads it.
             data_path.add_endpoint(&gnb).unwrap();
             reuse::member(local).unwrap();
         });

@@ -123,11 +123,12 @@ impl DatagramSocket {
     }
 
     /// Let the threads of a [`DataPath`](crate::data_path::DataPath) join
-    /// the socket (`SO_REUSEPORT`): a socket of its address that has it
-    /// joins once bound.
+    /// the socket (`SO_REUSEPORT`), or no longer for `false`: a socket of
+    /// its address that has it joins once bound.
     #[cfg(all(target_os = "linux", feature = "tun"))]
-    pub(crate) fn share(&self) -> io::Result<()> {
-        reuse::set_int(&self.socket, libc::SOL_SOCKET, libc::SO_REUSEPORT, 1)
+    pub(crate) fn share(&self, shared: bool) -> io::Result<()> {
+        let value = libc::c_int::from(shared);
+        reuse::set_int(&self.socket, libc::SOL_SOCKET, libc::SO_REUSEPORT, value)
     }
 
     pub(crate) fn counters(&self) -> &Counters {
