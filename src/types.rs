@@ -121,6 +121,30 @@ named_numbers! {
     PDCP_PDU_NUMBER = 0xc0, "PDCP PDU Number";
 }
 
+impl MessageType {
+    /// The kinds of message that this kind answers: an Echo Response
+    /// answers an Echo Request (TS 29.281 §7.2.2), an Error Indication a
+    /// G-PDU of no tunnel (§7.3.1), and a Supported Extension Headers
+    /// Notification a request or a G-PDU with an extension header that the
+    /// node must comprehend and does not (§5.2.1). The others answer none.
+    ///
+    /// ```
+    /// use oxirush_gtp_u::MessageType;
+    ///
+    /// assert_eq!(MessageType::ECHO_RESPONSE.answers(), [MessageType::ECHO_REQUEST]);
+    /// assert_eq!(MessageType::ERROR_INDICATION.answers(), [MessageType::G_PDU]);
+    /// assert!(MessageType::END_MARKER.answers().is_empty());
+    /// ```
+    pub const fn answers(self) -> &'static [Self] {
+        match self {
+            Self::ECHO_RESPONSE => &[Self::ECHO_REQUEST],
+            Self::ERROR_INDICATION => &[Self::G_PDU],
+            Self::SUPPORTED_EXTENSION_HEADERS_NOTIFICATION => &[Self::ECHO_REQUEST, Self::G_PDU],
+            _ => &[],
+        }
+    }
+}
+
 impl ExtensionHeaderType {
     /// Whether an endpoint that does not know this type must discard the
     /// message (bit 8 of the type, TS 29.281 §5.2.1).
@@ -277,6 +301,29 @@ mod tests {
             format!("{unknown:?}"),
             "UnknownNewIes { flags: 1 octet 20, content: 0 octets }"
         );
+    }
+
+    /// A response and the two messages that a node sends for what it
+    /// cannot take answer the messages that draw them; the others answer
+    /// none.
+    #[test]
+    fn a_kind_names_the_kinds_that_it_answers() {
+        use MessageType as M;
+        for (kind, answered) in [
+            (M::ECHO_REQUEST, &[][..]),
+            (M::ECHO_RESPONSE, &[M::ECHO_REQUEST]),
+            (M::ERROR_INDICATION, &[M::G_PDU]),
+            (
+                M::SUPPORTED_EXTENSION_HEADERS_NOTIFICATION,
+                &[M::ECHO_REQUEST, M::G_PDU],
+            ),
+            (M::TUNNEL_STATUS, &[]),
+            (M::END_MARKER, &[]),
+            (M::G_PDU, &[]),
+            (M(77), &[]),
+        ] {
+            assert_eq!(kind.answers(), answered, "{kind:?}");
+        }
     }
 
     /// Bits 8 and 7 of a type, as figure 5.2.1-2 gives them.

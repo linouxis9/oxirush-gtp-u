@@ -6,6 +6,9 @@ All notable changes to `oxirush-gtp-u` are recorded here.
 
 ### Added
 
+- `MessageType::answers`: the kinds of message that a kind answers. An
+  Echo Response answers an Echo Request, an Error Indication a G-PDU, and a
+  Supported Extension Headers Notification an Echo Request or a G-PDU.
 - `ebpf::Options` and `FastPath::load_with`: `steer_downlink`, on by
   default, attaches the program `steer` (XDP in driver mode) to an N3
   interface whose driver runs it, never to a veth or loopback. While the
