@@ -1074,9 +1074,11 @@ fn send(
                 unsafe { libc::poll(&raw mut ready, 1, 10) };
                 continue;
             }
-            // G-PDUs larger than the path's MTU, which Linux sends one by
-            // one, in fragments, but not together.
-            Some(libc::EINVAL | libc::EMSGSIZE) if message.segment != 0 => {
+            // G-PDUs that Linux sends one by one but not together: larger
+            // than the path's MTU (EINVAL, or EMSGSIZE from Linux 6.14),
+            // which it sends in fragments, or on a route of IPsec or
+            // through a device without checksum offload (EIO).
+            Some(libc::EINVAL | libc::EMSGSIZE | libc::EIO) if message.segment != 0 => {
                 let header = &mut headers[next].msg_hdr;
                 let segment = usize::from(message.segment);
                 let (one, none) = apart(socket, header, segment, message.ecn != 0);
@@ -1211,6 +1213,53 @@ mod tests {
     use crate::ip;
     use std::net::{Ipv6Addr, SocketAddrV4};
     use std::time::Duration;
+
+    /// Move this thread to a network namespace of its own, and run the
+    /// commands of `ip` there, each a line of `script`.
+    fn namespace(script: &str) {
+        // SAFETY: unshare only changes this thread's namespace.
+        assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0);
+        for line in script
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+        {
+            let output = std::process::Command::new("ip")
+                .args(line.split_whitespace())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "ip {line}: {output:?}");
+        }
+    }
+
+    /// Linux refuses G-PDUs sent together (`UDP_SEGMENT`) on a route of
+    /// IPsec, with EIO: the data path sends them one by one.
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN"]
+    fn g_pdus_that_linux_refuses_to_send_together_go_one_by_one() {
+        crate::bounded(|| {
+            namespace(
+                "link add d0 type dummy
+                 addr add 10.99.0.1/24 dev d0
+                 link set d0 up
+                 xfrm state add src 10.99.0.1 dst 10.99.0.2 proto esp spi 0x101 mode transport enc cbc(aes) 0x11111111111111111111111111111111 auth hmac(sha1) 0x2222222222222222222222222222222222222222
+                 xfrm policy add src 10.99.0.1 dst 10.99.0.2 dir out tmpl proto esp mode transport",
+            );
+            let socket = std::net::UdpSocket::bind("10.99.0.1:2152").unwrap();
+            let cut = vec![0x30; 300];
+            let together = Message {
+                room: None,
+                start: 0,
+                length: cut.len(),
+                segment: 100,
+                count: 3,
+                ecn: 0,
+            };
+            let to = "10.99.0.2:2152".parse().unwrap();
+            let sent = send(socket.as_raw_fd(), &[], &cut, &[together], to);
+            assert_eq!(sent, (3, 0));
+        });
+    }
 
     fn ipv4(protocol: u8, kind: u8) -> Vec<u8> {
         let from = SocketAddrV4::new([198, 18, 0, 1].into(), 9);

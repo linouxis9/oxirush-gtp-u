@@ -23,10 +23,11 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   32 datagrams with one `recvmmsg` and sends 32 G-PDUs with one
   `sendmmsg`. Its TUNs have offloads (`IFF_VNET_HDR`, `TUNSETOFFLOAD`):
   Linux gives the threads the TCP segments and UDP datagrams of a flow
-  joined, up to 64 KiB, which they cut into G-PDUs and send with one
-  `sendmsg` each (`UDP_SEGMENT`); and the threads give Linux the TCP
-  segments of a flow that come together joined, as its GRO does, and the
-  UDP datagrams of a flow from Linux 6.2 (`TUN_F_USO4`).
+  joined, up to 64 KiB, which they cut into G-PDUs and send together
+  (`UDP_SEGMENT`), or one by one where Linux refuses that (`EINVAL`,
+  `EMSGSIZE`, and `EIO` on a route of IPsec); and the threads give Linux
+  the TCP segments of a flow that come together joined, as its GRO does,
+  and the UDP datagrams of a flow from Linux 6.2 (`TUN_F_USO4`).
   `DataPathStats::uplink_joined` and `downlink_joined` count them. Where
   Linux refuses a TUN of several queues or its offloads (`EINVAL`),
   `create_tun` makes it of one queue without offloads, which one thread
