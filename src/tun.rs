@@ -58,6 +58,19 @@ use tokio::sync::watch;
 
 mod device;
 mod error;
+
+/// The code of the system call that failed with `error`, also where the
+/// error says what failed.
+pub(crate) fn os_error(error: &io::Error) -> Option<i32> {
+    error::os_error(error)
+}
+
+/// `error` with what failed, `what`, which keeps the code of the system
+/// call ([`os_error`]).
+#[cfg(test)]
+pub(crate) fn with_context(error: io::Error, what: &str) -> io::Error {
+    error::context(error, what)
+}
 mod retire;
 mod routing;
 mod vrf;

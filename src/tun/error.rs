@@ -14,6 +14,15 @@ pub(super) fn context(error: io::Error, what: impl fmt::Display) -> io::Error {
     )
 }
 
+/// The code of the system call that failed with `error`, which
+/// [`context`] keeps.
+pub(super) fn os_error(error: &io::Error) -> Option<i32> {
+    error.raw_os_error().or_else(|| {
+        let operation = error.get_ref()?.downcast_ref::<OperationError>()?;
+        os_error(&operation.source)
+    })
+}
+
 #[derive(Debug)]
 struct OperationError {
     operation: String,

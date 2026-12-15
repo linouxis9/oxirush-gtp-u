@@ -310,7 +310,7 @@ impl DataPath {
         match self.create_tun_with(config.clone(), true) {
             // A Linux without IFF_MULTI_QUEUE, IFF_VNET_HDR or
             // TUNSETOFFLOAD: a TUN of one queue, plain.
-            Err(error) if error.raw_os_error() == Some(libc::EINVAL) => {
+            Err(error) if refused(&error) => {
                 if !self.plain.swap(true, Ordering::Relaxed) {
                     warn!(
                         "TUNs of the data path: {error}; a TUN has one queue and no offloads, \
@@ -474,6 +474,14 @@ impl std::fmt::Debug for DataPath {
             .field("threads", &self.threads.len())
             .finish()
     }
+}
+
+/// Whether Linux refused a TUN of several queues or its offloads
+/// (`EINVAL`), which a TUN of one queue without offloads takes the place
+/// of: from `TUNSETIFF`, whose error says which TUN, or from
+/// `TUNSETOFFLOAD`.
+fn refused(error: &io::Error) -> bool {
+    crate::tun::os_error(error) == Some(libc::EINVAL)
 }
 
 fn forget(tables: &mut Tables, tun: u32) {
@@ -1213,6 +1221,25 @@ mod tests {
     use crate::ip;
     use std::net::{Ipv6Addr, SocketAddrV4};
     use std::time::Duration;
+
+    /// Linux's refusal of a TUN of several queues, which `TUNSETIFF` gives
+    /// with the name of the TUN, and of its offloads, which
+    /// `TUNSETOFFLOAD` gives as it is, both lead to a TUN of one queue.
+    #[test]
+    fn a_refusal_of_either_call_leads_to_a_plain_tun() {
+        let einval = || io::Error::from_raw_os_error(libc::EINVAL);
+        assert!(refused(&einval()));
+        assert!(refused(&crate::tun::with_context(
+            einval(),
+            "create TUN oxu1"
+        )));
+        let other = io::Error::from_raw_os_error(libc::EPERM);
+        assert!(!refused(&crate::tun::with_context(
+            other,
+            "create TUN oxu1"
+        )));
+        assert!(!refused(&io::Error::other("no code")));
+    }
 
     /// Move this thread to a network namespace of its own, and run the
     /// commands of `ip` there, each a line of `script`.
