@@ -36,6 +36,13 @@
 //! target of the rest: what the classes cost `encap` or the data path's
 //! threads, which run none with `--filters 0`.
 //!
+//! `--tap` gives each UE the TAP of an Ethernet session in place of its
+//! TUN: the tunnels carry frames. The TAP has the UE's address, and the
+//! server as its gateway, whose MAC address its neighbour table holds, so
+//! that Linux sends no ARP; the downlink's frames go from that address to
+//! the TAP's. It carries IPv4 datagrams, through the backends `ebpf` and
+//! `userspace`, without round trips.
+//!
 //! With `--n3 DEVICE --far HOST --far-n3 DEVICE`, the two sides run on two
 //! hosts, and N3 is a device of each, a network card, which the benchmark
 //! takes into its namespace and gives back when it ends. The near side
@@ -156,6 +163,8 @@ struct Args {
     flows: usize,
     /// One TCP stream instead of the datagrams.
     tcp: bool,
+    /// Each UE has a TAP, whose frames the tunnels carry.
+    tap: bool,
     /// The uplink filters of each TUN on the fast path that its packets
     /// fail at their last component, before the target of the rest: what
     /// the classes cost `encap`.
@@ -287,6 +296,7 @@ fn parse() -> Args {
         ipv6: false,
         flows: FLOWS,
         tcp: false,
+        tap: false,
         filters: 0,
         udp_segment: 1,
         setup_only: false,
@@ -349,6 +359,7 @@ fn parse() -> Args {
             }
             "--flows" => args.flows = value().parse().unwrap(),
             "--tcp" => args.tcp = true,
+            "--tap" => args.tap = true,
             "--filters" => args.filters = value().parse().unwrap(),
             "--udp-segment" => args.udp_segment = value().parse().unwrap(),
             "--setup-only" => args.setup_only = true,
@@ -420,6 +431,18 @@ fn parse() -> Args {
     if args.filters > 0 && !matches!(args.backend, Backend::Ebpf | Backend::DataPath) {
         usage("--filters needs the backend ebpf or data-path");
     }
+    // The far side gets the arguments that it needs, not --rtt-samples.
+    if args.tap
+        && args.far_side.is_none()
+        && (args.tcp
+            || args.ipv6
+            || args.rtt_samples > 0
+            || !matches!(args.backend, Backend::Ebpf | Backend::Userspace))
+    {
+        usage(
+            "--tap carries IPv4 datagrams, through the backend ebpf or userspace, with --rtt-samples 0",
+        );
+    }
     if args.tcp && args.backend == Backend::Direct {
         usage("--tcp needs a tunnel: the backend ebpf, userspace or go-gtp");
     }
@@ -458,7 +481,7 @@ fn usage(error: &str) -> ! {
          \x20 [--n3-net A.B.C] [--n3 DEVICE --far HOST --far-n3 DEVICE [--known-hosts FILE]]\n\
          \x20 [--trial-warmup S] [--search-high PPS] [--cpu-rate PPS [--cpu-rate-warmup S]]\n\
          \x20 [--hold-rate PPS [--hold-seconds S]] [--no-steer] [--setup-only] [--udp-segment N]\n\
-         \x20 [--filters N]"
+         \x20 [--filters N] [--tap]"
     );
     std::process::exit(2);
 }
@@ -844,7 +867,10 @@ fn far_generators(args: &Args, far: &Far, teids: &[u32]) {
                 let server = SocketAddr::new(args.server(), 20000 + (flow % 64) as u16);
                 let tunnel = flow % args.tuns;
                 let ue = SocketAddr::new(args.ue(tunnel), SERVER_PORT);
-                g_pdu(teids[tunnel], &udp_packet(server, ue, size))
+                g_pdu(
+                    teids[tunnel],
+                    &downlink_inner(args, tunnel, server, ue, size),
+                )
             })
             .collect();
         let stop = Arc::new(AtomicBool::new(false));
@@ -1002,6 +1028,9 @@ impl FarHost {
         }
         if args.tcp {
             command.push("--tcp".to_owned());
+        }
+        if args.tap {
+            command.push("--tap".to_owned());
         }
         let mut child = host.run(move || {
             let binary = std::fs::read_link("/proc/self/exe").unwrap();
@@ -1383,6 +1412,8 @@ impl Gnb {
         });
         let (mut teids, mut names) = (Vec::new(), Vec::new());
         let (mut tun_setup, mut fast_setup) = (Duration::ZERO, Duration::ZERO);
+        // The addresses and routes of the TAPs, given after the loop.
+        let mut taps = String::new();
         let slab = slab_kb();
         let start = Instant::now();
         for index in 0..=args.tuns {
@@ -1401,14 +1432,20 @@ impl Gnb {
             let teid = endpoint.install(ran, 1, remote, Some(QFI)).unwrap();
             let name = format!("oxb{index:08x}");
             let at = Instant::now();
-            // The UE's VRF, which its TUN holds.
-            let routing = Routing::UeVrf {
-                vrf: Vrf::create(format!("oxbv{index:08x}"), 20000 + index as u32).unwrap(),
-                addresses: match args.ue(index) {
-                    IpAddr::V4(address) => Addresses::ipv4(address),
-                    IpAddr::V6(address) => Addresses::ipv6(Ipv6::Address(address)),
-                },
-                metric: 1,
+            // The UE's VRF, which its TUN or TAP holds.
+            let vrf = Vrf::create(format!("oxbv{index:08x}"), 20000 + index as u32).unwrap();
+            let routing = if args.tap {
+                taps.push_str(&tap_commands(args, index, &name));
+                Routing::UeEthernet { vrf: Some(vrf) }
+            } else {
+                Routing::UeVrf {
+                    vrf,
+                    addresses: match args.ue(index) {
+                        IpAddr::V4(address) => Addresses::ipv4(address),
+                        IpAddr::V6(address) => Addresses::ipv6(Ipv6::Address(address)),
+                    },
+                    metric: 1,
+                }
             };
             let mut config = TunConfig::new(name.clone(), routing);
             if let Some(mtu) = args.mtu {
@@ -1439,6 +1476,11 @@ impl Gnb {
             }
             teids.push(teid);
             names.push(name);
+        }
+        if args.tap {
+            let at = Instant::now();
+            ip_batch(&taps);
+            tun_setup += at.elapsed();
         }
         let setup = start.elapsed();
         // `add_tun` returns before the TUN's `uplink` is on: the setup of
@@ -2642,6 +2684,47 @@ fn udp_packet(from: SocketAddr, to: SocketAddr, size: usize) -> Vec<u8> {
     packet
 }
 
+/// The MAC address of the TAP of UE `index`, with `--tap`.
+fn tap_mac(index: usize) -> [u8; 6] {
+    let [a, b, c, d] = (index as u32).to_be_bytes();
+    [0x02, 0x01, a, b, c, d]
+}
+
+/// The MAC address of the TAPs' gateway, the server, with `--tap`.
+const GATEWAY_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 0xfe];
+
+/// What `ip -batch` gives the TAP `name` of UE `index`, with `--tap`: its
+/// MAC address, the UE's address, and the server as its gateway, in the
+/// table of the UE's VRF.
+fn tap_commands(args: &Args, index: usize, name: &str) -> String {
+    let mac = |octets: [u8; 6]| octets.map(|octet| format!("{octet:02x}")).join(":");
+    let (ue, server, table) = (args.ue(index), args.server(), 20000 + index);
+    format!(
+        "link set dev {name} address {}\n\
+         address add {ue}/32 dev {name}\n\
+         neighbor replace {server} lladdr {} dev {name} nud permanent\n\
+         route add default via {server} dev {name} onlink table {table}\n",
+        mac(tap_mac(index)),
+        mac(GATEWAY_MAC),
+    )
+}
+
+/// The inner packet of a downlink G-PDU of UE `tunnel`'s tunnel: with
+/// `--tap`, a frame from the gateway to the UE's TAP.
+fn downlink_inner(
+    args: &Args,
+    tunnel: usize,
+    server: SocketAddr,
+    ue: SocketAddr,
+    size: usize,
+) -> Vec<u8> {
+    let packet = udp_packet(server, ue, size);
+    if !args.tap {
+        return packet;
+    }
+    [&tap_mac(tunnel)[..], &GATEWAY_MAC, &[0x08, 0x00], &packet].concat()
+}
+
 /// A downlink G-PDU of `teid` with its PDU Session Container, as a UPF
 /// sends it on N3.
 fn g_pdu(teid: u32, inner: &[u8]) -> Vec<u8> {
@@ -2667,7 +2750,7 @@ fn downlink(args: &Args, gnb: &Gnb, far: &Far, sink: &Sink, size: usize) -> Stri
             } else {
                 let tunnel = flow % args.tuns;
                 let ue = SocketAddr::new(args.ue(tunnel), SERVER_PORT);
-                let inner = udp_packet(server, ue, size);
+                let inner = downlink_inner(args, tunnel, server, ue, size);
                 g_pdu(gnb.teids[tunnel], &inner)
             }
         })
