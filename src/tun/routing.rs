@@ -538,6 +538,7 @@ impl RoutingLease {
         if let Some(index) = index.take() {
             let retired = device.try_clone_to_owned().ok().map(|kept| {
                 let device = Device {
+                    index,
                     name: self.name.clone(),
                     altname: altname.clone(),
                     table: *table,

@@ -127,6 +127,8 @@ async fn close_accepts_externally_removed_resources() {
     ip(&["link", "add", "gone_tun", "type", "dummy"]);
     port.close().unwrap();
     port.close().unwrap();
+    let left = tun::retired(Duration::from_secs(30));
+    assert_eq!(left, 0, "{left} devices still to remove after 30 s");
     assert!(
         exists("gone_tun"),
         "cleanup removed the replacement interface"

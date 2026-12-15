@@ -305,6 +305,7 @@ impl Drop for Inner {
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let device = Device {
+            index: self.index,
             name: self.name.clone(),
             altname: None,
             table: self.table,

@@ -554,13 +554,11 @@ impl Netlink {
         self.request(RouteNetlinkMessage::DelLink(message), 0)
     }
 
-    /// Put link `name` in device group `group` (`ip link set NAME group
+    /// Put link `index` in device group `group` (`ip link set DEV group
     /// GROUP`).
-    pub fn set_group(&mut self, name: &str, group: u32) -> io::Result<()> {
+    pub fn set_group(&mut self, index: u32, group: u32) -> io::Result<()> {
         let mut message = LinkMessage::default();
-        message
-            .attributes
-            .push(LinkAttribute::IfName(name.to_owned()));
+        message.header.index = index;
         message.attributes.push(LinkAttribute::Group(group));
         self.request(RouteNetlinkMessage::SetLink(message), 0)
     }

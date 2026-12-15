@@ -35,6 +35,9 @@ const VRFS: usize = 32;
 
 /// A device to remove.
 pub(super) struct Device {
+    /// Its index: a device that another one replaced by its name, after
+    /// something else removed it, is gone.
+    pub index: u32,
     pub name: String,
     pub altname: Option<String>,
     /// The table of its routes: a TUN's routing's, a VRF's own.
@@ -245,16 +248,26 @@ fn take() -> Vec<Item> {
 /// the routes of its VRFs' tables.
 fn remove(mut chunk: Vec<Item>, group: u32) {
     let started = Instant::now();
-    let devices: Vec<(String, Option<u32>)> = (chunk.iter())
-        .map(|item| match item.device.kind {
-            Kind::Tun { .. } => (item.device.name.clone(), None),
-            Kind::Vrf => (item.device.name.clone(), Some(item.device.table)),
+    let devices: Vec<(u32, String, Option<u32>)> = (chunk.iter())
+        .map(|item| {
+            let Device { index, name, .. } = &item.device;
+            match item.device.kind {
+                Kind::Tun { .. } => (*index, name.clone(), None),
+                Kind::Vrf => (*index, name.clone(), Some(item.device.table)),
+            }
         })
         .collect();
     let netlink = &mut chunk[0].netlink;
     let mut marked = Vec::with_capacity(devices.len());
-    for (name, table) in &devices {
-        match netlink.set_group(name, group) {
+    for (index, name, table) in &devices {
+        // A device that something else removed can leave its index to
+        // another one.
+        let marking = match netlink.name_of(*index) {
+            Ok(Some(found)) if found == *name => netlink.set_group(*index, group),
+            Ok(_) => continue,
+            Err(error) => Err(error),
+        };
+        match marking {
             Ok(()) => marked.push((name, table)),
             // Gone already.
             Err(error) if error.raw_os_error() == Some(libc::ENODEV) => {}
