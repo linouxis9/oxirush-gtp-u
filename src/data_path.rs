@@ -1122,7 +1122,10 @@ fn send(
         }
     }
     let (mut next, mut went, mut lost) = (0, 0, 0);
+    // A wait for each message at most, and 10 ms for all: the thread has
+    // its downlink to read too.
     let mut waited = false;
+    let mut until = None;
     while next < count {
         // SAFETY: the messages point to buffers that outlive the call.
         let sent = unsafe {
@@ -1145,17 +1148,25 @@ fn send(
         }
         let message = &messages[next];
         match io::Error::last_os_error().raw_os_error() {
-            // The socket's buffer is full: it waits for room once.
+            // The socket's buffer is full: it waits for room.
             Some(libc::EAGAIN | libc::ENOBUFS) if !waited => {
                 waited = true;
-                let mut ready = libc::pollfd {
-                    fd: socket,
-                    events: libc::POLLOUT,
-                    revents: 0,
-                };
-                // SAFETY: one pollfd, which the call writes.
-                unsafe { libc::poll(&raw mut ready, 1, 10) };
-                continue;
+                let now = std::time::Instant::now();
+                let left = until
+                    .get_or_insert(now + std::time::Duration::from_millis(10))
+                    .saturating_duration_since(now);
+                if !left.is_zero() {
+                    let mut ready = libc::pollfd {
+                        fd: socket,
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    let left = left.as_millis().max(1) as libc::c_int;
+                    // SAFETY: one pollfd, which the call writes.
+                    unsafe { libc::poll(&raw mut ready, 1, left) };
+                    continue;
+                }
+                lost += message.count;
             }
             // G-PDUs that Linux sends one by one but not together: larger
             // than the path's MTU (EINVAL, or EMSGSIZE from Linux 6.14),
@@ -1388,6 +1399,48 @@ mod tests {
                 let stats = data_path.stats();
                 assert_eq!(stats.downlink_drops, 0, "{stats:?}");
             });
+        });
+    }
+
+    /// A socket whose buffer stays full holds up a thread's sends for 10
+    /// ms at most, whatever their number: the thread has its downlink to
+    /// read too.
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN"]
+    fn a_full_socket_holds_up_the_sends_for_a_bounded_time() {
+        crate::bounded(|| {
+            namespace(
+                "link add d0 type dummy
+                 addr add 10.98.0.1/24 dev d0
+                 link set d0 up",
+            );
+            // A queue that sends nothing: what the socket sent stays in it.
+            let output = std::process::Command::new("tc")
+                .args("qdisc add dev d0 root tbf rate 1kbit burst 1600 limit 1000000".split(' '))
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let socket = std::net::UdpSocket::bind("10.98.0.1:2152").unwrap();
+            socket.set_nonblocking(true).unwrap();
+            reuse::set_int(&socket, libc::SOL_SOCKET, libc::SO_SNDBUF, 4096).unwrap();
+            let cut = vec![0x30; 32 * 1000];
+            let messages: Vec<Message> = (0..32)
+                .map(|index| Message {
+                    room: None,
+                    start: index * 1000,
+                    length: 1000,
+                    segment: 0,
+                    count: 1,
+                    ecn: 0,
+                })
+                .collect();
+            let to = "10.98.0.2:2152".parse().unwrap();
+            let started = std::time::Instant::now();
+            let (went, lost) = send(socket.as_raw_fd(), &[], &cut, &messages, to);
+            let took = started.elapsed();
+            assert_eq!(went + lost, 32);
+            assert!(lost > 0, "{went} went");
+            assert!(took < Duration::from_millis(50), "{took:?}");
         });
     }
 
