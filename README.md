@@ -123,7 +123,9 @@ Neighbor Advertisement.
 frames. The peer answers the UE's ARP requests and Neighbor Solicitations
 for any address from `upf_sim::ETHERNET_ADDRESS`, but those by which the
 UE checks its own address. Its echo service answers in a frame, with the
-MAC addresses swapped and the frame's VLAN tags.
+MAC addresses swapped and the frame's VLAN tags. A frame has no ECN field:
+the G-PDUs of the session's frames are Not-ECT, and a Congestion
+Experienced mark on its uplink goes no further.
 
 ## Carry an E-RAB on S1-U
 
@@ -620,7 +622,9 @@ addresses from `ipv6_addresses`.
 An Ethernet session gets a TAP, whose frames the endpoint carries in the
 tunnel as they are. It has no address, route or rule, and Linux sends
 nothing through it by itself: an address or a bridge that a user gives it
-decides what goes into the session. The fast path carries a TAP as it
+decides what goes into the session. A frame has no ECN field: the G-PDUs
+of the TAP's frames are Not-ECT, and a Congestion Experienced mark on a
+G-PDU of its tunnel goes no further. The fast path carries a TAP as it
 carries a TUN ([below](#carry-the-tunnel-in-the-kernel)); the data path
 leaves it to the endpoint.
 
@@ -767,9 +771,8 @@ thousands of frames and lists; the TAP's reader classes what it leaves with
 `Shortcut::target_frame`. A frame shorter than 34 octets goes to the TAP's
 reader, and comes up through the endpoint, and so do the segments of a
 datagram of UDP GSO: through a TAP, which has no checksum offload, Linux
-loses their checksum when a program makes room in front of them. A frame has no ECN field: its
-G-PDUs are Not-ECT, and a Congestion Experienced mark on its downlink goes
-no further.
+loses their checksum when a program makes room in front of them. The
+programs give a frame no ECN field either.
 
 Loading the programs needs root. The program is `examples/fast_path.rs`:
 

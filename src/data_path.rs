@@ -1500,7 +1500,8 @@ pub(crate) fn carried_downlink(datagram: &[u8], outer: u8) -> Option<(u32, usize
 /// Pass Congestion Experienced of the G-PDU of `datagram` down to its inner
 /// packet (RFC 6040 §4.2): whether the packet goes on.
 fn mark(datagram: &mut [u8], outer: u8) -> bool {
-    outer != crate::datagram::CE || !crate::datagram::congested(datagram)
+    // The data path refuses a TAP: its tunnels carry IP packets.
+    outer != crate::datagram::CE || !crate::datagram::congested(datagram, |_| false)
 }
 
 #[cfg(test)]

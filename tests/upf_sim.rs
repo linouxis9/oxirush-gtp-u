@@ -18,6 +18,9 @@ use oxirush_gtp_u::{
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
+#[cfg(target_os = "linux")]
+mod outer_ecn;
+
 #[tokio::test]
 async fn rejects_wildcard_bind_addresses() {
     for address in ["0.0.0.0:0", "[::]:0", "[::ffff:0.0.0.0]:0"] {
@@ -785,6 +788,37 @@ async fn an_ethernet_session_echoes_in_frames() {
     uplink(&upf, &gnb, frame(PEER_MAC, 0x0806, &arp_reply)).await;
     uplink(&upf, &gnb, frame(PEER_MAC, 0x88cc, &[0; 32])).await;
     assert!(quiet(&gnb).await);
+}
+
+/// A frame has no ECN field (RFC 6040 is for IP in IP): an Ethernet
+/// session's uplink G-PDU marked Congestion Experienced reaches the echo
+/// service as it came, and the G-PDU of its answer is Not-ECT, whatever the
+/// first octets of a destination address, which no IP header begins.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_ethernet_session_s_frames_have_no_ecn_field() {
+    let (upf, _observed, gnb) = session_of(Session::ethernet).await;
+    outer_ecn::option(&gnb, libc::IP_TOS, 0b11);
+    outer_ecn::option(&gnb, libc::IP_RECVTOS, 1);
+    // The peer's address reads as the start of an IPv4 header of Not-ECT,
+    // of ECT(1) and of IPv6 of Not-ECT; the UE's, where the answer goes,
+    // as one of Congestion Experienced.
+    let addresses = [
+        ([0x46, 0, 0, 0, 0, 2], [0x46, 0x03, 0, 0, 0, 1]),
+        ([0x46, 0x01, 0, 0, 0, 2], [0x46, 0x03, 0, 0, 0, 1]),
+        ([0x66, 0, 0, 0, 0, 2], [0x66, 0x30, 0, 0, 0, 1]),
+    ];
+    for (peer, ue) in addresses {
+        let frame = [&peer[..], &ue, &[0x08, 0x00], &udp(b"x")].concat();
+        uplink(&upf, &gnb, frame).await;
+        let (datagram, ecn) = timeout(WAIT, outer_ecn::receive(&gnb))
+            .await
+            .unwrap_or_else(|_| panic!("no answer to a frame to {peer:02x?}"));
+        let answer = Packet::decode(&datagram).unwrap().payload;
+        assert_eq!(answer[..12], [ue, peer].concat());
+        assert_eq!(ecn, 0, "the answer to {ue:02x?}");
+    }
+    assert_eq!(upf.stats().ce_on_not_ect, 0);
 }
 
 /// An Ethernet session carries frames, of neither family of IP, and has

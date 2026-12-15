@@ -74,7 +74,9 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   from `upf_sim::ETHERNET_ADDRESS`, but a probe or an announcement of the
   UE's own address and a solicitation of duplicate address detection, and
   its echo service answers in frames, with the MAC addresses swapped and
-  the tags kept. Such a session has no TUN: `attach_tun` refuses it.
+  the tags kept. A frame has no ECN field: the session's G-PDUs are
+  Not-ECT, and a Congestion Experienced mark on its uplink goes no further.
+  Such a session has no TUN: `attach_tun` refuses it.
 - `filter`: the packet filters of a QoS rule or a TFT, with their
   components of IP and of Ethernet, and `FilterList::uplink`, which classes
   a UE's uplink packet by them to a QFI or a bearer, or discards it, as
@@ -184,7 +186,9 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   frames `TunPort` and the endpoint carry as they are. It has no address,
   route or rule, and joins the UE's VRF if it is given one. It gets the
   IPv6 settings of a TUN with IPv6 but no link-local address, so that
-  Linux sends nothing through it by itself. `DataPath::create_tun` refuses
+  Linux sends nothing through it by itself. A frame has no ECN field: the
+  G-PDUs of the TAP's frames are Not-ECT, and a Congestion Experienced mark
+  on a G-PDU of its tunnel goes no further. `DataPath::create_tun` refuses
   it with `Unsupported`.
 - The fast path carries a TAP: `FastPath::add_tun` takes one, and its
   G-PDUs carry its frames whole, with the VLAN tag that Linux holds beside

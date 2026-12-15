@@ -15,7 +15,7 @@ use crate::ReceiveStats;
 use crate::datagram::{Batch, DatagramSocket, Outcome, Taken};
 use crate::tap::{Class, Disposition, Reason, Tap, TapStats, TappedDatagram};
 #[cfg(all(target_os = "linux", feature = "tun"))]
-use crate::tun::{TunConfig, TunPort};
+use crate::tun::{Routing, TunConfig, TunPort};
 use crate::types::Teid;
 use crate::{MessageType, Packet};
 
@@ -695,6 +695,7 @@ impl Endpoint {
         }
         let key = (ran_id, session_id);
         self.shared.routes.tun_slot(key)?;
+        let frames = matches!(config.routing, Routing::UeEthernet { .. });
         let port = TunPort::create(config)?;
         let index = port.index();
         let reader = tokio::spawn(forward_tun(
@@ -702,8 +703,13 @@ impl Endpoint {
             self.shared.socket.clone(),
             self.shared.routes.clone(),
             key,
+            frames,
         ));
-        let tun = TunAttachment { port, reader };
+        let tun = TunAttachment {
+            port,
+            reader,
+            frames,
+        };
         // Linux solicits a router once the TUN has its link-local address:
         // the reader carries the solicitation in the tunnel. On an error
         // `tun` stops its reader and closes the TUN.
@@ -857,7 +863,8 @@ async fn take(receiving: &Receiving, datagram: &mut [u8], from: SocketAddr, oute
         tx,
     } = receiving;
     let tapping = tap.is_open();
-    let Taken { whole, outcome } = socket.take(datagram, from, outer, tapping).await;
+    let frames = |teid| routes.frames(teid);
+    let Taken { whole, outcome } = socket.take(datagram, from, outer, tapping, frames).await;
     let (packet, congested_not_ect) = match outcome {
         Outcome::Role {
             packet,
@@ -1032,13 +1039,14 @@ fn named(routes: &RouteTable, packet: &Packet<&[u8]>) -> Option<LocalTunnel> {
 }
 
 /// Send what Linux routes into a tunnel's TUN as the tunnel's uplink
-/// G-PDUs, until the TUN closes.
+/// G-PDUs, until the TUN closes; those of the frames of a TAP are Not-ECT.
 #[cfg(all(target_os = "linux", feature = "tun"))]
 async fn forward_tun(
     port: TunPort,
     socket: Arc<DatagramSocket>,
     routes: Arc<RouteTable>,
     key: SessionKey,
+    frames: bool,
 ) {
     let mut packet = vec![0; 65535];
     loop {
@@ -1049,7 +1057,8 @@ async fn forward_tun(
             return;
         };
         let uplink = route.uplink(&packet[..length]);
-        if let Err(error) = socket.send(&uplink, route.remote.address).await {
+        let sent = socket.send_in_tunnel(&uplink, route.remote.address, frames);
+        if let Err(error) = sent.await {
             debug!("N3 TUN {} uplink failed: {error}", port.name());
         }
     }

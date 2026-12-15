@@ -363,6 +363,12 @@ impl Sessions {
         let _entries = std::mem::take(&mut *lock(&self.entries));
     }
 
+    /// Whether the session of `uplink_teid` carries frames.
+    fn frames(&self, uplink_teid: u32) -> bool {
+        let entries = lock(&self.entries);
+        (entries.get(&uplink_teid)).is_some_and(|entry| entry.session.ethernet)
+    }
+
     fn get(&self, uplink_teid: u32) -> io::Result<Session> {
         if self.stopped.load(Ordering::Relaxed) {
             return Err(stopped());
@@ -837,7 +843,8 @@ impl fmt::Debug for UpfSimulator {
     }
 }
 
-/// Send `packet` on the downlink of `session`.
+/// Send `packet` on the downlink of `session`: the G-PDU of a frame is
+/// Not-ECT.
 async fn send_downlink<P: AsRef<[u8]>>(
     socket: &DatagramSocket,
     session: Session,
@@ -847,7 +854,7 @@ async fn send_downlink<P: AsRef<[u8]>>(
         Some(qfi) => Packet::downlink(session.downlink_teid, qfi, packet),
         None => Packet::g_pdu(session.downlink_teid, packet),
     };
-    socket.send(&downlink, session.gnb_address).await
+    (socket.send_in_tunnel(&downlink, session.gnb_address, session.ethernet)).await
 }
 
 /// The echo service's reply to an uplink T-PDU, if it answers it.
@@ -867,7 +874,8 @@ async fn receive(
     let mut buffer = vec![0; 65536];
     loop {
         let tapping = tap.is_open();
-        let Taken { whole, outcome } = match socket.receive(&mut buffer, tapping).await {
+        let frames = |teid| sessions.frames(teid);
+        let Taken { whole, outcome } = match socket.receive(&mut buffer, tapping, frames).await {
             Ok(taken) => taken,
             Err(error) => {
                 sessions.stop();

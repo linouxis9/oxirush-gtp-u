@@ -38,6 +38,8 @@ impl Route {
 pub(super) struct TunAttachment {
     pub(super) port: TunPort,
     pub(super) reader: tokio::task::JoinHandle<()>,
+    /// Whether the TUN is a TAP, whose tunnel carries frames.
+    pub(super) frames: bool,
 }
 
 #[cfg(all(target_os = "linux", feature = "tun"))]
@@ -280,6 +282,22 @@ impl RouteTable {
 
     pub(super) fn session(&self, local_teid: u32) -> Option<SessionKey> {
         lock(&self.routes).by_teid.get(&local_teid).copied()
+    }
+
+    /// Whether the tunnel of `local_teid` carries frames: its TUN is a TAP.
+    pub(super) fn frames(&self, local_teid: u32) -> bool {
+        #[cfg(all(target_os = "linux", feature = "tun"))]
+        {
+            let routes = lock(&self.routes);
+            let key = routes.by_teid.get(&local_teid);
+            key.and_then(|key| routes.tuns.get(key))
+                .is_some_and(|tun| tun.frames)
+        }
+        #[cfg(not(all(target_os = "linux", feature = "tun")))]
+        {
+            let _ = local_teid;
+            false
+        }
     }
 
     /// Returns the local TEID of the removed tunnel, whose TUN closes.

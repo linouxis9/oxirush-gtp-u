@@ -24,12 +24,14 @@ pub(crate) fn of(packet: &[u8]) -> u8 {
 /// Apply RFC 6040 §4.2 to the G-PDU of `datagram`, whose outer ECN field is
 /// Congestion Experienced: an inner packet that is ECT(0) or ECT(1) takes the
 /// mark, IPv4 with its header checksum brought up to date (RFC 1624). Whether
-/// the inner packet is IP and not ECN-capable, which the endpoint drops.
-pub(crate) fn congested(datagram: &mut [u8]) -> bool {
+/// the inner packet is IP and not ECN-capable, which the endpoint drops. A
+/// G-PDU of a tunnel whose local TEID `frames` says carries frames is left
+/// as it is: a frame has no ECN field.
+pub(crate) fn congested(datagram: &mut [u8], frames: impl Fn(u32) -> bool) -> bool {
     let Ok(packet) = Packet::decode_borrowed(datagram) else {
         return false;
     };
-    if packet.message_type != MessageType::G_PDU {
+    if packet.message_type != MessageType::G_PDU || frames(packet.teid) {
         return false;
     }
     let inner = packet.payload;
@@ -301,14 +303,14 @@ mod tests {
         // ECT(1) and ECT(0) take the mark, with a checksum that adds up.
         for ecn in [0b01, 0b10] {
             let mut datagram = g_pdu(ipv4(ecn));
-            assert!(!congested(&mut datagram));
+            assert!(!congested(&mut datagram, |_| false));
             let inner = Packet::decode(&datagram).unwrap().payload;
             assert_eq!(inner, ipv4(CE));
         }
         let mut marked = g_pdu(ipv4(CE));
-        assert!(!congested(&mut marked));
+        assert!(!congested(&mut marked, |_| false));
         assert_eq!(Packet::decode(&marked).unwrap().payload, ipv4(CE));
-        assert!(congested(&mut g_pdu(ipv4(0))));
+        assert!(congested(&mut g_pdu(ipv4(0)), |_| false));
 
         let ipv6 = |ecn: u8| {
             let mut packet = vec![0x60, ecn << 4, 0, 0, 0, 0, 59, 64];
@@ -317,17 +319,17 @@ mod tests {
             packet
         };
         let mut datagram = g_pdu(ipv6(0b10));
-        assert!(!congested(&mut datagram));
+        assert!(!congested(&mut datagram, |_| false));
         assert_eq!(Packet::decode(&datagram).unwrap().payload, ipv6(CE));
-        assert!(congested(&mut g_pdu(ipv6(0))));
+        assert!(congested(&mut g_pdu(ipv6(0)), |_| false));
 
         // Not an IP packet, and not a G-PDU: neither marked nor dropped.
         let mut other = g_pdu(vec![0x12; 30]);
         let before = other.clone();
-        assert!(!congested(&mut other));
+        assert!(!congested(&mut other, |_| false));
         assert_eq!(other, before);
         let mut echo = Packet::echo_request(1).encode().unwrap();
-        assert!(!congested(&mut echo));
+        assert!(!congested(&mut echo, |_| false));
     }
 
     /// Each socket reads the outer ECN field of what it receives, and sends
@@ -367,8 +369,10 @@ mod tests {
                 for tapping in [false, true] {
                     let sent = g_pdu(ipv4(inner));
                     send(&peer, &sent, at, CE).await.unwrap();
-                    let Taken { whole, outcome } =
-                        socket.receive(&mut buffer, tapping).await.unwrap();
+                    let Taken { whole, outcome } = socket
+                        .receive(&mut buffer, tapping, |_| false)
+                        .await
+                        .unwrap();
                     let Outcome::Role {
                         packet,
                         congested_not_ect,

@@ -135,6 +135,7 @@ fn encap_frame(fast_path: &FastPath, tap: u32, frame: &[u8]) -> Done {
             Done::Reader
         }
         (TC_ACT_REDIRECT, out, _) => {
+            assert_eq!(out[14 + 1] & 0b11, 0, "a frame's G-PDU is not Not-ECT");
             let gtp = 14 + 20 + 8;
             let teid = u32::from_be_bytes(out[gtp + 4..gtp + 8].try_into().unwrap());
             let with_container = out[gtp] & 0x04 != 0;
@@ -431,6 +432,11 @@ fn a_frame_without_its_short_cut_goes_to_the_reader_as_it_left_the_tap() {
 
 /// A G-PDU from 192.0.2.2 to 127.0.0.1 for TEID `teid`, around `payload`.
 fn g_pdu_of(teid: u32, payload: &[u8]) -> Vec<u8> {
+    g_pdu_marked(teid, payload, 0)
+}
+
+/// [`g_pdu_of`] with outer ECN field `ecn`.
+fn g_pdu_marked(teid: u32, payload: &[u8], ecn: u8) -> Vec<u8> {
     let mut gtp = vec![0x30, 0xff];
     gtp.extend((payload.len() as u16).to_be_bytes());
     gtp.extend(teid.to_be_bytes());
@@ -440,7 +446,7 @@ fn g_pdu_of(teid: u32, payload: &[u8]) -> Vec<u8> {
     udp.extend([0, 0]);
     udp.extend(gtp);
     let mut ip = vec![
-        0x45, 0, 0, 0, 0, 0, 0, 0, 64, 17, 0, 0, 192, 0, 2, 2, 127, 0, 0, 1,
+        0x45, ecn, 0, 0, 0, 0, 0, 0, 64, 17, 0, 0, 192, 0, 2, 2, 127, 0, 0, 1,
     ];
     ip[2..4].copy_from_slice(&(20 + udp.len() as u16).to_be_bytes());
     let sum = (ip.chunks(2)).fold(0u32, |sum, word| {
@@ -454,7 +460,8 @@ fn g_pdu_of(teid: u32, payload: &[u8]) -> Vec<u8> {
 }
 
 /// `decap` hands a TAP the frame of its tunnel's G-PDU, tags and all, and
-/// leaves to userspace a frame shorter than the programs carry and a
+/// as it came under Congestion Experienced, which a frame does not take;
+/// it leaves to userspace a frame shorter than the programs carry and a
 /// G-PDU with octets after it.
 #[test]
 #[ignore = "needs root"]
@@ -491,6 +498,12 @@ fn decap_hands_a_tap_the_frame_of_its_tunnel() {
             let (verdict, out, _) = run(fd, &g_pdu_of(1, &frame), 0);
             assert_eq!((verdict, out), (TC_ACT_REDIRECT, frame));
         }
+        // To addresses that read as an IPv4 header of Not-ECT and of ECT(1).
+        for destination in [[0x46, 0, 0, 0, 0, 1], [0x46, 1, 0, 0, 0, 1]] {
+            let frame = [&destination[..], &MACS[1], &[0x08, 0x00], &packet].concat();
+            let (verdict, out, _) = run(fd, &g_pdu_marked(1, &frame, 0b11), 0);
+            assert_eq!((verdict, out), (TC_ACT_REDIRECT, frame));
+        }
         let short = [&MACS[0][..], &MACS[1], &[0x88, 0xcc], &[0; 19]].concat();
         let trailed = [
             g_pdu_of(
@@ -504,7 +517,7 @@ fn decap_hands_a_tap_the_frame_of_its_tunnel() {
             let (verdict, out, _) = run(fd, &g_pdu, 0);
             assert_eq!((verdict, out), (u32::MAX, g_pdu));
         }
-        assert_eq!(fast_path.stats().downlink_packets, 2);
+        assert_eq!(fast_path.stats().downlink_packets, 4);
     });
 }
 

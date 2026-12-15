@@ -260,9 +260,16 @@ pub(crate) fn corpus(most: usize) -> Vec<(Shortcut, Vec<Vec<u8>>)> {
     lists
 }
 
-/// The MAC addresses of the frames here.
+/// The MAC addresses of the frames here. The last reads as the first
+/// octets of an IPv4 header of Congestion Experienced, which a frame does
+/// not have.
 #[cfg(feature = "ebpf")]
-pub(crate) const MACS: [[u8; 6]; 3] = [[2, 0, 0, 0, 0, 1], [2, 0, 0, 0, 0, 0xfe], [0xff; 6]];
+pub(crate) const MACS: [[u8; 6]; 4] = [
+    [2, 0, 0, 0, 0, 1],
+    [2, 0, 0, 0, 0, 0xfe],
+    [0xff; 6],
+    [0x46, 3, 0, 0, 0, 2],
+];
 #[cfg(feature = "ebpf")]
 const VIDS: [u16; 3] = [7, 100, 4095];
 

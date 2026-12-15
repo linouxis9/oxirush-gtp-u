@@ -19,6 +19,8 @@ use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
 use oxirush_gtp_u::{Endpoint, ExtensionHeader, Packet, RemoteTunnel};
 use tokio::process::Command;
 
+mod outer_ecn;
+
 /// The ICMP Echo messages of the tests, which Linux answers.
 mod icmp {
     use std::net::Ipv4Addr;
@@ -953,6 +955,77 @@ async fn a_tap_joins_the_ue_s_vrf_without_a_route() {
     drop(port);
     assert!(gone("oxt2"));
     assert!(gone("oxr3"));
+}
+
+/// A frame has no ECN field (RFC 6040 is for IP in IP): a downlink G-PDU
+/// marked Congestion Experienced gives the tunnel's TAP its frame as it
+/// came, and the uplink G-PDUs of the TAP's frames are Not-ECT, whatever the
+/// first octets of a destination address, which no IP header begins.
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN"]
+async fn a_tap_s_frames_cross_the_tunnel_without_an_ecn_field() {
+    isolate();
+    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (gnb, _received) = Endpoint::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x1001);
+    let teid = gnb.install(1, 1, remote, None).unwrap();
+    let routing = Routing::UeEthernet { vrf: None };
+    gnb.attach_tun(1, 1, TunConfig::new("oxt4", routing))
+        .unwrap();
+    ip(&["addr", "add", "198.19.3.1/24", "dev", "oxt4"]);
+    let ue = tokio::net::UdpSocket::bind("198.19.3.1:5000")
+        .await
+        .unwrap();
+    let server = "198.19.3.2:4000".parse().unwrap();
+    outer_ecn::option(&peer, libc::IP_TOS, 0b11);
+    outer_ecn::option(&peer, libc::IP_RECVTOS, 1);
+    let mac = |octets: [u8; 6]| octets.map(|octet| format!("{octet:02x}")).join(":");
+    // The TAP's address reads as the start of an IPv4 header of Not-ECT, of
+    // ECT(1) and of IPv6 of Not-ECT; the server's, where the uplink goes,
+    // as one of Congestion Experienced.
+    let addresses = [
+        ([0x46, 0, 0, 0, 0, 1], [0x46, 0x03, 0, 0, 0, 2]),
+        ([0x46, 0x01, 0, 0, 0, 1], [0x46, 0x03, 0, 0, 0, 2]),
+        ([0x66, 0, 0, 0, 0, 1], [0x66, 0x30, 0, 0, 0, 2]),
+    ];
+    for (tap, neighbour) in addresses {
+        ip(&["link", "set", "dev", "oxt4", "address", &mac(tap)]);
+        let packet = oxirush_gtp_u::ip::udp(server, "198.19.3.1:5000".parse().unwrap(), b"down");
+        let frame = [&tap[..], &neighbour, &[0x08, 0x00], &packet.unwrap()].concat();
+        let downlink = Packet::g_pdu(teid, frame).encode().unwrap();
+        peer.send_to(&downlink, gnb.local_addr().unwrap())
+            .await
+            .unwrap();
+        let mut buffer = [0u8; 64];
+        let (size, _) = tokio::time::timeout(Duration::from_secs(3), ue.recv_from(&mut buffer))
+            .await
+            .unwrap_or_else(|_| panic!("no frame to {tap:02x?} in the TAP"))
+            .unwrap();
+        assert_eq!(&buffer[..size], b"down");
+
+        let neighbour = mac(neighbour);
+        let arguments = [
+            "198.19.3.2",
+            "lladdr",
+            &neighbour,
+            "dev",
+            "oxt4",
+            "nud",
+            "permanent",
+        ];
+        ip(&[&["neigh", "replace"][..], &arguments].concat());
+        ue.send_to(b"up", server).await.unwrap();
+        let (datagram, ecn) =
+            tokio::time::timeout(Duration::from_secs(3), outer_ecn::receive(&peer))
+                .await
+                .expect("no uplink G-PDU");
+        let frame = Packet::decode(&datagram).unwrap().payload;
+        assert_eq!(&frame[frame.len() - 2..], b"up");
+        assert_eq!(ecn, 0, "the uplink to {neighbour}");
+    }
+    assert_eq!(gnb.stats().ce_on_not_ect, 0);
 }
 
 #[tokio::test]

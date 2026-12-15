@@ -218,6 +218,7 @@ impl DatagramSocket {
         &self,
         buffer: &'a mut [u8],
         tapping: bool,
+        frames: impl Fn(u32) -> bool,
     ) -> io::Result<Taken<'a>> {
         let (size, from, outer) = loop {
             match self.receive_ecn(buffer).await {
@@ -226,7 +227,7 @@ impl DatagramSocket {
                 Err(error) => return Err(error),
             }
         };
-        Ok(self.take(&mut buffer[..size], from, outer, tapping).await)
+        Ok((self.take(&mut buffer[..size], from, outer, tapping, frames)).await)
     }
 
     /// Read into `batch` the datagrams that wait, at least one; each then
@@ -243,20 +244,23 @@ impl DatagramSocket {
 
     /// Take `datagram`, from `from` with outer ECN field `outer`: as
     /// [`receive`](Self::receive) does after its read. Where `tapping`, the
-    /// datagram as it was received is kept for the tap.
+    /// datagram as it was received is kept for the tap. `frames` says
+    /// whether the tunnel of a local TEID carries frames, which have no ECN
+    /// field: it is asked of a G-PDU marked Congestion Experienced alone.
     pub(crate) async fn take<'a>(
         &self,
         datagram: &'a mut [u8],
         from: SocketAddr,
         outer: u8,
         tapping: bool,
+        frames: impl Fn(u32) -> bool,
     ) -> Taken<'a> {
         self.counters
             .received_datagrams
             .fetch_add(1, Ordering::Relaxed);
         let marked = outer == ecn::CE;
         let received = (tapping && marked).then(|| datagram.to_vec());
-        let congested_not_ect = marked && ecn::congested(datagram);
+        let congested_not_ect = marked && ecn::congested(datagram, frames);
         let datagram: &'a [u8] = datagram;
         let taken = |outcome| Taken {
             whole: Whole {
@@ -311,12 +315,24 @@ impl DatagramSocket {
         packet: &Packet<P>,
         to: SocketAddr,
     ) -> io::Result<()> {
+        self.send_in_tunnel(packet, to, false).await
+    }
+
+    /// Send `packet` to `to` as [`send`](Self::send) does, of a tunnel that
+    /// carries frames where `frames`: a frame has no ECN field, and its
+    /// G-PDU is Not-ECT.
+    pub(crate) async fn send_in_tunnel<P: AsRef<[u8]>>(
+        &self,
+        packet: &Packet<P>,
+        to: SocketAddr,
+        frames: bool,
+    ) -> io::Result<()> {
         let bytes = packet
             .encode()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let to = self.destination(to);
         let ecn = match packet.message_type {
-            MessageType::G_PDU => ecn::of(packet.payload.as_ref()),
+            MessageType::G_PDU if !frames => ecn::of(packet.payload.as_ref()),
             _ => 0,
         };
         #[cfg(target_os = "linux")]
@@ -439,7 +455,7 @@ mod tests {
             .unwrap();
         let mut buffer = [0; 64];
         let payload_start = buffer.as_ptr().wrapping_add(8);
-        let taken = socket.receive(&mut buffer, false).await.unwrap();
+        let taken = socket.receive(&mut buffer, false, |_| false).await.unwrap();
         let Outcome::Role { packet, .. } = taken.outcome else {
             panic!("a G-PDU for the role");
         };
@@ -465,7 +481,7 @@ mod tests {
         let (ended, end) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut buffer = [0; 64];
-            let received = runtime().block_on(socket.receive(&mut buffer, false));
+            let received = runtime().block_on(socket.receive(&mut buffer, false, |_| false));
             let _ = ended.send(received.map(|_| ()));
         });
         let received = end.recv_timeout(std::time::Duration::from_secs(10));
