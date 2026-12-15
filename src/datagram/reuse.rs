@@ -149,8 +149,8 @@ pub(crate) fn attach(socket: &impl AsRawFd, program: &[libc::sock_filter]) -> io
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::UdpSocket;
     use crate::Packet;
+    use std::net::UdpSocket;
     use std::time::Duration;
 
     fn receive(socket: &OwnedFd) -> Option<Vec<u8>> {

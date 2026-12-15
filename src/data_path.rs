@@ -209,8 +209,8 @@ struct Address {
     local: SocketAddr,
     ipv6: bool,
     /// A socket of the threads, which detaches the group's program when the
-    /// data path goes.
-    member: Arc<OwnedFd>,
+    /// data path goes, while a thread holds it.
+    member: std::sync::Weak<OwnedFd>,
 }
 
 /// The userspace data path of a gNB's or an eNB's tunnels. Dropping it
@@ -285,7 +285,7 @@ impl DataPath {
         addresses.push(Address {
             local,
             ipv6: local.is_ipv6(),
-            member: sockets[0].clone(),
+            member: Arc::downgrade(&sockets[0]),
         });
         Ok(())
     }
@@ -416,7 +416,10 @@ impl Drop for DataPath {
         // The endpoints' sockets get every datagram again before the
         // threads' sockets close.
         for address in lock(&self.addresses).iter() {
-            if let Err(error) = reuse::attach(&*address.member, &reuse::to_first()) {
+            let Some(member) = address.member.upgrade() else {
+                continue;
+            };
+            if let Err(error) = reuse::attach(&*member, &reuse::to_first()) {
                 warn!("data path of {}: {error}", address.local);
             }
         }
@@ -718,6 +721,7 @@ impl Worker {
         let fd = socket.as_raw_fd();
         let left = left.clone();
         let (mut carried, mut leaving, mut errors) = (0, 0, 0);
+        let mut gone = false;
         let mut write = |queue: RawFd, packet: &[u8]| {
             // SAFETY: a packet to a TUN's queue.
             if unsafe { libc::write(queue, packet.as_ptr().cast(), packet.len()) } < 0 {
@@ -756,18 +760,27 @@ impl Worker {
                         self.coalescer
                             .push(queue, &datagram[start..], uso, &mut write);
                     }
-                    _ => {
-                        leaving += 1;
-                        if left.try_send((datagram.to_vec(), from, outer)).is_err() {
+                    _ => match left.try_send((datagram.to_vec(), from, outer)) {
+                        Ok(()) => leaving += 1,
+                        Err(channel::error::TrySendError::Full(_)) => {
+                            leaving += 1;
                             add(&self.counters.left_drops, 1);
                         }
-                    }
+                        // The endpoint shut down, and reads nothing.
+                        Err(channel::error::TrySendError::Closed(_)) => gone = true,
+                    },
                 }
             }
             self.coalescer.flush(&mut write);
             if count < crate::datagram::DATAGRAMS {
                 break;
             }
+        }
+        if gone {
+            // Its socket closes: the address is free once the endpoint's
+            // closes too.
+            self.unwatch(fd);
+            self.sockets[endpoint] = None;
         }
         add(&self.counters.downlink_packets, carried);
         add(&self.counters.downlink_left, leaving);
@@ -1122,6 +1135,39 @@ mod tests {
             let data_path = DataPath::new().unwrap();
             data_path.add_endpoint(&gnb).unwrap();
             reuse::member(local).unwrap();
+        });
+    }
+
+    /// What the threads read for an endpoint that shut down is not counted
+    /// as dropped, and its address is free once the endpoint is gone.
+    #[test]
+    fn an_endpoint_that_shuts_down_leaves_its_address() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (gnb, received) = crate::Endpoint::bind("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
+            let local = gnb.local_addr().unwrap();
+            let data_path = DataPath::new().unwrap();
+            data_path.add_endpoint(&gnb).unwrap();
+            gnb.shutdown().await.unwrap();
+            drop((gnb, received));
+            let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            // A G-PDU for each thread.
+            for teid in 0..2 * data_path.threads() as u32 {
+                let g_pdu = Packet::g_pdu(teid, b"late".to_vec());
+                peer.send_to(&g_pdu.encode().unwrap(), local).unwrap();
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while std::net::UdpSocket::bind(local).is_err() {
+                assert!(std::time::Instant::now() < deadline, "{local} still bound");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let stats = data_path.stats();
+            assert_eq!((stats.left_drops, stats.threads_ended), (0, 0), "{stats:?}");
         });
     }
 
