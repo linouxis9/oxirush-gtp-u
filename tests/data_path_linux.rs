@@ -206,6 +206,49 @@ async fn the_data_path_leaves_and_carries_what_the_programs_do() {
     assert_eq!(data_path.stats().downlink_packets, count);
 }
 
+/// The End Marker of a tunnel that no TUN short-cuts reaches the endpoint's
+/// receiver after the G-PDUs that came before it, as on one socket.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs CAP_NET_ADMIN"]
+async fn an_end_marker_comes_after_the_g_pdus_of_its_tunnel() {
+    isolate();
+    let (gnb, mut received) = Endpoint::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let local = gnb.local_addr().unwrap();
+    let data_path = DataPath::new().unwrap();
+    data_path.add_endpoint(&gnb).unwrap();
+    let peer = UdpSocket::bind("127.0.0.9:0").await.unwrap();
+    let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x3001);
+    for round in 0..20u8 {
+        let teid = gnb.install(1, round + 1, remote, None).unwrap();
+        // More than a task of Tokio takes before it yields (128), fewer than
+        // the receiver holds (256).
+        for index in 0..200u16 {
+            let g_pdu = Packet::g_pdu(teid, index.to_be_bytes().to_vec());
+            peer.send_to(&g_pdu.encode().unwrap(), local).await.unwrap();
+        }
+        peer.send_to(&Packet::end_marker(teid).encode().unwrap(), local)
+            .await
+            .unwrap();
+        for index in 0..=200u16 {
+            let message = timeout(Duration::from_secs(3), received.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if index < 200 {
+                assert_eq!(message.packet.payload, index.to_be_bytes(), "round {round}");
+            } else {
+                assert_eq!(
+                    message.packet.message_type,
+                    oxirush_gtp_u::MessageType::END_MARKER,
+                    "round {round}"
+                );
+            }
+        }
+    }
+}
+
 /// A TCP stream both ways through a tunnel of the data path, behind an N3
 /// of 1,500 octets: Linux gives the data path its segments joined, which it
 /// cuts into G-PDUs that each fit N3, and the data path gives Linux the

@@ -50,9 +50,10 @@
 //! TUN of several queues, `IFF_MULTI_QUEUE`), and carries both ways: what
 //! its socket receives to its queue of the TUN, and what its queues give to
 //! its socket. A program on the sockets of each address picks the socket of
-//! each datagram: the endpoint's for a message that is not a G-PDU, and for
-//! a G-PDU the socket of a thread by its TEID, so that a tunnel's G-PDUs
-//! keep their order. Linux hands a flow's uplink to the queue that its
+//! each datagram: the endpoint's for a message that is neither a G-PDU nor
+//! an End Marker, and for those the socket of a thread by their TEID. A
+//! thread passes what it leaves of them to the endpoint through one queue,
+//! so that a tunnel's G-PDUs and its End Marker keep their order. Linux hands a flow's uplink to the queue that its
 //! downlink came to, so both ways of a flow keep to one thread.
 //!
 //! # What it leaves

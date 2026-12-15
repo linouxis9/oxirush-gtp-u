@@ -51,7 +51,7 @@ aya = { version = "0.14", optional = true }
 
 [dev-dependencies]
 proptest = "1.5"
-tokio = { version = "1.38", features = ["io-util", "macros", "net", "process", "rt", "sync", "test-util", "time"] }
+tokio = { version = "1.38", features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 libc = "0.2.171"

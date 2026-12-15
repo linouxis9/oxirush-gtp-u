@@ -100,9 +100,9 @@ pub(crate) fn socket_address(address: SocketAddr) -> (libc::sockaddr_storage, li
 
 /// The program that picks, among the sockets of an address, that of each
 /// datagram (`SO_ATTACH_REUSEPORT_CBPF`): the first socket, the endpoint's,
-/// for a message that is not a G-PDU, and for a G-PDU socket 1 + its TEID
-/// modulo `threads`, so that a tunnel's G-PDUs keep to one socket, in their
-/// order. Linux runs it on the UDP payload; a datagram too short for the
+/// for a message that is neither a G-PDU nor an End Marker, and for those
+/// socket 1 + their TEID modulo `threads`, so that a tunnel's G-PDUs and its
+/// End Marker keep to one socket, in their order. Linux runs it on the UDP payload; a datagram too short for the
 /// octets that it reads goes to the first socket.
 pub(crate) fn by_teid(threads: u32) -> Vec<libc::sock_filter> {
     let op = |code: u32, jt: u8, jf: u8, k: u32| libc::sock_filter {
@@ -112,9 +112,10 @@ pub(crate) fn by_teid(threads: u32) -> Vec<libc::sock_filter> {
         k,
     };
     vec![
-        // The message type.
+        // The message type: a G-PDU or an End Marker.
         op(libc::BPF_LD | libc::BPF_B | libc::BPF_ABS, 0, 0, 1),
-        op(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, 1, 0, 0xff),
+        op(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, 2, 0, 0xff),
+        op(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, 1, 0, 0xfe),
         op(libc::BPF_RET | libc::BPF_K, 0, 0, 0),
         // The TEID.
         op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 4),
@@ -176,8 +177,8 @@ mod tests {
     }
 
     /// An address that a socket holds is refused, and the sockets that join
-    /// it get the G-PDUs of a TEID each by the TEID, in their order, and the
-    /// first socket every other message.
+    /// it get the G-PDUs and the End Marker of a TEID each by the TEID, in
+    /// their order, and the first socket every other message.
     #[test]
     fn the_sockets_of_an_address_get_the_g_pdus_of_their_teids() {
         let first = bind_shared("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -197,6 +198,8 @@ mod tests {
                 let g_pdu = Packet::g_pdu(teid, vec![index; 20]).encode().unwrap();
                 peer.send_to(&g_pdu, address).unwrap();
             }
+            let end_marker = Packet::end_marker(teid).encode().unwrap();
+            peer.send_to(&end_marker, address).unwrap();
         }
         peer.send_to(&Packet::echo_request(1).encode().unwrap(), address)
             .unwrap();
@@ -207,6 +210,12 @@ mod tests {
                 let g_pdu = Packet::decode(&receive(socket).unwrap()).unwrap();
                 assert_eq!((g_pdu.teid, g_pdu.payload), (teid, vec![index; 20]));
             }
+            // The End Marker after the G-PDUs of its tunnel, on their socket.
+            let end_marker = Packet::decode(&receive(socket).unwrap()).unwrap();
+            assert_eq!(
+                (end_marker.message_type, end_marker.teid),
+                (crate::MessageType::END_MARKER, teid)
+            );
         }
         assert!(members.iter().all(|socket| receive(socket).is_none()));
         let echo = Packet::decode(&receive(&first).unwrap()).unwrap();
