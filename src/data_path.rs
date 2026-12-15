@@ -113,10 +113,10 @@ pub struct DataPathStats {
     /// G-PDUs whose packets the threads wrote to TUNs.
     pub downlink_packets: u64,
     /// Packets of TUNs that the threads left to the TUNs' readers, but for
-    /// those dropped (`left_drops`).
+    /// those dropped (`uplink_drops`).
     pub uplink_left: u64,
     /// Datagrams that the threads left to the endpoints, but for those
-    /// dropped (`left_drops`).
+    /// dropped (`downlink_drops`).
     pub downlink_left: u64,
     /// Packets that Linux gave the threads joined (TSO, USO), which they
     /// cut.
@@ -124,11 +124,13 @@ pub struct DataPathStats {
     /// Packets that the threads wrote to TUNs joined, as Linux's GRO joins
     /// them.
     pub downlink_joined: u64,
-    /// What the threads left and dropped: the reader of the TUN, or the
-    /// endpoint, was that far behind.
-    pub left_drops: u64,
-    /// Packets that a TUN or a socket did not take.
-    pub errors: u64,
+    /// Uplink packets that the threads dropped: a socket did not take
+    /// them, or the TUN's reader that they were left to was that far
+    /// behind.
+    pub uplink_drops: u64,
+    /// Downlink packets that the threads dropped: a TUN did not take them,
+    /// or the endpoint that they were left to was that far behind.
+    pub downlink_drops: u64,
     /// Threads that ended before the data path, by a fault that the log
     /// names. The endpoints then get every datagram, but the queues of the
     /// TUNs that such a thread read are no longer read.
@@ -143,8 +145,8 @@ struct Counters {
     downlink_left: AtomicU64,
     uplink_joined: AtomicU64,
     downlink_joined: AtomicU64,
-    left_drops: AtomicU64,
-    errors: AtomicU64,
+    uplink_drops: AtomicU64,
+    downlink_drops: AtomicU64,
     threads_ended: AtomicU64,
 }
 
@@ -436,8 +438,8 @@ impl DataPath {
             downlink_left: c.downlink_left.load(Ordering::Relaxed),
             uplink_joined: c.uplink_joined.load(Ordering::Relaxed),
             downlink_joined: c.downlink_joined.load(Ordering::Relaxed),
-            left_drops: c.left_drops.load(Ordering::Relaxed),
-            errors: c.errors.load(Ordering::Relaxed),
+            uplink_drops: c.uplink_drops.load(Ordering::Relaxed),
+            downlink_drops: c.downlink_drops.load(Ordering::Relaxed),
             threads_ended: c.threads_ended.load(Ordering::Relaxed),
         }
     }
@@ -803,7 +805,7 @@ impl Worker {
                     _ => match left.try_send((datagram.to_vec(), from, outer)) {
                         Ok(()) => leaving += 1,
                         Err(channel::error::TrySendError::Full(_)) => {
-                            add(&self.counters.left_drops, 1);
+                            add(&self.counters.downlink_drops, 1);
                         }
                         // The endpoint shut down, and reads nothing.
                         Err(channel::error::TrySendError::Closed(_)) => gone = true,
@@ -827,7 +829,7 @@ impl Worker {
             &self.counters.downlink_joined,
             std::mem::take(&mut self.coalescer.joined),
         );
-        add(&self.counters.errors, errors);
+        add(&self.counters.downlink_drops, errors);
     }
 
     /// Carry what queue `tun` has.
@@ -933,7 +935,7 @@ impl Worker {
         }
         let (sent, unsent) = send(socket, &self.packets, &self.cut, &self.messages, uplink.to);
         add(&self.counters.uplink_packets, sent as u64);
-        add(&self.counters.errors, unsent as u64);
+        add(&self.counters.uplink_drops, unsent as u64);
     }
 
     /// Leave the packets of TUN `tun` that the thread read to the TUN's
@@ -960,7 +962,7 @@ impl Worker {
                 offset += length;
                 match queue.left.try_send(packet) {
                     Ok(()) => add(&self.counters.uplink_left, 1),
-                    Err(_) => add(&self.counters.left_drops, 1),
+                    Err(_) => add(&self.counters.uplink_drops, 1),
                 }
             }
         }
@@ -1277,7 +1279,46 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             let stats = data_path.stats();
-            assert_eq!((stats.left_drops, stats.threads_ended), (0, 0), "{stats:?}");
+            assert_eq!(
+                (stats.downlink_drops, stats.threads_ended),
+                (0, 0),
+                "{stats:?}"
+            );
+        });
+    }
+
+    /// What the threads leave to an endpoint that is that far behind is a
+    /// downlink drop.
+    #[test]
+    fn what_an_endpoint_does_not_take_is_a_downlink_drop() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (gnb, _received) = crate::Endpoint::bind("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
+            let local = gnb.local_addr().unwrap();
+            let data_path = DataPath::new().unwrap();
+            data_path.add_endpoint(&gnb).unwrap();
+            // The task that hands the endpoint what the threads left does
+            // not run until this one waits: their queue fills.
+            let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let g_pdu = Packet::g_pdu(7, b"no tunnel".to_vec()).encode().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while data_path.stats().downlink_drops == 0 {
+                for _ in 0..1000 {
+                    let _ = peer.send_to(&g_pdu, local);
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{:?}",
+                    data_path.stats()
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(data_path.stats().uplink_drops, 0);
         });
     }
 

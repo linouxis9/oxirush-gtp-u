@@ -374,7 +374,11 @@ async fn tcp_stream(tun_mtu: Option<u32>) {
     assert!(sent == echoed, "TCP data changed in the tunnel");
     server.await.unwrap();
     let stats = data_path.stats();
-    assert_eq!((stats.errors, stats.left_drops), (0, 0), "{stats:?}");
+    assert_eq!(
+        (stats.uplink_drops, stats.downlink_drops),
+        (0, 0),
+        "{stats:?}"
+    );
     // 4 MiB each way, in G-PDUs of at most 1,500 octets of packet.
     assert!(
         stats.uplink_packets > 2700 && stats.downlink_packets > 2700,
