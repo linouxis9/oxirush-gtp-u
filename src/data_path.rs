@@ -477,6 +477,8 @@ struct Worker {
     lengths: Vec<usize>,
     messages: Vec<Message>,
     coalescer: offload::Coalescer,
+    /// The TUN of each datagram of a read, and where its packet starts.
+    found: Vec<Option<(u32, usize)>>,
     /// Whether the data path stopped the thread: a thread that ends
     /// otherwise is counted, and gives the endpoints every datagram.
     stopped: bool,
@@ -571,6 +573,7 @@ impl Worker {
             lengths: Vec::new(),
             messages: Vec::new(),
             coalescer: offload::Coalescer::new(),
+            found: Vec::with_capacity(crate::datagram::DATAGRAMS),
             stopped: false,
         };
         worker.watch(worker.wake.as_raw_fd(), WAKE)?;
@@ -729,11 +732,21 @@ impl Worker {
                     break;
                 }
             };
-            let tables = self.tables.read().unwrap_or_else(|e| e.into_inner());
-            for (datagram, from, outer) in self.batch.datagrams() {
-                let queue = carried_downlink(datagram, outer).and_then(|(teid, start)| {
-                    let tun = tables.downlinks.get(&(endpoint, teid))?;
-                    let queue = self.tuns.get(tun)?;
+            // The TUN of each datagram, under the lock for no longer: the
+            // writes to the TUNs run Linux's receive path.
+            self.found.clear();
+            {
+                let tables = self.tables.read().unwrap_or_else(|e| e.into_inner());
+                for (datagram, _, outer) in self.batch.datagrams() {
+                    self.found
+                        .push(carried_downlink(datagram, outer).and_then(|(teid, start)| {
+                            Some((*tables.downlinks.get(&(endpoint, teid))?, start))
+                        }));
+                }
+            }
+            for ((datagram, from, outer), found) in self.batch.datagrams().zip(&self.found) {
+                let queue = found.and_then(|(tun, start)| {
+                    let queue = self.tuns.get(&tun)?;
                     Some((queue.fd, queue.uso, start))
                 });
                 match queue {
@@ -750,7 +763,6 @@ impl Worker {
                     }
                 }
             }
-            drop(tables);
             self.coalescer.flush(&mut write);
             if count < crate::datagram::DATAGRAMS {
                 break;
