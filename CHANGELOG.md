@@ -110,9 +110,10 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   table of devices by index that hold the stage's near end and the N3
   interfaces of the fast path. Linux looks those up by their index for
   every packet of the uplink, in a chain of the index's last octet, newest
-  device first: they were last in chains that grew with the UEs. A TUN or a
-  VRF that Linux gives an index of such a chain goes, and the next one
-  takes the next free index. With 10,000 UEs, each a TUN in its own VRF,
+  device first: they were last in chains that grew with the UEs. A TUN
+  that Linux gives an index of such a chain goes, and the next one takes the
+  next free index. A VRF is made once, at an index of its own off those
+  chains, far above the indexes that Linux gives. With 10,000 UEs, each a TUN in its own VRF,
   the uplink of 64 B on one host went from 0.73 Mpps to the 1.9 Mpps that
   the generators sent, at 2.5 to 2.7 µs of CPU a packet against 9.0 to 9.1.
 - A TUN that closes and a VRF that goes are removed by a thread of the

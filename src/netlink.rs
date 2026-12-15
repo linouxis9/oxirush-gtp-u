@@ -4,7 +4,7 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use netlink_packet_core::{
@@ -365,9 +365,11 @@ impl Netlink {
         self.request(RouteNetlinkMessage::SetLink(message), 0)
     }
 
-    /// Create VRF `name` for `table` and return its index.
-    pub fn add_vrf(&mut self, name: &str, table: u32) -> io::Result<u32> {
+    /// Create VRF `name` for `table` at `index`, or at the index that Linux
+    /// gives where it is 0, and return its index.
+    pub fn add_vrf(&mut self, name: &str, table: u32, index: u32) -> io::Result<u32> {
         let mut message = LinkMessage::default();
+        message.header.index = index;
         message
             .attributes
             .push(LinkAttribute::IfName(name.to_owned()));
@@ -893,9 +895,38 @@ pub(crate) fn chain_kept(index: u32) -> bool {
     KEPT_CHAINS[(chain / 64) as usize].load(Ordering::Relaxed) & 1 << (chain % 64) != 0
 }
 
-/// The devices that the crate makes, at most, for one TUN or VRF of a chain
-/// that no one kept: Linux gives each the next free index, and the last
-/// stays on its chain whatever it is.
+/// The index at which to make a device that the crate makes by netlink, off
+/// every chain that [`keep_chain`] kept: the next of a range of this
+/// process, far above the indexes that Linux gives, which stay for the TUNs.
+/// 0, the index that Linux gives, while no chain is kept.
+pub(crate) fn free_index() -> u32 {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    if KEPT_CHAINS
+        .iter()
+        .all(|chains| chains.load(Ordering::Relaxed) == 0)
+    {
+        return 0;
+    }
+    // A start of its own for each process: two processes in a namespace
+    // seldom ask for the same index.
+    use std::hash::{BuildHasher, Hasher};
+    let start = 0x2000_0000
+        | std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish() as u32
+            & 0x0fff_0000;
+    let _ = NEXT.compare_exchange(0, start, Ordering::Relaxed, Ordering::Relaxed);
+    loop {
+        let index = NEXT.fetch_add(1, Ordering::Relaxed);
+        if !chain_kept(index) {
+            return index;
+        }
+    }
+}
+
+/// The devices that the crate makes, at most, for one TUN of a chain that
+/// no one kept: Linux gives each the next free index, and the last stays on
+/// its chain whatever it is.
 pub(crate) const CHAIN_ATTEMPTS: usize = 8;
 
 #[cfg(test)]

@@ -87,33 +87,36 @@ impl Vrf {
     ///
     /// A device of that name, or a VRF of that table, that this process
     /// left and that waits to be removed goes first. Where the process has a
-    /// fast path, the VRF takes no index on the chains of the fast path's
-    /// stage and N3 interfaces, as a [`TunPort`](super::TunPort).
+    /// fast path, the VRF takes an index of its own, far above those that
+    /// Linux gives, and none on the chains of the fast path's stage and N3
+    /// interfaces, as a [`TunPort`](super::TunPort) takes none there.
     pub fn create(name: impl Into<String>, table: u32) -> io::Result<Self> {
         let name = name.into();
         validate_name(&name)?;
         validate_table(table)?;
         retire::clear(&[&name], Some(table));
         let mut netlink = Netlink::new()?;
-        let mut index = match netlink.add_vrf(&name, table) {
+        // Off the chains that the fast path keeps, at an index that another
+        // device may have: Linux then refuses it as it refuses a name that
+        // another device has.
+        let add = |netlink: &mut Netlink| loop {
+            let at = crate::netlink::free_index();
+            match netlink.add_vrf(&name, table, at) {
+                Err(error)
+                    if at != 0
+                        && matches!(error.raw_os_error(), Some(libc::EEXIST | libc::EBUSY))
+                        && netlink.alias_of(&name)?.is_none() => {}
+                result => break result,
+            }
+        };
+        let index = match add(&mut netlink) {
             Err(error) if error.raw_os_error() == Some(libc::EEXIST) => {
                 remove_stale(&mut netlink, &name)?;
-                netlink.add_vrf(&name, table)
+                add(&mut netlink)
             }
             result => result,
         }
         .map_err(|e| context(e, format_args!("add VRF {name} for table {table}")))?;
-        // A VRF on a chain that the fast path keeps goes, and Linux gives
-        // the next one the next free index.
-        for _ in 1..crate::netlink::CHAIN_ATTEMPTS {
-            if !crate::netlink::chain_kept(index) {
-                break;
-            }
-            netlink.delete_link(index)?;
-            index = netlink
-                .add_vrf(&name, table)
-                .map_err(|e| context(e, format_args!("add VRF {name} for table {table}")))?;
-        }
         if let Err(error) = own_table(&mut netlink, index, &name, table) {
             let _ = netlink.delete_link(index);
             return Err(error);
@@ -333,5 +336,50 @@ impl fmt::Debug for Vrf {
             .field("index", &self.inner.index)
             .field("table", &self.inner.table)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Where the fast path keeps a chain, a VRF whose index another device
+    /// has is made at the next index of its own, and a VRF whose name the
+    /// device of another program has is an `AlreadyExists` error.
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN"]
+    fn an_index_or_a_name_that_another_device_has() {
+        // SAFETY: unshare only changes this thread's namespace.
+        assert_eq!(
+            unsafe { libc::unshare(libc::CLONE_NEWNET) },
+            0,
+            "a network namespace of its own: {}",
+            io::Error::last_os_error()
+        );
+        // The chain that the tests of the chains keep: they are the process's.
+        crate::netlink::keep_chain(4 * 256 + 191);
+        // The next two indexes that the crate would ask for.
+        let next = |after: u32| {
+            (after + 1..)
+                .find(|&index| !crate::netlink::chain_kept(index))
+                .unwrap()
+        };
+        let first = next(crate::netlink::free_index());
+        let taken = [first, next(first)];
+        let mut netlink = Netlink::new().unwrap();
+        for (n, index) in taken.into_iter().enumerate() {
+            let name = format!("oxtaken{n}");
+            assert_eq!(
+                netlink.add_vrf(&name, 32001 + n as u32, index).unwrap(),
+                index
+            );
+        }
+        let vrf = Vrf::create("oxnext", 32003).unwrap();
+        assert!(
+            vrf.inner.index > taken[1],
+            "{vrf:?} after indexes {taken:?}"
+        );
+        let error = Vrf::create("oxtaken0", 32004).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
     }
 }

@@ -2928,6 +2928,52 @@ async fn tuns_and_vrfs_keep_off_the_chains_of_the_stage_and_n3() {
     }
 }
 
+/// Once the fast path keeps chains, a VRF is made at an index of its own,
+/// off them and above the indexes that Linux gives, which the TUNs keep: a
+/// VRF that took one of those would lie among the TUNs made around it.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn a_vrf_takes_an_index_of_its_own() {
+    isolate();
+    let fast_path = FastPath::load().unwrap();
+    let (_gnb, _peer, port, _teid) = short_cut_tunnel(&fast_path, 0x7402).await;
+    let near = stages()
+        .into_iter()
+        .find(|name| name.ends_with('a'))
+        .unwrap();
+    let index = |name: &str| -> u32 {
+        std::fs::read_to_string(format!("/sys/class/net/{name}/ifindex"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    };
+    let kept = [index(&near) % 256, index("lo") % 256];
+    let mut ports = vec![port];
+    let mut vrfs = Vec::new();
+    for n in 0..20u32 {
+        let vrf = Vrf::create(format!("oxiv{n}"), 31000 + n).unwrap();
+        vrfs.push(index(vrf.name()));
+        let routing = Routing::UeVrf {
+            vrf,
+            addresses: Addresses::ipv4(Ipv4Addr::new(198, 20, 0, n as u8)),
+            metric: 1,
+        };
+        ports.push(TunPort::create(TunConfig::new(format!("oxi{n}"), routing)).unwrap());
+    }
+    let last_tun = ports.iter().map(TunPort::index).max().unwrap();
+    for vrf_index in vrfs {
+        assert!(
+            !kept.contains(&(vrf_index % 256)),
+            "VRF {vrf_index} on a kept chain"
+        );
+        assert!(
+            vrf_index > last_tun,
+            "VRF {vrf_index} took an index that Linux gives, as the TUNs up to {last_tun}"
+        );
+    }
+}
+
 /// A UE's program that sends ten datagrams and a short one in one message
 /// of UDP_SEGMENT gets eleven G-PDUs on N3, each with its datagram and with
 /// its lengths and checksums right: Linux splits the message as it leaves
