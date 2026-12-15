@@ -21,18 +21,19 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   leaves to the endpoint and to the TUN's reader what the eBPF programs
   leave, which a test checks on the same G-PDUs for both. A thread reads
   32 datagrams with one `recvmmsg` and sends 32 G-PDUs with one
-  `sendmmsg`. Its TUNs have
-  offloads (`IFF_VNET_HDR`, `TUNSETOFFLOAD`): Linux gives the threads the
-  TCP segments and UDP datagrams of a flow joined, up to 64 KiB, which they
-  cut into G-PDUs and send with one `sendmsg` each (`UDP_SEGMENT`); and the
-  threads give Linux the TCP segments of a flow that come together joined,
-  as its GRO does, and the UDP datagrams of a flow from Linux 6.2
-  (`TUN_F_USO4`). `DataPathStats::uplink_joined` and `downlink_joined`
-  count them. Where Linux refuses a TUN of several queues or its offloads
-  (`EINVAL`), `create_tun` makes it of one queue without offloads, which
-  one thread reads, and the log says so once. `DataPathStats::threads_ended` counts a thread that ends
-  before its data path, by a fault that the log names; the endpoints then
-  get every datagram.
+  `sendmmsg`. Its TUNs have offloads (`IFF_VNET_HDR`, `TUNSETOFFLOAD`):
+  Linux gives the threads the TCP segments and UDP datagrams of a flow
+  joined, up to 64 KiB, which they cut into G-PDUs and send with one
+  `sendmsg` each (`UDP_SEGMENT`); and the threads give Linux the TCP
+  segments of a flow that come together joined, as its GRO does, and the
+  UDP datagrams of a flow from Linux 6.2 (`TUN_F_USO4`).
+  `DataPathStats::uplink_joined` and `downlink_joined` count them. Where
+  Linux refuses a TUN of several queues or its offloads (`EINVAL`),
+  `create_tun` makes it of one queue without offloads, which one thread
+  reads, and the log says so once. A TUN takes a descriptor for each
+  thread. `DataPathStats::threads_ended` counts a thread that ends before
+  its data path, by a fault that the log names; the endpoints then get
+  every datagram.
 - With the feature `tree`, `Packet` has a tree (`tree::Tree`):
   `{"message": NAME, "header": {...}, "ies": {...}}`, or `"t-pdu"` for a
   G-PDU, with the names of TS 29.281 and TS 38.415. A message comes back

@@ -702,6 +702,8 @@ fn main() -> std::io::Result<()> {
   the same user can then bind that address and port, take a share of its
   datagrams, and replace the program that picks their socket. An endpoint
   without a data path has no `SO_REUSEPORT`.
+- A TUN of a data path takes a descriptor for each of its threads, eight
+  at most: a process that makes many raises its limit of open files.
 - Linux waits for RCU readers twice for each VRF that it removes
   (`vrf_dev_uninit`, drivers/net/vrf.c), even when it removes many at
   once: about 25 ms a VRF, unless the host expedites RCU.
