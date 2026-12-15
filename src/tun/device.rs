@@ -11,7 +11,13 @@ pub(super) struct TunDevice {
     io: AsyncFd<File>,
     /// The other queues of a TUN of several (`IFF_MULTI_QUEUE`).
     queues: Vec<Arc<OwnedFd>>,
+    /// Whether each packet has a `virtio_net_hdr` (`IFF_VNET_HDR`), and
+    /// whether the TUN takes UDP datagrams joined (`TUN_F_USO4`).
+    offloads: Option<bool>,
 }
+
+/// The size of a `virtio_net_hdr`.
+const VNET: usize = 10;
 
 /// Open a queue of TUN `name`, the device itself for the first, with
 /// `flags` besides `IFF_TUN | IFF_NO_PI`.
@@ -47,8 +53,14 @@ impl TunDevice {
     /// Make TUN `name`, with `queues` queues: more than one makes a TUN of
     /// several (`IFF_MULTI_QUEUE`), whose queues Linux hands the flows of
     /// what it routes to the TUN, each flow to one.
-    pub(super) fn create(name: &str, queues: usize) -> io::Result<Self> {
+    ///
+    /// With `offloads`, each packet that the TUN gives or takes has a
+    /// `virtio_net_hdr` (`IFF_VNET_HDR`), and Linux gives it the TCP
+    /// segments and UDP datagrams of a flow joined, up to 64 KiB
+    /// (`TUNSETOFFLOAD`): UDP datagrams from Linux 6.2.
+    pub(super) fn create(name: &str, queues: usize, offloads: bool) -> io::Result<Self> {
         let several = if queues > 1 { libc::IFF_MULTI_QUEUE } else { 0 };
+        let several = several | if offloads { libc::IFF_VNET_HDR } else { 0 };
         // IFF_TUN_EXCL: fail instead of attaching to an existing device.
         let file = open_queue(name, libc::IFF_TUN_EXCL | several)?;
         let queues = (1..queues)
@@ -58,9 +70,23 @@ impl TunDevice {
         // descriptor while it is registered. A `File` keeps it open until the
         // `AsyncFd` drops it, after the registration. `AsyncFd::register`,
         // which says so, is not in the versions of Tokio before it.
+        let offloads = match offloads {
+            true => Some(set_offloads(&file)?),
+            false => None,
+        };
         #[allow(deprecated)]
         let io = AsyncFd::new(file)?;
-        Ok(Self { io, queues })
+        Ok(Self {
+            io,
+            queues,
+            offloads,
+        })
+    }
+
+    /// Whether each packet has a `virtio_net_hdr`, and whether the TUN
+    /// takes UDP datagrams joined.
+    pub(super) fn offloads(&self) -> Option<bool> {
+        self.offloads
     }
 
     /// The TUN's descriptor.
@@ -89,16 +115,47 @@ impl TunDevice {
 
     /// Hand a raw IPv4 or IPv6 packet to Linux, as if the TUN received it.
     pub(super) async fn send(&self, packet: &[u8]) -> io::Result<()> {
+        let header = [0; VNET];
+        let header: &[u8] = if self.offloads.is_some() {
+            &header
+        } else {
+            &[]
+        };
+        let parts = [io::IoSlice::new(header), io::IoSlice::new(packet)];
+        let length = header.len() + packet.len();
         loop {
             let mut ready = self.io.ready(Interest::WRITABLE | Interest::ERROR).await?;
-            match ready.try_io(|inner| inner.get_ref().write(packet)) {
-                Ok(Ok(written)) if written == packet.len() => return Ok(()),
+            match ready.try_io(|inner| inner.get_ref().write_vectored(&parts)) {
+                Ok(Ok(written)) if written == length => return Ok(()),
                 Ok(Ok(_)) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(Err(error)) => return Err(error),
                 Err(_would_block) => continue,
             }
         }
     }
+}
+
+/// Have Linux give the TUN of `file` the TCP segments and UDP datagrams of
+/// a flow joined: whether it does for UDP, which it does from Linux 6.2.
+fn set_offloads(file: &File) -> io::Result<bool> {
+    let tcp = libc::TUN_F_CSUM | libc::TUN_F_TSO4 | libc::TUN_F_TSO6 | libc::TUN_F_TSO_ECN;
+    let set = |flags: libc::c_uint| {
+        // SAFETY: TUNSETOFFLOAD takes its flags as the argument.
+        unsafe {
+            libc::ioctl(
+                file.as_raw_fd(),
+                libc::TUNSETOFFLOAD,
+                flags as libc::c_ulong,
+            )
+        }
+    };
+    if set(tcp | libc::TUN_F_USO4 | libc::TUN_F_USO6) == 0 {
+        return Ok(true);
+    }
+    if set(tcp) == 0 {
+        return Ok(false);
+    }
+    Err(io::Error::last_os_error())
 }
 
 fn set_nonblocking(file: &File) -> io::Result<()> {
@@ -130,7 +187,7 @@ mod tests {
             "a network namespace of its own: {}",
             io::Error::last_os_error()
         );
-        let tun = TunDevice::create("oxnonblocking", 1).unwrap();
+        let tun = TunDevice::create("oxnonblocking", 1, false).unwrap();
         // SAFETY: F_GETFL only reads the flags of this valid descriptor.
         let flags = unsafe { libc::fcntl(tun.io.as_raw_fd(), libc::F_GETFL) };
         assert!(flags >= 0, "{}", io::Error::last_os_error());

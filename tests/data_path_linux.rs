@@ -10,7 +10,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
 
 use oxirush_gtp_u::data_path::DataPath;
-use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig};
+use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig, Vrf};
 use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
 use oxirush_gtp_u::{Endpoint, Packet, RemoteTunnel, ip};
 use tokio::net::UdpSocket;
@@ -204,4 +204,110 @@ async fn the_data_path_leaves_and_carries_what_the_programs_do() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(received.try_recv().is_err());
     assert_eq!(data_path.stats().downlink_packets, count);
+}
+
+/// A TCP stream both ways through a tunnel of the data path, behind an N3
+/// of 1,500 octets: Linux gives the data path its segments joined, which it
+/// cuts into G-PDUs that each fit N3, and the data path gives Linux the
+/// segments of the downlink joined. The stream arrives byte for byte.
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN"]
+async fn a_tcp_stream_crosses_the_data_path_both_ways() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    isolate();
+    let upf_namespace = downlink::n3_veth("1500");
+    let gnb_namespace = std::fs::File::open("/proc/thread-self/ns/net").unwrap();
+    downlink::enter(&upf_namespace);
+    let (upf, _observed) = UpfSimulator::bind("10.98.0.2:2152".parse().unwrap())
+        .await
+        .unwrap();
+    downlink::enter(&gnb_namespace);
+    let output = std::process::Command::new("ip")
+        .args(["addr", "add", "198.18.0.1/32", "dev", "lo"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let (gnb, _received) = Endpoint::bind("10.98.0.1:2152".parse().unwrap())
+        .await
+        .unwrap();
+    let local = gnb.local_addr().unwrap();
+    let data_path = DataPath::new().unwrap();
+    data_path.add_endpoint(&gnb).unwrap();
+    let remote = RemoteTunnel::new(upf.local_addr().unwrap(), 0x1001);
+    let teid = gnb.install(1, 1, remote, Some(9)).unwrap();
+    upf.set_session(Session::new(remote.teid, teid, local, 9))
+        .unwrap();
+    let n6 = TunConfig::new(
+        "oxn1",
+        Routing::Upf {
+            ue_address: downlink::UE,
+        },
+    );
+    upf.attach_tun(remote.teid, n6).unwrap();
+    let mtu = gnb.tun_mtu(1, 1).unwrap();
+    let routing = Routing::UeVrf {
+        vrf: Vrf::create("oxr1", 29100).unwrap(),
+        addresses: Addresses::ipv4(downlink::UE),
+        metric: 1,
+    };
+    let tun = data_path
+        .create_tun(TunConfig::new("oxu1", routing).with_mtu(mtu))
+        .unwrap();
+    data_path
+        .shortcut(tun.index(), local, teid, remote, Some(9))
+        .unwrap();
+    for args in [
+        ["rule", "add", "pref", "32765", "table", "local"],
+        ["rule", "del", "pref", "0", "", ""],
+    ] {
+        let args: Vec<&str> = args.into_iter().filter(|arg| !arg.is_empty()).collect();
+        let output = std::process::Command::new("ip")
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    let listener = tokio::net::TcpListener::bind((downlink::N6, 5001))
+        .await
+        .unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut data = vec![0; 4 << 20];
+        stream.read_exact(&mut data).await.unwrap();
+        stream.write_all(&data).await.unwrap();
+    });
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind_device(Some(b"oxr1")).unwrap();
+    let mut stream = timeout(
+        Duration::from_secs(3),
+        socket.connect((downlink::N6, 5001).into()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let sent: Vec<u8> = (0..4 << 20).map(|i| (i % 251) as u8).collect();
+    let mut echoed = vec![0; sent.len()];
+    timeout(Duration::from_secs(10), async {
+        stream.write_all(&sent).await.unwrap();
+        stream.read_exact(&mut echoed).await.unwrap();
+    })
+    .await
+    .expect("the stream stalled");
+    assert!(sent == echoed, "TCP data changed in the tunnel");
+    server.await.unwrap();
+    let stats = data_path.stats();
+    assert_eq!((stats.errors, stats.left_drops), (0, 0), "{stats:?}");
+    // 4 MiB each way, in G-PDUs of at most 1,456 octets of packet.
+    assert!(
+        stats.uplink_packets > 2800 && stats.downlink_packets > 2800,
+        "{stats:?}"
+    );
+    // Linux joined segments of the uplink, and the data path those of the
+    // downlink.
+    assert!(
+        stats.uplink_joined > 0 && stats.downlink_joined > 0,
+        "{stats:?}"
+    );
+    data_path.remove_tun(tun.index());
 }

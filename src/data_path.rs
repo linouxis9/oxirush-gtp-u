@@ -83,6 +83,8 @@ use std::thread::JoinHandle;
 use tokio::sync::mpsc as channel;
 use tracing::{debug, warn};
 
+mod offload;
+
 use crate::datagram::{Batch, reuse};
 use crate::endpoint::Left;
 use crate::path::lock;
@@ -112,6 +114,12 @@ pub struct DataPathStats {
     pub uplink_left: u64,
     /// Datagrams that the threads left to the endpoints.
     pub downlink_left: u64,
+    /// Packets that Linux gave the threads joined (TSO, USO), which they
+    /// cut.
+    pub uplink_joined: u64,
+    /// Packets that the threads wrote to TUNs joined, as Linux's GRO joins
+    /// them.
+    pub downlink_joined: u64,
     /// What the threads left and dropped: the reader of the TUN, or the
     /// endpoint, was that far behind.
     pub left_drops: u64,
@@ -125,6 +133,8 @@ struct Counters {
     downlink_packets: AtomicU64,
     uplink_left: AtomicU64,
     downlink_left: AtomicU64,
+    uplink_joined: AtomicU64,
+    downlink_joined: AtomicU64,
     left_drops: AtomicU64,
     errors: AtomicU64,
 }
@@ -278,7 +288,7 @@ impl DataPath {
     /// Outside a Tokio runtime.
     pub fn create_tun(&self, config: TunConfig) -> io::Result<TunPort> {
         let (left, left_rx) = channel::channel(LEFT);
-        let port = TunPort::create_with(config, self.threads.len(), Some(left_rx))?;
+        let port = TunPort::create_with(config, self.threads.len(), Some(left_rx), true)?;
         let index = port.index();
         for (thread, queue) in self.threads.iter().zip(port.queues()) {
             thread.send(Command::Tun {
@@ -382,6 +392,8 @@ impl DataPath {
             downlink_packets: c.downlink_packets.load(Ordering::Relaxed),
             uplink_left: c.uplink_left.load(Ordering::Relaxed),
             downlink_left: c.downlink_left.load(Ordering::Relaxed),
+            uplink_joined: c.uplink_joined.load(Ordering::Relaxed),
+            downlink_joined: c.downlink_joined.load(Ordering::Relaxed),
             left_drops: c.left_drops.load(Ordering::Relaxed),
             errors: c.errors.load(Ordering::Relaxed),
         }
@@ -450,10 +462,34 @@ struct Worker {
     /// The packets of a TUN that a thread read in a row, each after room
     /// for its GTP-U header.
     packets: Vec<Vec<u8>>,
+    /// The G-PDUs of the packets that Linux joined, cut.
+    cut: Vec<u8>,
+    lengths: Vec<usize>,
+    messages: Vec<Message>,
+    coalescer: offload::Coalescer,
 }
+
+/// A datagram, or the G-PDUs of one send (`UDP_SEGMENT`), of the uplink.
+struct Message {
+    /// In a room of `packets` or, for `None`, in `cut`.
+    room: Option<usize>,
+    start: usize,
+    length: usize,
+    /// The length of each G-PDU, for several.
+    segment: u16,
+    count: usize,
+    ecn: u8,
+}
+
+/// The G-PDUs that one send takes at most (`UDP_SEGMENT`).
+const SEGMENTS: usize = 64;
+/// The longest UDP payload.
+const DATAGRAM: usize = 65507;
 
 struct Queue {
     fd: RawFd,
+    /// Whether the TUN takes UDP datagrams joined.
+    uso: bool,
     /// Holds the queue's descriptor open.
     _port: TunPort,
     left: channel::Sender<Vec<u8>>,
@@ -496,7 +532,13 @@ impl Worker {
             sockets: Vec::new(),
             tuns: HashMap::new(),
             batch: Batch::new(),
-            packets: (0..BURST).map(|_| vec![0; HEADER + ROOM]).collect(),
+            packets: (0..BURST)
+                .map(|_| vec![0; HEADER + offload::VNET + ROOM])
+                .collect(),
+            cut: Vec::new(),
+            lengths: Vec::new(),
+            messages: Vec::new(),
+            coalescer: offload::Coalescer::new(),
         };
         worker.watch(worker.wake.as_raw_fd(), WAKE)?;
         let handle = std::thread::Builder::new()
@@ -602,10 +644,12 @@ impl Worker {
                         warn!("data path thread: {error}");
                         continue;
                     }
+                    let uso = port.offloads().unwrap_or(false);
                     self.tuns.insert(
                         index,
                         Queue {
                             fd: queue,
+                            uso,
                             _port: port,
                             left,
                         },
@@ -632,6 +676,12 @@ impl Worker {
         let fd = socket.as_raw_fd();
         let left = left.clone();
         let (mut carried, mut leaving, mut errors) = (0, 0, 0);
+        let mut write = |queue: RawFd, packet: &[u8]| {
+            // SAFETY: a packet to a TUN's queue.
+            if unsafe { libc::write(queue, packet.as_ptr().cast(), packet.len()) } < 0 {
+                errors += 1;
+            }
+        };
         for _ in 0..4 {
             let count = match self.batch.read_now(fd) {
                 Ok(count) => count,
@@ -645,19 +695,14 @@ impl Worker {
             for (datagram, from, outer) in self.batch.datagrams() {
                 let queue = carried_downlink(datagram, outer).and_then(|(teid, start)| {
                     let tun = tables.downlinks.get(&(endpoint, teid))?;
-                    Some((self.tuns.get(tun)?.fd, start))
+                    let queue = self.tuns.get(tun)?;
+                    Some((queue.fd, queue.uso, start))
                 });
                 match queue {
-                    Some((queue, start)) if mark(datagram, outer) => {
-                        let inner = &datagram[start..];
-                        // SAFETY: a packet to a TUN's queue.
-                        let written =
-                            unsafe { libc::write(queue, inner.as_ptr().cast(), inner.len()) };
-                        if written < 0 {
-                            errors += 1;
-                        } else {
-                            carried += 1;
-                        }
+                    Some((queue, uso, start)) if mark(datagram, outer) => {
+                        carried += 1;
+                        self.coalescer
+                            .push(queue, &datagram[start..], uso, &mut write);
                     }
                     _ => {
                         leaving += 1;
@@ -667,12 +712,18 @@ impl Worker {
                     }
                 }
             }
+            drop(tables);
+            self.coalescer.flush(&mut write);
             if count < crate::datagram::DATAGRAMS {
                 break;
             }
         }
         add(&self.counters.downlink_packets, carried);
         add(&self.counters.downlink_left, leaving);
+        add(
+            &self.counters.downlink_joined,
+            std::mem::take(&mut self.coalescer.joined),
+        );
         add(&self.counters.errors, errors);
     }
 
@@ -688,14 +739,14 @@ impl Worker {
             let room = &mut self.packets[count][HEADER..];
             // SAFETY: room for a packet, which the call writes.
             let read = unsafe { libc::read(fd, room.as_mut_ptr().cast(), room.len()) };
-            if read <= 0 {
+            if read <= offload::VNET as isize {
                 if read < 0 && io::Error::last_os_error().kind() != io::ErrorKind::WouldBlock {
                     // The TUN went.
                     self.remove_tun(tun);
                 }
                 break;
             }
-            lengths[count] = read as usize;
+            lengths[count] = read as usize - offload::VNET;
             count += 1;
         }
         if count == 0 {
@@ -709,105 +760,197 @@ impl Worker {
             let (socket, _) = self.sockets.get(uplink.endpoint)?.as_ref()?;
             Some((uplink, socket.as_raw_fd()))
         });
+        let at = HEADER + offload::VNET;
         let Some((uplink, socket)) = socket else {
-            let Some(queue) = self.tuns.get(&tun) else {
-                return;
-            };
-            for (packet, length) in self.packets.iter().zip(&lengths[..count]) {
-                let packet = packet[HEADER..HEADER + length].to_vec();
+            self.leave(tun, &lengths[..count]);
+            return;
+        };
+        let gtp = uplink.length;
+        self.cut.clear();
+        self.messages.clear();
+        for (index, length) in lengths[..count].iter().enumerate() {
+            let room = &mut self.packets[index];
+            let vnet = offload::Vnet::read(&room[HEADER..at]);
+            let ecn = crate::datagram::ecn_of(&room[at..at + length]);
+            if !vnet.gso() {
+                // In its room, behind the tunnel's header.
+                offload::finish(&mut room[at..at + length], vnet);
+                let start = at - gtp;
+                room[start..at].copy_from_slice(&uplink.header[..gtp]);
+                let size = (gtp - 8 + length) as u16;
+                room[start + 2..start + 4].copy_from_slice(&size.to_be_bytes());
+                self.messages.push(Message {
+                    room: Some(index),
+                    start,
+                    length: gtp + length,
+                    segment: 0,
+                    count: 1,
+                    ecn,
+                });
+                continue;
+            }
+            add(&self.counters.uplink_joined, 1);
+            let first = self.cut.len();
+            self.lengths.clear();
+            offload::split(
+                vnet,
+                &room[at..at + length],
+                gtp,
+                &mut self.cut,
+                &mut self.lengths,
+            );
+            let mut offset = first;
+            for length in &self.lengths {
+                self.cut[offset..offset + gtp].copy_from_slice(&uplink.header[..gtp]);
+                let size = (gtp - 8 + length) as u16;
+                self.cut[offset + 2..offset + 4].copy_from_slice(&size.to_be_bytes());
+                offset += gtp + length;
+            }
+            // As many G-PDUs a send as a datagram holds.
+            let each = gtp + self.lengths[0];
+            let most = (DATAGRAM / each).clamp(1, SEGMENTS);
+            let mut start = first;
+            for group in self.lengths.chunks(most) {
+                let length: usize = group.iter().map(|length| gtp + length).sum();
+                let segment = if group.len() > 1 { each as u16 } else { 0 };
+                self.messages.push(Message {
+                    room: None,
+                    start,
+                    length,
+                    segment,
+                    count: group.len(),
+                    ecn,
+                });
+                start += length;
+            }
+        }
+        let (sent, unsent) = send(socket, &self.packets, &self.cut, &self.messages, uplink.to);
+        add(&self.counters.uplink_packets, sent as u64);
+        add(&self.counters.errors, unsent as u64);
+    }
+
+    /// Leave the packets of TUN `tun` that the thread read to the TUN's
+    /// reader, each that Linux joined cut.
+    fn leave(&mut self, tun: u32, lengths: &[usize]) {
+        let Some(queue) = self.tuns.get(&tun) else {
+            return;
+        };
+        let at = HEADER + offload::VNET;
+        for (room, length) in self.packets.iter().zip(lengths) {
+            let vnet = offload::Vnet::read(&room[HEADER..at]);
+            self.cut.clear();
+            self.lengths.clear();
+            offload::split(
+                vnet,
+                &room[at..at + length],
+                0,
+                &mut self.cut,
+                &mut self.lengths,
+            );
+            let mut offset = 0;
+            for length in &self.lengths {
+                let packet = self.cut[offset..offset + length].to_vec();
+                offset += length;
+                add(&self.counters.uplink_left, 1);
                 if queue.left.try_send(packet).is_err() {
                     add(&self.counters.left_drops, 1);
                 }
             }
-            add(&self.counters.uplink_left, count as u64);
-            return;
-        };
-        let start = HEADER - uplink.length;
-        for (packet, length) in self.packets.iter_mut().zip(&lengths[..count]) {
-            packet[start..HEADER].copy_from_slice(&uplink.header[..uplink.length]);
-            let gtp = (uplink.length - 8 + length) as u16;
-            packet[start + 2..start + 4].copy_from_slice(&gtp.to_be_bytes());
         }
-        let sent = send(
-            socket,
-            &self.packets[..count],
-            &lengths[..count],
-            start,
-            uplink.to,
-        );
-        add(&self.counters.uplink_packets, sent as u64);
-        add(&self.counters.errors, (count - sent) as u64);
     }
 }
 
-/// Send each of `packets`, from `start` for its header and `length` octets
-/// of packet, to `to` in one `sendmmsg`, each with its packet's ECN field:
-/// how many went.
+/// Send `messages` to `to` with `sendmmsg`, each with its ECN field: the
+/// G-PDUs that went, and those that did not.
 #[allow(unsafe_code)]
 fn send(
     socket: RawFd,
-    packets: &[Vec<u8>],
-    lengths: &[usize],
-    start: usize,
+    rooms: &[Vec<u8>],
+    cut: &[u8],
+    messages: &[Message],
     to: SocketAddr,
-) -> usize {
+) -> (usize, usize) {
     let (name, name_length) = reuse::socket_address(to);
-    let count = packets.len();
+    let count = messages.len();
     // SAFETY: plain data, for which all zeros is valid.
-    let mut messages: [libc::mmsghdr; BURST] = unsafe { std::mem::zeroed() };
-    let mut parts: [libc::iovec; BURST] = unsafe { std::mem::zeroed() };
-    let mut controls: [[u64; 4]; BURST] = [[0; 4]; BURST];
+    let mut headers: Vec<libc::mmsghdr> = vec![unsafe { std::mem::zeroed() }; count];
+    let mut parts: Vec<libc::iovec> = vec![unsafe { std::mem::zeroed() }; count];
+    let mut controls: Vec<[u64; 8]> = vec![[0; 8]; count];
     let (level, kind) = match to {
         SocketAddr::V6(to) if to.ip().to_ipv4_mapped().is_none() => {
             (libc::IPPROTO_IPV6, libc::IPV6_TCLASS)
         }
         _ => (libc::IPPROTO_IP, libc::IP_TOS),
     };
-    for index in 0..count {
-        let packet = &packets[index];
-        parts[index] = libc::iovec {
-            iov_base: packet[start..].as_ptr().cast_mut().cast(),
-            iov_len: HEADER - start + lengths[index],
+    for (index, message) in messages.iter().enumerate() {
+        let bytes = match message.room {
+            Some(room) => &rooms[room][message.start..message.start + message.length],
+            None => &cut[message.start..message.start + message.length],
         };
-        let header = &mut messages[index].msg_hdr;
+        parts[index] = libc::iovec {
+            iov_base: bytes.as_ptr().cast_mut().cast(),
+            iov_len: bytes.len(),
+        };
+        let header = &mut headers[index].msg_hdr;
         header.msg_name = (&raw const name).cast_mut().cast();
         header.msg_namelen = name_length;
         header.msg_iov = &raw mut parts[index];
         header.msg_iovlen = 1;
-        let ecn = crate::datagram::ecn_of(&packet[HEADER..HEADER + lengths[index]]);
-        if ecn != 0 {
-            header.msg_control = controls[index].as_mut_ptr().cast();
-            // SAFETY: the room of one control message of an int, which the
-            // control buffer has, filled as the macros lay it out.
-            unsafe {
-                header.msg_controllen = libc::CMSG_SPACE(size_of::<libc::c_int>() as u32) as usize;
-                let control = libc::CMSG_FIRSTHDR(header);
+        if message.ecn == 0 && message.segment == 0 {
+            continue;
+        }
+        header.msg_control = controls[index].as_mut_ptr().cast();
+        header.msg_controllen = size_of::<[u64; 8]>();
+        // SAFETY: at most two control messages, of an int and of a u16,
+        // which the control buffer has room for, filled as the macros lay
+        // them out.
+        unsafe {
+            let mut used = 0;
+            let mut control = libc::CMSG_FIRSTHDR(header);
+            if message.ecn != 0 {
                 (*control).cmsg_level = level;
                 (*control).cmsg_type = kind;
                 (*control).cmsg_len = libc::CMSG_LEN(size_of::<libc::c_int>() as u32) as usize;
                 libc::CMSG_DATA(control)
                     .cast::<libc::c_int>()
-                    .write_unaligned(libc::c_int::from(ecn));
+                    .write_unaligned(libc::c_int::from(message.ecn));
+                used += libc::CMSG_SPACE(size_of::<libc::c_int>() as u32) as usize;
+                control = libc::CMSG_NXTHDR(header, control);
             }
+            if message.segment != 0 {
+                (*control).cmsg_level = libc::SOL_UDP;
+                (*control).cmsg_type = libc::UDP_SEGMENT;
+                (*control).cmsg_len = libc::CMSG_LEN(size_of::<u16>() as u32) as usize;
+                libc::CMSG_DATA(control)
+                    .cast::<u16>()
+                    .write_unaligned(message.segment);
+                used += libc::CMSG_SPACE(size_of::<u16>() as u32) as usize;
+            }
+            header.msg_controllen = used;
         }
     }
-    let mut sent = 0;
-    while sent < count {
+    let (mut next, mut went, mut lost) = (0, 0, 0);
+    while next < count {
         // SAFETY: the messages point to buffers that outlive the call.
-        let went = unsafe {
+        let sent = unsafe {
             libc::sendmmsg(
                 socket,
-                messages[sent..].as_mut_ptr(),
-                (count - sent) as u32,
+                headers[next..].as_mut_ptr(),
+                (count - next) as u32,
                 0,
             )
         };
-        if went <= 0 {
-            break;
-        }
-        sent += went as usize;
+        // A message that Linux refused is lost, and the next ones go.
+        let (sent, gone) = match usize::try_from(sent) {
+            Ok(sent) if sent > 0 => (sent, &mut went),
+            _ => (1, &mut lost),
+        };
+        *gone += (messages[next..next + sent].iter())
+            .map(|message| message.count)
+            .sum::<usize>();
+        next += sent;
     }
-    sent
+    (went, lost)
 }
 
 /// The TEID of `datagram` and where its inner packet starts, where the data

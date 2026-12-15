@@ -222,3 +222,48 @@ pub fn udp6(source: SocketAddrV6, destination: SocketAddrV6, payload: &[u8]) -> 
     udp[6..8].copy_from_slice(&sum.to_be_bytes());
     ipv6(*source.ip(), *destination.ip(), 17, &udp)
 }
+
+/// Move this thread to network namespace `namespace`.
+pub fn enter(namespace: &std::fs::File) {
+    // SAFETY: setns only changes this thread's namespace.
+    let status = unsafe {
+        libc::setns(
+            std::os::fd::AsRawFd::as_raw_fd(namespace),
+            libc::CLONE_NEWNET,
+        )
+    };
+    assert_eq!(status, 0, "setns: {}", std::io::Error::last_os_error());
+}
+
+/// A network namespace for a UPF, behind a veth of MTU `mtu` from this
+/// thread's: 10.98.0.1 here (`oxn3a`), 10.98.0.2 there (`oxn3b`).
+pub fn n3_veth(mtu: &str) -> std::fs::File {
+    let ip = |args: &[&str]| {
+        let output = std::process::Command::new("ip")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "ip {args:?}: {output:?}");
+    };
+    // SAFETY: gettid has no preconditions.
+    let here = unsafe { libc::gettid() }.to_string();
+    let mtu = mtu.to_owned();
+    let namespace = std::thread::spawn(move || {
+        // SAFETY: unshare only changes this thread's namespace.
+        assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0);
+        let peer = ["peer", "name", "oxn3a", "mtu", &mtu, "netns", &here];
+        ip(&[
+            &["link", "add", "oxn3b", "mtu", &mtu, "type", "veth"],
+            &peer[..],
+        ]
+        .concat());
+        ip(&["addr", "add", "10.98.0.2/24", "dev", "oxn3b"]);
+        ip(&["link", "set", "oxn3b", "up"]);
+        std::fs::File::open("/proc/thread-self/ns/net").unwrap()
+    })
+    .join()
+    .unwrap();
+    ip(&["addr", "add", "10.98.0.1/24", "dev", "oxn3a"]);
+    ip(&["link", "set", "oxn3a", "up"]);
+    namespace
+}

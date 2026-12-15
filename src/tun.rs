@@ -277,16 +277,18 @@ impl TunPort {
     ///
     /// Outside a Tokio runtime.
     pub fn create(config: TunConfig) -> io::Result<Self> {
-        Self::create_with(config, 1, None)
+        Self::create_with(config, 1, None, false)
     }
 
     /// Create the TUN with `queues` queues, whose reader gets the packets of
-    /// `left` in place of the TUN's own, as
+    /// `left` in place of the TUN's own, and with `offloads` a
+    /// `virtio_net_hdr` on each packet of its queues, as
     /// [`create`](Self::create) does.
     pub(crate) fn create_with(
         config: TunConfig,
         queues: usize,
         left: Option<tokio::sync::mpsc::Receiver<Vec<u8>>>,
+        offloads: bool,
     ) -> io::Result<Self> {
         routing::validate(&config)?;
         let names: Vec<&str> = [Some(&*config.name), config.altname.as_deref()]
@@ -295,7 +297,7 @@ impl TunPort {
             .collect();
         retire::clear(&names, Some(routing::table_of(&config.routing)));
         let mut netlink = Netlink::new()?;
-        let mut device = TunDevice::create(&config.name, queues)?;
+        let mut device = TunDevice::create(&config.name, queues, offloads)?;
         let mut index = netlink.index_of(&config.name)?;
         // A TUN on a chain that the fast path keeps goes, and Linux gives
         // the next one the next free index.
@@ -307,7 +309,7 @@ impl TunPort {
             // this one starts may hold its descriptor for a while.
             netlink.delete_link(index)?;
             drop(device);
-            device = TunDevice::create(&config.name, queues)?;
+            device = TunDevice::create(&config.name, queues, offloads)?;
             index = netlink.index_of(&config.name)?;
         }
         let routing = RoutingLease::create(config, netlink, index, device.fd())?;
@@ -319,6 +321,12 @@ impl TunPort {
                 left: left.map(tokio::sync::Mutex::new),
             }),
         })
+    }
+
+    /// Whether each packet of the TUN's queues has a `virtio_net_hdr`, and
+    /// whether the TUN takes UDP datagrams joined.
+    pub(crate) fn offloads(&self) -> Option<bool> {
+        self.inner.device.offloads()
     }
 
     /// The descriptors of the TUN's queues, the device's first.
