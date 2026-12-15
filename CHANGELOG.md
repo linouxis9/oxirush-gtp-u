@@ -68,10 +68,13 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   T-PDUs of an IP version that their session does not have, and counts
   them in `ReceiveStats::other_family_drops`. A session of `Session::new`
   or `Session::s1_u` carries both, as before.
-- `filter`: the packet filters of a QoS rule or a TFT, and
-  `FilterList::uplink`, which classes a UE's uplink packet by them to a QFI
-  or a bearer, or discards it, as TS 24.501 §6.2.5.1.3 and TS 23.401
-  §4.7.2.1 have a UE do.
+- `filter`: the packet filters of a QoS rule or a TFT, with their
+  components of IP and of Ethernet, and `FilterList::uplink`, which classes
+  a UE's uplink packet by them to a QFI or a bearer, or discards it, as
+  TS 24.501 §6.2.5.1.3 and TS 23.401 §4.7.2.1 have a UE do;
+  `FilterList::uplink_frame` classes a frame of an Ethernet session: its
+  MAC addresses, the outermost C-TAG and S-TAG, its EtherType and the IP
+  packet that it carries after four tags at most.
 - `shortcut::Shortcut` (feature `tun`, Linux): what a short-cut TUN
   carries, its tunnels and the `FilterList` of its uplink, whose targets
   are a tunnel with a QFI, or a discard. The fast path classes the uplink

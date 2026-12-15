@@ -138,7 +138,7 @@ fn filter(numbers: &mut Numbers) -> PacketFilter {
                 },
             )
         };
-        filter = match numbers.below(11) {
+        filter = match numbers.below(12) {
             0 => filter.local_ipv4(
                 numbers.pick(&LOCAL4).into(),
                 numbers.pick(&[[255; 4], [255, 255, 255, 0]]).into(),
@@ -169,6 +169,8 @@ fn filter(numbers: &mut Numbers) -> PacketFilter {
             7 => filter.security_parameter_index(numbers.pick(&SPIS)),
             8 => filter.traffic_class(numbers.pick(&CLASSES), numbers.pick(&[0xfc, 0xff, 0x03])),
             9 => filter.flow_label(numbers.pick(&LABELS)),
+            // A component of a frame, which no IP packet has
+            10 => filter.c_tag_vid(7),
             _ => filter.remote_ipv6_mask(
                 numbers.pick(&REMOTE6).parse().unwrap(),
                 "ffff:ffff:ff00::".parse().unwrap(),

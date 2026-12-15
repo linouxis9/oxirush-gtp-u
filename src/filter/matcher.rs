@@ -14,9 +14,12 @@ pub const TRAFFIC_CLASS: u16 = 1 << 6;
 pub const FLOW_LABEL: u16 = 1 << 7;
 
 // The family of a packet in `Key::family`, and the families that a filter
-// can match in `Filter::families`.
+// can match in `Filter::families`: a frame that carries no IP packet that
+// can be read is of none of IP. A filter with a component of IP matches no
+// such frame.
 pub const IPV4: u8 = 1;
 pub const IPV6: u8 = 2;
+pub const NOT_IP: u8 = 4;
 
 // What a key read of its packet, in `Key::read`.
 /// The source and destination ports.
@@ -89,6 +92,87 @@ impl Filter {
             && (!has(TRAFFIC_CLASS)
                 || key.traffic_class & self.traffic_class_mask == self.traffic_class)
             && (!has(FLOW_LABEL) || key.flow_label == self.flow_label)
+    }
+}
+
+// The bit of each Ethernet component in `EthernetFilter::components`.
+pub const DESTINATION_MAC: u8 = 1 << 0;
+pub const SOURCE_MAC: u8 = 1 << 1;
+pub const C_TAG_VID: u8 = 1 << 2;
+pub const S_TAG_VID: u8 = 1 << 3;
+pub const C_TAG_PCP_DEI: u8 = 1 << 4;
+pub const S_TAG_PCP_DEI: u8 = 1 << 5;
+pub const ETHERTYPE: u8 = 1 << 6;
+
+// What a key read of its frame, in `EthernetKey::read`.
+/// An 802.1Q C-TAG (TPID 0x8100), the outermost.
+pub const C_TAG: u8 = 1;
+/// An 802.1Q S-TAG (TPID 0x88a8), the outermost.
+pub const S_TAG: u8 = 2;
+/// The EtherType after the tags.
+pub const HAS_ETHERTYPE: u8 = 4;
+
+/// The 802.1Q tags that a key of a frame reads at most before its
+/// EtherType.
+pub const TAGS: usize = 4;
+
+/// The Ethernet components of a packet filter, each with its bit in
+/// `components`. A MAC address is the number of its 48 bits; a single
+/// address is the range of itself. The PCP and the DEI of a tag are the
+/// four bits of the TCI after its VID, under their mask.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(C, align(8))]
+pub struct EthernetFilter {
+    /// The lowest and the highest destination MAC address.
+    pub destination: [u64; 2],
+    /// The lowest and the highest source MAC address.
+    pub source: [u64; 2],
+    pub c_tag_vid: u16,
+    pub s_tag_vid: u16,
+    pub ethertype: u16,
+    pub components: u8,
+    pub c_tag_pcp_dei: u8,
+    pub c_tag_pcp_dei_mask: u8,
+    pub s_tag_pcp_dei: u8,
+    pub s_tag_pcp_dei_mask: u8,
+    pub padding: [u8; 5],
+}
+
+/// What the Ethernet components of a filter read of a frame: its MAC
+/// addresses, as numbers; the VID, PCP and DEI of its outermost C-TAG and
+/// S-TAG and its EtherType after the tags, where `read` has their bit.
+#[derive(Clone, Copy)]
+#[repr(C, align(8))]
+pub struct EthernetKey {
+    pub destination: u64,
+    pub source: u64,
+    pub c_tag_vid: u16,
+    pub s_tag_vid: u16,
+    pub ethertype: u16,
+    pub c_tag_pcp_dei: u8,
+    pub s_tag_pcp_dei: u8,
+    pub read: u8,
+    pub padding: [u8; 7],
+}
+
+impl EthernetFilter {
+    /// Whether the uplink frame of key `key` matches the Ethernet
+    /// components of the filter, whatever its direction: the destination
+    /// is the remote end's, the source the UE's.
+    #[inline(always)]
+    pub fn matches(&self, key: &EthernetKey) -> bool {
+        let has = |component: u8| self.components & component != 0;
+        let read = |what: u8| key.read & what != 0;
+        let in_range = |[low, high]: [u64; 2], address: u64| low <= address && address <= high;
+        (!has(DESTINATION_MAC) || in_range(self.destination, key.destination))
+            && (!has(SOURCE_MAC) || in_range(self.source, key.source))
+            && (!has(C_TAG_VID) || read(C_TAG) && key.c_tag_vid == self.c_tag_vid)
+            && (!has(S_TAG_VID) || read(S_TAG) && key.s_tag_vid == self.s_tag_vid)
+            && (!has(C_TAG_PCP_DEI)
+                || read(C_TAG) && key.c_tag_pcp_dei & self.c_tag_pcp_dei_mask == self.c_tag_pcp_dei)
+            && (!has(S_TAG_PCP_DEI)
+                || read(S_TAG) && key.s_tag_pcp_dei & self.s_tag_pcp_dei_mask == self.s_tag_pcp_dei)
+            && (!has(ETHERTYPE) || read(HAS_ETHERTYPE) && key.ethertype == self.ethertype)
     }
 }
 

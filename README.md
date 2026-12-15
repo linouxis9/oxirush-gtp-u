@@ -294,6 +294,30 @@ packet whose ports cannot be read, such as a fragment after the first.
 The fast path classes the uplink by the same filters
 ([below](#carry-the-tunnel-in-the-kernel)).
 
+An Ethernet session's filters have the components of a frame too: the MAC
+addresses or their ranges, the VID, PCP and DEI of the outermost C-TAG and
+S-TAG, and the EtherType. `uplink_frame` classes a frame, whose IP packet
+the components of IP read after its tags:
+
+```rust
+use oxirush_gtp_u::filter::{Direction, FilterList, PacketFilter};
+
+// 5G: QFI 5 takes what the UE sends on VLAN 100, QFI 9 the rest
+let vlan = PacketFilter::new(Direction::Bidirectional).c_tag_vid(100);
+let rules = FilterList::new()
+    .with(vlan, 5)
+    .with(PacketFilter::new(Direction::Bidirectional), 9);
+let tagged = [
+    &[0xff; 6][..],                // to all
+    &[0x02, 0, 0, 0, 0, 1],        // from the UE
+    &[0x81, 0x00, 0x00, 100],      // C-TAG, VID 100
+    &[0x08, 0x06],                 // ARP
+    &[0; 28],
+]
+.concat();
+assert_eq!(rules.uplink_frame(&tagged), Some(&5));
+```
+
 ## Answer Echo and Error Indication, and supervise a path
 
 ```rust
@@ -839,8 +863,9 @@ fn main() -> std::io::Result<()> {
 - The test peer is not a UPF or an SGW: it has no PFCP, no QoS, no
   charging and no routing beyond its echo service and its TUNs.
 - It has no GTP' and no versions 0 and 2 of GTP.
-- `filter` reads no Ethernet component, and evaluates no filter of the
-  direction "pre Rel-7 TFT filter" for the uplink.
+- `filter` reads no "(S)RTP multiplexed media identification information"
+  component, and evaluates no filter of the direction "pre Rel-7 TFT
+  filter" for the uplink.
 - A TAP's frames go through the endpoint, in userspace: the fast path and
   the data path refuse a TAP.
 - The UDP helpers of `ip` and the test peer's TUN are IPv4 only; a UE's TUN

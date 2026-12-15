@@ -1229,7 +1229,7 @@ impl State {
         let entries: Vec<Entry> = (shortcut.uplink.entries().iter())
             .filter(|(filter, _)| filter.direction().is_uplink())
             .map(|(filter, target)| Entry {
-                filter: filter.0,
+                filter: filter.ip_filter(),
                 target: target_of(*target),
                 padding: [0; 6],
             })
