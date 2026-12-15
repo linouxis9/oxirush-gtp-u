@@ -180,6 +180,8 @@ enum Command {
     Tun {
         index: u32,
         queue: RawFd,
+        /// Whether the thread reads the queue.
+        read: bool,
         port: TunPort,
         left: channel::Sender<Vec<u8>>,
     },
@@ -219,6 +221,8 @@ struct Address {
 pub struct DataPath {
     threads: Vec<Thread>,
     tables: Arc<RwLock<Tables>>,
+    /// Whether a TUN had to be plain, which the log said.
+    plain: std::sync::atomic::AtomicBool,
     counters: Arc<Counters>,
     addresses: Mutex<Vec<Address>>,
     /// The TUNs that the data path made, by index.
@@ -240,6 +244,7 @@ impl DataPath {
         Ok(Self {
             threads,
             tables,
+            plain: std::sync::atomic::AtomicBool::default(),
             counters,
             addresses: Mutex::default(),
             tuns: Mutex::default(),
@@ -297,13 +302,37 @@ impl DataPath {
     ///
     /// Outside a Tokio runtime.
     pub fn create_tun(&self, config: TunConfig) -> io::Result<TunPort> {
+        match self.create_tun_with(config.clone(), true) {
+            // A Linux without IFF_MULTI_QUEUE, IFF_VNET_HDR or
+            // TUNSETOFFLOAD: a TUN of one queue, plain.
+            Err(error) if error.raw_os_error() == Some(libc::EINVAL) => {
+                if !self.plain.swap(true, Ordering::Relaxed) {
+                    warn!(
+                        "TUNs of the data path: {error}; a TUN has one queue and no offloads, \
+                         which one thread reads"
+                    );
+                }
+                self.create_tun_with(config, false)
+            }
+            result => result,
+        }
+    }
+
+    /// Make a TUN with a queue for each thread and offloads, or with one
+    /// queue, which the first thread reads, and none.
+    fn create_tun_with(&self, config: TunConfig, offloads: bool) -> io::Result<TunPort> {
         let (left, left_rx) = channel::channel(LEFT);
-        let port = TunPort::create_with(config, self.threads.len(), Some(left_rx), true)?;
+        let queues = if offloads { self.threads.len() } else { 1 };
+        let port = TunPort::create_with(config, queues, Some(left_rx), offloads)?;
         let index = port.index();
-        for (thread, queue) in self.threads.iter().zip(port.queues()) {
+        let queues = port.queues();
+        // Every thread writes the downlink of the TUN to a queue; the
+        // thread of each queue reads it.
+        for (at, thread) in self.threads.iter().enumerate() {
             thread.send(Command::Tun {
                 index,
-                queue,
+                queue: queues[at % queues.len()],
+                read: at < queues.len(),
                 port: port.clone(),
                 left: left.clone(),
             });
@@ -526,6 +555,8 @@ const DATAGRAM: usize = 65507;
 
 struct Queue {
     fd: RawFd,
+    /// Whether each packet has a `virtio_net_hdr`.
+    vnet: bool,
     /// Whether the TUN takes UDP datagrams joined.
     uso: bool,
     /// Holds the queue's descriptor open.
@@ -677,19 +708,20 @@ impl Worker {
                 Command::Tun {
                     index,
                     queue,
+                    read,
                     port,
                     left,
                 } => {
-                    if let Err(error) = self.watch(queue, TUN | u64::from(index)) {
+                    if read && let Err(error) = self.watch(queue, TUN | u64::from(index)) {
                         warn!("data path thread: {error}");
                         continue;
                     }
-                    let uso = port.offloads().unwrap_or(false);
                     self.tuns.insert(
                         index,
                         Queue {
                             fd: queue,
-                            uso,
+                            vnet: port.offloads().is_some(),
+                            uso: port.offloads().unwrap_or(false),
                             _port: port,
                             left,
                         },
@@ -752,13 +784,17 @@ impl Worker {
             for ((datagram, from, outer), found) in self.batch.datagrams().zip(&self.found) {
                 let queue = found.and_then(|(tun, start)| {
                     let queue = self.tuns.get(&tun)?;
-                    Some((queue.fd, queue.uso, start))
+                    Some((queue.fd, queue.vnet, queue.uso, start))
                 });
                 match queue {
-                    Some((queue, uso, start)) if mark(datagram, outer) => {
+                    Some((queue, true, uso, start)) if mark(datagram, outer) => {
                         carried += 1;
                         self.coalescer
                             .push(queue, &datagram[start..], uso, &mut write);
+                    }
+                    Some((queue, false, _, start)) if mark(datagram, outer) => {
+                        carried += 1;
+                        write(queue, &datagram[start..]);
                     }
                     _ => match left.try_send((datagram.to_vec(), from, outer)) {
                         Ok(()) => leaving += 1,
@@ -797,20 +833,24 @@ impl Worker {
             return;
         };
         let fd = queue.fd;
+        // A packet without its `virtio_net_hdr` goes after a zero one.
+        let vnet = if queue.vnet { 0 } else { offload::VNET };
         let mut lengths = [0usize; BURST];
         let mut count = 0;
         while count < BURST {
             let room = &mut self.packets[count][HEADER..];
+            room[..vnet].fill(0);
+            let room = &mut room[vnet..];
             // SAFETY: room for a packet, which the call writes.
             let read = unsafe { libc::read(fd, room.as_mut_ptr().cast(), room.len()) };
-            if read <= offload::VNET as isize {
+            if read <= (offload::VNET - vnet) as isize {
                 if read < 0 && io::Error::last_os_error().kind() != io::ErrorKind::WouldBlock {
                     // The TUN went.
                     self.remove_tun(tun);
                 }
                 break;
             }
-            lengths[count] = read as usize - offload::VNET;
+            lengths[count] = read as usize + vnet - offload::VNET;
             count += 1;
         }
         if count == 0 {
@@ -1168,6 +1208,74 @@ mod tests {
             }
             let stats = data_path.stats();
             assert_eq!((stats.left_drops, stats.threads_ended), (0, 0), "{stats:?}");
+        });
+    }
+
+    /// A TUN of one queue without offloads, which a Linux without them
+    /// gives, carries both ways as one of several does.
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN"]
+    fn a_plain_tun_carries_both_ways() {
+        // SAFETY: unshare only changes this thread's namespace.
+        assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0);
+        let up = std::process::Command::new("ip")
+            .args(["link", "set", "lo", "up"])
+            .status()
+            .unwrap();
+        assert!(up.success());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (upf, _observed) =
+                crate::upf_sim::UpfSimulator::bind("127.0.0.8:0".parse().unwrap())
+                    .await
+                    .unwrap();
+            let (gnb, _received) = crate::Endpoint::bind("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
+            let local = gnb.local_addr().unwrap();
+            let data_path = DataPath::new().unwrap();
+            data_path.add_endpoint(&gnb).unwrap();
+            let remote = RemoteTunnel::new(upf.local_addr().unwrap(), 0x1001);
+            let teid = gnb.install(1, 1, remote, Some(9)).unwrap();
+            upf.set_session(crate::upf_sim::Session::new(remote.teid, teid, local, 9))
+                .unwrap();
+            let ue = std::net::Ipv4Addr::new(198, 19, 1, 1);
+            let routing = crate::tun::Routing::UePolicy {
+                addresses: crate::tun::Addresses::ipv4(ue),
+                table: 29100,
+                priority: 15100,
+            };
+            let tun = data_path
+                .create_tun_with(TunConfig::new("oxp1", routing), false)
+                .unwrap();
+            assert_eq!(tun.queues().len(), 1);
+            data_path
+                .shortcut(tun.index(), local, teid, remote, Some(9))
+                .unwrap();
+            // The UPF's echo service reflects each datagram.
+            let socket = tokio::net::UdpSocket::bind((ue, 0)).await.unwrap();
+            let server = SocketAddrV4::new([203, 0, 113, 1].into(), 9000);
+            for index in 0..100u16 {
+                socket.send_to(&index.to_be_bytes(), server).await.unwrap();
+            }
+            let mut buffer = [0; 64];
+            for index in 0..100u16 {
+                let size = tokio::time::timeout(Duration::from_secs(3), socket.recv(&mut buffer))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&buffer[..size], index.to_be_bytes());
+            }
+            let stats = data_path.stats();
+            assert!(
+                stats.uplink_packets >= 100 && stats.downlink_packets >= 100,
+                "{stats:?}"
+            );
+            data_path.remove_tun(tun.index());
+            tun.close().unwrap();
         });
     }
 

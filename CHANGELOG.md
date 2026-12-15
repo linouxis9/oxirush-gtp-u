@@ -28,7 +28,9 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   threads give Linux the TCP segments of a flow that come together joined,
   as its GRO does, and the UDP datagrams of a flow from Linux 6.2
   (`TUN_F_USO4`). `DataPathStats::uplink_joined` and `downlink_joined`
-  count them. `DataPathStats::threads_ended` counts a thread that ends
+  count them. Where Linux refuses a TUN of several queues or its offloads
+  (`EINVAL`), `create_tun` makes it of one queue without offloads, which
+  one thread reads, and the log says so once. `DataPathStats::threads_ended` counts a thread that ends
   before its data path, by a fault that the log names; the endpoints then
   get every datagram.
 - With the feature `tree`, `Packet` has a tree (`tree::Tree`):
