@@ -5,9 +5,12 @@
 //!
 //! [`UpfSimulator`] is a GTP-U socket whose sessions are set with
 //! [`set_session`](UpfSimulator::set_session): a PDU session of N3
-//! ([`Session::new`]) or an E-RAB of S1-U ([`Session::s1_u`]). Uplink
-//! packets go to an echo service, which reflects IPv4 UDP and answers ICMP
-//! and ICMPv6 Echo Requests, or to the TUN that `attach_tun` gives the session.
+//! ([`Session::new`]) or an E-RAB of S1-U ([`Session::s1_u`]), of IPv4,
+//! IPv6 or both. Uplink packets go to an echo service, which reflects IPv4
+//! UDP and answers ICMP and ICMPv6 Echo Requests, or to the TUN that
+//! `attach_tun` gives the session. The test peer is the gateway of an IPv6
+//! session: it answers its Router Solicitations and the Neighbor
+//! Solicitations of its own address, from [`ROUTER_ADDRESS`].
 //! [`set_echo_service`](UpfSimulator::set_echo_service) turns the echo
 //! service off, for a program that answers the UE itself.
 //! [`send_downlink`](UpfSimulator::send_downlink) sends a packet to the UE.
@@ -21,7 +24,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -30,11 +33,25 @@ use tokio::task::{AbortHandle, JoinHandle};
 use tracing::{debug, warn};
 
 use crate::datagram::{DatagramSocket, Received};
+use crate::icmp::{Icmpv6, Icmpv6Message, NeighborAdvertisement};
+use crate::icmp::{PrefixInformation, RouterAdvertisement};
 use crate::path::{self, lock};
 #[cfg(all(target_os = "linux", feature = "tun"))]
 use crate::tun::{TunConfig, TunPort};
 use crate::types::Teid;
 use crate::{MessageType, Packet, ReceiveStats, icmp, ip};
+
+/// The link-local address from which the test peer answers, as the gateway
+/// of an IPv6 session, the UE's Router and Neighbor Solicitations. A core
+/// gives the UE's link-local address another interface identifier than 1,
+/// as TS 29.061 §11.2.1.3.2 has it choose one that does not conflict with
+/// the gateway's.
+pub const ROUTER_ADDRESS: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+
+/// The Router Lifetime of the test peer's Router Advertisements: three
+/// times the MaxRtrAdvInterval that TS 29.061 §11.2.1.3.4 gives, 21,600 s,
+/// as RFC 4861 §6.2.1 sets it by default and RFC 8319 allows.
+const ROUTER_LIFETIME: u16 = 64_800;
 
 /// The tunnels of one PDU session on N3, or of one E-RAB on S1-U. `Debug`
 /// prints the TEIDs in hexadecimal.
@@ -54,11 +71,19 @@ use crate::{MessageType, Packet, ReceiveStats, icmp, ip};
 /// assert_eq!(
 ///     format!("{session:?}"),
 ///     "Session { uplink_teid: 0x00001001, downlink_teid: 0x00002002, \
-///      gnb_address: 127.0.0.1:2152, qfi: Some(9) }"
+///      gnb_address: 127.0.0.1:2152, qfi: Some(9), ipv4: true, ipv6: true, ipv6_prefix: None }"
 /// );
 ///
 /// // A QFI has six bits
 /// assert!(peer.set_session(Session::new(0x1001, 0x2002, gnb, 64)).is_err());
+///
+/// // An IPv4v6 session whose gateway the peer is: it advertises the /64 to
+/// // the UE
+/// let ipv4v6 = session.with_ipv6("2001:db8:64:1::".parse().unwrap());
+/// peer.set_session(ipv4v6)?;
+///
+/// // An IPv4 session: the peer drops its IPv6 packets
+/// peer.set_session(session.without_ipv6())?;
 ///
 /// // An E-RAB of an eNB, whose downlink has no QoS flow
 /// let enb = "127.0.0.2:2152".parse().unwrap();
@@ -79,29 +104,81 @@ pub struct Session {
     /// Container carries (TS 38.415); none on S1-U, whose G-PDUs have no
     /// such container.
     pub qfi: Option<u8>,
+    /// Whether the session carries IPv4: it does but where
+    /// [`without_ipv4`](Self::without_ipv4) says otherwise.
+    pub ipv4: bool,
+    /// Whether the session carries IPv6: it does but where
+    /// [`without_ipv6`](Self::without_ipv6) says otherwise.
+    pub ipv6: bool,
+    /// The /64 of the session's IPv6, whose gateway the test peer is: it
+    /// advertises the prefix to the UE. None where the peer carries the
+    /// session's IPv6 without being its gateway, or the session has none.
+    pub ipv6_prefix: Option<Ipv6Addr>,
 }
 
 impl Session {
-    /// A PDU session on N3 with these tunnels, of QoS flow `qfi`. A QFI
-    /// above 63 is refused where the session is given to the test peer,
-    /// [`set_session`](UpfSimulator::set_session).
+    /// A PDU session on N3 with these tunnels, of QoS flow `qfi`, which
+    /// carries IPv4 and IPv6. A QFI above 63 is refused where the session
+    /// is given to the test peer, [`set_session`](UpfSimulator::set_session).
     pub fn new(uplink_teid: u32, downlink_teid: u32, gnb_address: SocketAddr, qfi: u8) -> Self {
         Self {
             uplink_teid,
             downlink_teid,
             gnb_address,
             qfi: Some(qfi),
+            ipv4: true,
+            ipv6: true,
+            ipv6_prefix: None,
         }
     }
 
     /// An E-RAB on S1-U with these tunnels, toward the eNB at
-    /// `enb_address`: its downlink G-PDUs have no PDU Session Container.
+    /// `enb_address`, which carries IPv4 and IPv6: its downlink G-PDUs have
+    /// no PDU Session Container.
     pub fn s1_u(uplink_teid: u32, downlink_teid: u32, enb_address: SocketAddr) -> Self {
         Self {
             uplink_teid,
             downlink_teid,
             gnb_address: enb_address,
             qfi: None,
+            ipv4: true,
+            ipv6: true,
+            ipv6_prefix: None,
+        }
+    }
+
+    /// The session with IPv6, of the /64 `prefix`, whose gateway the test
+    /// peer is: it answers the UE's Router Solicitation with a Router
+    /// Advertisement of the prefix. A prefix whose last 64 bits are not 0
+    /// is refused where the session is given to the test peer.
+    pub fn with_ipv6(mut self, prefix: Ipv6Addr) -> Self {
+        self.ipv6 = true;
+        self.ipv6_prefix = Some(prefix);
+        self
+    }
+
+    /// The session without IPv4, as an IPv6 PDU session or PDN connection
+    /// is: its IPv4 packets are dropped. A session without either family
+    /// is refused where it is given to the test peer.
+    pub fn without_ipv4(mut self) -> Self {
+        self.ipv4 = false;
+        self
+    }
+
+    /// The session without IPv6, as an IPv4 PDU session or PDN connection
+    /// is: its IPv6 packets are dropped, and it has no prefix.
+    pub fn without_ipv6(mut self) -> Self {
+        self.ipv6 = false;
+        self.ipv6_prefix = None;
+        self
+    }
+
+    /// Whether the session carries the IP packet `packet`, by its version.
+    fn carries(&self, packet: &[u8]) -> bool {
+        match packet.first().map(|first| first >> 4) {
+            Some(4) => self.ipv4,
+            Some(6) => self.ipv6,
+            _ => false,
         }
     }
 }
@@ -113,6 +190,9 @@ impl fmt::Debug for Session {
             .field("downlink_teid", &Teid(self.downlink_teid))
             .field("gnb_address", &self.gnb_address)
             .field("qfi", &self.qfi)
+            .field("ipv4", &self.ipv4)
+            .field("ipv6", &self.ipv6)
+            .field("ipv6_prefix", &self.ipv6_prefix)
             .finish()
     }
 }
@@ -388,13 +468,27 @@ impl UpfSimulator {
     ///
     /// [`InvalidInput`](io::ErrorKind::InvalidInput) if `session.qfi` is
     /// above 63, as [`Endpoint::install`](crate::Endpoint::install)
-    /// returns: the session that the uplink TEID had, if any, then stays
-    /// as it was. The error holds the codec's
-    /// [`Error::OutOfRange`](crate::Error::OutOfRange) for the QFI, which
-    /// is what encoding a G-PDU with it returns.
+    /// returns, if its IPv6 prefix is no /64 or it has a prefix without
+    /// IPv6, or if it has neither IPv4 nor IPv6: the session that the uplink TEID had, if any, then stays as it
+    /// was. The error for the QFI holds the codec's
+    /// [`Error::OutOfRange`](crate::Error::OutOfRange), which is what
+    /// encoding a G-PDU with it returns.
     pub fn set_session(&self, session: Session) -> io::Result<()> {
         if let Some(qfi) = session.qfi {
             path::qfi(qfi)?;
+        }
+        let invalid = |why: String| Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+        match session.ipv6_prefix {
+            Some(prefix) if u128::from(prefix) as u64 != 0 => {
+                return invalid(format!("{prefix} is no /64 prefix"));
+            }
+            Some(prefix) if !session.ipv6 => {
+                return invalid(format!("a session without IPv6 has the prefix {prefix}"));
+            }
+            _ if !session.ipv4 && !session.ipv6 => {
+                return invalid("a session carries IPv4, IPv6 or both".into());
+            }
+            _ => {}
         }
         let entry = Entry {
             session,
@@ -644,14 +738,14 @@ async fn receive(
                 continue;
             }
         }
-        if sessions.get(packet.teid).is_err() {
+        let Ok(session) = sessions.get(packet.teid) else {
             debug!(
                 "UPF G-PDU for unknown TEID {:#010x} from {from}",
                 packet.teid
             );
             socket.unknown_teid(packet.teid, from).await;
             continue;
-        }
+        };
         if congested_not_ect {
             socket.congested_not_ect();
             debug!(
@@ -661,7 +755,31 @@ async fn receive(
             );
             continue;
         }
-        if !write_to_tun(&sessions, packet.teid, packet.payload).await
+        let gateway = match packet.payload {
+            // A G-PDU without a T-PDU has only its extension headers to give.
+            [] => None,
+            payload if !session.carries(payload) => {
+                counters.other_family_drops.fetch_add(1, Ordering::Relaxed);
+                debug!(
+                    "UPF dropped a T-PDU of uplink TEID {:#010x}, of an IP version that its \
+                     session does not have",
+                    packet.teid
+                );
+                Some(None)
+            }
+            payload => (session.ipv6_prefix).and_then(|prefix| neighbor_discovery(payload, prefix)),
+        };
+        if let Some(answer) = gateway {
+            if let Some(answer) = answer
+                && let Ok(session) = sessions.downlink(packet.teid, true)
+                && let Err(error) = send_downlink(&socket, session, answer).await
+            {
+                debug!(
+                    "UPF answer on uplink TEID {:#010x} failed: {error}",
+                    packet.teid
+                );
+            }
+        } else if !write_to_tun(&sessions, packet.teid, packet.payload).await
             && !sessions.no_echo.load(Ordering::Relaxed)
             && let Some(reply) = echo_service(packet.payload)
             && let Ok(session) = sessions.downlink(packet.teid, true)
@@ -678,6 +796,57 @@ async fn receive(
             packet: packet.into_owned(),
         });
     }
+}
+
+/// What the gateway of an IPv6 session does with an uplink T-PDU of
+/// Neighbor Discovery, which goes to no N6: `None` for another packet, and
+/// else its answer, if it has one. A Router Solicitation has the Router
+/// Advertisement of the session's prefix, as TS 29.061 §11.2.1.3.2 has a
+/// gateway write it: M and O clear, one prefix, A set and L clear, of
+/// infinite lifetimes. A Neighbor Solicitation of [`ROUTER_ADDRESS`] has
+/// its Neighbor Advertisement (TS 23.501 §5.8.2.2.3, TS 23.401 §5.3.1.2.2,
+/// RFC 4861 §7.2.4). A message that RFC 4861 §6.1 and §7.1 have a router
+/// discard has none, and so has a solicitation of another address: the
+/// gateway has no other address on the link.
+fn neighbor_discovery(packet: &[u8], prefix: Ipv6Addr) -> Option<Option<Vec<u8>>> {
+    let request = Icmpv6::decode(packet).ok()?;
+    if !request.message.is_neighbor_discovery() {
+        return None;
+    }
+    if request.validate().is_err() {
+        return Some(None);
+    }
+    let answer = match request.message {
+        Icmpv6Message::RouterSolicitation(_) => {
+            let mut information = PrefixInformation::new(prefix, 64);
+            information.on_link = false;
+            information.valid_lifetime = u32::MAX;
+            information.preferred_lifetime = u32::MAX;
+            let advertisement = RouterAdvertisement {
+                router_lifetime: ROUTER_LIFETIME,
+                prefixes: vec![information],
+                ..RouterAdvertisement::default()
+            };
+            Icmpv6::new(ROUTER_ADDRESS, icmp::ALL_NODES, advertisement)
+        }
+        Icmpv6Message::NeighborSolicitation(solicitation)
+            if solicitation.target == ROUTER_ADDRESS =>
+        {
+            let mut advertisement = NeighborAdvertisement::new(ROUTER_ADDRESS);
+            advertisement.router = true;
+            advertisement.override_flag = true;
+            let destination = match request.source.is_unspecified() {
+                true => icmp::ALL_NODES,
+                false => {
+                    advertisement.solicited = true;
+                    request.source
+                }
+            };
+            Icmpv6::new(ROUTER_ADDRESS, destination, advertisement)
+        }
+        _ => return Some(None),
+    };
+    Some(answer.encode().ok())
 }
 
 /// Write an uplink T-PDU to its session's TUN; false if it has none.

@@ -31,6 +31,10 @@ pub struct ReceiveStats {
     /// around an IP packet that is not ECN-capable, which a tunnel endpoint
     /// drops (RFC 6040 §4.2): the network's marking, not a local drop.
     pub ce_on_not_ect: u64,
+    /// T-PDUs of the test peer's sessions in an IP version that their
+    /// session does not have, which it drops: an IPv6 packet of an IPv4
+    /// session, for one.
+    pub other_family_drops: u64,
 }
 
 #[derive(Default)]
@@ -45,6 +49,7 @@ pub(crate) struct Counters {
     pub(crate) ignored_messages: AtomicU64,
     pub(crate) suppressed_replies: AtomicU64,
     pub(crate) ce_on_not_ect: AtomicU64,
+    pub(crate) other_family_drops: AtomicU64,
 }
 
 impl Counters {
@@ -60,6 +65,7 @@ impl Counters {
             ignored_messages: self.ignored_messages.load(Ordering::Relaxed),
             suppressed_replies: self.suppressed_replies.load(Ordering::Relaxed),
             ce_on_not_ect: self.ce_on_not_ect.load(Ordering::Relaxed),
+            other_family_drops: self.other_family_drops.load(Ordering::Relaxed),
         }
     }
 }

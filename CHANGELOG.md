@@ -16,6 +16,18 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   test peer's Error Indications and Supported Extension Headers
   Notifications go to, 2152 by default, for RAN nodes that share an
   address.
+- The test peer's IPv6: `Session::with_ipv6` gives a session the /64 of
+  its IPv6, whose gateway the test peer is. It answers a Router
+  Solicitation of such a session with a Router Advertisement of its
+  prefix (TS 29.061 §11.2.1.3.2: M and O clear, A set
+  and L clear, infinite lifetimes), and a Neighbor Solicitation of
+  `upf_sim::ROUTER_ADDRESS`, its link-local address, with a Neighbor
+  Advertisement (TS 23.501 §5.8.2.2.3). It sends no Router Advertisement
+  that nothing asked for.
+- `Session::without_ipv4` and `without_ipv6`: the test peer drops the
+  T-PDUs of an IP version that their session does not have, and counts
+  them in `ReceiveStats::other_family_drops`. A session of `Session::new`
+  or `Session::s1_u` carries both, as before.
 - `UpfSimulator::suspend_downlink` and `suspended_downlink_drops`: a
   session whose access resources are released keeps its uplink TEID and
   its TUN, and drops and counts its downlink until `switch_downlink` or

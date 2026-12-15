@@ -3,10 +3,14 @@
 
 use std::future::Future;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
 use std::time::Duration;
 
-use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
+use oxirush_gtp_u::icmp::{
+    self, EchoMessage, Icmpv6, Icmpv6Message, NeighborAdvertisement, NeighborSolicitation,
+    PrefixInformation, RouterSolicitation,
+};
+use oxirush_gtp_u::upf_sim::{self, Session, UpfSimulator, UplinkPacket};
 use oxirush_gtp_u::{
     Endpoint, Error, ExtensionHeader, ExtensionHeaderType, InformationElement, MessageType, Packet,
     Part, PduSessionContainer, RemoteTunnel, ip,
@@ -420,6 +424,216 @@ async fn built_in_n6_reflects_icmp_echo() {
     );
     assert_eq!(reply[20..22], [0, 0]);
     assert_eq!(reply[24..], request[24..]);
+}
+
+/// A test peer and a gNB socket with session 0x1001 of `session`, whose
+/// downlink comes on TEID 0x2001 in QoS flow 9.
+async fn session_of(
+    session: impl FnOnce(Session) -> Session,
+) -> (
+    UpfSimulator,
+    tokio::sync::mpsc::Receiver<UplinkPacket>,
+    UdpSocket,
+) {
+    let (upf, observed) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let gnb = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = gnb.local_addr().unwrap();
+    upf.set_session(session(Session::new(0x1001, 0x2001, address, 9)))
+        .unwrap();
+    (upf, observed, gnb)
+}
+
+/// Send `packet` on the uplink of session 0x1001.
+async fn uplink(upf: &UpfSimulator, gnb: &UdpSocket, packet: Vec<u8>) {
+    let uplink = Packet::uplink(0x1001, 9, packet).encode().unwrap();
+    gnb.send_to(&uplink, upf.local_addr().unwrap())
+        .await
+        .unwrap();
+}
+
+/// The ICMPv6 message of the next downlink G-PDU of session 0x1001.
+async fn downlink_icmpv6(gnb: &UdpSocket) -> Icmpv6 {
+    let downlink = reply(gnb).await;
+    assert_eq!((downlink.teid, downlink.qfi()), (0x2001, Some(9)));
+    Icmpv6::decode(&downlink.payload).unwrap()
+}
+
+/// Whether `gnb` receives nothing for a while.
+async fn quiet(gnb: &UdpSocket) -> bool {
+    let mut buffer = [0; 2048];
+    timeout(Duration::from_millis(200), gnb.recv(&mut buffer))
+        .await
+        .is_err()
+}
+
+const PREFIX: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0x64, 1, 0, 0, 0, 0);
+const UE: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0x1111, 0x2222, 0x3333, 0x4444);
+
+/// The test peer answers the Router Solicitation of an IPv6 session with a
+/// Router Advertisement of its /64, as TS 29.061 §11.2.1.3.2 has a gateway
+/// write it, and sends none that nothing asked for.
+#[tokio::test]
+async fn a_router_solicitation_has_the_advertisement_of_the_session_s_prefix() {
+    let (upf, mut observed, gnb) = session_of(|session| session.with_ipv6(PREFIX)).await;
+    assert!(quiet(&gnb).await, "an advertisement that nothing asked for");
+    let solicitation = Icmpv6::new(UE, icmp::ALL_ROUTERS, RouterSolicitation::default());
+    uplink(&upf, &gnb, solicitation.encode().unwrap()).await;
+    let advertisement = downlink_icmpv6(&gnb).await;
+    advertisement.validate().unwrap();
+    assert_eq!(
+        (advertisement.source, advertisement.destination),
+        (upf_sim::ROUTER_ADDRESS, icmp::ALL_NODES)
+    );
+    let Icmpv6Message::RouterAdvertisement(advertisement) = advertisement.message else {
+        panic!("a Router Advertisement: {advertisement:?}");
+    };
+    assert!(!advertisement.managed && !advertisement.other_configuration);
+    assert!(advertisement.router_lifetime > 0);
+    let mut prefix = PrefixInformation::new(PREFIX, 64);
+    prefix.on_link = false;
+    prefix.valid_lifetime = u32::MAX;
+    prefix.preferred_lifetime = u32::MAX;
+    assert_eq!(advertisement.prefixes, [prefix]);
+    // The solicitation goes to no N6, and is observed
+    assert_eq!(
+        next(&mut observed).await.packet.payload,
+        solicitation.encode().unwrap()
+    );
+    assert!(quiet(&gnb).await);
+}
+
+/// The test peer answers a Neighbor Solicitation of its own link-local
+/// address with a Neighbor Advertisement (TS 23.501 §5.8.2.2.3), and drops
+/// one of another address.
+#[tokio::test]
+async fn a_neighbor_solicitation_of_the_gateway_has_its_advertisement() {
+    let (upf, _observed, gnb) = session_of(|session| session.with_ipv6(PREFIX)).await;
+    let router = upf_sim::ROUTER_ADDRESS;
+    let solicitation = Icmpv6::new(UE, router, NeighborSolicitation::new(router));
+    uplink(&upf, &gnb, solicitation.encode().unwrap()).await;
+    let advertisement = downlink_icmpv6(&gnb).await;
+    advertisement.validate().unwrap();
+    assert_eq!(
+        (advertisement.source, advertisement.destination),
+        (router, UE)
+    );
+    let mut expected = NeighborAdvertisement::new(router);
+    (expected.router, expected.solicited, expected.override_flag) = (true, true, true);
+    assert_eq!(
+        advertisement.message,
+        Icmpv6Message::NeighborAdvertisement(expected)
+    );
+    // From the unspecified address, to all nodes and not solicited
+    let solicited_node = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 1, 0xff00, 1);
+    let duplicate = Icmpv6::new(
+        Ipv6Addr::UNSPECIFIED,
+        solicited_node,
+        NeighborSolicitation::new(router),
+    );
+    uplink(&upf, &gnb, duplicate.encode().unwrap()).await;
+    let advertisement = downlink_icmpv6(&gnb).await;
+    advertisement.validate().unwrap();
+    assert_eq!(advertisement.destination, icmp::ALL_NODES);
+    let Icmpv6Message::NeighborAdvertisement(advertisement) = advertisement.message else {
+        panic!("a Neighbor Advertisement");
+    };
+    assert!(!advertisement.solicited);
+    // Of another address, and of the UE's own (its duplicate detection)
+    for target in [Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2), UE] {
+        let solicitation = Icmpv6::new(UE, target, NeighborSolicitation::new(target));
+        uplink(&upf, &gnb, solicitation.encode().unwrap()).await;
+    }
+    // A solicitation that a router does not take: its hop limit is not 255
+    let mut forwarded = solicitation.clone();
+    forwarded.hop_limit = 64;
+    uplink(&upf, &gnb, forwarded.encode().unwrap()).await;
+    assert!(quiet(&gnb).await);
+}
+
+/// The test peer carries the packets of the families that a session has,
+/// and drops and counts the others: here IPv6 on an IPv4 session, and IPv4
+/// on an IPv6 one. The ICMPv6 echo is reflected on an IPv6 session.
+#[tokio::test]
+async fn a_session_carries_its_families_alone() {
+    let echo = |source, destination| {
+        let request = EchoMessage::new(7, 1, b"ping");
+        let message = Icmpv6Message::EchoRequest(request);
+        Icmpv6::new(source, destination, message).encode().unwrap()
+    };
+    let global = Ipv6Addr::new(0x2001, 0xdb8, 0x64, 1, 0, 0, 0, 2);
+    let server = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+    let (upf, mut observed, gnb) = session_of(Session::without_ipv6).await;
+    uplink(&upf, &gnb, echo(global, server)).await;
+    let solicitation = Icmpv6::new(UE, icmp::ALL_ROUTERS, RouterSolicitation::default());
+    uplink(&upf, &gnb, solicitation.encode().unwrap()).await;
+    for _ in 0..2 {
+        next(&mut observed).await;
+    }
+    assert!(quiet(&gnb).await);
+    assert_eq!(upf.stats().other_family_drops, 2);
+
+    let (upf, _observed, gnb) =
+        session_of(|session| session.with_ipv6(PREFIX).without_ipv4()).await;
+    uplink(&upf, &gnb, udp(b"x")).await;
+    assert!(quiet(&gnb).await);
+    assert_eq!(upf.stats().other_family_drops, 1);
+    uplink(&upf, &gnb, echo(global, server)).await;
+    let reply = downlink_icmpv6(&gnb).await;
+    assert_eq!((reply.source, reply.destination), (server, global));
+    assert!(matches!(reply.message, Icmpv6Message::EchoReply(_)));
+
+    // IPv4v6 carries both
+    let (upf, _observed, gnb) = session_of(|session| session.with_ipv6(PREFIX)).await;
+    uplink(&upf, &gnb, udp(b"x")).await;
+    assert_eq!(ip::parse_udp(&reply_payload(&gnb).await).unwrap().2, b"x");
+    uplink(&upf, &gnb, echo(global, server)).await;
+    downlink_icmpv6(&gnb).await;
+    assert_eq!(upf.stats().other_family_drops, 0);
+
+    // A session of Session::new carries both, and the peer is not the
+    // gateway of its IPv6: a Router Solicitation has no answer
+    let (upf, mut observed, gnb) = session_of(|session| session).await;
+    uplink(&upf, &gnb, echo(global, server)).await;
+    let reply = downlink_icmpv6(&gnb).await;
+    assert!(matches!(reply.message, Icmpv6Message::EchoReply(_)));
+    uplink(&upf, &gnb, solicitation.encode().unwrap()).await;
+    for _ in 0..2 {
+        next(&mut observed).await;
+    }
+    assert!(quiet(&gnb).await);
+    assert_eq!(upf.stats().other_family_drops, 0);
+}
+
+async fn reply_payload(gnb: &UdpSocket) -> Vec<u8> {
+    reply(gnb).await.payload
+}
+
+/// A prefix that is no /64, and a session of no family, are refused.
+#[tokio::test]
+async fn a_session_has_a_family_and_a_prefix_of_64_bits() {
+    let (upf, _) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let gnb = "127.0.0.1:2152".parse().unwrap();
+    let session = Session::new(1, 2, gnb, 9);
+    let not_64 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+    let mut prefix_without_ipv6 = session.with_ipv6(PREFIX);
+    prefix_without_ipv6.ipv6 = false;
+    for refused in [
+        session.with_ipv6(not_64),
+        session.without_ipv4().without_ipv6(),
+        prefix_without_ipv6,
+    ] {
+        let error = upf.set_session(refused).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+    }
+    assert_eq!(upf.session(1), None);
+    // without_ipv6 takes the prefix away
+    let ipv4 = session.with_ipv6(PREFIX).without_ipv6();
+    assert_eq!((ipv4.ipv6, ipv4.ipv6_prefix), (false, None));
+    upf.set_session(ipv4).unwrap();
 }
 
 #[tokio::test]

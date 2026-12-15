@@ -110,6 +110,15 @@ The TEIDs, the addresses and the QoS flow of a tunnel come from the
 control plane: in 5G, the PDU SESSION RESOURCE SETUP of NGAP, which
 [oxirush-ngap](https://github.com/linouxis9/oxirush-ngap) decodes.
 
+A session carries IPv4 and IPv6. `without_ipv4` and `without_ipv6` take a
+family away: the peer drops a packet of an IP version that the session
+does not have, and counts it in `other_family_drops`. With
+`Session::with_ipv6(prefix)` the peer is the gateway of the session's
+link. It answers the UE's Router Solicitation with a Router Advertisement
+of the /64, as TS 29.061 §11.2.1.3.2 has a gateway write it, and a
+Neighbor Solicitation of its address `upf_sim::ROUTER_ADDRESS` with a
+Neighbor Advertisement.
+
 ## Carry an E-RAB on S1-U
 
 On S1-U the tunnel has no QoS flow, and its G-PDUs no PDU Session
