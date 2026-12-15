@@ -72,6 +72,12 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   `FilterList::uplink`, which classes a UE's uplink packet by them to a QFI
   or a bearer, or discards it, as TS 24.501 §6.2.5.1.3 and TS 23.401
   §4.7.2.1 have a UE do.
+- `shortcut::Shortcut` (feature `tun`, Linux): what a short-cut TUN
+  carries, its tunnels and the `FilterList` of its uplink, whose targets
+  are a tunnel with a QFI, or a discard. The fast path classes the uplink
+  in `encap` as `FilterList::uplink` does, up to 11 tunnels and 32 filters
+  of the uplink, and counts what it discards in
+  `FastPathStats::uplink_discards`.
 - `UpfSimulator::suspend_downlink` and `suspended_downlink_drops`: a
   session whose access resources are released keeps its uplink TEID and
   its TUN, and drops and counts its downlink until `switch_downlink` or
@@ -163,6 +169,13 @@ All notable changes to `oxirush-gtp-u` are recorded here.
 
 ### Changed
 
+- `FastPath::shortcut` takes a TUN and a `Shortcut`, where it took the
+  TUN, the endpoint's address, a TEID, a remote end and a QFI:
+  `Shortcut::one` gives it what these gave. It replaces what the TUN
+  carried at once, and a packet goes as the former short-cut says or as
+  the new one does. The programs read a state of each TUN, which the
+  loader never changes: a change is a new state, and the loader deletes
+  the former one once no program reads it.
 - `DataPath::add_endpoint` gives the endpoint's socket `SO_REUSEPORT`, so
   that the data path's threads can join it; an endpoint without a data
   path has none, and an address that a socket holds is still refused.

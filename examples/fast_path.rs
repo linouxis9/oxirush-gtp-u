@@ -11,16 +11,17 @@
 #[cfg(fast_path)]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use std::net::{Ipv4Addr, SocketAddrV4};
+    use std::net::{Ipv4Addr, SocketAddr};
 
     use oxirush_gtp_u::ebpf::FastPath;
+    use oxirush_gtp_u::shortcut::Shortcut;
     use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig};
     use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
     use oxirush_gtp_u::{Endpoint, RemoteTunnel};
 
-    let local: SocketAddrV4 = "127.0.0.1:2152".parse()?;
+    let local: SocketAddr = "127.0.0.1:2152".parse()?;
     let (upf, _observed) = UpfSimulator::bind("127.0.0.8:2152".parse()?).await?;
-    let (gnb, _received) = Endpoint::bind(local.into()).await?;
+    let (gnb, _received) = Endpoint::bind(local).await?;
     let fast_path = FastPath::load()?;
 
     let remote = RemoteTunnel::new(upf.local_addr()?, 0x1001);
@@ -37,7 +38,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let tun = gnb.attach_tun(1, 5, TunConfig::new("ue0", routing))?;
     fast_path.add_tun(tun)?;
-    fast_path.shortcut(tun, local, teid, remote, Some(9))?;
+    fast_path.shortcut(tun, &Shortcut::one(local, teid, remote, Some(9)))?;
     // `add_tun` returns before the TUN has its program, and the endpoint
     // carries the TUN's packets until then.
     while fast_path.stats().uplinks_waiting > 0 {

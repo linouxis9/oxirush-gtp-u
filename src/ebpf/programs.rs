@@ -13,7 +13,8 @@ use aya_ebpf::Global;
 use aya_ebpf::bindings::bpf_adj_room_mode::BPF_ADJ_ROOM_MAC;
 use aya_ebpf::bindings::{
     BPF_F_ADJ_ROOM_DECAP_L3_IPV4, BPF_F_ADJ_ROOM_DECAP_L3_IPV6,
-    BPF_F_ADJ_ROOM_ENCAP_L3_IPV4, BPF_F_ADJ_ROOM_ENCAP_L4_UDP, BPF_F_INGRESS, TC_ACT_SHOT,
+    BPF_F_ADJ_ROOM_ENCAP_L3_IPV4, BPF_F_ADJ_ROOM_ENCAP_L4_UDP, BPF_F_INGRESS, BPF_F_NO_PREALLOC,
+    TC_ACT_SHOT,
     BPF_F_RECOMPUTE_CSUM, TC_ACT_UNSPEC, __sk_buff,
 };
 use aya_ebpf::helpers::{
@@ -27,6 +28,9 @@ use aya_ebpf::programs::{TcContext, XdpContext};
 #[path = "layout.rs"]
 mod layout;
 use layout::*;
+#[path = "../filter/matcher.rs"]
+mod matcher;
+use matcher::{Filter, HAS_SPI, Key, PORTS};
 
 const ETH: usize = 14;
 /// What `decap` reads of a G-PDU at most: up to the data offset of the TCP
@@ -75,17 +79,26 @@ const TO_READER: u32 = u32::MAX;
 /// What a program does not handle goes on to the next TCX program and to the
 /// tc filters of the interface: `TC_ACT_OK` would end the chain there.
 const NEXT: i32 = TC_ACT_UNSPEC;
-/// Tunnels each map holds.
-const MAX_TUNNELS: u32 = 65536;
+/// The state of each short-cut TUN, by its interface. A hash map hands an
+/// element that a program still reads to another key at once: the state
+/// that a value read so names must be the TUN's.
+#[map]
+static UPLINKS: HashMap<u32, u32> = HashMap::with_max_entries(SHORTCUTS, 0);
+
+/// The state of the TUN of each short-cut tunnel. As in `UPLINKS`, the
+/// state that a value names must list the tunnel.
+#[map]
+static DOWNLINKS: HashMap<DownlinkKey, u32> = HashMap::with_max_entries(SHORTCUTS, 0);
+
+/// The states, by their number. The loader writes a state once and never
+/// changes it: a change of a TUN is a new state, which `UPLINKS` and
+/// `DOWNLINKS` then name, and the loader deletes the former once every
+/// program that may read it has ended. A packet reads one state, whole.
+#[map]
+static STATES: HashMap<u32, TunState> = HashMap::with_max_entries(STATE_NUMBERS, BPF_F_NO_PREALLOC);
 
 #[map]
-static UPLINKS: HashMap<u32, Uplink> = HashMap::with_max_entries(MAX_TUNNELS, 0);
-
-#[map]
-static DOWNLINKS: HashMap<DownlinkKey, u32> = HashMap::with_max_entries(MAX_TUNNELS, 0);
-
-#[map]
-static STATS: PerCpuArray<u64> = PerCpuArray::with_max_entries(DOWNLINK_PACKETS + 1, 0);
+static STATS: PerCpuArray<u64> = PerCpuArray::with_max_entries(UPLINK_DISCARDS + 1, 0);
 
 /// The CPUs that `steer` sends the G-PDUs of the short-cut tunnels to, each
 /// with its queue. The loader sizes it to the CPUs of the host.
@@ -119,6 +132,14 @@ static FAR: Global<u32> = Global::new(0);
 /// The first two octets of the source address that `decap` gives a packet
 /// that it sends through the stage, before the TUN's index.
 const MERGED: [u8; 2] = [0x02, 0x00];
+
+/// State `number`.
+#[inline(always)]
+fn state(number: u32) -> Option<&'static TunState> {
+    // SAFETY: a map value, which the loader deletes only once no program
+    // reads it.
+    unsafe { STATES.get(&number) }
+}
 
 #[inline(always)]
 fn count(counter: u32) {
@@ -245,7 +266,7 @@ pub fn encap(ctx: TcContext) -> i32 {
     let skb = ctx.skb.skb;
     // SAFETY: the context is this program's packet.
     let tun = unsafe { (*skb).mark };
-    let Some(up) = UPLINKS.get_ptr(&tun) else {
+    let Some(number) = UPLINKS.get_ptr(&tun) else {
         // A frame without a mark is one that the stage sends of its own.
         if tun == 0 {
             return TC_ACT_SHOT as i32;
@@ -255,9 +276,30 @@ pub fn encap(ctx: TcContext) -> i32 {
         return to_reader(skb, tun);
     };
     // SAFETY: a map value, valid for this run of the program.
-    let up = unsafe { *up };
+    let Some(state) = state(unsafe { *number }).filter(|state| state.tun == tun) else {
+        return to_reader(skb, tun);
+    };
+    // A packet whose headers are not read far enough here is classed by
+    // the TUN's reader, with the same filters.
+    let target = if state.filters == 0 {
+        state.otherwise
+    } else {
+        match classify(&ctx, state) {
+            Some(target) => target,
+            None => return to_reader(skb, tun),
+        }
+    };
+    if target.tunnel == DISCARD {
+        count(UPLINK_DISCARDS);
+        return TC_ACT_SHOT as i32;
+    }
+    let index = usize::from(target.tunnel);
+    if index >= TUNNELS {
+        return to_reader(skb, tun);
+    }
+    let up = state.tunnel[index];
     let inner = ctx.len() - ETH as u32;
-    let gtp: u32 = if up.qfi == NO_CONTAINER { 8 } else { 16 };
+    let gtp: u32 = if target.qfi == NO_CONTAINER { 8 } else { 16 };
     let size = (IP + UDP) as u32 + gtp;
     if inner + size > u32::from(up.mtu) {
         count(UPLINK_OVERSIZED);
@@ -275,7 +317,7 @@ pub fn encap(ctx: TcContext) -> i32 {
 
     // The headers as words of 32 bits, each written whole: an array of
     // octets would be zeroed first, a loop of an instruction an octet.
-    let local = u32::from_be_bytes(up.local);
+    let local = u32::from_be_bytes(state.local);
     let peer = u32::from_be_bytes(up.peer);
     let ip = [
         // Version 4, a header of 5 words, DSCP 0 and the inner ECN.
@@ -308,7 +350,7 @@ pub fn encap(ctx: TcContext) -> i32 {
         (gtp_flags << 24 | u32::from(G_PDU) << 16 | (inner + gtp - 8)).to_be(),
         u32::from_ne_bytes(up.teid),
         u32::from(PSC).to_be(),
-        (1 << 24 | 0x10 << 16 | u32::from(up.qfi) << 8).to_be(),
+        (1 << 24 | 0x10 << 16 | u32::from(target.qfi) << 8).to_be(),
     ];
 
     let flags = u64::from(BPF_F_ADJ_ROOM_ENCAP_L3_IPV4 | BPF_F_ADJ_ROOM_ENCAP_L4_UDP);
@@ -561,16 +603,16 @@ pub fn deliver(ctx: TcContext) -> i32 {
     unsafe { bpf_redirect(tun, u64::from(BPF_F_INGRESS)) as i32 }
 }
 
-/// The G-PDU of a short-cut tunnel whose IPv4 header starts at `ip`: the
-/// length of its GTP-U header, and the TUN of the tunnel. These are the
-/// rules of `decap` and `steer`: an IPv4 header without options, of a UDP
+/// The G-PDU whose IPv4 header starts at `ip`: the length of its GTP-U
+/// header, and the key of its tunnel in `DOWNLINKS`. These are the rules of
+/// `decap` and `steer`: an IPv4 header without options, of a UDP
 /// datagram that is not a fragment, to the GTP-U port; version 1, GTP, a
 /// G-PDU. With any of the E, S and PN flags the three optional fields are
 /// present; the only extension header taken is one PDU Session Container
 /// of one word, which no other follows. `decap` checks the lengths and the
 /// checksum besides.
 #[inline(always)]
-fn short_cut(ctx: &impl Linear, ip: usize) -> Option<(usize, u32)> {
+fn g_pdu(ctx: &impl Linear, ip: usize) -> Option<(usize, DownlinkKey)> {
     let h = at::<{ IP + UDP + GTP_EXTENSION + 4 }>(ctx, ip)?;
     let (udp, g) = (IP, IP + UDP);
     let fragment = (u16::from(h[6]) << 8 | u16::from(h[7])) & 0x3fff;
@@ -601,9 +643,181 @@ fn short_cut(ctx: &impl Linear, ip: usize) -> Option<(usize, u32)> {
             h[g + GTP_TEID + 3],
         ],
     };
-    let tun = DOWNLINKS.get_ptr(&key)?;
+    Some((gtp, key))
+}
+
+/// The G-PDU of a short-cut tunnel whose IPv4 header starts at `ip`: the
+/// length of its GTP-U header, and the TUN of the tunnel.
+#[inline(always)]
+fn short_cut(ctx: &impl Linear, ip: usize) -> Option<(usize, u32)> {
+    let (gtp, key) = g_pdu(ctx, ip)?;
+    let number = DOWNLINKS.get_ptr(&key)?;
     // SAFETY: a map value, valid for this run of the program.
-    Some((gtp, unsafe { *tun }))
+    let state = state(unsafe { *number })?;
+    // The state must list the tunnel: the element of `DOWNLINKS` may be
+    // another key's since it was found.
+    if state.local != key.local {
+        return None;
+    }
+    let mut index = 0;
+    while index < TUNNELS {
+        if index >= usize::from(state.tunnels) {
+            return None;
+        }
+        if state.tunnel[index].local_teid == key.teid {
+            return Some((gtp, state.tun));
+        }
+        index += 1;
+    }
+    None
+}
+
+/// The target of the uplink packet that begins at `ETH` by the entries of
+/// `state`: that of the first that it matches, else the state's target of
+/// an unmatched packet. `None` where its headers are not read far enough
+/// here: the TUN's reader then classes it.
+#[inline(always)]
+fn classify(ctx: &TcContext, state: &TunState) -> Option<Target> {
+    // The headers are read in the linear part of the packet, which Linux
+    // makes long enough first where it is not.
+    let want = ctx.len().min((ETH + IPV6 + EXTENSIONS * 8 + 8) as u32);
+    if ctx.data() + want as usize > ctx.data_end() && ctx.pull_data(want).is_err() {
+        return None;
+    }
+    let key = key_of(ctx, ETH)?;
+    let count = usize::from(state.filters);
+    let mut index = 0;
+    while index < FILTERS {
+        if index >= count {
+            break;
+        }
+        let entry = &state.entry[index];
+        if entry.filter.matches(&key) {
+            return Some(entry.target);
+        }
+        index += 1;
+    }
+    Some(state.otherwise)
+}
+
+/// The extension headers of an IPv6 packet that `key_of` reads past, at
+/// most.
+const EXTENSIONS: usize = 4;
+
+/// The key of the IP packet at `ip`, as `filter` reads it, or `None` where
+/// its headers are not in the linear part of the packet, or an IPv6 packet
+/// has more than [`EXTENSIONS`] extension headers before its transport
+/// header.
+#[inline(always)]
+fn key_of(ctx: &TcContext, ip: usize) -> Option<Key> {
+    let mut key = Key {
+        source: [0; 16],
+        destination: [0; 16],
+        flow_label: 0,
+        spi: 0,
+        ports: [0; 2],
+        family: 0,
+        protocol: 0,
+        traffic_class: 0,
+        read: 0,
+    };
+    if at::<1>(ctx, ip)?[0] >> 4 == 4 {
+        let h = at::<IP>(ctx, ip)?;
+        let header = usize::from(h[0] & 0x0f) * 4;
+        if header < IP {
+            return None;
+        }
+        key.family = matcher::IPV4;
+        key.protocol = h[9];
+        key.traffic_class = h[1];
+        let mut octet = 0;
+        while octet < 4 {
+            key.source[octet] = h[12 + octet];
+            key.destination[octet] = h[16 + octet];
+            octet += 1;
+        }
+        // A fragment after the first has no transport header.
+        let fragment = (u16::from(h[6]) << 8 | u16::from(h[7])) & 0x1fff;
+        if fragment == 0 && !transport(ctx, ip + header, &mut key) {
+            return None;
+        }
+        return Some(key);
+    }
+    let h = at::<IPV6>(ctx, ip)?;
+    if h[0] >> 4 != 6 {
+        return None;
+    }
+    key.family = matcher::IPV6;
+    key.traffic_class = h[0] << 4 | h[1] >> 4;
+    key.flow_label = u32::from(h[1] & 0x0f) << 16 | u32::from(h[2]) << 8 | u32::from(h[3]);
+    let mut octet = 0;
+    while octet < 16 {
+        key.source[octet] = h[8 + octet];
+        key.destination[octet] = h[24 + octet];
+        octet += 1;
+    }
+    // The extension headers before the transport header, but AH and ESP,
+    // which `transport` reads (RFC 8200 §4).
+    let (mut next, mut offset) = (h[6], ip + IPV6);
+    let mut walked = 0;
+    while walked <= EXTENSIONS {
+        match next {
+            0 | 43 | 60 | 135 | 139 | 140 | 253 | 254 if walked < EXTENSIONS => {
+                let extension = at::<2>(ctx, offset)?;
+                next = extension[0];
+                offset += (usize::from(extension[1]) + 1) * 8;
+            }
+            44 if walked < EXTENSIONS => {
+                let fragment = at::<8>(ctx, offset)?;
+                next = fragment[0];
+                offset += 8;
+                // A fragment after the first has no transport header.
+                if (u16::from(fragment[2]) << 8 | u16::from(fragment[3])) >> 3 != 0 {
+                    key.protocol = next;
+                    return Some(key);
+                }
+            }
+            0 | 43 | 44 | 60 | 135 | 139 | 140 | 253 | 254 => return None,
+            _ => {
+                key.protocol = next;
+                return transport(ctx, offset, &mut key).then_some(key);
+            }
+        }
+        walked += 1;
+    }
+    None
+}
+
+/// Read into `key` the ports, or the SPI, of the transport header at
+/// `offset`, of the key's protocol. `false` where the header is not in the
+/// linear part of the packet.
+#[inline(always)]
+fn transport(ctx: &TcContext, offset: usize, key: &mut Key) -> bool {
+    match key.protocol {
+        // TCP, DCCP, UDP, SCTP and UDP-Lite begin with the two ports.
+        6 | 17 | 33 | 132 | 136 => {
+            let Some(ports) = at::<4>(ctx, offset) else {
+                return false;
+            };
+            key.ports = [
+                u16::from(ports[0]) << 8 | u16::from(ports[1]),
+                u16::from(ports[2]) << 8 | u16::from(ports[3]),
+            ];
+            key.read |= PORTS;
+        }
+        // ESP begins with the SPI (RFC 4303 §2), AH has it after a word
+        // (RFC 4302 §2).
+        50 | 51 => {
+            let at_spi = if key.protocol == 50 { offset } else { offset + 4 };
+            let Some(spi) = at::<4>(ctx, at_spi) else {
+                return false;
+            };
+            key.spi = u32::from_be_bytes(*spi);
+            key.read |= HAS_SPI;
+        }
+        _ => {}
+    }
+    true
 }
 
 /// The hash of the flow of the IPv4 or IPv6 packet at `inner`, which `decap`
@@ -660,8 +874,15 @@ pub fn steer(ctx: XdpContext) -> u32 {
     if ethernet[12..14] != ETH_P_IP.to_be_bytes() {
         return XDP_PASS;
     }
-    let Some(hash) = short_cut(&ctx, ETH).and_then(|(gtp, _)| flow_hash(&ctx, ETH + IP + UDP + gtp))
-    else {
+    // Whether it is the TUN's is for `decap` to say: a G-PDU steered
+    // amiss goes to another CPU, and no further.
+    let Some((gtp, key)) = g_pdu(&ctx, ETH) else {
+        return XDP_PASS;
+    };
+    if DOWNLINKS.get_ptr(&key).is_none() {
+        return XDP_PASS;
+    }
+    let Some(hash) = flow_hash(&ctx, ETH + IP + UDP + gtp) else {
         return XDP_PASS;
     };
     let Some(&count) = TARGETS.get(0) else {

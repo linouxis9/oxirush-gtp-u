@@ -16,6 +16,8 @@ use std::time::Duration;
 
 use aya::programs::{SchedClassifier, TcAttachType};
 use oxirush_gtp_u::ebpf::FastPath;
+use oxirush_gtp_u::filter::{Direction, FilterList, PacketFilter};
+use oxirush_gtp_u::shortcut::{Shortcut, Target, Tunnel};
 use oxirush_gtp_u::tun::{Addresses, Ipv6, Routing, TunConfig, TunPort, Vrf};
 use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
 use oxirush_gtp_u::{Endpoint, Packet, RemoteTunnel, ip};
@@ -252,7 +254,7 @@ fn shortcut(
         panic!("an IPv4 endpoint");
     };
     let teid = endpoint.local_teid(ran_id, session_id).unwrap();
-    fast_path.shortcut(tun, local, teid, remote, qfi)?;
+    fast_path.shortcut(tun, &Shortcut::one(local.into(), teid, remote, qfi))?;
     decap_on(&route_interface(*local.ip(), remote.address.ip()), 1);
     Ok(())
 }
@@ -1232,7 +1234,7 @@ async fn a_packet_whose_short_cut_ends_on_its_way_is_left_to_userspace() {
             for _ in 0..2000 {
                 fast_path.end_shortcut(tun);
                 fast_path
-                    .shortcut(tun, local, teid, remote, Some(9))
+                    .shortcut(tun, &Shortcut::one(local.into(), teid, remote, Some(9)))
                     .unwrap();
             }
         })
@@ -2231,7 +2233,10 @@ async fn an_n3_interface_that_merges_datagrams_gets_no_decap() {
         panic!("an IPv4 endpoint");
     };
     fast_path
-        .shortcut(port.index(), local, teid, remote, Some(9))
+        .shortcut(
+            port.index(),
+            &Shortcut::one(local.into(), teid, remote, Some(9)),
+        )
         .unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(ingress_programs("oxn3a"), 0);
@@ -2404,7 +2409,7 @@ async fn an_endpoint_on_another_port_gets_no_short_cut() {
     let local = "127.0.0.1:2153".parse().unwrap();
     let remote = RemoteTunnel::new(UPF.parse().unwrap(), 0x1001);
     let error = fast_path
-        .shortcut(1, local, 0x2001, remote, Some(9))
+        .shortcut(1, &Shortcut::one(local, 0x2001, remote, Some(9)))
         .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::Unsupported);
 }
@@ -2675,7 +2680,10 @@ async fn a_short_cut_waits_for_no_attach_of_an_uplink() {
     // its MTU.
     add_tun(&fast_path, ports[0].index());
     fast_path
-        .shortcut(ports[0].index(), local, 1, remote, None)
+        .shortcut(
+            ports[0].index(),
+            &Shortcut::one(local.into(), 1, remote, None),
+        )
         .unwrap();
     for port in &ports[1..] {
         fast_path.add_tun(port.index()).unwrap();
@@ -2686,7 +2694,10 @@ async fn a_short_cut_waits_for_no_attach_of_an_uplink() {
         std::thread::sleep(Duration::from_millis(2));
         let start = std::time::Instant::now();
         fast_path
-            .shortcut(port.index(), local, teid, remote, None)
+            .shortcut(
+                port.index(),
+                &Shortcut::one(local.into(), teid, remote, None),
+            )
             .unwrap();
         shortcuts += start.elapsed();
     }
@@ -2858,4 +2869,80 @@ async fn the_datagrams_of_a_udp_segment_send_leave_as_g_pdus_each() {
         assert_eq!(internet_checksum(&pseudo), 0, "the UDP checksum of {index}");
     }
     assert_eq!(fast_path.stats().uplink_packets, 11);
+}
+
+/// A change of a TUN's filters is whole: while two lists take turns, each
+/// G-PDU goes as one of them says, never by a mix of the two.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn a_packet_goes_by_the_former_filters_or_the_new_ones_never_by_both() {
+    isolate();
+    let fast_path = Arc::new(FastPath::load().unwrap());
+    let (gnb, peer, port, _) = short_cut_tunnel(&fast_path, 0x6101).await;
+    let local = gnb.local_addr().unwrap();
+    let remote = |teid| RemoteTunnel {
+        address: peer.local_addr().unwrap(),
+        teid,
+    };
+    let tunnels = vec![
+        Tunnel::new(1, remote(0x6101)),
+        Tunnel::new(2, remote(0x6102)),
+    ];
+    let udp = PacketFilter::new(Direction::Uplink).protocol(17);
+    let list = |udp_to, udp_qfi, other_to, other_qfi| {
+        let uplink = FilterList::new()
+            .with(
+                udp,
+                Target::Tunnel {
+                    index: udp_to,
+                    qfi: Some(udp_qfi),
+                },
+            )
+            .otherwise(Target::Tunnel {
+                index: other_to,
+                qfi: Some(other_qfi),
+            });
+        Shortcut::new(local, tunnels.clone(), uplink)
+    };
+    // The UDP packets go as (TEID, QFI) (0x6101, 1) by the first and
+    // (0x6102, 3) by the second; a mix would give (0x6101, 3) or
+    // (0x6102, 1).
+    let lists = [list(0, 1, 1, 2), list(1, 3, 0, 4)];
+    let tun = port.index();
+    fast_path.shortcut(tun, &lists[1]).unwrap();
+    let swapping = {
+        let fast_path = fast_path.clone();
+        std::thread::spawn(move || {
+            for turn in 0..2000 {
+                fast_path.shortcut(tun, &lists[turn % 2]).unwrap();
+            }
+        })
+    };
+    let server = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 9);
+    let application = UdpSocket::bind((UE, 4000)).await.unwrap();
+    let mut seen = std::collections::BTreeMap::new();
+    let mut datagram = vec![0; 2048];
+    let mut take = |length: usize, datagram: &[u8]| {
+        assert!(
+            length >= 16 && datagram[0] & 0x04 != 0,
+            "a G-PDU without a container"
+        );
+        let teid = u32::from_be_bytes(datagram[4..8].try_into().unwrap());
+        *seen.entry((teid, datagram[14] & 0x3f)).or_insert(0u64) += 1;
+    };
+    while !swapping.is_finished() {
+        for _ in 0..32 {
+            application.send_to(&[5; 64], server).await.unwrap();
+        }
+        while let Ok(Ok(length)) = timeout(Duration::ZERO, peer.recv(&mut datagram)).await {
+            take(length, &datagram);
+        }
+    }
+    swapping.join().unwrap();
+    while let Ok(Ok(length)) = timeout(Duration::from_millis(100), peer.recv(&mut datagram)).await {
+        take(length, &datagram);
+    }
+    let kinds: Vec<(u32, u8)> = seen.keys().copied().collect();
+    assert_eq!(kinds, [(0x6101, 1), (0x6102, 3)], "{seen:?}");
+    assert_eq!(fast_path.stats().uplink_drops, 0);
 }

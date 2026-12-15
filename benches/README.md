@@ -135,6 +135,10 @@ The datagrams of each way are spread over 32 inner flows, or one a TUN.
 the same inner 5-tuple, and one socket of the UE receives it.
 `--udp-segment N` has each message of the uplink carry N datagrams by
 UDP_SEGMENT, which Linux splits before the endpoint or `encap` sees them.
+`--filters N` gives each TUN on the fast path N filters of the uplink that
+its packets fail at their last component, the traffic class, before the
+target of the rest: what the classes cost `encap`, which runs none with
+`--filters 0`, the default.
 
 `--tcp` measures one TCP stream through the first TUN instead of the
 datagrams, each way of `--directions`. A UE's program connects to a server

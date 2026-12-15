@@ -48,7 +48,7 @@ use matcher::{
     REMOTE_ADDRESS, REMOTE_PORTS, SPI, TRAFFIC_CLASS,
 };
 
-mod matcher;
+pub(crate) mod matcher;
 
 /// The direction of a packet filter: bits 6 and 5 of its first octet
 /// (TS 24.008 §10.5.6.12, TS 24.501 §9.11.4.13).
@@ -98,7 +98,7 @@ impl Direction {
 /// packet with it as [`FilterList::uplink`] does.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(transparent)]
-pub struct PacketFilter(Filter);
+pub struct PacketFilter(pub(crate) Filter);
 
 impl PacketFilter {
     /// A filter of direction `direction` without a component, which matches

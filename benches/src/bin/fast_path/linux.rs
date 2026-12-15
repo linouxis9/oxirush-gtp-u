@@ -31,6 +31,10 @@
 //! namespace, so that the far side carries the stream in the kernel too,
 //! and a slow path in userspace for what the fast path leaves.
 //!
+//! `--filters N` gives each TUN on the fast path N filters of the uplink
+//! that its packets fail at their last component, before the target of the
+//! rest: what the classes cost `encap`, which runs none with `--filters 0`.
+//!
 //! With `--n3 DEVICE --far HOST --far-n3 DEVICE`, the two sides run on two
 //! hosts, and N3 is a device of each, a network card, which the benchmark
 //! takes into its namespace and gives back when it ends. The near side
@@ -58,6 +62,8 @@ use std::time::{Duration, Instant, SystemTime};
 use aya::programs::{SchedClassifier, TcAttachType, loaded_programs};
 use oxirush_gtp_u::data_path::DataPath;
 use oxirush_gtp_u::ebpf::FastPath;
+use oxirush_gtp_u::filter::{Direction as Way, FilterList, PacketFilter};
+use oxirush_gtp_u::shortcut::{Shortcut, Target, Tunnel};
 use oxirush_gtp_u::tun::{Addresses, Ipv6, Routing, TunConfig, TunPort, Vrf};
 use oxirush_gtp_u::{Endpoint, RemoteTunnel};
 
@@ -149,6 +155,10 @@ struct Args {
     flows: usize,
     /// One TCP stream instead of the datagrams.
     tcp: bool,
+    /// The uplink filters of each TUN on the fast path that its packets
+    /// fail at their last component, before the target of the rest: what
+    /// the classes cost `encap`.
+    filters: usize,
     /// The uplink's datagrams that a UE's program sends in one message,
     /// by UDP_SEGMENT.
     udp_segment: usize,
@@ -276,6 +286,7 @@ fn parse() -> Args {
         ipv6: false,
         flows: FLOWS,
         tcp: false,
+        filters: 0,
         udp_segment: 1,
         setup_only: false,
         mtu: None,
@@ -337,6 +348,7 @@ fn parse() -> Args {
             }
             "--flows" => args.flows = value().parse().unwrap(),
             "--tcp" => args.tcp = true,
+            "--filters" => args.filters = value().parse().unwrap(),
             "--udp-segment" => args.udp_segment = value().parse().unwrap(),
             "--setup-only" => args.setup_only = true,
             "--mtu" => args.mtu = Some(value().parse().unwrap()),
@@ -404,6 +416,9 @@ fn parse() -> Args {
     if args.flows == 0 {
         usage("--flows needs one flow at least");
     }
+    if args.filters > 0 && args.backend != Backend::Ebpf {
+        usage("--filters needs the backend ebpf");
+    }
     if args.tcp && args.backend == Backend::Direct {
         usage("--tcp needs a tunnel: the backend ebpf, userspace or go-gtp");
     }
@@ -441,7 +456,8 @@ fn usage(error: &str) -> ! {
          \x20 [--n3-cpus L] [--far-gen-cpus L] [--far-cpu C] [--reflect-cpu C]\n\
          \x20 [--n3-net A.B.C] [--n3 DEVICE --far HOST --far-n3 DEVICE [--known-hosts FILE]]\n\
          \x20 [--trial-warmup S] [--search-high PPS] [--cpu-rate PPS [--cpu-rate-warmup S]]\n\
-         \x20 [--hold-rate PPS [--hold-seconds S]] [--no-steer] [--setup-only] [--udp-segment N]"
+         \x20 [--hold-rate PPS [--hold-seconds S]] [--no-steer] [--setup-only] [--udp-segment N]\n\
+         \x20 [--filters N]"
     );
     std::process::exit(2);
 }
@@ -544,6 +560,41 @@ pub fn main() {
         at.elapsed().as_secs_f64()
     );
     drop(runtime);
+}
+
+/// What TUN `index` carries on the fast path: its tunnel, after
+/// `args.filters` uplink filters that its packets fail at their last
+/// component, the traffic class.
+fn shortcut(
+    args: &Args,
+    index: usize,
+    local: SocketAddrV4,
+    teid: u32,
+    remote: RemoteTunnel,
+) -> Shortcut {
+    let mut uplink = FilterList::new();
+    for _ in 0..args.filters {
+        let filter = PacketFilter::new(Way::Uplink);
+        let filter = match args.ue(index) {
+            IpAddr::V4(ue) => filter
+                .local_ipv4(ue, Ipv4Addr::BROADCAST)
+                .remote_ipv4(Ipv4Addr::UNSPECIFIED, Ipv4Addr::UNSPECIFIED),
+            IpAddr::V6(ue) => filter
+                .local_ipv6(ue, 128)
+                .remote_ipv6(Ipv6Addr::UNSPECIFIED, 0),
+        };
+        let filter = filter
+            .protocol(if args.tcp { 6 } else { 17 })
+            .local_ports(0, u16::MAX)
+            .remote_ports(0, u16::MAX)
+            .traffic_class(0xfc, 0xfc);
+        uplink.push(filter, Target::Discard);
+    }
+    let uplink = uplink.otherwise(Target::Tunnel {
+        index: 0,
+        qfi: Some(QFI),
+    });
+    Shortcut::new(local.into(), vec![Tunnel::new(teid, remote)], uplink)
 }
 
 /// The kernel's slab memory, in KiB (`Slab` of /proc/meminfo).
@@ -1381,7 +1432,7 @@ impl Gnb {
                     .add_tun(tun)
                     .unwrap_or_else(|error| panic!("add TUN {index} ({tun}): {error}"));
                 fast_path
-                    .shortcut(tun, local, teid, remote, Some(QFI))
+                    .shortcut(tun, &shortcut(args, index, local, teid, remote))
                     .unwrap_or_else(|error| panic!("short-cut TUN {index} ({tun}): {error}"));
                 fast_setup += at.elapsed();
             }
@@ -2888,14 +2939,9 @@ impl StreamUpf {
                 SocketAddr::V4(SocketAddrV4::new(gnb_address(), PORT)),
                 downlink_teid,
             );
+            let local = SocketAddrV4::new(stream_upf(), PORT).into();
             fast_path
-                .shortcut(
-                    index,
-                    SocketAddrV4::new(stream_upf(), PORT),
-                    0x4000_0000,
-                    remote,
-                    Some(QFI),
-                )
+                .shortcut(index, &Shortcut::one(local, 0x4000_0000, remote, Some(QFI)))
                 .unwrap();
             let until = Instant::now() + Duration::from_secs(5);
             while SchedClassifier::query_tcx(&n3, TcAttachType::Ingress)

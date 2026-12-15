@@ -291,6 +291,8 @@ A filter has the components of an IP packet: the addresses with their
 masks, the protocol or next header, the port ranges, the SPI, the type of
 service or traffic class and the flow label. A port component matches no
 packet whose ports cannot be read, such as a fragment after the first.
+The fast path classes the uplink by the same filters
+([below](#carry-the-tunnel-in-the-kernel)).
 
 ## Answer Echo and Error Indication, and supervise a path
 
@@ -613,16 +615,17 @@ addresses and QoS flow.
 ```rust,no_run
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use std::net::{Ipv4Addr, SocketAddrV4};
+    use std::net::{Ipv4Addr, SocketAddr};
 
     use oxirush_gtp_u::ebpf::FastPath;
+    use oxirush_gtp_u::shortcut::Shortcut;
     use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig};
     use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
     use oxirush_gtp_u::{Endpoint, RemoteTunnel};
 
-    let local: SocketAddrV4 = "127.0.0.1:2152".parse()?;
+    let local: SocketAddr = "127.0.0.1:2152".parse()?;
     let (peer, _observed) = UpfSimulator::bind("127.0.0.8:2152".parse()?).await?;
-    let (gnb, _received) = Endpoint::bind(local.into()).await?;
+    let (gnb, _received) = Endpoint::bind(local).await?;
     let fast_path = FastPath::load()?;
 
     let remote = RemoteTunnel::new(peer.local_addr()?, 0x1001);
@@ -639,7 +642,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let tun = gnb.attach_tun(1, 5, TunConfig::new("ue0", routing))?;
     fast_path.add_tun(tun)?;
-    fast_path.shortcut(tun, local, teid, remote, Some(9))?;
+    fast_path.shortcut(tun, &Shortcut::one(local, teid, remote, Some(9)))?;
     // `add_tun` returns before the TUN has its program, and the endpoint
     // carries the TUN's packets until then.
     while fast_path.stats().uplinks_waiting > 0 {
@@ -661,6 +664,48 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `shortcut` again after an `install` that changes the tunnel, and
 `end_shortcut` and `remove_tun` before the tunnel and its TUN go.
+
+A UE with dedicated bearers, or with QoS rules of their own filters, has
+several tunnels or QoS flows behind one TUN. `Shortcut::new` gives the
+fast path the tunnels whose downlink goes into the TUN and the
+`FilterList` of the uplink, whose targets are a tunnel with its QFI, or a
+discard. `encap` classes each uplink packet as `FilterList::uplink` does,
+which a test checks on thousands of packets and lists, and counts what it
+discards in `FastPathStats::uplink_discards`:
+
+```rust
+use oxirush_gtp_u::RemoteTunnel;
+use oxirush_gtp_u::filter::{Direction, FilterList, PacketFilter};
+use oxirush_gtp_u::shortcut::{Shortcut, Target, Tunnel};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // 5G: QFI 5 takes the UE's UDP to the SIP ports, QFI 9 the rest; one
+    // tunnel carries both
+    let (gnb, upf) = ("10.33.0.2:2152".parse()?, "10.33.0.4:2152".parse()?);
+    let tunnels = vec![Tunnel::new(0x0101, RemoteTunnel::new(upf, 0x1001))];
+    let sip = PacketFilter::new(Direction::Bidirectional)
+        .protocol(17)
+        .remote_ports(5060, 5061);
+    let uplink = FilterList::new()
+        .with(sip, Target::Tunnel { index: 0, qfi: Some(5) })
+        .otherwise(Target::Tunnel { index: 0, qfi: Some(9) });
+    let shortcut = Shortcut::new(gnb, tunnels, uplink);
+
+    let ue = "10.45.0.2:5060".parse()?;
+    let invite = oxirush_gtp_u::ip::udp(ue, "192.0.2.1:5060".parse()?, b"INVITE")?;
+    assert_eq!(shortcut.target(&invite), Target::Tunnel { index: 0, qfi: Some(5) });
+    // Then, with the UE's TUN on the fast path: fast_path.shortcut(tun, &shortcut)?
+    Ok(())
+}
+```
+
+Each `shortcut` replaces what the TUN carried at once: a packet goes as the
+former one says or as the new one does, never by a mix of the two. The
+programs carry 11 tunnels and 32 filters of the uplink at most; `shortcut`
+returns `Unsupported` past them, and the TUN's reader carries the TUN. A
+packet whose headers `encap` does not read goes to the TUN's reader too,
+which classes it with the same list: one with more than four IPv6
+extension headers, or headers past the first 94 octets of the frame.
 
 Loading the programs needs root. The program is `examples/fast_path.rs`:
 

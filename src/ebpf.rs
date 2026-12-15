@@ -3,10 +3,12 @@
 //!
 //! [`FastPath`] knows nothing of an [`Endpoint`](crate::Endpoint): the
 //! program drives it with what it gave the endpoint. [`FastPath::add_tun`]
-//! puts a TUN on the fast path, once, and [`FastPath::shortcut`] gives it a
-//! tunnel, after `install` and again after each `install` that changes the
-//! tunnel's remote end or QFI. [`FastPath::end_shortcut`] leaves the tunnel
-//! to userspace again, before the endpoint removes it, and
+//! puts a TUN on the fast path, once, and [`FastPath::shortcut`] gives it
+//! its tunnels and the classes of its uplink
+//! ([`Shortcut`](crate::shortcut::Shortcut)), after `install`, again after
+//! each `install` that changes a tunnel's remote end, and at each change of
+//! the UE's QoS rules or TFTs. [`FastPath::end_shortcut`] leaves the
+//! tunnels to userspace again, before the endpoint removes them, and
 //! [`FastPath::remove_tun`] takes the TUN off the fast path before it closes.
 //! What the programs leave alone still goes through userspace, the
 //! endpoint's socket and the TUN's reader.
@@ -18,13 +20,14 @@
 //!
 //! ```no_run
 //! use oxirush_gtp_u::ebpf::FastPath;
+//! use oxirush_gtp_u::shortcut::Shortcut;
 //! use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig};
 //! use oxirush_gtp_u::{Endpoint, RemoteTunnel};
 //!
 //! # #[tokio::main(flavor = "current_thread")]
 //! # async fn main() -> std::io::Result<()> {
 //! let local = "192.0.2.1:2152".parse().unwrap();
-//! let (gnb, _received) = Endpoint::bind(std::net::SocketAddr::V4(local)).await?;
+//! let (gnb, _received) = Endpoint::bind(local).await?;
 //! let fast_path = FastPath::load()?;
 //!
 //! let remote = RemoteTunnel::new("192.0.2.2:2152".parse().unwrap(), 0x1001);
@@ -36,7 +39,7 @@
 //! };
 //! let tun = gnb.attach_tun(1, 5, TunConfig::new("ue0", routing))?;
 //! fast_path.add_tun(tun)?;
-//! fast_path.shortcut(tun, local, teid, remote, Some(9))?;
+//! fast_path.shortcut(tun, &Shortcut::one(local, teid, remote, Some(9)))?;
 //!
 //! // When the tunnel goes: its short-cut and its TUN first
 //! fast_path.end_shortcut(tun);
@@ -57,7 +60,10 @@
 //!   so that Linux splits the large segments of the UE's TCP stack and
 //!   completes their checksums before the encapsulation. It has the largest
 //!   MTU: whatever a TUN lets through crosses it.
-//! - `encap`, at the far end of the stage, writes the IPv4, UDP and GTP-U
+//! - `encap`, at the far end of the stage, classes the packet by the
+//!   filters of its TUN, as
+//!   [`FilterList::uplink`](crate::filter::FilterList::uplink) does, into a
+//!   tunnel with a QFI, or discards it. It writes the IPv4, UDP and GTP-U
 //!   headers, with the PDU Session Container of an N3 tunnel, and sends the
 //!   G-PDU out of the N3 interface. The G-PDU is the one the codec encodes.
 //!   Its IPv4 header has DSCP 0, a TTL of 64, Don't Fragment and an
@@ -162,6 +168,19 @@
 //! removes it, as an `oxs` veth that is up and whose far end has the alias
 //! `oxirush-gtp-u fast path stage` and no program left.
 //!
+//! The programs read a state of each short-cut TUN: its tunnels, its
+//! filters and its own interface. The loader writes a state once and never
+//! changes it: a change of the TUN is a new state, which the TUN's map entry
+//! and those of its tunnels then name, so that a packet reads one state,
+//! whole. A program checks that the state it found is its TUN's, and lists
+//! the tunnel of a G-PDU: an element of a hash map that a program still
+//! reads may be given to another key at once. A thread of `load` deletes
+//! the former states once no program may read them: it makes Linux wait
+//! for the programs that run, by an update of an array of maps of its own,
+//! once for all the states retired meanwhile, and at most once every 10 ms,
+//! as Linux interrupts every CPU for it (`synchronize_rcu_expedited`). A
+//! short-cut never waits for it.
+//!
 //! `load` starts a thread that follows the MTU of the N3 interfaces, which
 //! Linux announces over rtnetlink, and writes it into the short-cuts: a
 //! program cannot read it but through a helper that is for GPL programs
@@ -195,27 +214,31 @@ use std::ffi::CStr;
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use aya::maps::{Array, CpuMap, HashMap as Map, MapData, PerCpuArray};
+use aya::maps::{
+    Array, ArrayOfMaps, CpuMap, HashMap as Map, IterableMap, Map as AnyMap, MapData, PerCpuArray,
+};
 use aya::programs::tc::{SchedClassifierLinkId, TcAttachOptions};
 use aya::programs::{LinkOrder, SchedClassifier, TcAttachType, Xdp, XdpMode};
 use aya::{Ebpf, EbpfLoader, Pod};
 
 use crate::RemoteTunnel;
+use crate::filter::matcher::Filter;
 use crate::netlink::{LinkEvents, Netlink};
 use crate::path::lock;
+use crate::shortcut::{self, Shortcut};
 
 mod bound;
 pub use bound::BoundSockets;
 mod layout;
 use layout::{
-    DOWNLINK_PACKETS, DownlinkKey, NO_CONTAINER, UPLINK_DROPS, UPLINK_OVERSIZED, UPLINK_PACKETS,
-    Uplink,
+    Carried, DISCARD, DOWNLINK_PACKETS, DownlinkKey, Entry, FILTERS, NO_CONTAINER, STATE_NUMBERS,
+    TUNNELS, Target, TunState, UPLINK_DISCARDS, UPLINK_DROPS, UPLINK_OVERSIZED, UPLINK_PACKETS,
 };
 
 /// Built from `ebpf/programs.rs` by the crate in `ebpf/` (`ebpf/build.sh`).
@@ -230,7 +253,7 @@ const STAGE: &str = "oxs";
 const STAGE_ALIAS: &str = "oxirush-gtp-u fast path stage";
 
 // SAFETY: plain data without implicit padding.
-unsafe impl Pod for Uplink {}
+unsafe impl Pod for TunState {}
 // SAFETY: as above.
 unsafe impl Pod for DownlinkKey {}
 
@@ -246,6 +269,9 @@ pub struct FastPathStats {
     /// Uplink packets a program dropped: a helper failed. A packet whose
     /// short-cut ended after it left the TUN goes to the TUN's reader.
     pub uplink_drops: u64,
+    /// Uplink packets that the filters of their TUN discard
+    /// ([`shortcut::Target::Discard`], or no target).
+    pub uplink_discards: u64,
     /// Downlink packets decapsulated into their TUN.
     pub downlink_packets: u64,
     /// The seconds that `steer` handed the downlink of N3 to the CPUs of
@@ -344,44 +370,178 @@ impl Drop for Inner {
     }
 }
 
-/// Map `UPLINKS`, and its entries in memory: the thread that follows the
-/// MTU of the N3 interfaces looks at them for each link that Linux
-/// announces, which a creation of a TUN is too, and a read of the map is
-/// a system call an entry.
-struct Uplinks {
-    map: Map<MapData, u32, Uplink>,
-    entries: HashMap<u32, Uplink>,
-    /// The N3 interfaces of `entries`, with their last MTU and the number
-    /// of entries through each. A short-cut through one of them reads its
+/// The maps of the short-cuts, and what they hold in memory: the thread
+/// that follows the MTU of the N3 interfaces looks at them for each link
+/// that Linux announces, which a creation of a TUN is too, and a read of a
+/// map is a system call an entry.
+struct Shortcuts {
+    /// `UPLINKS`: the state of each short-cut TUN.
+    uplinks: Map<MapData, u32, u32>,
+    /// `DOWNLINKS`: the state of the TUN of each short-cut tunnel.
+    downlinks: Map<MapData, DownlinkKey, u32>,
+    /// `STATES`: the states, by their number.
+    states: Map<MapData, u32, TunState>,
+    /// The short-cut TUNs.
+    tuns: HashMap<u32, Resolved>,
+    /// The TUN of each short-cut tunnel.
+    owners: HashMap<DownlinkKey, u32>,
+    /// The N3 interfaces of the tunnels, with their last MTU and the number
+    /// of tunnels through each. A short-cut through one of them reads its
     /// MTU here: a request to Linux would take the lock of the network
     /// configuration (RTNL), which each attach of `uplink` holds through a
     /// grace period.
     n3s: HashMap<u32, (u16, usize)>,
+    /// The numbers below `next` that no state has.
+    free: Vec<u32>,
+    next: u32,
+    /// The states that no map names any longer, which [`reclaim`] deletes
+    /// once no program reads them.
+    retired: Vec<u32>,
+    /// Wakes [`reclaim`] for them.
+    retiring: Arc<std::sync::Condvar>,
 }
 
-impl Uplinks {
-    fn insert(&mut self, tun: u32, uplink: Uplink) -> io::Result<()> {
-        self.map.insert(tun, uplink, 0).map_err(io::Error::other)?;
-        if let Some(former) = self.entries.insert(tun, uplink) {
-            self.forget(former.n3);
-        }
-        let n3 = self.n3s.entry(uplink.n3).or_insert((uplink.mtu, 0));
-        *n3 = (uplink.mtu, n3.1 + 1);
-        Ok(())
+/// The state of a short-cut TUN, and its number in `STATES`.
+#[derive(Clone)]
+struct Resolved {
+    number: u32,
+    /// The N3 address of the RAN node, in network order.
+    local: [u8; 4],
+    tunnels: Vec<Carried>,
+    entries: Vec<Entry>,
+    otherwise: Target,
+}
+
+impl Resolved {
+    /// The keys of the tunnels' downlink.
+    fn keys(&self) -> Vec<DownlinkKey> {
+        (self.tunnels.iter())
+            .map(|tunnel| DownlinkKey {
+                local: self.local,
+                teid: tunnel.local_teid,
+            })
+            .collect()
     }
 
+    /// The state, for TUN `tun`.
+    fn state(&self, tun: u32) -> Box<TunState> {
+        // SAFETY: plain data of integers and arrays of them, which zeroes
+        // make valid.
+        let mut state: Box<TunState> = Box::new(unsafe { std::mem::zeroed() });
+        state.tun = tun;
+        state.local = self.local;
+        state.tunnels = self.tunnels.len() as u8;
+        state.filters = self.entries.len() as u8;
+        state.otherwise = self.otherwise;
+        state.tunnel[..self.tunnels.len()].copy_from_slice(&self.tunnels);
+        state.entry[..self.entries.len()].copy_from_slice(&self.entries);
+        state
+    }
+}
+
+impl Shortcuts {
+    /// Give TUN `tun` the state `resolved`, in place of the one it had: a
+    /// new state, then the entries of its tunnels and its own, which name
+    /// it. A TUN that had one of its tunnels goes back to userspace whole.
+    /// On an error `tun` goes back to userspace.
+    fn write(&mut self, tun: u32, resolved: Resolved) -> io::Result<()> {
+        let keys = resolved.keys();
+        for key in &keys {
+            match self.owners.get(key) {
+                Some(&other) if other != tun => self.remove(other),
+                _ => {}
+            }
+        }
+        let number = match self.free.pop() {
+            Some(number) => number,
+            None if self.next < STATE_NUMBERS => {
+                self.next += 1;
+                self.next - 1
+            }
+            None => {
+                self.remove(tun);
+                return Err(io::Error::new(
+                    io::ErrorKind::OutOfMemory,
+                    format!("the fast path has {STATE_NUMBERS} states already"),
+                ));
+            }
+        };
+        let former = self.tuns.remove(&tun);
+        if let Some(former) = &former {
+            self.forget(&former.tunnels);
+            for key in former.keys() {
+                if !keys.contains(&key) && self.owners.remove(&key).is_some() {
+                    let _ = self.downlinks.remove(&key);
+                }
+            }
+            self.retire(former.number);
+        }
+        for tunnel in &resolved.tunnels {
+            let n3 = self.n3s.entry(tunnel.n3).or_insert((tunnel.mtu, 0));
+            *n3 = (tunnel.mtu, n3.1 + 1);
+        }
+        let state = resolved.state(tun);
+        self.tuns.insert(tun, Resolved { number, ..resolved });
+        let result = self.publish(tun, number, &state, &keys);
+        if result.is_err() {
+            self.remove(tun);
+        }
+        result
+    }
+
+    /// The writes of [`write`](Self::write), in an order in which a packet
+    /// finds no number of a state that is not there yet.
+    fn publish(
+        &mut self,
+        tun: u32,
+        number: u32,
+        state: &TunState,
+        keys: &[DownlinkKey],
+    ) -> io::Result<()> {
+        self.states
+            .insert(number, state, 0)
+            .map_err(io::Error::other)?;
+        for key in keys {
+            self.downlinks
+                .insert(key, number, 0)
+                .map_err(io::Error::other)?;
+            self.owners.insert(*key, tun);
+        }
+        self.uplinks
+            .insert(tun, number, 0)
+            .map_err(io::Error::other)
+    }
+
+    /// Take TUN `tun`'s short-cut, if it has one: its entry, those of its
+    /// tunnels, then its state, once no program reads it.
     fn remove(&mut self, tun: u32) {
-        let _ = self.map.remove(&tun);
-        if let Some(former) = self.entries.remove(&tun) {
-            self.forget(former.n3);
+        let Some(resolved) = self.tuns.remove(&tun) else {
+            return;
+        };
+        let _ = self.uplinks.remove(&tun);
+        for key in resolved.keys() {
+            if self.owners.get(&key) == Some(&tun) {
+                self.owners.remove(&key);
+                let _ = self.downlinks.remove(&key);
+            }
         }
+        self.retire(resolved.number);
+        self.forget(&resolved.tunnels);
     }
 
-    fn forget(&mut self, n3: u32) {
-        if let Some((_, count)) = self.n3s.get_mut(&n3) {
-            *count -= 1;
-            if *count == 0 {
-                self.n3s.remove(&n3);
+    /// Leave state `number` to [`reclaim`], which no map names any longer.
+    fn retire(&mut self, number: u32) {
+        self.retired.push(number);
+        self.retiring.notify_one();
+    }
+
+    fn forget(&mut self, tunnels: &[Carried]) {
+        for tunnel in tunnels {
+            if let Some((_, count)) = self.n3s.get_mut(&tunnel.n3) {
+                *count -= 1;
+                if *count == 0 {
+                    self.n3s.remove(&tunnel.n3);
+                }
             }
         }
     }
@@ -391,11 +551,15 @@ impl Uplinks {
         self.n3s.get(&n3).map(|(mtu, _)| *mtu)
     }
 
-    /// Give the short-cuts through N3 interface `n3` its MTU, `mtu`.
+    /// Give the short-cuts through N3 interface `n3` its MTU, `mtu`: a new
+    /// state of each TUN that has a tunnel through it.
     fn apply_mtu(&mut self, n3: u32, mtu: u32) {
-        for (tun, uplink) in with_mtu(&self.entries, n3, mtu) {
-            if self.map.insert(tun, uplink, 0).is_ok() {
-                self.entries.insert(tun, uplink);
+        for (tun, resolved) in with_mtu(&self.tuns, n3, mtu) {
+            if let Err(error) = self.write(tun, resolved) {
+                tracing::warn!(
+                    "the fast path leaves interface {tun} to userspace: its state with \
+                     the MTU of interface {n3} was not written: {error}"
+                );
             }
         }
         if let Some((former, _)) = self.n3s.get_mut(&n3) {
@@ -404,22 +568,140 @@ impl Uplinks {
     }
 }
 
-/// The entries of the short-cuts through N3 interface `n3` whose MTU is
-/// not `mtu`, with it.
-fn with_mtu(entries: &HashMap<u32, Uplink>, n3: u32, mtu: u32) -> Vec<(u32, Uplink)> {
+/// The states of the TUNs with a tunnel through N3 interface `n3` whose MTU
+/// is not `mtu`, with it.
+fn with_mtu(tuns: &HashMap<u32, Resolved>, n3: u32, mtu: u32) -> Vec<(u32, Resolved)> {
     let mtu = u16::try_from(mtu).unwrap_or(u16::MAX);
-    entries
-        .iter()
-        .filter(|(_, uplink)| uplink.n3 == n3 && uplink.mtu != mtu)
-        .map(|(tun, uplink)| (*tun, Uplink { mtu, ..*uplink }))
-        .collect()
+    let mut changed = Vec::new();
+    for (tun, resolved) in tuns {
+        let through = |tunnel: &Carried| tunnel.n3 == n3 && tunnel.mtu != mtu;
+        if resolved.tunnels.iter().any(through) {
+            let mut resolved = resolved.clone();
+            for tunnel in resolved.tunnels.iter_mut().filter(|tunnel| through(tunnel)) {
+                tunnel.mtu = mtu;
+            }
+            changed.push((*tun, resolved));
+        }
+    }
+    changed
+}
+
+/// The least time between two waits of [`reclaim`]: each makes Linux
+/// interrupt every CPU.
+const RECLAIM_EVERY: Duration = Duration::from_millis(10);
+
+/// Delete the retired states of `shortcuts` once no program reads them,
+/// and give their numbers back, until `stop`. A program that read a number
+/// before it was retired may still read its state: `reclaim` waits for
+/// each such program to end, by an update of an array of maps of its own,
+/// from which Linux returns once every program that was running then has
+/// ended (`maybe_wait_bpf_programs`). One wait serves the states retired
+/// before it, at most one each [`RECLAIM_EVERY`]. Where a wait fails, the
+/// states stay, and their numbers with them.
+fn reclaim(shortcuts: &Mutex<Shortcuts>, retiring: &std::sync::Condvar, stop: &AtomicBool) {
+    let mut grace = match Grace::new() {
+        Ok(grace) => grace,
+        Err(error) => {
+            tracing::warn!(
+                "the fast path deletes no former state of a short-cut, whose number it \
+                 does not use again: {error}"
+            );
+            return;
+        }
+    };
+    while !stop.load(Ordering::Relaxed) {
+        let batch = {
+            let mut guard = lock(shortcuts);
+            while guard.retired.is_empty() && !stop.load(Ordering::Relaxed) {
+                guard = retiring
+                    .wait_timeout(guard, Duration::from_secs(1))
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0;
+            }
+            std::mem::take(&mut guard.retired)
+        };
+        if batch.is_empty() {
+            continue;
+        }
+        if let Err(error) = grace.wait() {
+            tracing::warn!(
+                "the fast path deletes no former state of a short-cut, whose number it does \
+                 not use again: {error}"
+            );
+            return;
+        }
+        {
+            let mut guard = lock(shortcuts);
+            for number in batch {
+                let _ = guard.states.remove(&number);
+                guard.free.push(number);
+            }
+        }
+        std::thread::sleep(RECLAIM_EVERY);
+    }
+}
+
+/// An array of maps of one element, whose update makes Linux wait for
+/// every eBPF program that runs.
+struct Grace {
+    outer: AnyMap,
+    inner: Array<MapData, u32>,
+}
+
+impl Grace {
+    fn new() -> io::Result<Self> {
+        let inner = Array::<MapData, u32>::create(1, 0).map_err(io::Error::other)?;
+        /// The members of `union bpf_attr` that `BPF_MAP_CREATE` reads, up
+        /// to `inner_map_fd`.
+        #[repr(C)]
+        struct Attributes {
+            map_type: u32,
+            key_size: u32,
+            value_size: u32,
+            max_entries: u32,
+            map_flags: u32,
+            inner_map_fd: u32,
+        }
+        const BPF_MAP_CREATE: libc::c_long = 0;
+        const BPF_MAP_TYPE_ARRAY_OF_MAPS: u32 = 12;
+        let attributes = Attributes {
+            map_type: BPF_MAP_TYPE_ARRAY_OF_MAPS,
+            key_size: 4,
+            value_size: 4,
+            max_entries: 1,
+            map_flags: 0,
+            inner_map_fd: inner.map().fd().as_fd().as_raw_fd() as u32,
+        };
+        // SAFETY: the system call reads `attributes`, alive for the call.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_bpf,
+                BPF_MAP_CREATE,
+                &raw const attributes,
+                size_of::<Attributes>(),
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a descriptor that the system call just opened.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+        let outer = AnyMap::ArrayOfMaps(MapData::from_fd(fd).map_err(io::Error::other)?);
+        Ok(Self { outer, inner })
+    }
+
+    /// Wait for every eBPF program that runs to end.
+    fn wait(&mut self) -> io::Result<()> {
+        let mut outer: ArrayOfMaps<&mut MapData, Array<MapData, u32>> =
+            ArrayOfMaps::try_from(&mut self.outer).map_err(io::Error::other)?;
+        outer.set(0, &self.inner, 0).map_err(io::Error::other)
+    }
 }
 
 struct State {
     /// Shared with the thread that follows the MTU of the N3 interfaces,
     /// which takes this lock alone. Whoever takes both takes `state` first.
-    uplinks: Arc<Mutex<Uplinks>>,
-    downlinks: Map<MapData, DownlinkKey, u32>,
+    shortcuts: Arc<Mutex<Shortcuts>>,
     stats: PerCpuArray<MapData, u64>,
     /// The N3 interfaces that have the `decap` program, or are getting it.
     n3s: HashSet<u32>,
@@ -440,8 +722,6 @@ struct State {
 
 struct Tun {
     uplink: UplinkProgram,
-    /// Its short-cut tunnel.
-    key: Option<DownlinkKey>,
     /// The number of the `add_tun` that put it on: a TUN that Linux gives
     /// the index of a former one has another.
     added: u64,
@@ -575,22 +855,37 @@ impl FastPath {
             ebpf.take_map(name)
                 .ok_or_else(|| io::Error::other(format!("no eBPF map {name}")))
         };
-        let (uplinks, downlinks, stats) = (map("UPLINKS")?, map("DOWNLINKS")?, map("STATS")?);
-        let uplinks = Arc::new(Mutex::new(Uplinks {
-            map: Map::try_from(uplinks).map_err(io::Error::other)?,
-            entries: HashMap::new(),
+        let (uplinks, downlinks) = (map("UPLINKS")?, map("DOWNLINKS")?);
+        let (states, stats) = (map("STATES")?, map("STATS")?);
+        let retiring = Arc::new(std::sync::Condvar::new());
+        let shortcuts = Arc::new(Mutex::new(Shortcuts {
+            uplinks: Map::try_from(uplinks).map_err(io::Error::other)?,
+            downlinks: Map::try_from(downlinks).map_err(io::Error::other)?,
+            states: Map::try_from(states).map_err(io::Error::other)?,
+            tuns: HashMap::new(),
+            owners: HashMap::new(),
             n3s: HashMap::new(),
+            free: Vec::new(),
+            next: 0,
+            retired: Vec::new(),
+            retiring: retiring.clone(),
         }));
         let stop = Arc::new(AtomicBool::new(false));
+        {
+            let (shortcuts, stop) = (shortcuts.clone(), stop.clone());
+            std::thread::Builder::new()
+                .name("gtp-u fast path states".into())
+                .spawn(move || reclaim(&shortcuts, &retiring, &stop))?;
+        }
         let mtus = Arc::new(Mutex::new(None));
         let follow = {
-            let (uplinks, stop, ended) = (uplinks.clone(), stop.clone(), mtus.clone());
+            let (shortcuts, stop, ended) = (shortcuts.clone(), stop.clone(), mtus.clone());
             let mut links = Rtnetlink {
                 events,
                 requests: Netlink::new()?,
             };
             move || {
-                if let Err(error) = follow_mtus(&*uplinks, &stop, &mut links) {
+                if let Err(error) = follow_mtus(&*shortcuts, &stop, &mut links) {
                     tracing::warn!(
                         "the fast path no longer follows the MTU of the N3 interfaces: {error}"
                     );
@@ -602,8 +897,7 @@ impl FastPath {
             .name("gtp-u fast path".into())
             .spawn(follow)?;
         let state = State {
-            uplinks,
-            downlinks: Map::try_from(downlinks).map_err(io::Error::other)?,
+            shortcuts,
             stats: PerCpuArray::try_from(stats).map_err(io::Error::other)?,
             n3s: HashSet::new(),
             tuns: HashMap::new(),
@@ -658,6 +952,7 @@ impl FastPath {
             uplink_packets: sum(UPLINK_PACKETS),
             uplink_oversized: sum(UPLINK_OVERSIZED),
             uplink_drops: sum(UPLINK_DROPS),
+            uplink_discards: sum(UPLINK_DISCARDS),
             downlink_packets: sum(DOWNLINK_PACKETS),
             steered_seconds: self.inner.steered_seconds.load(Ordering::Relaxed),
             steering_turns: self.inner.steering_turns.load(Ordering::Relaxed),
@@ -690,7 +985,6 @@ impl FastPath {
                 tun,
                 Tun {
                     uplink: UplinkProgram::Waiting,
-                    key: None,
                     added,
                 },
             );
@@ -749,56 +1043,76 @@ impl FastPath {
         }
     }
 
-    /// Carry in the kernel the tunnel of the endpoint at `local` whose local
-    /// TEID is `local_teid`, toward `remote` with QoS flow `qfi` (`None` for
-    /// S1-U), through TUN interface `tun`, which [`add_tun`](Self::add_tun)
-    /// put on the fast path. It replaces the TUN's former tunnel, and the
-    /// tunnel's former TUN, if any. It asks Linux for the route to the peer
-    /// and writes two map entries, and waits for no program being attached,
-    /// nor for the lock of the network configuration (RTNL), which an attach
-    /// holds: only the first short-cut through an N3 interface takes it, to
-    /// read the interface's MTU. That first short-cut has `decap` attached to
-    /// it on a thread of its own, and the downlink through that interface
-    /// goes through userspace until it is there. If that attach fails, a
-    /// warning says so, and the next short-cut through the interface tries
-    /// again.
+    /// The most tunnels of a [`Shortcut`] that the programs carry: the 11
+    /// EPS bearers of a UE.
+    pub const TUNNELS: usize = TUNNELS;
+
+    /// The most uplink filters of a [`Shortcut`] that the programs carry,
+    /// of direction uplink or both: twice the 16 that an SMF may assume for
+    /// a PDU session (TS 24.501 §6.4.1.2).
+    pub const FILTERS: usize = FILTERS;
+
+    /// Carry in the kernel what [`Shortcut`] `shortcut` says through TUN
+    /// interface `tun`, which [`add_tun`](Self::add_tun) put on the fast
+    /// path: the downlink of each of its tunnels into the TUN, and each
+    /// uplink packet of the TUN as [`Shortcut::target`] classes it. A
+    /// packet discarded so is counted in
+    /// [`FastPathStats::uplink_discards`], and one whose headers the
+    /// programs do not read far enough goes to the TUN's reader, which
+    /// classes it with the same filters.
     ///
-    /// Call it again after an `install` that changes the tunnel's remote end
-    /// or QFI, and [`end_shortcut`](Self::end_shortcut) before the endpoint
-    /// removes the tunnel.
+    /// It replaces at once all that the TUN carried: a packet goes as the
+    /// former short-cut says or as this one does, never by a mix of the
+    /// two. A TUN that had one of the tunnels goes back to userspace whole,
+    /// and the TUN's tunnels that `shortcut` leaves out go back to
+    /// userspace. It asks Linux for the route to each peer and writes a map
+    /// a TUN and an entry a tunnel, and waits for no program being
+    /// attached, nor for the lock of the network configuration (RTNL),
+    /// which an attach holds: only the first short-cut through an N3
+    /// interface takes it, to read the interface's MTU. That first
+    /// short-cut has `decap` attached to it on a thread of its own, and the
+    /// downlink through that interface goes through userspace until it is
+    /// there. If that attach fails, a warning says so, and the next
+    /// short-cut through the interface tries again.
+    ///
+    /// Call it again after an `install` that changes a tunnel's remote end,
+    /// at each change of the UE's QoS rules or TFTs, and
+    /// [`end_shortcut`](Self::end_shortcut) before the endpoint removes the
+    /// tunnels.
     ///
     /// # Errors
     ///
-    /// On an error the tunnel stays in userspace, and `tun` loses the
+    /// On an error the tunnels stay in userspace, and `tun` loses the
     /// short-cut it had.
     ///
-    /// - [`Unsupported`](io::ErrorKind::Unsupported): `local` or the peer is
-    ///   not on the GTP-U port, or the peer is not IPv4.
+    /// - [`InvalidInput`](io::ErrorKind::InvalidInput): `shortcut` has no
+    ///   tunnel, a target of no tunnel, or a QFI above 63.
+    /// - [`Unsupported`](io::ErrorKind::Unsupported): `local` or a peer is
+    ///   not on the GTP-U port or not IPv4, or `shortcut` has more than
+    ///   [`TUNNELS`](Self::TUNNELS) tunnels or more than
+    ///   [`FILTERS`](Self::FILTERS) uplink filters: userspace carries it.
     /// - [`NotFound`](io::ErrorKind::NotFound): `tun` is not on the fast path.
-    /// - Another error: the route lookup or a map write failed, or the thread
+    /// - [`OutOfMemory`](io::ErrorKind::OutOfMemory): 65,536 TUNs are
+    ///   short-cut already.
+    /// - Another error: a route lookup or a map write failed, or the thread
     ///   that attaches `decap` could not start.
-    pub fn shortcut(
-        &self,
-        tun: u32,
-        local: SocketAddrV4,
-        local_teid: u32,
-        remote: RemoteTunnel,
-        qfi: Option<u8>,
-    ) -> io::Result<()> {
+    pub fn shortcut(&self, tun: u32, shortcut: &Shortcut) -> io::Result<()> {
         let mut state = lock(&self.inner.state);
-        let result = state
-            .shortcut(tun, local, local_teid, remote, qfi)
-            .and_then(|n3| {
+        let result = state.shortcut(tun, shortcut).and_then(|n3s| {
+            for n3 in n3s {
                 if !state.n3s.insert(n3) {
-                    return Ok(());
+                    continue;
                 }
                 // `encap` redirects every packet to N3 by its index, and
                 // Linux looks N3 up twice more to route it.
                 crate::netlink::keep_chain(n3);
-                self.attach_decap(n3).inspect_err(|_| {
+                if let Err(error) = self.attach_decap(n3) {
                     state.n3s.remove(&n3);
-                })
-            });
+                    return Err(error);
+                }
+            }
+            Ok(())
+        });
         if result.is_err() {
             state.end_shortcut(tun);
         }
@@ -873,31 +1187,82 @@ impl fmt::Debug for FastPath {
 }
 
 impl State {
-    /// A route lookup and two map entries: the N3 interface of the tunnel.
-    fn shortcut(
-        &mut self,
-        tun: u32,
-        local: SocketAddrV4,
-        local_teid: u32,
-        remote: RemoteTunnel,
-        qfi: Option<u8>,
-    ) -> io::Result<u32> {
-        if local.port() != crate::PORT {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "the fast path needs an endpoint on the GTP-U port",
-            ));
-        }
-        let (peer, n3) = self.n3(*local.ip(), remote)?;
+    /// The routes of the tunnels of `shortcut` and its maps: the N3
+    /// interfaces of its tunnels.
+    fn shortcut(&mut self, tun: u32, shortcut: &Shortcut) -> io::Result<Vec<u32>> {
+        shortcut.check()?;
+        let unsupported = |what: String| Err(io::Error::new(io::ErrorKind::Unsupported, what));
+        let local = match shortcut.local {
+            SocketAddr::V4(local) if local.port() == crate::PORT => local,
+            _ => {
+                return unsupported(
+                    "the fast path needs an endpoint of IPv4 on the GTP-U port".into(),
+                );
+            }
+        };
         if !self.tuns.contains_key(&tun) {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("interface {tun} is not on the fast path"),
             ));
         }
-        let key = key(*local.ip(), local_teid);
-        self.write(tun, key, peer, remote.teid, n3, qfi)?;
-        Ok(n3)
+        if shortcut.tunnels.len() > TUNNELS {
+            return unsupported(format!(
+                "a short-cut of {} tunnels: the fast path carries {TUNNELS} at most",
+                shortcut.tunnels.len()
+            ));
+        }
+        // A filter of the downlink alone is never evaluated for the uplink.
+        let entries: Vec<Entry> = (shortcut.uplink.entries().iter())
+            .filter(|(filter, _)| filter.direction().is_uplink())
+            .map(|(filter, target)| Entry {
+                filter: filter.0,
+                target: target_of(*target),
+                padding: [0; 6],
+            })
+            .collect();
+        if entries.len() > FILTERS {
+            return unsupported(format!(
+                "a short-cut of {} uplink filters: the fast path carries {FILTERS} at most",
+                entries.len()
+            ));
+        }
+        // The MTUs are read with the short-cuts locked: a change of one
+        // that comes meanwhile is applied after, by `follow_mtus`. Linux is
+        // asked only for the first short-cut through an interface.
+        let shortcuts = self.shortcuts.clone();
+        let mut shortcuts = lock(&shortcuts);
+        let mut tunnels = Vec::with_capacity(shortcut.tunnels.len());
+        for tunnel in &shortcut.tunnels {
+            let (peer, n3) = self.n3(*local.ip(), tunnel.remote)?;
+            let mtu = match shortcuts.mtu_of(n3) {
+                Some(mtu) => mtu,
+                None => u16::try_from(self.stage.netlink.mtu_of(n3)?).unwrap_or(u16::MAX),
+            };
+            tunnels.push(Carried {
+                local_teid: tunnel.local_teid.to_be_bytes(),
+                peer: peer.octets(),
+                teid: tunnel.remote.teid.to_be_bytes(),
+                n3,
+                mtu,
+                padding: [0; 2],
+            });
+        }
+        let mut n3s: Vec<u32> = tunnels.iter().map(|tunnel| tunnel.n3).collect();
+        n3s.sort_unstable();
+        n3s.dedup();
+        let resolved = Resolved {
+            number: 0,
+            local: local.ip().octets(),
+            tunnels,
+            entries,
+            otherwise: (shortcut.uplink.unmatched())
+                .map_or(target_of(shortcut::Target::Discard), |target| {
+                    target_of(*target)
+                }),
+        };
+        shortcuts.write(tun, resolved)?;
+        Ok(n3s)
     }
 
     /// The peer of a tunnel and its N3 interface, the one Linux routes the
@@ -908,61 +1273,33 @@ impl State {
         // The programs send to the GTP-U port of an IPv4 peer.
         let peer = match remote.address.ip().to_canonical() {
             IpAddr::V4(peer) if remote.address.port() == crate::PORT => peer,
-            _ => return Err(io::ErrorKind::Unsupported.into()),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "the fast path needs a peer of IPv4 on the GTP-U port",
+                ));
+            }
         };
         let n3 = self.stage.netlink.route_interface(local, peer)?;
         Ok((peer, n3))
     }
 
-    /// The two map entries of the short-cut of tunnel `key` through `tun`.
-    fn write(
-        &mut self,
-        tun: u32,
-        key: DownlinkKey,
-        peer: Ipv4Addr,
-        remote_teid: u32,
-        n3: u32,
-        qfi: Option<u8>,
-    ) -> io::Result<()> {
-        // A tunnel has one short-cut: the TUN that had it goes back to
-        // userspace.
-        match self.downlinks.get(&key, 0) {
-            Ok(other) if other != tun => self.end_shortcut(other),
-            _ => {}
-        }
-        let former = self.tuns.get_mut(&tun).and_then(|tun| tun.key.replace(key));
-        if let Some(former) = former.filter(|former| *former != key) {
-            let _ = self.downlinks.remove(&former);
-        }
-        // The MTU is read with the uplinks locked: a change of it that
-        // comes meanwhile is applied after, by `follow_mtus`. Linux is asked
-        // only for the first short-cut through `n3`.
-        let uplinks = self.uplinks.clone();
-        let mut uplinks = lock(&uplinks);
-        let mtu = match uplinks.mtu_of(n3) {
-            Some(mtu) => mtu,
-            None => u16::try_from(self.stage.netlink.mtu_of(n3)?).unwrap_or(u16::MAX),
-        };
-        let uplink = Uplink {
-            local: key.local,
-            peer: peer.octets(),
-            teid: remote_teid.to_be_bytes(),
-            n3,
-            mtu,
-            qfi: qfi.unwrap_or(NO_CONTAINER),
-            padding: 0,
-        };
-        self.downlinks
-            .insert(key, tun, 0)
-            .map_err(io::Error::other)?;
-        uplinks.insert(tun, uplink)
-    }
-
     fn end_shortcut(&mut self, tun: u32) {
-        if let Some(key) = self.tuns.get_mut(&tun).and_then(|tun| tun.key.take()) {
-            lock(&self.uplinks).remove(tun);
-            let _ = self.downlinks.remove(&key);
-        }
+        lock(&self.shortcuts).remove(tun);
+    }
+}
+
+/// A target as the programs read it.
+fn target_of(target: shortcut::Target) -> Target {
+    match target {
+        shortcut::Target::Tunnel { index, qfi } => Target {
+            tunnel: index as u8,
+            qfi: qfi.unwrap_or(NO_CONTAINER),
+        },
+        shortcut::Target::Discard => Target {
+            tunnel: DISCARD,
+            qfi: NO_CONTAINER,
+        },
     }
 }
 
@@ -1005,15 +1342,15 @@ impl Links for Rtnetlink {
     }
 }
 
-impl N3Mtus for Mutex<Uplinks> {
+impl N3Mtus for Mutex<Shortcuts> {
     fn n3s(&self) -> BTreeSet<u32> {
         lock(self).n3s.keys().copied().collect()
     }
 
     fn apply(&self, changed: Vec<(u32, u32)>) {
-        let mut uplinks = lock(self);
+        let mut shortcuts = lock(self);
         for (n3, mtu) in changed {
-            uplinks.apply_mtu(n3, mtu);
+            shortcuts.apply_mtu(n3, mtu);
         }
     }
 }
@@ -1059,13 +1396,6 @@ fn ask(uplinks: &impl N3Mtus, links: &mut impl Links) -> Vec<(u32, u32)> {
         .into_iter()
         .filter_map(|n3| links.mtu_of(n3).ok().map(|mtu| (n3, mtu)))
         .collect()
-}
-
-fn key(local: Ipv4Addr, teid: u32) -> DownlinkKey {
-    DownlinkKey {
-        local: local.octets(),
-        teid: teid.to_be_bytes(),
-    }
 }
 
 /// What a fast path that Linux refuses lacks.
@@ -1744,6 +2074,8 @@ fn merge_at(near: &str, far: &str) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    mod classes;
+
     /// The links give the MTU of a link, as the thread that follows them asks
     /// for it once announcements were lost.
     #[test]
@@ -1808,31 +2140,34 @@ mod tests {
             let error = fast_path.follows_mtus().unwrap_err();
             assert_eq!((error.kind(), error.to_string()), ended);
 
-            let uplinks = lock(&fast_path.inner.state).uplinks.clone();
-            assert_eq!(uplinks.n3s(), BTreeSet::new());
-            let uplink = Uplink {
-                local: [127, 0, 0, 1],
-                peer: [127, 0, 0, 8],
-                teid: [0, 0, 0x10, 0x01],
-                n3: 5,
-                mtu: 1500,
-                qfi: NO_CONTAINER,
-                padding: 0,
+            let shortcuts = lock(&fast_path.inner.state).shortcuts.clone();
+            assert_eq!(shortcuts.n3s(), BTreeSet::new());
+            let carried = carried(1, 5, 1500);
+            lock(&shortcuts).write(9, resolved(vec![carried])).unwrap();
+            let second = Carried {
+                local_teid: [0, 0, 0, 2],
+                ..carried
             };
-            lock(&uplinks).insert(9, uplink).unwrap();
-            lock(&uplinks).insert(10, uplink).unwrap();
-            assert_eq!(uplinks.n3s(), BTreeSet::from([5]));
-            lock(&uplinks)
-                .insert(9, Uplink { n3: 6, ..uplink })
+            lock(&shortcuts).write(10, resolved(vec![second])).unwrap();
+            assert_eq!(shortcuts.n3s(), BTreeSet::from([5]));
+            lock(&shortcuts)
+                .write(9, resolved(vec![Carried { n3: 6, ..carried }]))
                 .unwrap();
-            assert_eq!(uplinks.n3s(), BTreeSet::from([5, 6]));
-            lock(&uplinks).apply_mtu(5, 1400);
-            assert_eq!(lock(&uplinks).mtu_of(5), Some(1400));
-            assert_eq!(lock(&uplinks).mtu_of(6), Some(1500));
-            lock(&uplinks).remove(10);
-            assert_eq!(uplinks.n3s(), BTreeSet::from([6]));
-            lock(&uplinks).remove(9);
-            assert_eq!(uplinks.n3s(), BTreeSet::new());
+            assert_eq!(shortcuts.n3s(), BTreeSet::from([5, 6]));
+            lock(&shortcuts).apply_mtu(5, 1400);
+            assert_eq!(lock(&shortcuts).mtu_of(5), Some(1400));
+            assert_eq!(lock(&shortcuts).mtu_of(6), Some(1500));
+            // The TUN through it has a new state, with the MTU.
+            let number = lock(&shortcuts).tuns[&10].number;
+            assert_eq!(state_of(&shortcuts, number).unwrap().tunnel[0].mtu, 1400);
+            lock(&shortcuts).remove(10);
+            assert_eq!(shortcuts.n3s(), BTreeSet::from([6]));
+            // Its state goes once no program reads it.
+            until("the state of a removed short-cut was not deleted", || {
+                state_of(&shortcuts, number).is_none()
+            });
+            lock(&shortcuts).remove(9);
+            assert_eq!(shortcuts.n3s(), BTreeSet::new());
 
             let stop = fast_path.inner.stop.clone();
             drop(fast_path);
@@ -1966,7 +2301,7 @@ mod tests {
                 let local = local.parse().unwrap();
                 let remote = RemoteTunnel::new(peer.parse().unwrap(), 0x1001);
                 std::thread::spawn(move || {
-                    let result = fast_path.shortcut(tun, local, 1, remote, Some(9));
+                    let result = fast_path.shortcut(tun, &Shortcut::one(local, 1, remote, Some(9)));
                     fast_path.end_shortcut(tun);
                     let _ = done.send(result);
                 });
@@ -2061,7 +2396,7 @@ mod tests {
             let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x1001);
             let local = "127.0.0.1:2152".parse().unwrap();
             fast_path
-                .shortcut(first.index(), local, 1, remote, Some(9))
+                .shortcut(first.index(), &Shortcut::one(local, 1, remote, Some(9)))
                 .unwrap();
             let application = std::net::UdpSocket::bind("198.18.0.2:4000").unwrap();
             let server = "203.0.113.9:9";
@@ -2140,13 +2475,8 @@ mod tests {
             // A failed attach leaves the interface to the next short-cut.
             let n3r = |fast_path: &FastPath| {
                 let remote = RemoteTunnel::new("192.0.2.8:2152".parse().unwrap(), 0x2001);
-                fast_path.shortcut(
-                    port.index(),
-                    "192.0.2.1:2152".parse().unwrap(),
-                    2,
-                    remote,
-                    Some(9),
-                )
+                let local = "192.0.2.1:2152".parse().unwrap();
+                fast_path.shortcut(port.index(), &Shortcut::one(local, 2, remote, Some(9)))
             };
             let index = Netlink::new().unwrap().index_of("n3r").unwrap();
             ATTACHES.fail_next("n3r");
@@ -2171,14 +2501,9 @@ mod tests {
                 let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x3001);
                 let teid = gnb.install(1, 1, remote, Some(9)).unwrap();
                 ATTACHES.close("lo");
+                let local = "127.0.0.1:2152".parse().unwrap();
                 fast_path
-                    .shortcut(
-                        port.index(),
-                        "127.0.0.1:2152".parse().unwrap(),
-                        teid,
-                        remote,
-                        Some(9),
-                    )
+                    .shortcut(port.index(), &Shortcut::one(local, teid, remote, Some(9)))
                     .unwrap();
                 let inner = crate::ip::udp(
                     std::net::SocketAddrV4::new(Ipv4Addr::new(198, 18, 0, 1), 9),
@@ -2416,45 +2741,88 @@ mod tests {
         );
     }
 
-    /// An announced link that is no N3 of a short-cut, or whose MTU did not
-    /// change, has nothing written.
-    #[test]
-    fn a_change_of_mtu_is_for_the_short_cuts_through_its_link() {
-        let uplink = |n3, mtu| Uplink {
-            local: [127, 0, 0, 1],
+    /// A tunnel through N3 interface `n3` of MTU `mtu`, of local TEID
+    /// `teid`.
+    fn carried(teid: u32, n3: u32, mtu: u16) -> Carried {
+        Carried {
+            local_teid: teid.to_be_bytes(),
             peer: [127, 0, 0, 9],
             teid: [0, 0, 0x10, 1],
             n3,
             mtu,
-            qfi: 9,
-            padding: 0,
-        };
-        let entries = HashMap::from([
-            (10, uplink(1, 1500)),
-            (11, uplink(1, 9000)),
-            (12, uplink(2, 1500)),
+            padding: [0; 2],
+        }
+    }
+
+    /// The state of a TUN with `tunnels`, whose uplink goes into the first.
+    fn resolved(tunnels: Vec<Carried>) -> Resolved {
+        Resolved {
+            number: 0,
+            local: [127, 0, 0, 1],
+            tunnels,
+            entries: Vec::new(),
+            otherwise: target_of(shortcut::Target::Tunnel {
+                index: 0,
+                qfi: Some(9),
+            }),
+        }
+    }
+
+    /// State `number` of map `STATES`.
+    fn state_of(shortcuts: &Mutex<Shortcuts>, number: u32) -> Option<TunState> {
+        lock(shortcuts).states.get(&number, 0).ok()
+    }
+
+    /// An announced link that is no N3 of a short-cut, or whose MTU did not
+    /// change, has nothing written; a TUN with a tunnel through it has the
+    /// MTU in each such tunnel.
+    #[test]
+    fn a_change_of_mtu_is_for_the_short_cuts_through_its_link() {
+        let tuns = HashMap::from([
+            (10, resolved(vec![carried(1, 1, 1500)])),
+            (11, resolved(vec![carried(2, 1, 9000), carried(3, 2, 9000)])),
+            (12, resolved(vec![carried(4, 2, 1500)])),
         ]);
-        let mut changed = with_mtu(&entries, 1, 1500);
+        let mut changed = with_mtu(&tuns, 1, 1500);
         changed.sort_by_key(|(tun, _)| *tun);
-        let changed: Vec<(u32, u32, u16)> = changed
+        let changed: Vec<(u32, Vec<(u32, u16)>)> = changed
             .into_iter()
-            .map(|(tun, uplink)| (tun, uplink.n3, uplink.mtu))
+            .map(|(tun, resolved)| {
+                let tunnels = resolved.tunnels.iter();
+                (tun, tunnels.map(|tunnel| (tunnel.n3, tunnel.mtu)).collect())
+            })
             .collect();
-        assert_eq!(changed, [(11, 1, 1500)]);
-        assert!(with_mtu(&entries, 3, 1400).is_empty());
+        assert_eq!(changed, [(11, vec![(1, 1500), (2, 9000)])]);
+        assert!(with_mtu(&tuns, 3, 1400).is_empty());
         // A loopback interface has 65536, more than an entry holds.
-        let changed = with_mtu(&entries, 2, 65536);
-        assert_eq!(changed.len(), 1);
-        assert_eq!(changed[0].1.mtu, u16::MAX);
+        let changed = with_mtu(&tuns, 2, 65536);
+        assert_eq!(changed.len(), 2);
+        assert!(changed.iter().all(|(_, resolved)| {
+            (resolved.tunnels.iter()).any(|tunnel| tunnel.n3 == 2 && tunnel.mtu == u16::MAX)
+        }));
     }
 
     #[test]
     fn map_layouts_have_no_implicit_padding() {
-        assert_eq!(size_of::<Uplink>(), 20);
+        assert_eq!(size_of::<Carried>(), 4 * 3 + 4 + 2 + 2);
+        assert_eq!(size_of::<Target>(), 2);
+        assert_eq!(size_of::<Entry>(), size_of::<Filter>() + 2 + 6);
+        assert_eq!(
+            size_of::<TunState>(),
+            4 + 4
+                + 1
+                + 1
+                + 2
+                + 4
+                + size_of::<Carried>() * TUNNELS
+                + 4
+                + size_of::<Entry>() * FILTERS
+        );
+        assert_eq!(std::mem::offset_of!(TunState, entry) % 8, 0);
         assert_eq!(size_of::<DownlinkKey>(), 8);
         // TEIDs and addresses are in network order, as in the packets.
-        let key = key(Ipv4Addr::new(127, 0, 0, 2), 0x0102_0304);
-        assert_eq!((key.local, key.teid), ([127, 0, 0, 2], [1, 2, 3, 4]));
+        let key = resolved(vec![carried(0x0102_0304, 1, 1500)]).keys()[0];
+        assert_eq!((key.local, key.teid), ([127, 0, 0, 1], [1, 2, 3, 4]));
     }
 
     #[test]
@@ -2610,13 +2978,13 @@ mod tests {
         crate::bounded(|| {
             isolate();
             let fast_path = FastPath::load().unwrap();
-            let key = DownlinkKey {
+            let shortcuts = lock(&fast_path.inner.state).shortcuts.clone();
+            let tunnel = carried(0x1001, 1, 1500);
+            let state = Resolved {
                 local: [192, 0, 2, 1],
-                teid: 0x1001_u32.to_be_bytes(),
+                ..resolved(vec![tunnel])
             };
-            (lock(&fast_path.inner.state).downlinks)
-                .insert(key, 9, 0)
-                .unwrap();
+            lock(&shortcuts).write(9, state).unwrap();
             let mut ebpf = lock(&fast_path.inner.programs);
             {
                 let cpus = ebpf.map_mut("CPUS").unwrap();
