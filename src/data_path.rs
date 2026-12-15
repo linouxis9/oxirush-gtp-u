@@ -207,6 +207,17 @@ struct Thread {
     handle: Option<JoinHandle<()>>,
 }
 
+/// A thread stops and ends with its handle: also one that a data path
+/// that failed to start had started.
+impl Drop for Thread {
+    fn drop(&mut self) {
+        self.send(Command::Stop);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 impl Thread {
     fn send(&self, command: Command) {
         if self.commands.send(command).is_ok() {
@@ -247,9 +258,7 @@ impl DataPath {
             .min(THREADS);
         let tables = Arc::new(RwLock::new(Tables::default()));
         let counters = Arc::new(Counters::default());
-        let threads = (0..count)
-            .map(|index| Worker::spawn(index, tables.clone(), counters.clone()))
-            .collect::<io::Result<_>>()?;
+        let threads = spawn(count, &tables, &counters)?;
         Ok(Self {
             threads,
             tables,
@@ -473,13 +482,9 @@ impl Drop for DataPath {
                 warn!("data path of {}: {error}", address.local);
             }
         }
+        // All stop at once, and each ends as it drops.
         for thread in &self.threads {
             thread.send(Command::Stop);
-        }
-        for thread in &mut self.threads {
-            if let Some(handle) = thread.handle.take() {
-                let _ = handle.join();
-            }
         }
     }
 }
@@ -511,6 +516,19 @@ fn forget(tables: &mut Tables, tun: u32) {
 thread_local! {
     /// Whether the sockets of the threads are refused, which a test makes.
     static REFUSE_SOCKETS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The thread that cannot start, which a test makes.
+    static REFUSE_THREAD: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Start `count` threads, which read `tables` and count in `counters`.
+fn spawn(
+    count: usize,
+    tables: &Arc<RwLock<Tables>>,
+    counters: &Arc<Counters>,
+) -> io::Result<Vec<Thread>> {
+    (0..count)
+        .map(|index| Worker::spawn(index, tables.clone(), counters.clone()))
+        .collect()
 }
 
 /// A socket of a thread on the address `local`.
@@ -557,8 +575,9 @@ struct Worker {
     coalescer: offload::Coalescer,
     /// The TUN of each datagram of a read, and where its packet starts.
     found: Vec<Option<(u32, usize)>>,
-    /// Whether the data path stopped the thread: a thread that ends
-    /// otherwise is counted, and gives the endpoints every datagram.
+    /// Whether the data path stopped the thread, or it has not run yet: a
+    /// thread that ends otherwise is counted, and gives the endpoints
+    /// every datagram.
     stopped: bool,
 }
 
@@ -649,9 +668,14 @@ impl Worker {
             messages: Vec::new(),
             coalescer: offload::Coalescer::new(),
             found: Vec::with_capacity(crate::datagram::DATAGRAMS),
-            stopped: false,
+            // A worker whose thread does not start did not end by a fault.
+            stopped: true,
         };
         worker.watch(worker.wake.as_raw_fd(), WAKE)?;
+        #[cfg(test)]
+        if REFUSE_THREAD.get() == Some(index) {
+            return Err(io::Error::from_raw_os_error(libc::EAGAIN));
+        }
         let handle = std::thread::Builder::new()
             .name(format!("gtp-u data {index}"))
             .spawn(move || worker.run())?;
@@ -689,6 +713,7 @@ impl Worker {
     }
 
     fn run(mut self) {
+        self.stopped = false;
         // SAFETY: plain data, for which all zeros is valid.
         let mut events: [libc::epoll_event; 64] = unsafe { std::mem::zeroed() };
         loop {
@@ -1431,6 +1456,22 @@ mod tests {
             data_path.add_endpoint(&gnb).unwrap();
             reuse::member(local).unwrap();
         });
+    }
+
+    /// When a thread of a data path cannot start, those that started end,
+    /// and none is counted as a thread that ended by a fault.
+    #[test]
+    fn the_threads_of_a_data_path_that_cannot_start_end() {
+        let tables = Arc::new(RwLock::new(Tables::default()));
+        let counters = Arc::new(Counters::default());
+        REFUSE_THREAD.set(Some(2));
+        let started = spawn(3, &tables, &counters);
+        REFUSE_THREAD.set(None);
+        assert!(started.is_err());
+        // No thread holds them.
+        assert_eq!(Arc::strong_count(&tables), 1);
+        assert_eq!(Arc::strong_count(&counters), 1);
+        assert_eq!(counters.threads_ended.load(Ordering::Relaxed), 0);
     }
 
     /// An endpoint that a data path fails to read is shared with no other
