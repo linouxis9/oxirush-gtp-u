@@ -51,4 +51,8 @@ jobs:
         [{"target": "decode", "max_len": 512},
          {"target": "answers", "max_len": 512, "seeds": "fuzz/seeds/answers"},
          {"target": "icmpv6", "max_len": 512, "seeds": "fuzz/seeds/icmpv6"},
-         {"target": "tree", "max_len": 512, "seeds": "fuzz/seeds/answers"}]
+         {"target": "tree", "max_len": 512, "seeds": "fuzz/seeds/answers"},
+         {"target": "split", "max_len": 8192, "seeds": "fuzz/seeds/split"},
+         {"target": "read", "max_len": 8192, "seeds": "fuzz/seeds/read"},
+         {"target": "coalescer", "max_len": 8192, "seeds": "fuzz/seeds/coalescer"},
+         {"target": "carried_downlink", "max_len": 8192, "seeds": "fuzz/seeds/carried_downlink"}]

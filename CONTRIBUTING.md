@@ -37,9 +37,12 @@ rebuilds the objects and compares.
 cargo +nightly fuzz run decode -- -max_total_time=60
 ```
 
-`fuzz/` has three [cargo-fuzz](https://crates.io/crates/cargo-fuzz) targets:
-`decode`, `answers`, what a node answers, and `icmpv6`, the ICMPv6 messages
-and their trees. CI runs each for a minute at a
+`fuzz/` has eight [cargo-fuzz](https://crates.io/crates/cargo-fuzz) targets:
+`decode`; `answers`, what a node answers; `icmpv6`, the ICMPv6 messages and
+their trees; `tree`, the trees of GTP-U messages; and, for the data path's
+threads, `split`, the cutting of a packet that a TUN with offloads gives,
+`read` and `coalescer`, the joining of the packets that it takes, and
+`carried_downlink`, the G-PDUs that the threads carry. CI runs each for a minute at a
 push, an hour each day but Friday and Sunday, and four hours on Friday.
 
 ## Benchmarks

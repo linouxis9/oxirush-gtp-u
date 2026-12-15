@@ -833,3 +833,38 @@ mod tests {
         assert_eq!(cut(vnet, &segment)[0][36..38], [0, 0]);
     }
 }
+
+/// What `cargo fuzz` drives, which builds the crate with `--cfg fuzzing`.
+#[cfg(fuzzing)]
+pub(crate) mod fuzzing {
+    use super::*;
+
+    /// The packets that `packet` of header `vnet` (its ten octets) stands
+    /// for, each after `before` octets of room, and their lengths.
+    pub(crate) fn split(vnet: &[u8], packet: &[u8], before: usize) -> (Vec<u8>, Vec<usize>) {
+        let (mut out, mut lengths) = (Vec::new(), Vec::new());
+        super::split(Vnet::read(vnet), packet, before, &mut out, &mut lengths);
+        (out, lengths)
+    }
+
+    /// The protocol of `packet`, where its upper-layer header starts and
+    /// where its payload starts, where the coalescer may join it.
+    pub(crate) fn read(packet: &[u8], udp: bool) -> Option<(u8, usize, usize)> {
+        super::read(0, packet, udp).map(|read| (read.protocol, read.start, read.headers))
+    }
+
+    /// What the coalescer writes of `packets`, each with its queue, and
+    /// the number of packets that each write stands for.
+    pub(crate) fn coalesce(packets: &[(RawFd, &[u8])], udp: bool) -> Vec<(RawFd, Vec<u8>, u64)> {
+        let mut coalescer = Coalescer::new();
+        let mut written = Vec::new();
+        let mut write = |queue: RawFd, bytes: &[u8], count: u64| {
+            written.push((queue, bytes.to_vec(), count));
+        };
+        for (queue, packet) in packets {
+            coalescer.push(*queue, packet, udp, &mut write);
+        }
+        coalescer.flush(&mut write);
+        written
+    }
+}

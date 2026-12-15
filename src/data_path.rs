@@ -1256,6 +1256,42 @@ fn apart(socket: RawFd, header: &mut libc::msghdr, segment: usize, ecn: bool) ->
     (went, lost)
 }
 
+/// What `cargo fuzz` drives, which builds the crate with `--cfg fuzzing`:
+/// how the threads cut and join the packets of a TUN with offloads, and
+/// which G-PDUs they carry.
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub mod fuzzing {
+    use std::os::fd::RawFd;
+
+    /// The packets that `packet`, after its `virtio_net_hdr` `vnet` (ten
+    /// octets, in the host's byte order), stands for: each after `before`
+    /// octets, and their lengths.
+    pub fn split(vnet: &[u8; 10], packet: &[u8], before: usize) -> (Vec<u8>, Vec<usize>) {
+        super::offload::fuzzing::split(vnet, packet, before)
+    }
+
+    /// The protocol of `packet`, where its upper-layer header starts and
+    /// where its payload starts, where the threads may join it with others
+    /// of its flow: UDP datagrams with `udp` alone.
+    pub fn read(packet: &[u8], udp: bool) -> Option<(u8, usize, usize)> {
+        super::offload::fuzzing::read(packet, udp)
+    }
+
+    /// What the threads write to the TUNs for `packets`, each with its
+    /// queue, joined or alone, after its `virtio_net_hdr`, and the number
+    /// of packets that each write stands for.
+    pub fn coalesce(packets: &[(RawFd, &[u8])], udp: bool) -> Vec<(RawFd, Vec<u8>, u64)> {
+        super::offload::fuzzing::coalesce(packets, udp)
+    }
+
+    /// The TEID of `datagram`, with outer ECN field `outer`, and where its
+    /// inner packet starts, where the threads carry it.
+    pub fn carried_downlink(datagram: &[u8], outer: u8) -> Option<(u32, usize)> {
+        super::carried_downlink(datagram, outer)
+    }
+}
+
 /// The TEID of `datagram` and where its inner packet starts, where the data
 /// path carries it, as the eBPF program `decap` does: a G-PDU whose length
 /// is its datagram's, with no extension header or one PDU Session
