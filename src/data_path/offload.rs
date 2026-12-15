@@ -165,8 +165,14 @@ pub(super) fn split(
         _ => Some(start + 8),
     };
     let size = usize::from(vnet.gso_size);
+    // The transport header right after the IP header, as Linux puts it.
+    let after_ip = match packet.first().map(|first| first >> 4) {
+        Some(4) => start == usize::from(packet[0] & 0x0f) * 4,
+        Some(6) => start >= 40,
+        _ => false,
+    };
     let Some(headers) =
-        headers.filter(|headers| start >= 20 && *headers < packet.len() && size > 0)
+        headers.filter(|headers| start >= 20 && after_ip && *headers < packet.len() && size > 0)
     else {
         return whole(out, lengths);
     };
@@ -609,6 +615,39 @@ mod tests {
                 out[at - length..at].to_vec()
             })
             .collect()
+    }
+
+    /// A joined packet whose `virtio_net_hdr` puts its transport header
+    /// elsewhere than after the IP header, which only a local writer of
+    /// the TUN makes, is not cut: it goes as it came.
+    #[test]
+    fn a_packet_whose_header_disagrees_with_it_is_not_cut() {
+        // IPv4 with 28 octets of options (IHL 12), and a UDP header where
+        // the `virtio_net_hdr` says, inside the options.
+        let mut long = vec![
+            0x4c, 0, 0, 0, 0, 7, 0, 0, 64, UDP, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2,
+        ];
+        long.extend_from_slice(&[1; 28]);
+        long.extend_from_slice(&[0x23, 0x28, 0x23, 0x29, 0, 0, 0, 0]);
+        long.extend_from_slice(&[5; 50]);
+        set_length(&mut long);
+        let udp = |csum_start| Vnet {
+            flags: NEEDS_CSUM,
+            gso_type: GSO_UDP_L4,
+            header_length: 40,
+            gso_size: 23,
+            csum_start,
+            csum_offset: 6,
+        };
+        assert_eq!(cut(udp(32), &long).len(), 1);
+        // An IPv6 packet shorter than its header.
+        let short = [
+            0x60, 0, 0, 0, 0, 0, UDP, 64, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        ];
+        let mut short = short.to_vec();
+        short.extend_from_slice(&[9; 40]);
+        short.truncate(30);
+        assert_eq!(cut(udp(20), &short).len(), 1);
     }
 
     /// A TCP segment whose data offset is under 5 joins no other and is not
