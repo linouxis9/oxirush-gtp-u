@@ -89,6 +89,11 @@ All notable changes to `oxirush-gtp-u` are recorded here.
 
 ### Changed
 
+- A TUN comes up with the root qdisc noqueue, which the crate gives it while
+  it is down, instead of the host's default qdisc (`net.core.default_qdisc`).
+  A TUN never stops its queue, so a qdisc holds none of its packets, and
+  fq_codel, the usual default, took about 68 KiB of memory for each TUN.
+  The fast path takes the uplink before any qdisc, as before.
 - `FastPath::add_tun` returns at once, and a thread of the fast path
   attaches the TUN's `uplink` program, one TUN after another: Linux waits
   for RCU readers in each attach while it holds RTNL, milliseconds each.

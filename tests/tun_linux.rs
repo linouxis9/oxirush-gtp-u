@@ -428,6 +428,46 @@ async fn ue_vrf_routes_the_vrf_s_traffic_through_the_tun() {
     assert!(gone("oxr0"));
 }
 
+/// The root qdisc of device `name`, as `tc` shows it.
+fn root_qdisc(name: &str) -> String {
+    let output = std::process::Command::new("tc")
+        .args(["qdisc", "show", "dev", name, "root"])
+        .output()
+        .unwrap();
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN and the vrf module"]
+async fn every_tun_has_no_queue() {
+    isolate();
+    let addresses = |host| Addresses::ipv4(Ipv4Addr::new(198, 19, 0, host));
+    let routings = [
+        Routing::UePolicy {
+            addresses: addresses(4),
+            table: 29003,
+            priority: 15003,
+        },
+        Routing::UeVrf {
+            vrf: Vrf::create("oxr1", 29004).unwrap(),
+            addresses: addresses(5),
+            metric: 1,
+        },
+        Routing::Upf {
+            ue_address: Ipv4Addr::new(198, 19, 0, 6),
+        },
+    ];
+    for (routing, name) in routings.into_iter().zip(["oxq0", "oxq1", "oxq2"]) {
+        let port = TunPort::create(TunConfig::new(name, routing)).unwrap();
+        // A TUN never stops its queue, so a qdisc would hold no packet: the
+        // TUN comes up without the host's default one.
+        let qdisc = root_qdisc(name);
+        let words: Vec<&str> = qdisc.split_whitespace().collect();
+        assert_eq!((words[1], words[3]), ("noqueue", "root"), "{name}: {qdisc}");
+        drop(port);
+    }
+}
+
 #[tokio::test]
 #[ignore = "needs CAP_NET_ADMIN"]
 async fn rejects_names_in_use_and_cleans_up_a_failed_setup() {

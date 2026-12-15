@@ -390,6 +390,11 @@ impl RoutingLease {
                 .map_err(|e| context(e, format_args!("give {name} the altname {altname}")))?;
         }
         *saved_altname = altname;
+        // A TUN never stops its queue, so a qdisc would hold no packet: the
+        // host's default one (fq_codel takes about 68 KiB) is not made.
+        netlink
+            .set_noqueue(index)
+            .map_err(|e| context(e, format_args!("give {name} no queue")))?;
         netlink
             .set_up(index)
             .map_err(|e| context(e, format_args!("set {name} up")))?;
