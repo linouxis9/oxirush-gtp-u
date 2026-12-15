@@ -694,7 +694,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ue = "10.45.0.2:5060".parse()?;
     let invite = oxirush_gtp_u::ip::udp(ue, "192.0.2.1:5060".parse()?, b"INVITE")?;
     assert_eq!(shortcut.target(&invite), Target::Tunnel { index: 0, qfi: Some(5) });
-    // Then, with the UE's TUN on the fast path: fast_path.shortcut(tun, &shortcut)?
+    // Then, with the UE's TUN on the fast path or the data path:
+    // fast_path.shortcut(tun, &shortcut)? or data_path.shortcut(tun, &shortcut)?
     Ok(())
 }
 ```

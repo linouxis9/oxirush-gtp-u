@@ -31,9 +31,10 @@
 //! namespace, so that the far side carries the stream in the kernel too,
 //! and a slow path in userspace for what the fast path leaves.
 //!
-//! `--filters N` gives each TUN on the fast path N filters of the uplink
-//! that its packets fail at their last component, before the target of the
-//! rest: what the classes cost `encap`, which runs none with `--filters 0`.
+//! `--filters N` gives each TUN on the fast path or the data path N filters
+//! of the uplink that its packets fail at their last component, before the
+//! target of the rest: what the classes cost `encap` or the data path's
+//! threads, which run none with `--filters 0`.
 //!
 //! With `--n3 DEVICE --far HOST --far-n3 DEVICE`, the two sides run on two
 //! hosts, and N3 is a device of each, a network card, which the benchmark
@@ -416,8 +417,8 @@ fn parse() -> Args {
     if args.flows == 0 {
         usage("--flows needs one flow at least");
     }
-    if args.filters > 0 && args.backend != Backend::Ebpf {
-        usage("--filters needs the backend ebpf");
+    if args.filters > 0 && !matches!(args.backend, Backend::Ebpf | Backend::DataPath) {
+        usage("--filters needs the backend ebpf or data-path");
     }
     if args.tcp && args.backend == Backend::Direct {
         usage("--tcp needs a tunnel: the backend ebpf, userspace or go-gtp");
@@ -1416,12 +1417,12 @@ impl Gnb {
             let tun = match &mut data_path {
                 Some((data_path, tuns)) => {
                     let tun = data_path.create_tun(config).unwrap();
-                    let index = tun.index();
+                    let at = tun.index();
                     tuns.push(tun);
                     data_path
-                        .shortcut(index, SocketAddr::V4(local), teid, remote, Some(QFI))
+                        .shortcut(at, &shortcut(args, index, local, teid, remote))
                         .unwrap();
-                    index
+                    at
                 }
                 None => endpoint.attach_tun(ran, 1, config).unwrap(),
             };

@@ -7,12 +7,14 @@
 //! [`ebpf::FastPath`](crate::ebpf::FastPath), with the same calls.
 //! [`DataPath::add_endpoint`] has its threads read an endpoint's address
 //! beside it, [`DataPath::create_tun`] makes a TUN that its threads read,
-//! [`DataPath::shortcut`] gives a TUN a tunnel of an endpoint,
-//! [`DataPath::end_shortcut`] leaves it to the TUN's reader again, and
+//! [`DataPath::shortcut`] gives a TUN tunnels of an endpoint and the
+//! classes of its uplink among them, [`DataPath::end_shortcut`] leaves the
+//! TUN to its reader again, and
 //! [`DataPath::remove_tun`] takes the TUN off before it closes.
 //!
 //! ```no_run
 //! use oxirush_gtp_u::data_path::DataPath;
+//! use oxirush_gtp_u::shortcut::Shortcut;
 //! use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig};
 //! use oxirush_gtp_u::{Endpoint, RemoteTunnel};
 //!
@@ -31,7 +33,7 @@
 //!     priority: 100,
 //! };
 //! let tun = data_path.create_tun(TunConfig::new("ue0", routing))?;
-//! data_path.shortcut(tun.index(), local, teid, remote, Some(9))?;
+//! data_path.shortcut(tun.index(), &Shortcut::one(local, teid, remote, Some(9)))?;
 //!
 //! // When the tunnel goes: its short-cut and its TUN first
 //! data_path.end_shortcut(tun.index());
@@ -71,7 +73,9 @@
 //! ECN-capable (RFC 6040 §4.2) and leaves to the endpoint one that is not,
 //! which the endpoint drops. To the TUN's reader
 //! ([`TunPort::recv`]): every packet of a TUN that short-cuts no tunnel.
-//! Unlike the programs, it carries a packet of any length.
+//! Unlike the programs, it carries a packet of any length, and classes
+//! every uplink packet itself, with [`Shortcut::target`], however many
+//! tunnels and filters its short-cut has.
 
 use std::collections::HashMap;
 use std::io;
@@ -90,8 +94,9 @@ mod offload;
 use crate::datagram::{Batch, reuse};
 use crate::endpoint::Left;
 use crate::path::lock;
+use crate::shortcut::{Shortcut, Target};
 use crate::tun::{TunConfig, TunPort};
-use crate::{Endpoint, Packet, RemoteTunnel};
+use crate::{Endpoint, Packet};
 
 /// The threads of a data path at most.
 const THREADS: usize = 8;
@@ -128,6 +133,10 @@ pub struct DataPathStats {
     /// them, or the TUN's reader that they were left to was that far
     /// behind.
     pub uplink_drops: u64,
+    /// Uplink packets that the threads discarded, as their short-cut's
+    /// [`Target::Discard`] has them; a packet that Linux joined counts as
+    /// those it stands for.
+    pub uplink_discards: u64,
     /// Downlink packets that the threads dropped: a TUN did not take them,
     /// or the endpoint that they were left to was that far behind. A packet
     /// of a TUN that went meanwhile is none, and nor is one of a TUN that
@@ -148,6 +157,7 @@ struct Counters {
     uplink_joined: AtomicU64,
     downlink_joined: AtomicU64,
     uplink_drops: AtomicU64,
+    uplink_discards: AtomicU64,
     downlink_drops: AtomicU64,
     threads_ended: AtomicU64,
 }
@@ -158,14 +168,70 @@ fn add(counter: &AtomicU64, count: u64) {
     }
 }
 
-/// Where the threads send the uplink of a TUN that short-cuts a tunnel.
+/// Where the threads send an uplink packet of a target: a tunnel, with a
+/// QFI or none.
 #[derive(Clone, Copy)]
 struct Uplink {
-    endpoint: usize,
     /// The tunnel's GTP-U header, whose length is that of a header alone.
     header: [u8; HEADER],
     length: usize,
     to: SocketAddr,
+}
+
+/// What a short-cut TUN carries, as the threads read it. A short-cut is
+/// replaced whole: the threads read one for a burst of packets.
+struct Carried {
+    endpoint: usize,
+    shortcut: Shortcut,
+    /// The G-PDU of each target of the short-cut that is a tunnel.
+    targets: Vec<(Target, Uplink)>,
+}
+
+impl Carried {
+    /// What the threads read of `shortcut`, which
+    /// [`Shortcut::check`] accepted, of the endpoint `endpoint`, which is
+    /// IPv6 for `ipv6`.
+    fn new(endpoint: usize, ipv6: bool, shortcut: &Shortcut) -> io::Result<Self> {
+        let mut targets: Vec<(Target, Uplink)> = Vec::new();
+        let listed = (shortcut.uplink.entries().iter())
+            .map(|(_, target)| target)
+            .chain(shortcut.uplink.unmatched());
+        for target in listed {
+            let Target::Tunnel { index, qfi } = *target else {
+                continue;
+            };
+            if targets.iter().any(|(known, _)| known == target) {
+                continue;
+            }
+            let remote = shortcut.tunnels[index].remote;
+            let packet = match qfi {
+                Some(qfi) => Packet::uplink(remote.teid, qfi, &[][..]),
+                None => Packet::g_pdu(remote.teid, &[][..]),
+            };
+            let encoded = packet.encode().map_err(io::Error::other)?;
+            let mut header = [0; HEADER];
+            header[..encoded.len()].copy_from_slice(&encoded);
+            let uplink = Uplink {
+                header,
+                length: encoded.len(),
+                to: crate::path::destination(ipv6, remote.address),
+            };
+            targets.push((*target, uplink));
+        }
+        Ok(Self {
+            endpoint,
+            shortcut: shortcut.clone(),
+            targets,
+        })
+    }
+
+    /// Where uplink IP packet `packet` goes: `None` to be discarded.
+    fn uplink(&self, packet: &[u8]) -> Option<&Uplink> {
+        let target = self.shortcut.target(packet);
+        (self.targets.iter())
+            .find(|(known, _)| *known == target)
+            .map(|(_, uplink)| uplink)
+    }
 }
 
 /// What the threads read for each packet.
@@ -173,9 +239,8 @@ struct Uplink {
 struct Tables {
     /// The TUN of each endpoint's TEID.
     downlinks: HashMap<(usize, u32), u32>,
-    uplinks: HashMap<u32, Uplink>,
-    /// The tunnel that each TUN short-cuts.
-    shortcuts: HashMap<u32, (usize, u32)>,
+    /// What each short-cut TUN carries.
+    uplinks: HashMap<u32, Arc<Carried>>,
     /// How long a thread waits between its lookups of a read and its
     /// writes, which a test makes.
     #[cfg(test)]
@@ -373,25 +438,50 @@ impl DataPath {
         Ok(port)
     }
 
-    /// Carry the tunnel of local TEID `local_teid` of the endpoint at
-    /// `local` toward `remote`, with uplink QoS flow `qfi` (none for S1-U),
-    /// through TUN `tun`, in the place of the TUN's former tunnel and of the
-    /// tunnel's former TUN.
+    /// Carry what [`Shortcut`] `shortcut` says through TUN `tun`, which
+    /// the data path made: the downlink of each of its tunnels into the
+    /// TUN, and each uplink packet of the TUN as [`Shortcut::target`]
+    /// classes it. A packet discarded so is counted in
+    /// [`DataPathStats::uplink_discards`].
+    ///
+    /// It replaces at once all that the TUN carried: a packet goes as the
+    /// former short-cut says or as this one does, never by a mix of the
+    /// two. A TUN that had one of the tunnels goes back to its reader
+    /// whole, and the TUN's tunnels that `shortcut` leaves out go back to
+    /// the endpoint. Call it again after an `install` that changes a
+    /// tunnel's remote end, at each change of the UE's QoS rules or TFTs,
+    /// and [`end_shortcut`](Self::end_shortcut) before the endpoint
+    /// removes the tunnels.
     ///
     /// # Errors
     ///
-    /// [`NotFound`](io::ErrorKind::NotFound) for a TUN that the data path
-    /// did not make or that it removed, or an endpoint that it does not
-    /// read; [`InvalidInput`](io::ErrorKind::InvalidInput) for a QFI above
-    /// 63.
-    pub fn shortcut(
-        &self,
-        tun: u32,
-        local: SocketAddr,
-        local_teid: u32,
-        remote: RemoteTunnel,
-        qfi: Option<u8>,
-    ) -> io::Result<()> {
+    /// On an error the tunnels go to the endpoint, and `tun` to its reader.
+    ///
+    /// - [`InvalidInput`](io::ErrorKind::InvalidInput): `shortcut` has no
+    ///   tunnel, a target of no tunnel, or a QFI above 63.
+    /// - [`NotFound`](io::ErrorKind::NotFound): the data path did not make
+    ///   `tun` or removed it, or does not read the endpoint at `local`.
+    pub fn shortcut(&self, tun: u32, shortcut: &Shortcut) -> io::Result<()> {
+        let carried = self.carried(tun, shortcut);
+        let mut tables = self.tables.write().unwrap_or_else(|e| e.into_inner());
+        forget(&mut tables, tun);
+        let carried = carried?;
+        let endpoint = carried.endpoint;
+        for tunnel in &carried.shortcut.tunnels {
+            if let Some(&other) = tables.downlinks.get(&(endpoint, tunnel.local_teid)) {
+                forget(&mut tables, other);
+            }
+        }
+        for tunnel in &carried.shortcut.tunnels {
+            tables.downlinks.insert((endpoint, tunnel.local_teid), tun);
+        }
+        tables.uplinks.insert(tun, Arc::new(carried));
+        Ok(())
+    }
+
+    /// What the threads are to read of `shortcut` through TUN `tun`.
+    fn carried(&self, tun: u32, shortcut: &Shortcut) -> io::Result<Carried> {
+        shortcut.check()?;
         if !lock(&self.tuns).contains_key(&tun) {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -401,39 +491,15 @@ impl DataPath {
         let (endpoint, ipv6) = lock(&self.addresses)
             .iter()
             .enumerate()
-            .find(|(_, address)| address.local == local)
+            .find(|(_, address)| address.local == shortcut.local)
             .map(|(index, address)| (index, address.ipv6))
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
-                    format!("the data path does not read {local}"),
+                    format!("the data path does not read {}", shortcut.local),
                 )
             })?;
-        let packet = match qfi {
-            Some(qfi) => {
-                crate::path::qfi(qfi)?;
-                Packet::uplink(remote.teid, qfi, &[][..])
-            }
-            None => Packet::g_pdu(remote.teid, &[][..]),
-        };
-        let encoded = packet.encode().map_err(io::Error::other)?;
-        let mut header = [0; HEADER];
-        header[..encoded.len()].copy_from_slice(&encoded);
-        let uplink = Uplink {
-            endpoint,
-            header,
-            length: encoded.len(),
-            to: crate::path::destination(ipv6, remote.address),
-        };
-        let mut tables = self.tables.write().unwrap_or_else(|e| e.into_inner());
-        forget(&mut tables, tun);
-        if let Some(former) = tables.downlinks.insert((endpoint, local_teid), tun) {
-            tables.uplinks.remove(&former);
-            tables.shortcuts.remove(&former);
-        }
-        tables.uplinks.insert(tun, uplink);
-        tables.shortcuts.insert(tun, (endpoint, local_teid));
-        Ok(())
+        Carried::new(endpoint, ipv6, shortcut)
     }
 
     /// Leave the packets of TUN `tun` to its reader, until a short-cut.
@@ -466,6 +532,7 @@ impl DataPath {
             uplink_joined: c.uplink_joined.load(Ordering::Relaxed),
             downlink_joined: c.downlink_joined.load(Ordering::Relaxed),
             uplink_drops: c.uplink_drops.load(Ordering::Relaxed),
+            uplink_discards: c.uplink_discards.load(Ordering::Relaxed),
             downlink_drops: c.downlink_drops.load(Ordering::Relaxed),
             threads_ended: c.threads_ended.load(Ordering::Relaxed),
         }
@@ -502,10 +569,16 @@ impl std::fmt::Debug for DataPath {
     }
 }
 
+/// Leave TUN `tun` to its reader, and its tunnels to the endpoint.
 fn forget(tables: &mut Tables, tun: u32) {
-    tables.uplinks.remove(&tun);
-    if let Some(at) = tables.shortcuts.remove(&tun) {
-        tables.downlinks.remove(&at);
+    let Some(carried) = tables.uplinks.remove(&tun) else {
+        return;
+    };
+    for tunnel in &carried.shortcut.tunnels {
+        let at = (carried.endpoint, tunnel.local_teid);
+        if tables.downlinks.get(&at) == Some(&tun) {
+            tables.downlinks.remove(&at);
+        }
     }
 }
 
@@ -609,6 +682,7 @@ struct Message {
     segment: u16,
     count: usize,
     ecn: u8,
+    to: SocketAddr,
 }
 
 /// The G-PDUs that one send takes at most (`UDP_SEGMENT`).
@@ -919,7 +993,7 @@ impl Worker {
                 .collect();
             let tables = self.tables.read().unwrap_or_else(|e| e.into_inner());
             for (tun, count) in refused {
-                if tables.shortcuts.contains_key(&tun) {
+                if tables.uplinks.contains_key(&tun) {
                     errors += count;
                 }
             }
@@ -975,25 +1049,46 @@ impl Worker {
         if count == 0 {
             return;
         }
-        let uplink = (self.tables.read().unwrap_or_else(|e| e.into_inner()))
+        // One short-cut for the burst, whichever replaces it meanwhile.
+        let carried = (self.tables.read().unwrap_or_else(|e| e.into_inner()))
             .uplinks
             .get(&tun)
-            .copied();
-        let socket = uplink.and_then(|uplink| {
-            let (socket, _) = self.sockets.get(uplink.endpoint)?.as_ref()?;
-            Some((uplink, socket.as_raw_fd()))
+            .cloned();
+        let socket = carried.and_then(|carried| {
+            let (socket, _) = self.sockets.get(carried.endpoint)?.as_ref()?;
+            Some((carried, socket.as_raw_fd()))
         });
         let at = HEADER + offload::VNET;
-        let Some((uplink, socket)) = socket else {
+        let Some((carried, socket)) = socket else {
             self.leave(tun, &lengths[..count]);
             return;
         };
-        let gtp = uplink.length;
         self.cut.clear();
         self.messages.clear();
+        let mut discards = 0;
         for (index, length) in lengths[..count].iter().enumerate() {
             let room = &mut self.packets[index];
             let vnet = offload::Vnet::read(&room[HEADER..at]);
+            let Some(uplink) = carried.uplink(&room[at..at + length]) else {
+                discards += if vnet.gso() {
+                    // As many as Linux joined.
+                    let first = self.cut.len();
+                    self.lengths.clear();
+                    offload::split(
+                        vnet,
+                        &room[at..at + length],
+                        0,
+                        &mut self.cut,
+                        &mut self.lengths,
+                    );
+                    self.cut.truncate(first);
+                    self.lengths.len()
+                } else {
+                    1
+                };
+                continue;
+            };
+            let gtp = uplink.length;
             let ecn = crate::datagram::ecn_of(&room[at..at + length]);
             if !vnet.gso() {
                 // In its room, behind the tunnel's header.
@@ -1009,6 +1104,7 @@ impl Worker {
                     segment: 0,
                     count: 1,
                     ecn,
+                    to: uplink.to,
                 });
                 continue;
             }
@@ -1043,6 +1139,7 @@ impl Worker {
                     segment,
                     count: group.len(),
                     ecn,
+                    to: uplink.to,
                 });
                 start += length;
             }
@@ -1052,11 +1149,11 @@ impl Worker {
             &self.packets,
             &self.cut,
             &self.messages,
-            uplink.to,
             &mut self.waits,
         );
         add(&self.counters.uplink_packets, sent as u64);
         add(&self.counters.uplink_drops, unsent as u64);
+        add(&self.counters.uplink_discards, discards as u64);
     }
 
     /// Leave the packets of TUN `tun` that the thread read to the TUN's
@@ -1090,7 +1187,6 @@ impl Worker {
     }
 }
 
-/// Send `messages` to `to` with `sendmmsg`, each with its ECN field: the
 /// How long the sends of a thread wait for room in a full socket.
 #[derive(Default)]
 struct Waits {
@@ -1102,6 +1198,7 @@ struct Waits {
     stalled: Vec<RawFd>,
 }
 
+/// Send `messages` with `sendmmsg`, each to its peer with its ECN field: the
 /// G-PDUs that went, and those that did not. A full socket's waits end at
 /// `waits.until`, and a socket that stays full through a wait is not
 /// waited for again until a send goes.
@@ -1111,22 +1208,24 @@ fn send(
     rooms: &[Vec<u8>],
     cut: &[u8],
     messages: &[Message],
-    to: SocketAddr,
     waits: &mut Waits,
 ) -> (usize, usize) {
-    let (name, name_length) = reuse::socket_address(to);
     let count = messages.len();
+    let names: Vec<_> = (messages.iter())
+        .map(|message| reuse::socket_address(message.to))
+        .collect();
     // SAFETY: plain data, for which all zeros is valid.
     let mut headers: Vec<libc::mmsghdr> = vec![unsafe { std::mem::zeroed() }; count];
     let mut parts: Vec<libc::iovec> = vec![unsafe { std::mem::zeroed() }; count];
     let mut controls: Vec<[u64; 8]> = vec![[0; 8]; count];
-    let (level, kind) = match to {
-        SocketAddr::V6(to) if to.ip().to_ipv4_mapped().is_none() => {
-            (libc::IPPROTO_IPV6, libc::IPV6_TCLASS)
-        }
-        _ => (libc::IPPROTO_IP, libc::IP_TOS),
-    };
     for (index, message) in messages.iter().enumerate() {
+        let (level, kind) = match message.to {
+            SocketAddr::V6(to) if to.ip().to_ipv4_mapped().is_none() => {
+                (libc::IPPROTO_IPV6, libc::IPV6_TCLASS)
+            }
+            _ => (libc::IPPROTO_IP, libc::IP_TOS),
+        };
+        let (name, name_length) = &names[index];
         let bytes = match message.room {
             Some(room) => &rooms[room][message.start..message.start + message.length],
             None => &cut[message.start..message.start + message.length],
@@ -1136,8 +1235,8 @@ fn send(
             iov_len: bytes.len(),
         };
         let header = &mut headers[index].msg_hdr;
-        header.msg_name = (&raw const name).cast_mut().cast();
-        header.msg_namelen = name_length;
+        header.msg_name = (&raw const *name).cast_mut().cast();
+        header.msg_namelen = *name_length;
         header.msg_iov = &raw mut parts[index];
         header.msg_iovlen = 1;
         if message.ecn == 0 && message.segment == 0 {
@@ -1394,7 +1493,7 @@ fn mark(datagram: &mut [u8], outer: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ip;
+    use crate::{RemoteTunnel, ip};
     use std::net::{Ipv6Addr, SocketAddrV4};
     use std::time::Duration;
 
@@ -1495,7 +1594,7 @@ mod tests {
                     .create_tun(TunConfig::new("oxg1", routing))
                     .unwrap();
                 data_path
-                    .shortcut(tun.index(), local, teid, remote, None)
+                    .shortcut(tun.index(), &Shortcut::one(local, teid, remote, None))
                     .unwrap();
                 // The G-PDUs wait for the threads, and the TUN goes after
                 // they came: each thread reads them before it sees that.
@@ -1552,7 +1651,7 @@ mod tests {
                     .create_tun(TunConfig::new("oxg2", routing))
                     .unwrap();
                 data_path
-                    .shortcut(tun.index(), local, teid, remote, None)
+                    .shortcut(tun.index(), &Shortcut::one(local, teid, remote, None))
                     .unwrap();
                 let output = std::process::Command::new("ip")
                     .args(["link", "set", "oxg2", "down"])
@@ -1600,6 +1699,7 @@ mod tests {
             socket.set_nonblocking(true).unwrap();
             reuse::set_int(&socket, libc::SOL_SOCKET, libc::SO_SNDBUF, 4096).unwrap();
             let cut = vec![0x30; 32 * 1000];
+            let to = "10.98.0.2:2152".parse().unwrap();
             let messages: Vec<Message> = (0..32)
                 .map(|index| Message {
                     room: None,
@@ -1608,16 +1708,15 @@ mod tests {
                     segment: 0,
                     count: 1,
                     ecn: 0,
+                    to,
                 })
                 .collect();
-            let to = "10.98.0.2:2152".parse().unwrap();
             let started = std::time::Instant::now();
             let (went, lost) = send(
                 socket.as_raw_fd(),
                 &[],
                 &cut,
                 &messages,
-                to,
                 &mut Waits::default(),
             );
             let took = started.elapsed();
@@ -1650,6 +1749,7 @@ mod tests {
             socket.set_nonblocking(true).unwrap();
             reuse::set_int(&socket, libc::SOL_SOCKET, libc::SO_SNDBUF, 4096).unwrap();
             let cut = vec![0x30; 4 * 1000];
+            let to = "10.98.0.2:2152".parse().unwrap();
             let messages: Vec<Message> = (0..4)
                 .map(|index| Message {
                     room: None,
@@ -1658,14 +1758,14 @@ mod tests {
                     segment: 0,
                     count: 1,
                     ecn: 0,
+                    to,
                 })
                 .collect();
-            let to = "10.98.0.2:2152".parse().unwrap();
             let mut waits = Waits::default();
             let started = std::time::Instant::now();
             // The sends of eight TUNs, in one round.
             for _ in 0..8 {
-                send(socket.as_raw_fd(), &[], &cut, &messages, to, &mut waits);
+                send(socket.as_raw_fd(), &[], &cut, &messages, &mut waits);
             }
             let took = started.elapsed();
             assert!(took < Duration::from_millis(30), "{took:?}");
@@ -1674,7 +1774,7 @@ mod tests {
                 waits.until = None;
                 let started = std::time::Instant::now();
                 for _ in 0..8 {
-                    send(socket.as_raw_fd(), &[], &cut, &messages, to, &mut waits);
+                    send(socket.as_raw_fd(), &[], &cut, &messages, &mut waits);
                 }
                 let took = started.elapsed();
                 assert!(took < Duration::from_millis(3), "{took:?}");
@@ -1704,18 +1804,41 @@ mod tests {
                 segment: 100,
                 count: 3,
                 ecn: 0,
+                to: "10.99.0.2:2152".parse().unwrap(),
             };
-            let to = "10.99.0.2:2152".parse().unwrap();
             let sent = send(
                 socket.as_raw_fd(),
                 &[],
                 &cut,
                 &[together],
-                to,
                 &mut Waits::default(),
             );
             assert_eq!(sent, (3, 0));
         });
+    }
+
+    /// On the corpus of the eBPF programs' classes, each uplink packet
+    /// goes in the G-PDU of the target that [`Shortcut::target`] gives it,
+    /// or is discarded.
+    #[test]
+    fn each_uplink_packet_goes_in_the_g_pdu_of_its_target() {
+        use crate::shortcut::corpus::{TEIDS, corpus};
+        for (list, (shortcut, packets)) in corpus(32).iter().enumerate() {
+            let carried = Carried::new(0, false, shortcut).unwrap();
+            for packet in packets {
+                let found = carried.uplink(packet).map(|uplink| {
+                    let g_pdu = Packet::decode(&uplink.header[..uplink.length]).unwrap();
+                    (g_pdu.teid, g_pdu.qfi(), uplink.to)
+                });
+                let expected = match shortcut.target(packet) {
+                    Target::Tunnel { index, qfi } => {
+                        Some((TEIDS[index], qfi, shortcut.tunnels[index].remote.address))
+                    }
+                    Target::Discard => None,
+                };
+                assert_eq!(found, expected, "list {list}, packet {packet:02x?}");
+            }
+        }
     }
 
     fn ipv4(protocol: u8, kind: u8) -> Vec<u8> {
@@ -1913,7 +2036,7 @@ mod tests {
             assert_eq!(tun.queues().len(), 1);
             assert!(!tun.takes_joined_udp());
             data_path
-                .shortcut(tun.index(), local, teid, remote, Some(9))
+                .shortcut(tun.index(), &Shortcut::one(local, teid, remote, Some(9)))
                 .unwrap();
             // The UPF's echo service reflects each datagram.
             let socket = tokio::net::UdpSocket::bind((ue, 0)).await.unwrap();

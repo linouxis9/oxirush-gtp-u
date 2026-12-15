@@ -7,9 +7,12 @@
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::Arc;
 use std::time::Duration;
 
 use oxirush_gtp_u::data_path::DataPath;
+use oxirush_gtp_u::filter::{Direction, FilterList, PacketFilter};
+use oxirush_gtp_u::shortcut::{Shortcut, Target, Tunnel};
 use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig, Vrf};
 use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
 use oxirush_gtp_u::{Endpoint, Packet, RemoteTunnel, ip};
@@ -78,7 +81,10 @@ async fn the_data_path_carries_a_short_cut_tunnel_both_ways() {
     // Linux 6.2 and later give it the datagrams of a flow joined.
     assert!(tun.takes_joined_udp());
     let error = data_path
-        .shortcut(tun.index() + 1000, local, teid, remote, Some(9))
+        .shortcut(
+            tun.index() + 1000,
+            &Shortcut::one(local, teid, remote, Some(9)),
+        )
         .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::NotFound);
 
@@ -96,7 +102,7 @@ async fn the_data_path_carries_a_short_cut_tunnel_both_ways() {
     // With it, the threads carry both ways: the UPF's echo service
     // reflects each datagram, which comes back in its order.
     data_path
-        .shortcut(tun.index(), local, teid, remote, Some(9))
+        .shortcut(tun.index(), &Shortcut::one(local, teid, remote, Some(9)))
         .unwrap();
     for index in 0..200u16 {
         ue.send_to(&index.to_be_bytes(), SERVER).await.unwrap();
@@ -194,7 +200,7 @@ async fn the_data_path_leaves_and_carries_what_the_programs_do() {
         .create_tun(TunConfig::new("oxu1", routing))
         .unwrap();
     data_path
-        .shortcut(tun.index(), local, teid, remote, Some(9))
+        .shortcut(tun.index(), &Shortcut::one(local, teid, remote, Some(9)))
         .unwrap();
 
     for (what, packet) in downlink::left(teid, other) {
@@ -342,7 +348,7 @@ async fn tcp_stream(tun_mtu: Option<u32>) {
         .create_tun(TunConfig::new("oxu1", routing).with_mtu(mtu))
         .unwrap();
     data_path
-        .shortcut(tun.index(), local, teid, remote, Some(9))
+        .shortcut(tun.index(), &Shortcut::one(local, teid, remote, Some(9)))
         .unwrap();
     for args in [
         ["rule", "add", "pref", "32765", "table", "local"],
@@ -475,7 +481,7 @@ async fn the_end_marker_of_a_short_cut_tunnel_comes_after_its_g_pdus_in_the_tun(
     for round in 0..250u8 {
         let teid = gnb.install(1, round + 1, remote, None).unwrap();
         data_path
-            .shortcut(tun.index(), local, teid, remote, Some(9))
+            .shortcut(tun.index(), &Shortcut::one(local, teid, remote, Some(9)))
             .unwrap();
         // G-PDUs that the data path joins, its End Marker, and G-PDUs
         // after it, which the thread reads with them.
@@ -533,7 +539,7 @@ async fn short_cut_downlink() -> (
     let teid = gnb.install(1, 1, remote, None).unwrap();
     let tun = data_path.create_tun(ue_tun("oxd1", 1)).unwrap();
     data_path
-        .shortcut(tun.index(), local, teid, remote, Some(9))
+        .shortcut(tun.index(), &Shortcut::one(local, teid, remote, Some(9)))
         .unwrap();
     let ue = SocketAddrV4::new(Ipv4Addr::new(198, 19, 1, 1), 9);
     (received, gnb, data_path, tun, peer, teid, ue)
@@ -571,4 +577,305 @@ async fn each_packet_that_a_tun_does_not_take_is_a_drop() {
         "{stats:?}"
     );
     data_path.remove_tun(tun.index());
+}
+
+/// The G-PDU in `datagram`: its TEID, its QFI, and the UDP datagram that it
+/// carries, its destination port and its payload.
+fn g_pdu(datagram: &[u8]) -> (u32, Option<u8>, u16, Vec<u8>) {
+    let packet = Packet::decode(datagram).unwrap();
+    let (_, to, payload) = ip::parse_udp(&packet.payload).unwrap();
+    (packet.teid, packet.qfi(), to.port(), payload.to_vec())
+}
+
+/// An endpoint on the data path, with a peer at 127.0.0.9.
+async fn endpoint_and_peer() -> (
+    Endpoint,
+    tokio::sync::mpsc::Receiver<oxirush_gtp_u::ReceivedPacket>,
+    DataPath,
+    UdpSocket,
+) {
+    let (gnb, received) = Endpoint::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let data_path = DataPath::new().unwrap();
+    data_path.add_endpoint(&gnb).unwrap();
+    let peer = UdpSocket::bind("127.0.0.9:0").await.unwrap();
+    (gnb, received, data_path, peer)
+}
+
+/// An uplink packet of a short-cut TUN that its filters give no tunnel, or
+/// that matches none and has no target of its own, is discarded and
+/// counted: neither the peer nor the TUN's reader gets it.
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN"]
+async fn an_uplink_packet_without_a_tunnel_is_discarded_and_counted() {
+    isolate();
+    let (gnb, _received, data_path, peer) = endpoint_and_peer().await;
+    let local = gnb.local_addr().unwrap();
+    let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x3001);
+    let port = |port| PacketFilter::new(Direction::Uplink).remote_ports(port, port);
+    let uplink = FilterList::new()
+        .with(
+            port(SERVER.port()),
+            Target::Tunnel {
+                index: 0,
+                qfi: Some(9),
+            },
+        )
+        .with(port(9001), Target::Discard);
+    let tun = data_path.create_tun(ue_tun("oxd1", 1)).unwrap();
+    let shortcut = Shortcut::new(local, vec![Tunnel::new(1, remote)], uplink);
+    data_path.shortcut(tun.index(), &shortcut).unwrap();
+
+    let ue = ue_socket(1).await;
+    let to = |port| SocketAddrV4::new(*SERVER.ip(), port);
+    ue.send_to(b"by its filter", to(9001)).await.unwrap();
+    ue.send_to(b"by none", to(9002)).await.unwrap();
+    ue.send_to(b"carried", SERVER).await.unwrap();
+    let mut buffer = [0; 2048];
+    let size = timeout(Duration::from_secs(3), peer.recv(&mut buffer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        g_pdu(&buffer[..size]),
+        (0x3001, Some(9), SERVER.port(), b"carried".to_vec())
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(peer.try_recv(&mut buffer).is_err());
+    assert!(
+        timeout(Duration::from_millis(100), tun.recv(&mut buffer))
+            .await
+            .is_err()
+    );
+    let stats = data_path.stats();
+    assert_eq!(
+        (
+            stats.uplink_discards,
+            stats.uplink_packets,
+            stats.uplink_left
+        ),
+        (2, 1, 0),
+        "{stats:?}"
+    );
+}
+
+/// A TUN short-cuts several tunnels of an endpoint: a G-PDU on the local
+/// TEID of each reaches it, and each uplink packet goes in the tunnel of
+/// its target. A tunnel that the short-cut of another TUN takes moves
+/// there, and the TUN that had it goes back to its reader whole; a tunnel
+/// that the next short-cut leaves out goes back to the endpoint.
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN"]
+async fn a_tun_short_cuts_several_tunnels_by_their_local_teids() {
+    isolate();
+    let (gnb, mut received, data_path, peer) = endpoint_and_peer().await;
+    let local = gnb.local_addr().unwrap();
+    let remote = |teid| RemoteTunnel::new(peer.local_addr().unwrap(), teid);
+    let first = gnb.install(1, 1, remote(0x3001), Some(9)).unwrap();
+    let second = gnb.install(1, 2, remote(0x3002), Some(5)).unwrap();
+    let tunnels = vec![
+        Tunnel::new(first, remote(0x3001)),
+        Tunnel::new(second, remote(0x3002)),
+    ];
+    let sip = PacketFilter::new(Direction::Uplink)
+        .protocol(17)
+        .remote_ports(5060, 5060);
+    let uplink = FilterList::new()
+        .with(
+            sip,
+            Target::Tunnel {
+                index: 1,
+                qfi: Some(5),
+            },
+        )
+        .otherwise(Target::Tunnel {
+            index: 0,
+            qfi: Some(9),
+        });
+    let tun = data_path.create_tun(ue_tun("oxd1", 1)).unwrap();
+    data_path
+        .shortcut(tun.index(), &Shortcut::new(local, tunnels, uplink))
+        .unwrap();
+
+    // The uplink, each packet in the tunnel of its target.
+    let ue = ue_socket(1).await;
+    ue.send_to(b"data", SERVER).await.unwrap();
+    let sip_server = SocketAddrV4::new(*SERVER.ip(), 5060);
+    ue.send_to(b"invite", sip_server).await.unwrap();
+    let mut buffer = [0; 2048];
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let size = timeout(Duration::from_secs(3), peer.recv(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        seen.push(g_pdu(&buffer[..size]));
+    }
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            (0x3001, Some(9), SERVER.port(), b"data".to_vec()),
+            (0x3002, Some(5), 5060, b"invite".to_vec()),
+        ]
+    );
+
+    // The downlink of both tunnels, into the TUN.
+    let at = |ue: &UdpSocket| match ue.local_addr().unwrap() {
+        SocketAddr::V4(address) => address,
+        SocketAddr::V6(_) => unreachable!(),
+    };
+    let down = |teid, ue: SocketAddrV4, payload: &[u8]| {
+        let inner = ip::udp(SERVER, ue, payload).unwrap();
+        Packet::downlink(teid, 9, inner).encode().unwrap()
+    };
+    for (teid, payload) in [(first, b"one"), (second, b"two")] {
+        peer.send_to(&down(teid, at(&ue), payload), local)
+            .await
+            .unwrap();
+        let size = timeout(Duration::from_secs(3), ue.recv(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buffer[..size], payload);
+    }
+
+    // Another TUN takes the second tunnel, which reaches it; the first TUN
+    // goes back to its reader whole, and the endpoint gets the first
+    // tunnel.
+    let other = data_path.create_tun(ue_tun("oxd2", 2)).unwrap();
+    let ue2 = ue_socket(2).await;
+    data_path
+        .shortcut(
+            other.index(),
+            &Shortcut::one(local, second, remote(0x3002), Some(5)),
+        )
+        .unwrap();
+    peer.send_to(&down(second, at(&ue2), b"moved"), local)
+        .await
+        .unwrap();
+    let size = timeout(Duration::from_secs(3), ue2.recv(&mut buffer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buffer[..size], b"moved");
+    peer.send_to(&down(first, at(&ue), b"left"), local)
+        .await
+        .unwrap();
+    let message = timeout(Duration::from_secs(3), received.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(message.packet.teid, first);
+    ue.send_to(b"to the reader", SERVER).await.unwrap();
+    let size = timeout(Duration::from_secs(3), tun.recv(&mut buffer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ip::parse_udp(&buffer[..size]).unwrap().2, b"to the reader");
+
+    // A short-cut of the other TUN without the second tunnel gives it back
+    // to the endpoint.
+    data_path
+        .shortcut(
+            other.index(),
+            &Shortcut::one(local, first, remote(0x3001), Some(9)),
+        )
+        .unwrap();
+    peer.send_to(&down(second, at(&ue2), b"left too"), local)
+        .await
+        .unwrap();
+    let message = timeout(Duration::from_secs(3), received.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(message.packet.teid, second);
+    peer.send_to(&down(first, at(&ue2), b"here"), local)
+        .await
+        .unwrap();
+    let size = timeout(Duration::from_secs(3), ue2.recv(&mut buffer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buffer[..size], b"here");
+    let stats = data_path.stats();
+    assert_eq!(
+        (stats.uplink_drops, stats.downlink_drops),
+        (0, 0),
+        "{stats:?}"
+    );
+}
+
+/// A short-cut replaced while the threads carry the TUN's uplink: each
+/// packet goes as the former short-cut says or as the new one does, never
+/// by the filters of one and the tunnels of the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs CAP_NET_ADMIN"]
+async fn a_packet_goes_by_the_former_short_cut_or_the_new_one_never_by_both() {
+    isolate();
+    let (gnb, _received, data_path, peer) = endpoint_and_peer().await;
+    let data_path = Arc::new(data_path);
+    let local = gnb.local_addr().unwrap();
+    let remote = |teid| RemoteTunnel::new(peer.local_addr().unwrap(), teid);
+    let tunnels = vec![
+        Tunnel::new(1, remote(0x6101)),
+        Tunnel::new(2, remote(0x6102)),
+    ];
+    let udp = PacketFilter::new(Direction::Uplink).protocol(17);
+    let list = |udp_to, udp_qfi, other_to, other_qfi| {
+        let uplink = FilterList::new()
+            .with(
+                udp,
+                Target::Tunnel {
+                    index: udp_to,
+                    qfi: Some(udp_qfi),
+                },
+            )
+            .otherwise(Target::Tunnel {
+                index: other_to,
+                qfi: Some(other_qfi),
+            });
+        Shortcut::new(local, tunnels.clone(), uplink)
+    };
+    // The UDP packets go as (TEID, QFI) (0x6101, 1) by the first and
+    // (0x6102, 3) by the second; a mix would give (0x6101, 3) or
+    // (0x6102, 1).
+    let lists = [list(0, 1, 1, 2), list(1, 3, 0, 4)];
+    let tun = data_path.create_tun(ue_tun("oxd1", 1)).unwrap();
+    let index = tun.index();
+    data_path.shortcut(index, &lists[1]).unwrap();
+    let swapping = {
+        let data_path = data_path.clone();
+        std::thread::spawn(move || {
+            for turn in 0..2000 {
+                data_path.shortcut(index, &lists[turn % 2]).unwrap();
+            }
+        })
+    };
+    let ue = ue_socket(1).await;
+    let mut seen = std::collections::BTreeMap::new();
+    let mut datagram = vec![0; 2048];
+    let mut take = |length: usize, datagram: &[u8]| {
+        let (teid, qfi, ..) = g_pdu(&datagram[..length]);
+        *seen.entry((teid, qfi)).or_insert(0u64) += 1;
+    };
+    while !swapping.is_finished() {
+        for _ in 0..32 {
+            ue.send_to(&[5; 64], SERVER).await.unwrap();
+        }
+        while let Ok(length) = peer.try_recv(&mut datagram) {
+            take(length, &datagram);
+        }
+        tokio::task::yield_now().await;
+    }
+    swapping.join().unwrap();
+    while let Ok(Ok(length)) = timeout(Duration::from_millis(100), peer.recv(&mut datagram)).await {
+        take(length, &datagram);
+    }
+    let kinds: Vec<(u32, Option<u8>)> = seen.keys().copied().collect();
+    assert_eq!(kinds, [(0x6101, Some(1)), (0x6102, Some(3))], "{seen:?}");
+    let stats = data_path.stats();
+    assert_eq!(stats.uplink_drops, 0, "{stats:?}");
+    data_path.remove_tun(index);
 }

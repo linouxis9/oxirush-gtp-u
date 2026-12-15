@@ -77,7 +77,11 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   are a tunnel with a QFI, or a discard. The fast path classes the uplink
   in `encap` as `FilterList::uplink` does, up to 11 tunnels and 32 filters
   of the uplink, and counts what it discards in
-  `FastPathStats::uplink_discards`.
+  `FastPathStats::uplink_discards`. `DataPath::shortcut` takes a
+  `Shortcut` too: the data path classes the uplink with
+  `Shortcut::target`, of any number of tunnels and filters, reads one
+  short-cut for each burst of a TUN, and counts what it discards in
+  `DataPathStats::uplink_discards`.
 - `UpfSimulator::suspend_downlink` and `suspended_downlink_drops`: a
   session whose access resources are released keeps its uplink TEID and
   its TUN, and drops and counts its downlink until `switch_downlink` or
