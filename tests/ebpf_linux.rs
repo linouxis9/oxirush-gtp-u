@@ -844,6 +844,25 @@ async fn only_plain_g_pdus_of_short_cut_tunnels_leave_userspace() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(received.try_recv().is_err());
     assert_eq!(fast_path.stats().downlink_packets, count);
+    // Congestion Experienced: the same as the data path's.
+    downlink::mark_ce(&peer, true);
+    for (what, carried, packet) in downlink::congested(teid) {
+        let before = (
+            fast_path.stats().downlink_packets,
+            gnb.stats().ce_on_not_ect,
+        );
+        peer.send_to(&packet.encode().unwrap(), gnb.local_addr().unwrap())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let after = (
+            fast_path.stats().downlink_packets,
+            gnb.stats().ce_on_not_ect,
+        );
+        let expected = if carried { (1, 0) } else { (0, 1) };
+        assert_eq!((after.0 - before.0, after.1 - before.1), expected, "{what}");
+    }
+    downlink::mark_ce(&peer, false);
 
     // A TUN with a longer MTU than a veth's default: its packets cross the
     // stage all the same.

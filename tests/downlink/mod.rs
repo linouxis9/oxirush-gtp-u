@@ -5,7 +5,9 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 
-use oxirush_gtp_u::{Packet, ip};
+use oxirush_gtp_u::{
+    DownlinkPduSessionInformation, ExtensionHeader, Packet, PduSessionContainer, ip,
+};
 
 /// An N6 address of the namespace: Linux answers for it.
 pub const N6: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
@@ -49,7 +51,7 @@ pub fn left(teid: u32, other: u32) -> Vec<(&'static str, Packet<Vec<u8>>)> {
         &[58, 0, 1, 4, 0, 0, 0, 0, 129, 0, 0, 0, 0, 0, 0, 0],
     );
     vec![
-        ("another tunnel", Packet::downlink(other, 9, inner)),
+        ("another tunnel", Packet::downlink(other, 9, inner.clone())),
         ("an Echo Reply", Packet::downlink(teid, 9, echo_reply)),
         (
             "the first fragment of an ICMP message",
@@ -93,6 +95,34 @@ pub fn left(teid: u32, other: u32) -> Vec<(&'static str, Packet<Vec<u8>>)> {
             Packet::downlink(teid, 9, behind(60)),
         ),
         ("an End Marker", Packet::end_marker(other)),
+        ("a PDU Session Container of more than one word", {
+            let mut information = DownlinkPduSessionInformation::new(9);
+            information.ppi = Some(1);
+            Packet::g_pdu(teid, inner.clone())
+                .with_pdu_session_container(PduSessionContainer::Downlink(information))
+        }),
+        ("a PDU Session Container before another extension header", {
+            let mut packet = Packet::downlink(teid, 9, inner.clone());
+            packet
+                .extension_headers
+                .push(ExtensionHeader::UdpPort(2152));
+            packet
+        }),
+        ("an extension header that is not a PDU Session Container", {
+            let mut packet = Packet::g_pdu(teid, inner.clone());
+            packet
+                .extension_headers
+                .push(ExtensionHeader::UdpPort(2152));
+            packet
+        }),
+        (
+            "an IPv4 header cut short",
+            Packet::downlink(teid, 9, inner[..12].to_vec()),
+        ),
+        (
+            "an IPv6 header cut short",
+            Packet::downlink(teid, 9, ipv6(n6, UE6, 17, &[0; 8])[..30].to_vec()),
+        ),
     ]
 }
 
@@ -124,6 +154,63 @@ pub fn carried(teid: u32) -> Vec<Packet<Vec<u8>>> {
         Packet::g_pdu(teid, first4),
         Packet::g_pdu(teid, last4),
     ]
+}
+
+/// G-PDUs of the short-cut tunnel of local TEID `teid` to send marked
+/// Congestion Experienced, with whether the fast path carries each: one
+/// around a packet that is ECN-capable, whose mark goes down to it (RFC
+/// 6040 §4.2), and one around a packet that is not, which it leaves to the
+/// endpoint, which drops it (`ce_on_not_ect`); in IPv4 and in IPv6.
+pub fn congested(teid: u32) -> Vec<(&'static str, bool, Packet<Vec<u8>>)> {
+    let inner = |ecn: u8| {
+        let mut packet = ip::udp(SocketAddrV4::new(N6, 9), SocketAddrV4::new(UE, 9), b"x").unwrap();
+        packet[1] = ecn;
+        checksummed(packet)
+    };
+    let source = SocketAddrV6::new(*SERVER6.ip(), 9, 0, 0);
+    let inner6 = |ecn: u8| {
+        let mut packet = udp6(source, SocketAddrV6::new(UE6, 9, 0, 0), b"x");
+        packet[1] |= ecn << 4;
+        packet
+    };
+    vec![
+        (
+            "ECT(0) in IPv4",
+            true,
+            Packet::downlink(teid, 9, inner(0b10)),
+        ),
+        (
+            "Not-ECT in IPv4",
+            false,
+            Packet::downlink(teid, 9, inner(0)),
+        ),
+        (
+            "ECT(1) in IPv6",
+            true,
+            Packet::downlink(teid, 9, inner6(0b01)),
+        ),
+        (
+            "Not-ECT in IPv6",
+            false,
+            Packet::downlink(teid, 9, inner6(0)),
+        ),
+    ]
+}
+
+/// Mark what `socket` sends Congestion Experienced, or nothing.
+pub fn mark_ce(socket: &impl std::os::fd::AsRawFd, ce: bool) {
+    let tos: libc::c_int = if ce { 0b11 } else { 0 };
+    // SAFETY: an int and its length.
+    let status = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_IP,
+            libc::IP_TOS,
+            (&raw const tos).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(status, 0, "IP_TOS: {}", std::io::Error::last_os_error());
 }
 
 /// IPv6 packet `packet` as two fragments with identification `id`

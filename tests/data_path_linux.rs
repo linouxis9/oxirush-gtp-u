@@ -204,6 +204,25 @@ async fn the_data_path_leaves_and_carries_what_the_programs_do() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(received.try_recv().is_err());
     assert_eq!(data_path.stats().downlink_packets, count);
+
+    // Congestion Experienced.
+    downlink::mark_ce(&peer, true);
+    for (what, carried, packet) in downlink::congested(teid) {
+        let before = (
+            data_path.stats().downlink_packets,
+            gnb.stats().ce_on_not_ect,
+        );
+        peer.send_to(&packet.encode().unwrap(), local)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let after = (
+            data_path.stats().downlink_packets,
+            gnb.stats().ce_on_not_ect,
+        );
+        let expected = if carried { (1, 0) } else { (0, 1) };
+        assert_eq!((after.0 - before.0, after.1 - before.1), expected, "{what}");
+    }
 }
 
 /// The End Marker of a tunnel that no TUN short-cuts reaches the endpoint's
