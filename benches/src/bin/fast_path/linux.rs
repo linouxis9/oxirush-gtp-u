@@ -56,8 +56,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use aya::programs::{SchedClassifier, TcAttachType, loaded_programs};
+use oxirush_gtp_u::data_path::DataPath;
 use oxirush_gtp_u::ebpf::FastPath;
-use oxirush_gtp_u::tun::{Addresses, Ipv6, Routing, TunConfig, Vrf};
+use oxirush_gtp_u::tun::{Addresses, Ipv6, Routing, TunConfig, TunPort, Vrf};
 use oxirush_gtp_u::{Endpoint, RemoteTunnel};
 
 /// The network of N3, a /24: 10.200.0.0 unless `--n3-net` gives another.
@@ -126,6 +127,8 @@ fn ue6(index: usize) -> Ipv6Addr {
 enum Backend {
     Ebpf,
     Userspace,
+    /// The threads of `data_path::DataPath`.
+    DataPath,
     /// go-gtp's UPlaneConn, in the program that `--relay` names.
     GoGtp,
     Direct,
@@ -318,6 +321,7 @@ fn parse() -> Args {
                 args.backend = match value().as_str() {
                     "ebpf" => Backend::Ebpf,
                     "userspace" => Backend::Userspace,
+                    "data-path" => Backend::DataPath,
                     "go-gtp" => Backend::GoGtp,
                     "direct" => Backend::Direct,
                     other => usage(&format!("no backend {other}")),
@@ -430,7 +434,7 @@ fn parse() -> Args {
 fn usage(error: &str) -> ! {
     eprintln!(
         "fast_path: {error}\n\
-         usage: fast_path --backend ebpf|userspace|go-gtp|direct [--tuns N] [--family 4|6]\n\
+         usage: fast_path --backend ebpf|userspace|data-path|go-gtp|direct [--tuns N] [--family 4|6]\n\
          \x20 [--sizes 64,512,1400] [--flows N] [--upfs N] [--tcp] [--mtu N] [--relay PATH]\n\
          \x20 [--directions uplink,downlink] [--trial S] [--cpu-trial S] [--loss F] [--iterations N]\n\
          \x20 [--rtt-samples N] [--rtt-rate PPS] [--dump DIR] [--app-cpus L] [--path-cpus L]\n\
@@ -1288,6 +1292,8 @@ fn counter(path: &str) -> u64 {
 struct Gnb {
     endpoint: Option<Endpoint>,
     fast_path: Option<FastPath>,
+    /// The data path and the TUNs that it made.
+    data_path: Option<(DataPath, Vec<TunPort>)>,
     relay: Option<(std::process::Child, Vec<Vrf>)>,
     /// The local TEID of each tunnel; the last is the round trips'.
     teids: Vec<u32>,
@@ -1300,6 +1306,7 @@ impl Gnb {
             return Self {
                 endpoint: None,
                 fast_path: None,
+                data_path: None,
                 relay: None,
                 teids: Vec::new(),
                 names: Vec::new(),
@@ -1316,6 +1323,11 @@ impl Gnb {
             let mut options = oxirush_gtp_u::ebpf::Options::default();
             options.steer_downlink = !args.no_steer;
             FastPath::load_with(options).unwrap()
+        });
+        let mut data_path = (args.backend == Backend::DataPath).then(|| {
+            let data_path = DataPath::new().unwrap();
+            data_path.add_endpoint(&endpoint).unwrap();
+            (data_path, Vec::new())
         });
         let (mut teids, mut names) = (Vec::new(), Vec::new());
         let (mut tun_setup, mut fast_setup) = (Duration::ZERO, Duration::ZERO);
@@ -1350,7 +1362,18 @@ impl Gnb {
             if let Some(mtu) = args.mtu {
                 config = config.with_mtu(mtu);
             }
-            let tun = endpoint.attach_tun(ran, 1, config).unwrap();
+            let tun = match &mut data_path {
+                Some((data_path, tuns)) => {
+                    let tun = data_path.create_tun(config).unwrap();
+                    let index = tun.index();
+                    tuns.push(tun);
+                    data_path
+                        .shortcut(index, SocketAddr::V4(local), teid, remote, Some(QFI))
+                        .unwrap();
+                    index
+                }
+                None => endpoint.attach_tun(ran, 1, config).unwrap(),
+            };
             tun_setup += at.elapsed();
             if let Some(fast_path) = &fast_path {
                 let at = Instant::now();
@@ -1401,6 +1424,7 @@ impl Gnb {
         Self {
             endpoint: Some(endpoint),
             fast_path,
+            data_path,
             relay: None,
             teids,
             names,
@@ -1474,6 +1498,7 @@ impl Gnb {
         Self {
             endpoint: None,
             fast_path: None,
+            data_path: None,
             relay: Some((child, vrfs)),
             teids,
             names,
@@ -1486,6 +1511,13 @@ impl Drop for Gnb {
         if let Some(fast_path) = &self.fast_path {
             let stats = fast_path.stats();
             eprintln!("fast path at the end: {stats:?}");
+        }
+        if let Some((data_path, tuns)) = self.data_path.take() {
+            eprintln!("data path at the end: {:?}", data_path.stats());
+            for tun in &tuns {
+                data_path.remove_tun(tun.index());
+            }
+            drop(data_path);
         }
         drop(self.endpoint.take());
         if let Some((mut child, _)) = self.relay.take() {

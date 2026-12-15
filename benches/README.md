@@ -93,7 +93,8 @@ version that it pins; perf may need `PERF="sudo -n perf"`.
 
 `src/bin/fast_path/` measures G-PDUs between the TUNs of a gNB and a peer
 on N3, carried by the eBPF programs of the feature `ebpf` (`--backend
-ebpf`) or by an endpoint's tasks in userspace (`userspace`). It needs root,
+ebpf`), by an endpoint's tasks in userspace (`userspace`) or by the threads
+of a `DataPath` (`data-path`). It needs root,
 Linux 6.6 and the `ip` tool (`bpftool` too, for the programs' translated
 instructions), and moves to network and mount namespaces of its own, which
 go with it.
