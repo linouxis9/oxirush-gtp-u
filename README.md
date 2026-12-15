@@ -620,8 +620,9 @@ addresses from `ipv6_addresses`.
 An Ethernet session gets a TAP, whose frames the endpoint carries in the
 tunnel as they are. It has no address, route or rule, and Linux sends
 nothing through it by itself: an address or a bridge that a user gives it
-decides what goes into the session. The fast path and the data path leave
-it to the endpoint.
+decides what goes into the session. The fast path carries a TAP as it
+carries a TUN ([below](#carry-the-tunnel-in-the-kernel)); the data path
+leaves it to the endpoint.
 
 ```rust,no_run
 # #[cfg(target_os = "linux")]
@@ -757,6 +758,19 @@ packet whose headers `encap` does not read goes to the TUN's reader too,
 which classes it with the same list: one with more than four IPv6
 extension headers, or headers past the first 94 octets of the frame.
 
+A TAP of an Ethernet session goes on the fast path as a TUN does, with
+`add_tun` and `shortcut`, and its G-PDUs carry its frames whole. A VLAN
+tag that Linux holds beside a frame, as a VLAN device on the TAP sends
+it, goes into the frame. `encap` classes a frame by the components of IP
+and of Ethernet as `FilterList::uplink_frame` does, which a test checks on
+thousands of frames and lists; the TAP's reader classes what it leaves with
+`Shortcut::target_frame`. A frame shorter than 34 octets goes to the TAP's
+reader, and comes up through the endpoint, and so do the segments of a
+datagram of UDP GSO: through a TAP, which has no checksum offload, Linux
+loses their checksum when a program makes room in front of them. A frame has no ECN field: its
+G-PDUs are Not-ECT, and a Congestion Experienced mark on its downlink goes
+no further.
+
 Loading the programs needs root. The program is `examples/fast_path.rs`:
 
 ```sh
@@ -872,8 +886,9 @@ fn main() -> std::io::Result<()> {
 - `filter` reads no "(S)RTP multiplexed media identification information"
   component, and evaluates no filter of the direction "pre Rel-7 TFT
   filter" for the uplink.
-- A TAP's frames go through the endpoint, in userspace: the fast path and
-  the data path refuse a TAP.
+- The data path refuses a TAP, whose frames go through the endpoint. The
+  fast path merges no TCP of a TAP's downlink (GRO): the frames of two
+  TAPs may share their header, by which GRO merges.
 - The UDP helpers of `ip` and the test peer's TUN are IPv4 only; a UE's TUN
   has IPv4, IPv6 or both. The fast path carries both in its G-PDUs, whose
   own IP is IPv4. `icmp` has ICMPv6, of the echo

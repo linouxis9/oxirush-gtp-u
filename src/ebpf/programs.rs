@@ -15,14 +15,15 @@ use aya_ebpf::bindings::{
     BPF_F_ADJ_ROOM_DECAP_L3_IPV4, BPF_F_ADJ_ROOM_DECAP_L3_IPV6,
     BPF_F_ADJ_ROOM_ENCAP_L3_IPV4, BPF_F_ADJ_ROOM_ENCAP_L4_UDP, BPF_F_INGRESS, BPF_F_NO_PREALLOC,
     TC_ACT_SHOT,
-    BPF_F_RECOMPUTE_CSUM, TC_ACT_UNSPEC, __sk_buff,
+    BPF_F_RECOMPUTE_CSUM, TC_ACT_UNSPEC,
 };
 use aya_ebpf::helpers::{
     bpf_redirect, bpf_redirect_neigh, bpf_set_hash, bpf_skb_change_head, bpf_skb_change_type,
+    bpf_skb_vlan_pop,
 };
 use aya_ebpf::bindings::xdp_action::XDP_PASS;
 use aya_ebpf::macros::{classifier, map, xdp};
-use aya_ebpf::maps::{Array, CpuMap, HashMap, PerCpuArray};
+use aya_ebpf::maps::{Array, CpuMap, HashMap, PerCpuArray, ProgramArray};
 use aya_ebpf::programs::{TcContext, XdpContext};
 
 #[path = "layout.rs"]
@@ -30,14 +31,28 @@ mod layout;
 use layout::*;
 #[path = "../filter/matcher.rs"]
 mod matcher;
-use matcher::{Filter, HAS_SPI, Key, PORTS};
+use matcher::{
+    C_TAG, EthernetFilter, EthernetKey, Filter, HAS_ETHERTYPE, HAS_SPI, Key, PORTS, S_TAG, TAGS,
+};
 
 const ETH: usize = 14;
 /// What `decap` reads of a G-PDU at most: up to the data offset of the TCP
 /// header of an IPv6 packet behind the longest GTP-U header that it handles.
 const LINEAR: usize = ETH + IP + UDP + 16 + IPV6 + 13;
+/// What `decap` reads of a G-PDU of a frame at most: up to the ports of an
+/// IPv6 packet behind the frame's header, which its hash reads.
+const LINEAR_FRAME: usize = ETH + IP + UDP + 16 + ETH + IPV6 + 4;
 const ETH_P_IP: u16 = 0x0800;
 const ETH_P_IPV6: u16 = 0x86dd;
+/// The TPIDs of an 802.1Q C-TAG and S-TAG.
+const ETH_P_8021Q: u16 = 0x8100;
+const ETH_P_8021AD: u16 = 0x88a8;
+/// The length of a VLAN tag.
+const VLAN: usize = 4;
+/// The shortest frame of a TAP that the programs carry: the stage gives a
+/// frame back to the TAP's reader with `bpf_skb_adjust_room`, which keeps
+/// what it takes for an IPv4 header after the frame's header.
+const SHORTEST_FRAME: usize = ETH + IP;
 const IP: usize = 20;
 const IPV6: usize = 40;
 const UDP: usize = 8;
@@ -96,6 +111,28 @@ static DOWNLINKS: HashMap<DownlinkKey, u32> = HashMap::with_max_entries(SHORTCUT
 /// program that may read it has ended. A packet reads one state, whole.
 #[map]
 static STATES: HashMap<u32, TunState> = HashMap::with_max_entries(STATE_NUMBERS, BPF_F_NO_PREALLOC);
+
+/// The Ethernet components of the uplink filters of a TAP's state, by the
+/// state's number, for a state whose `ethernet` is 1.
+#[map]
+static FRAME_FILTERS: HashMap<u32, FrameFilters> =
+    HashMap::with_max_entries(STATE_NUMBERS, BPF_F_NO_PREALLOC);
+
+/// The program that `encap` hands a TAP's frame to: `encap_frame`, at 0.
+#[map]
+static FRAME_PROGRAMS: ProgramArray = ProgramArray::with_max_entries(1, 0);
+
+/// The keys of the frame that `encap_frame` classes, each CPU its own: in a
+/// map, as the program's stack does not hold them, octet by octet as the
+/// compiler keeps them there, with the rest.
+#[map]
+static FRAME_KEYS: PerCpuArray<FrameKeys> = PerCpuArray::with_max_entries(1, 0);
+
+#[repr(C)]
+struct FrameKeys {
+    ip: Key,
+    ethernet: EthernetKey,
+}
 
 #[map]
 static STATS: PerCpuArray<u64> = PerCpuArray::with_max_entries(UPLINK_DISCARDS + 1, 0);
@@ -247,37 +284,149 @@ pub fn uplink(ctx: TcContext) -> i32 {
     }
 }
 
-/// Send the packet of TUN `tun` back to the TUN, whose reader takes it:
-/// `uplink` leaves a packet of that mark alone. Egress of a TUN drops the
-/// Ethernet header.
-#[inline(always)]
-fn to_reader(skb: *mut __sk_buff, tun: u32) -> i32 {
+/// Egress of a UE TAP: hand each frame of a short-cut tunnel over to the
+/// stage, behind a header of the stage's own of type IPv4, which the
+/// helpers of `encap` need. A VLAN tag that Linux holds beside the frame
+/// goes into it after its addresses, where Linux writes it for the TAP's
+/// reader. A frame shorter than [`SHORTEST_FRAME`], one with a tag beside
+/// it and another in it, and a large segment of another protocol than TCP
+/// go to the TAP's reader.
+#[classifier]
+pub fn uplink_frame(ctx: TcContext) -> i32 {
+    let skb = ctx.skb.skb;
+    // SAFETY: the context is this program's packet.
+    let (tap, mark, protocol, tagged, tag_protocol, control, segment) = unsafe {
+        (
+            (*skb).ifindex,
+            (*skb).mark,
+            (*skb).protocol,
+            (*skb).vlan_present,
+            (*skb).vlan_proto,
+            (*skb).vlan_tci,
+            (*skb).gso_size,
+        )
+    };
+    let key = tap | FRAMES;
+    if mark == TO_READER
+        || ctx.len() < SHORTEST_FRAME as u32
+        || UPLINKS.get_ptr(&key).is_none()
+    {
+        return NEXT;
+    }
+    let tag_inside = protocol == u32::from(ETH_P_8021Q.to_be())
+        || protocol == u32::from(ETH_P_8021AD.to_be());
+    if tagged != 0 && tag_inside {
+        return NEXT;
+    }
+    // Linux segments a large segment after this program. UDP GSO through a
+    // device without checksum offload, as a TAP is, leaves its checksum to
+    // the segments, and the start of the checksum stays where it was when
+    // the helper below moves the packet to make room: the segmentation
+    // then drops the packet. The TAP's reader takes the segments, which
+    // Linux makes first. TCP's checksum is the device's to complete, and
+    // its start moves with the packet.
+    if segment != 0 && !tcp_frame(&ctx, protocol) {
+        return NEXT;
+    }
+    let room = if tagged != 0 { ETH + VLAN } else { ETH };
+    // SAFETY: a helper on this program's packet, which zeroes the octets
+    // that it adds. A frame that Linux does not let a program make longer,
+    // which the helper leaves as it was, goes to the TAP's reader.
+    if unsafe { bpf_skb_change_head(skb, room as u32, 0) } != 0 {
+        return NEXT;
+    }
+    let mut written = true;
+    if tagged != 0 {
+        // The addresses go four octets toward the head, and the tag after
+        // them. `vlan_proto` is in network order, `vlan_tci` in the host's.
+        let tag = [(tag_protocol as u16).to_ne_bytes(), (control as u16).to_be_bytes()];
+        written = at::<12>(&ctx, room).copied().is_some_and(|addresses| {
+            ctx.store(ETH, &addresses, 0).is_ok()
+                && ctx.store(ETH + 12, &tag, 0).is_ok()
+                // SAFETY: a helper on this program's packet, which here
+                // only forgets the tag beside the frame: the frame's
+                // protocol is no tag's.
+                && unsafe { bpf_skb_vlan_pop(skb) } == 0
+        });
+    }
+    if !written || ctx.store(ETH - 2, &ETH_P_IP.to_be_bytes(), 0).is_err() {
+        count(UPLINK_DROPS);
+        return TC_ACT_SHOT as i32;
+    }
     // SAFETY: the context's packet, and a helper.
     unsafe {
-        (*skb).mark = TO_READER;
-        bpf_redirect(tun, 0) as i32
+        (*skb).mark = key;
+        bpf_redirect(STAGE.load(), 0) as i32
     }
 }
 
+/// Whether the frame at the egress of a TAP, of L3 protocol `protocol` in
+/// network order, carries TCP right after its header.
+#[inline(always)]
+fn tcp_frame(ctx: &TcContext, protocol: u32) -> bool {
+    let next = if protocol == u32::from(ETH_P_IP.to_be()) {
+        at::<1>(ctx, ETH + 9)
+    } else if protocol == u32::from(ETH_P_IPV6.to_be()) {
+        at::<1>(ctx, ETH + 6)
+    } else {
+        None
+    };
+    next.is_some_and(|next| next[0] == IPPROTO_TCP)
+}
+
+/// Send the packet of mark `mark` back to its TUN or TAP, whose reader
+/// takes it: `uplink` and `uplink_frame` leave a packet of mark
+/// [`TO_READER`] alone. Egress of a TUN drops the stage's header; a TAP's
+/// frame, where `frames`, loses it here.
+#[inline(always)]
+fn to_reader(ctx: &TcContext, mark: u32, frames: bool) -> i32 {
+    let skb = ctx.skb.skb;
+    if frames && !unstage(ctx) {
+        count(UPLINK_DROPS);
+        return TC_ACT_SHOT as i32;
+    }
+    // SAFETY: the context's packet, and a helper.
+    unsafe {
+        (*skb).mark = TO_READER;
+        bpf_redirect(mark & !FRAMES, 0) as i32
+    }
+}
+
+/// Take the stage's header off the frame behind it: the frame's header
+/// goes in its place. `false` where a helper failed.
+#[inline(always)]
+fn unstage(ctx: &TcContext) -> bool {
+    at::<ETH>(ctx, ETH).copied().is_some_and(|header| {
+        ctx.adjust_room(-(ETH as i32), BPF_ADJ_ROOM_MAC, 0).is_ok()
+            && ctx.store(0, &header, 0).is_ok()
+    })
+}
+
 /// Ingress of the stage's far end: encapsulate the packet and route it out
-/// of N3.
+/// of N3. A TAP's frame goes to `encap_frame`.
 #[classifier]
 pub fn encap(ctx: TcContext) -> i32 {
     let skb = ctx.skb.skb;
     // SAFETY: the context is this program's packet.
-    let tun = unsafe { (*skb).mark };
-    let Some(number) = UPLINKS.get_ptr(&tun) else {
+    let mark = unsafe { (*skb).mark };
+    if mark & FRAMES != 0 {
+        // SAFETY: a helper, which returns only where `encap_frame` is not
+        // in the map.
+        let _ = unsafe { FRAME_PROGRAMS.tail_call(&ctx, 0) };
+        return to_reader(&ctx, mark, true);
+    }
+    let Some(number) = UPLINKS.get_ptr(&mark) else {
         // A frame without a mark is one that the stage sends of its own.
-        if tun == 0 {
+        if mark == 0 {
             return TC_ACT_SHOT as i32;
         }
         // Its short-cut ended after it left the TUN: the TUN's reader takes
         // it, as it takes what `uplink` leaves.
-        return to_reader(skb, tun);
+        return to_reader(&ctx, mark, false);
     };
     // SAFETY: a map value, valid for this run of the program.
-    let Some(state) = state(unsafe { *number }).filter(|state| state.tun == tun) else {
-        return to_reader(skb, tun);
+    let Some(state) = state(unsafe { *number }).filter(|state| state.tun == mark) else {
+        return to_reader(&ctx, mark, false);
     };
     // A packet whose headers are not read far enough here is classed by
     // the TUN's reader, with the same filters.
@@ -286,16 +435,50 @@ pub fn encap(ctx: TcContext) -> i32 {
     } else {
         match classify(&ctx, state) {
             Some(target) => target,
-            None => return to_reader(skb, tun),
+            None => return to_reader(&ctx, mark, false),
         }
     };
+    send(&ctx, state, target, mark, false)
+}
+
+/// What `encap` hands a TAP's frame to, with a stack of its own: encapsulate
+/// the frame whole, as `encap` does a packet.
+#[classifier]
+pub fn encap_frame(ctx: TcContext) -> i32 {
+    let skb = ctx.skb.skb;
+    // SAFETY: the context is this program's packet.
+    let mark = unsafe { (*skb).mark };
+    let Some(number) = UPLINKS.get_ptr(&mark) else {
+        return to_reader(&ctx, mark, true);
+    };
+    // SAFETY: a map value, valid for this run of the program.
+    let number = unsafe { *number };
+    let Some(state) = state(number).filter(|state| state.tun == mark) else {
+        return to_reader(&ctx, mark, true);
+    };
+    let target = if state.filters == 0 {
+        state.otherwise
+    } else {
+        match classify_frame(&ctx, state, number) {
+            Some(target) => target,
+            None => return to_reader(&ctx, mark, true),
+        }
+    };
+    send(&ctx, state, target, mark, true)
+}
+
+/// Encapsulate the packet of mark `mark`, of a TAP where `frames`, for
+/// `target` of `state`, and route it out of N3.
+#[inline(always)]
+fn send(ctx: &TcContext, state: &TunState, target: Target, mark: u32, frames: bool) -> i32 {
+    let skb = ctx.skb.skb;
     if target.tunnel == DISCARD {
         count(UPLINK_DISCARDS);
         return TC_ACT_SHOT as i32;
     }
     let index = usize::from(target.tunnel);
     if index >= TUNNELS {
-        return to_reader(skb, tun);
+        return to_reader(ctx, mark, frames);
     }
     let up = state.tunnel[index];
     let inner = ctx.len() - ETH as u32;
@@ -303,13 +486,15 @@ pub fn encap(ctx: TcContext) -> i32 {
     let size = (IP + UDP) as u32 + gtp;
     if inner + size > u32::from(up.mtu) {
         count(UPLINK_OVERSIZED);
-        return to_reader(skb, tun);
+        return to_reader(ctx, mark, frames);
     }
 
     // The ECN field of the inner packet, which the G-PDU's IPv4 header
     // copies (RFC 6040 §4.1): the last two bits of the IPv4 TOS octet, or of
-    // the IPv6 traffic class, which spans the first two octets.
-    let ecn = match at::<2>(&ctx, ETH) {
+    // the IPv6 traffic class, which spans the first two octets. A frame has
+    // none: its G-PDU is Not-ECT.
+    let ecn = match at::<2>(ctx, ETH) {
+        _ if frames => 0,
         Some(first) if first[0] >> 4 == 4 => u32::from(first[1] & 0b11),
         Some(first) => u32::from(first[1] >> 4 & 0b11),
         None => 0,
@@ -359,7 +544,7 @@ pub fn encap(ctx: TcContext) -> i32 {
     // as encapsulated already, as a packet of a VXLAN or GRE tunnel that
     // the UE runs over its session may be.
     if ctx.adjust_room(size as i32, BPF_ADJ_ROOM_MAC, flags).is_err() {
-        return to_reader(skb, tun);
+        return to_reader(ctx, mark, frames);
     }
     let stored = if gtp == 8 {
             // SAFETY: the first 36 octets of `h`.
@@ -439,6 +624,9 @@ pub fn decap(ctx: TcContext) -> i32 {
     let total = u32::from(h[ip + 2]) << 8 | u32::from(h[ip + 3]);
     if sum != 0xffff || total != IP as u32 + datagram || ETH as u32 + total > ctx.len() {
         return pass;
+    }
+    if tun & FRAMES != 0 {
+        return decap_frame(&ctx, IP + UDP + gtp, total, tun & !FRAMES);
     }
 
     // These inner packets stay in userspace, which hands them to the TUN and
@@ -586,6 +774,46 @@ pub fn decap(ctx: TcContext) -> i32 {
     unsafe { bpf_redirect(tun, u64::from(BPF_F_INGRESS)) as i32 }
 }
 
+/// The G-PDU of `total` octets of a TAP's tunnel, whose frame follows
+/// `size` octets of IPv4, UDP and GTP-U headers: the frame goes to the
+/// TAP's ingress, as Linux takes a frame of an Ethernet interface. A frame
+/// has no ECN field, and is not merged: GRO merges the frames of one
+/// header, which those of two TAPs may share. A frame shorter than
+/// [`SHORTEST_FRAME`], or with octets after the G-PDU, goes to userspace.
+#[inline(always)]
+fn decap_frame(ctx: &TcContext, size: usize, total: u32, tap: u32) -> i32 {
+    if ETH as u32 + total != ctx.len() || total < (size + SHORTEST_FRAME) as u32 {
+        return NEXT;
+    }
+    let want = ctx.len().min(LINEAR_FRAME as u32);
+    if ctx.data() + want as usize > ctx.data_end() && ctx.pull_data(want).is_err() {
+        return NEXT;
+    }
+    let frame = ETH + size;
+    let Some(header) = at::<ETH>(ctx, frame).copied() else {
+        return NEXT;
+    };
+    let Some(hash) = frame_hash(ctx, frame) else {
+        return NEXT;
+    };
+    // The frame's header in place of the G-PDU's, then the room of the
+    // headers between: a G-PDU that the helper leaves as it was goes to
+    // userspace, whose Ethernet header no one reads any longer.
+    if ctx.store(0, &header, 0).is_err()
+        || ctx
+            .adjust_room(-((size + ETH) as i32), BPF_ADJ_ROOM_MAC, 0)
+            .is_err()
+    {
+        return NEXT;
+    }
+    count(DOWNLINK_PACKETS);
+    // SAFETY: helpers.
+    unsafe {
+        bpf_set_hash(ctx.skb.skb, hash);
+        bpf_redirect(tap, u64::from(BPF_F_INGRESS)) as i32
+    }
+}
+
 /// Ingress of the stage's near end: the TCP packets that `decap` sent
 /// through the stage, merged, go to the TUN whose index their source
 /// address holds. Their destination address is all zeros, which no frame
@@ -700,6 +928,135 @@ fn classify(ctx: &TcContext, state: &TunState) -> Option<Target> {
     Some(state.otherwise)
 }
 
+/// The target of the uplink frame that begins at `ETH` by the entries of
+/// `state`, of number `number`, as [`classify`] gives one of a packet: the
+/// components of IP read the IPv4 or IPv6 packet after the frame's tags,
+/// and the Ethernet components are those of `FRAME_FILTERS`. `None` where
+/// the headers are not read far enough here.
+#[inline(always)]
+fn classify_frame(ctx: &TcContext, state: &TunState, number: u32) -> Option<Target> {
+    let want = ctx.len().min((ETH + ETH + TAGS * VLAN + IPV6 + EXTENSIONS * 8 + 8) as u32);
+    if ctx.data() + want as usize > ctx.data_end() && ctx.pull_data(want).is_err() {
+        return None;
+    }
+    // SAFETY: this CPU's value, which no other program of the CPU uses
+    // while this one runs.
+    let keys = unsafe { &mut *FRAME_KEYS.get_ptr_mut(0)? };
+    let payload = ethernet_key(ctx, ETH, &mut keys.ethernet)?;
+    keys.ip = Key {
+        source: [0; 16],
+        destination: [0; 16],
+        flow_label: 0,
+        spi: 0,
+        ports: [0; 2],
+        family: 0,
+        protocol: 0,
+        traffic_class: 0,
+        read: 0,
+    };
+    let ethernet = &keys.ethernet;
+    let family = match ethernet.ethertype {
+        _ if ethernet.read & HAS_ETHERTYPE == 0 => 0,
+        ETH_P_IP => matcher::IPV4,
+        ETH_P_IPV6 => matcher::IPV6,
+        _ => 0,
+    };
+    if family != 0 {
+        read_key(ctx, payload, &mut keys.ip)?;
+    }
+    // A frame without an IP packet of its EtherType is of family NOT_IP.
+    if keys.ip.family != family || family == 0 {
+        keys.ip.family = matcher::NOT_IP;
+    }
+    let (key, ethernet) = (&keys.ip, &keys.ethernet);
+    let filters = if state.ethernet != 0 {
+        // SAFETY: a map value, which the loader deletes with the state.
+        Some(unsafe { FRAME_FILTERS.get(&number) }?)
+    } else {
+        None
+    };
+    let count = usize::from(state.filters);
+    let mut index = 0;
+    while index < FILTERS {
+        if index >= count {
+            break;
+        }
+        let entry = &state.entry[index];
+        if entry.filter.matches(key)
+            // `get`: the compiler does not carry the bound of `index` into
+            // the closure, and would call a panic, which no program may.
+            && filters.is_none_or(|filters| {
+                (filters.entry.get(index)).is_some_and(|filter| filter.matches(ethernet))
+            })
+        {
+            return Some(entry.target);
+        }
+        index += 1;
+    }
+    Some(state.otherwise)
+}
+
+/// Write into `key` the Ethernet key of the frame at `frame`, as `filter`
+/// reads it: its addresses, the outermost C-TAG and S-TAG of the [`TAGS`]
+/// tags at most before its EtherType, and the EtherType. Where what follows
+/// the EtherType begins, or `None` where the frame's header or a tag is not
+/// in the linear part of the packet.
+#[inline(always)]
+fn ethernet_key(ctx: &TcContext, frame: usize, key: &mut EthernetKey) -> Option<usize> {
+    let header = at::<ETH>(ctx, frame)?;
+    let address = |at: usize| {
+        u64::from_be_bytes([
+            0,
+            0,
+            header[at],
+            header[at + 1],
+            header[at + 2],
+            header[at + 3],
+            header[at + 4],
+            header[at + 5],
+        ])
+    };
+    *key = EthernetKey {
+        destination: address(0),
+        source: address(6),
+        c_tag_vid: 0,
+        s_tag_vid: 0,
+        ethertype: 0,
+        c_tag_pcp_dei: 0,
+        s_tag_pcp_dei: 0,
+        read: 0,
+        padding: [0; 7],
+    };
+    let mut offset = frame + 12;
+    let mut walked = 0;
+    while walked <= TAGS {
+        let kind = at::<2>(ctx, offset)?;
+        let kind = u16::from_be_bytes(*kind);
+        if kind != ETH_P_8021Q && kind != ETH_P_8021AD {
+            key.ethertype = kind;
+            key.read |= HAS_ETHERTYPE;
+            return Some(offset + 2);
+        }
+        // A tag past the last one read: the frame has no EtherType.
+        if walked == TAGS {
+            return Some(offset);
+        }
+        let tag = at::<4>(ctx, offset)?;
+        let control = u16::from_be_bytes([tag[2], tag[3]]);
+        let (vid, pcp_dei) = (control & 0x0fff, (control >> 12) as u8);
+        if kind == ETH_P_8021Q && key.read & C_TAG == 0 {
+            key.read |= C_TAG;
+            (key.c_tag_vid, key.c_tag_pcp_dei) = (vid, pcp_dei);
+        } else if kind == ETH_P_8021AD && key.read & S_TAG == 0 {
+            key.read |= S_TAG;
+            (key.s_tag_vid, key.s_tag_pcp_dei) = (vid, pcp_dei);
+        }
+        offset += VLAN;
+        walked += 1;
+    }
+    None
+}
+
 /// The extension headers of an IPv6 packet that `key_of` reads past, at
 /// most.
 const EXTENSIONS: usize = 4;
@@ -721,10 +1078,19 @@ fn key_of(ctx: &TcContext, ip: usize) -> Option<Key> {
         traffic_class: 0,
         read: 0,
     };
+    read_key(ctx, ip, &mut key)?;
+    Some(key)
+}
+
+/// Read into `key`, whose fields are zeros, the key of the IP packet at
+/// `ip`, as [`key_of`] gives it: `None` where it gives none.
+#[inline(always)]
+fn read_key(ctx: &TcContext, ip: usize, key: &mut Key) -> Option<()> {
     if at::<1>(ctx, ip)?[0] >> 4 == 4 {
         let h = at::<IP>(ctx, ip)?;
         let header = usize::from(h[0] & 0x0f) * 4;
-        if header < IP {
+        // `filter` reads no key of a header longer than its packet.
+        if header < IP || header > IP && at::<1>(ctx, ip + header - 1).is_none() {
             return None;
         }
         key.family = matcher::IPV4;
@@ -738,10 +1104,10 @@ fn key_of(ctx: &TcContext, ip: usize) -> Option<Key> {
         }
         // A fragment after the first has no transport header.
         let fragment = (u16::from(h[6]) << 8 | u16::from(h[7])) & 0x1fff;
-        if fragment == 0 && !transport(ctx, ip + header, &mut key) {
+        if fragment == 0 && !transport(ctx, ip + header, key) {
             return None;
         }
-        return Some(key);
+        return Some(());
     }
     let h = at::<IPV6>(ctx, ip)?;
     if h[0] >> 4 != 6 {
@@ -774,13 +1140,13 @@ fn key_of(ctx: &TcContext, ip: usize) -> Option<Key> {
                 // A fragment after the first has no transport header.
                 if (u16::from(fragment[2]) << 8 | u16::from(fragment[3])) >> 3 != 0 {
                     key.protocol = next;
-                    return Some(key);
+                    return Some(());
                 }
             }
             0 | 43 | 44 | 60 | 135 | 139 | 140 | 253 | 254 => return None,
             _ => {
                 key.protocol = next;
-                return transport(ctx, offset, &mut key).then_some(key);
+                return transport(ctx, offset, key).then_some(());
             }
         }
         walked += 1;
@@ -858,6 +1224,22 @@ fn flow_hash(ctx: &impl Linear, inner: usize) -> Option<u32> {
     Some((hash ^ hash >> 16) | 1)
 }
 
+/// The hash of the flow of the frame at `frame`, which `decap` gives the
+/// frame and `steer` picks its CPU by: that of the IPv4 or IPv6 packet
+/// right after its header, else of its addresses. Never 0.
+#[inline(always)]
+fn frame_hash(ctx: &impl Linear, frame: usize) -> Option<u32> {
+    let header = at::<ETH>(ctx, frame)?;
+    let ethertype = u16::from_be_bytes([header[12], header[13]]);
+    if (ethertype == ETH_P_IP || ethertype == ETH_P_IPV6)
+        && let Some(hash) = flow_hash(ctx, frame + ETH)
+    {
+        return Some(hash);
+    }
+    let hash = mix(mix(mix(0, header, 0), header, 4), header, 8);
+    Some((hash ^ hash >> 16) | 1)
+}
+
 /// XDP on an N3 interface: the G-PDUs of the short-cut tunnels go to the
 /// CPU of the flow that they carry, of those in `TARGETS`, where Linux
 /// makes their sk_buff and `decap` runs. What it does not take passes. It
@@ -879,10 +1261,17 @@ pub fn steer(ctx: XdpContext) -> u32 {
     let Some((gtp, key)) = g_pdu(&ctx, ETH) else {
         return XDP_PASS;
     };
-    if DOWNLINKS.get_ptr(&key).is_none() {
+    let Some(number) = DOWNLINKS.get_ptr(&key) else {
         return XDP_PASS;
-    }
-    let Some(hash) = flow_hash(&ctx, ETH + IP + UDP + gtp) else {
+    };
+    let inner = ETH + IP + UDP + gtp;
+    // SAFETY: a map value, valid for this run of the program.
+    let hash = if unsafe { *number } & FRAMES == 0 {
+        flow_hash(&ctx, inner)
+    } else {
+        frame_hash(&ctx, inner)
+    };
+    let Some(hash) = hash else {
         return XDP_PASS;
     };
     let Some(&count) = TARGETS.get(0) else {

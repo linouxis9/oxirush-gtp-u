@@ -119,6 +119,16 @@ impl Shortcut {
             .unwrap_or(Target::Discard)
     }
 
+    /// The target of a TAP's uplink frame `frame`: that of
+    /// [`FilterList::uplink_frame`], or [`Target::Discard`] where it has
+    /// none.
+    pub fn target_frame(&self, frame: &[u8]) -> Target {
+        self.uplink
+            .uplink_frame(frame)
+            .copied()
+            .unwrap_or(Target::Discard)
+    }
+
     /// What both backends refuse, with
     /// [`InvalidInput`](io::ErrorKind::InvalidInput): no tunnel, a target of
     /// no tunnel, a QFI above 63.

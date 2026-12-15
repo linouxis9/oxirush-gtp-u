@@ -280,22 +280,238 @@ async fn the_first_short_cut_through_an_n3_interface_attaches_its_program() {
     assert_eq!(ingress_programs("lo"), 1);
 }
 
-/// A TAP's packets are Ethernet frames, which the programs would take for
-/// IP packets: the fast path refuses it, and its reader carries it.
+/// A TAP of an Ethernet session on the fast path: Linux's ARP and ping
+/// through it, and through a VLAN of it, go up and come down in the kernel,
+/// frames whole, with the tag that Linux holds beside a frame put in it; a
+/// datagram of UDP GSO goes up through the TAP's reader, as frames of one
+/// segment each, checksummed; a filter of the VLAN's tag then discards the
+/// VLAN's frames.
 #[tokio::test]
 #[ignore = "needs root"]
-async fn the_fast_path_refuses_a_tap() {
+async fn a_tap_is_carried_in_the_kernel_with_its_tags() {
     isolate();
     let fast_path = FastPath::load().unwrap();
-    let port = TunPort::create(TunConfig::new("oxt0", Routing::UeEthernet { vrf: None })).unwrap();
-    let error = fast_path.add_tun(port.index()).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{error}");
-    assert_eq!(fast_path.stats().uplinks_waiting, 0);
-    // A TUN beside it is taken.
-    let tun = ue_tun(&fast_path, Addresses::ipv4(UE));
-    assert_eq!(programs("oxu1", TcAttachType::Egress), 1);
-    assert_eq!(programs("oxt0", TcAttachType::Egress), 0);
-    drop((tun, port));
+    let (gnb, mut received) = Endpoint::bind("127.0.0.1:2152".parse().unwrap())
+        .await
+        .unwrap();
+    let remote = RemoteTunnel {
+        address: UPF.parse().unwrap(),
+        teid: 0x1001,
+    };
+    let downlink_teid = gnb.install(1, 1, remote, Some(9)).unwrap();
+    let (upf, mut observed) = UpfSimulator::bind(UPF.parse().unwrap()).await.unwrap();
+    let session = Session::new(remote.teid, downlink_teid, gnb.local_addr().unwrap(), 9);
+    upf.set_session(session.ethernet()).unwrap();
+    let routing = Routing::UeEthernet { vrf: None };
+    let port = TunPort::create(TunConfig::new("oxt1", routing)).unwrap();
+    add_tun(&fast_path, port.index());
+    assert_eq!(programs("oxt1", TcAttachType::Egress), 1);
+    ip(&["addr", "add", "192.168.77.2/24", "dev", "oxt1"]);
+    ip(&[
+        "link", "add", "link", "oxt1", "name", "oxt1.100", "type", "vlan", "id", "100",
+    ]);
+    // Linux sends nothing of its own through the VLAN: no IPv6 there.
+    std::fs::write("/proc/sys/net/ipv6/conf/oxt1.100/disable_ipv6", "1").unwrap();
+    ip(&["addr", "add", "192.168.78.2/24", "dev", "oxt1.100"]);
+    ip(&["link", "set", "oxt1.100", "up"]);
+    shortcut(&fast_path, &gnb, (1, 1), remote, Some(9), port.index()).unwrap();
+    // What reaches userspace: the endpoint's receiver, the TAP's reader,
+    // which hands its frames to the endpoint.
+    let userspace = Arc::new(AtomicU64::new(0));
+    let readers = [
+        tokio::spawn({
+            let userspace = userspace.clone();
+            async move {
+                while received.recv().await.is_some() {
+                    userspace.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }),
+        tokio::spawn({
+            let (port, userspace, gnb) = (port.clone(), userspace.clone(), gnb.clone());
+            async move {
+                let mut frame = vec![0; 65535];
+                while let Ok(size) = port.recv(&mut frame).await {
+                    userspace.fetch_add(1, Ordering::Relaxed);
+                    gnb.send(1, 1, &frame[..size]).await.unwrap();
+                }
+            }
+        }),
+    ];
+
+    // ARP and the Echo Request go up, their answers come down.
+    ping(&["-I", "oxt1", "192.168.77.1"]).await;
+    let stats = fast_path.stats();
+    assert!(
+        stats.uplink_packets >= 2 && stats.downlink_packets >= 2,
+        "{stats:?}"
+    );
+    while observed.try_recv().is_ok() {}
+    // UDP GSO, whose checksum Linux leaves to the segments where a device
+    // has no checksum offload: the TAP's reader takes its segments.
+    let socket = std::net::UdpSocket::bind("192.168.77.2:0").unwrap();
+    let segment: libc::c_int = 1000;
+    // SAFETY: the option's value outlives the call, which reads its size.
+    let status = unsafe {
+        libc::setsockopt(
+            std::os::fd::AsRawFd::as_raw_fd(&socket),
+            libc::SOL_UDP,
+            libc::UDP_SEGMENT,
+            (&raw const segment).cast(),
+            size_of_val(&segment) as libc::socklen_t,
+        )
+    };
+    assert_eq!(status, 0, "{}", io::Error::last_os_error());
+    let data: Vec<u8> = (0..8000).map(|i| (i % 251) as u8).collect();
+    socket.send_to(&data, "192.168.77.1:9").unwrap();
+    let mut carried = Vec::new();
+    while carried.len() < data.len() {
+        let uplink = timeout(SECOND, observed.recv()).await.unwrap().unwrap();
+        let frame = &uplink.packet.payload;
+        assert_eq!(frame[12..14], [0x08, 0x00], "{frame:02x?}");
+        let (_, server, payload) = ip::parse_udp(&frame[14..]).unwrap();
+        assert_eq!((server.port(), payload.len()), (9, 1000));
+        carried.extend_from_slice(payload);
+    }
+    assert!(carried == data, "the segments changed in the tunnel");
+    assert_eq!(userspace.swap(0, Ordering::Relaxed), 8);
+    // Through the VLAN: the UPF sees the tag in the frame, and answers in it.
+    ping(&["-I", "oxt1.100", "192.168.78.1"]).await;
+    let mut tags = Vec::new();
+    while let Ok(uplink) = observed.try_recv() {
+        tags.push(uplink.packet.payload[12..16].to_vec());
+    }
+    assert!(tags.contains(&vec![0x81, 0x00, 0x00, 100]), "{tags:02x?}");
+    let stats = fast_path.stats();
+    assert!(
+        stats.uplink_packets >= 4 && stats.downlink_packets >= 4,
+        "{stats:?}"
+    );
+    assert_eq!((stats.uplink_drops, stats.uplink_oversized), (0, 0));
+    assert_eq!(userspace.load(Ordering::Relaxed), 0);
+
+    // A filter of the VLAN's tag discards its frames; the rest goes on.
+    let SocketAddr::V4(local) = gnb.local_addr().unwrap() else {
+        panic!("an IPv4 endpoint");
+    };
+    let uplink = FilterList::new()
+        .with(
+            PacketFilter::new(Direction::Uplink).c_tag_vid(100),
+            Target::Discard,
+        )
+        .otherwise(Target::Tunnel {
+            index: 0,
+            qfi: Some(9),
+        });
+    let tunnels = vec![Tunnel::new(gnb.local_teid(1, 1).unwrap(), remote)];
+    let list = Shortcut::new(local.into(), tunnels, uplink);
+    fast_path.shortcut(port.index(), &list).unwrap();
+    ip(&["neigh", "flush", "dev", "oxt1.100"]);
+    let vlan = Command::new("ping")
+        .args(["-n", "-c", "1", "-W", "1", "-I", "oxt1.100", "192.168.78.1"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!vlan.status.success());
+    assert!(fast_path.stats().uplink_discards >= 1);
+    ping(&["-I", "oxt1", "192.168.77.1"]).await;
+    assert_eq!(userspace.load(Ordering::Relaxed), 0);
+    for reader in readers {
+        reader.abort();
+    }
+}
+
+/// TCP over a TAP of an Ethernet session, whose large segments the stage
+/// splits behind the frame's header: 1 MiB each way between the UE's VRF
+/// and the VRF of a data network, whose TAP a UPF of this test's bridges to
+/// the tunnel.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn tcp_over_a_tap_is_carried_in_the_kernel() {
+    isolate();
+    let fast_path = FastPath::load().unwrap();
+    let gnb = bind("127.0.0.1:2152").await;
+    let remote = RemoteTunnel {
+        address: UPF.parse().unwrap(),
+        teid: 0x1001,
+    };
+    let downlink_teid = gnb.install(1, 1, remote, Some(9)).unwrap();
+    let tap = |name: &str, vrf: &str, table: u32| {
+        let vrf = Some(Vrf::create(vrf, table).unwrap());
+        TunPort::create(TunConfig::new(name, Routing::UeEthernet { vrf })).unwrap()
+    };
+    let ue = tap("oxt1", "oxr1", 29100);
+    let network = tap("oxt2", "oxr2", 29101);
+    add_tun(&fast_path, ue.index());
+    ip(&["addr", "add", "192.168.77.2/24", "dev", "oxt1"]);
+    ip(&["addr", "add", "192.168.77.1/24", "dev", "oxt2"]);
+    shortcut(&fast_path, &gnb, (1, 1), remote, Some(9), ue.index()).unwrap();
+    // The UPF: the frames of the uplink go into the data network's TAP, and
+    // those of the TAP come down. Nothing reads the UE's TAP.
+    let upf = Arc::new(UdpSocket::bind(UPF).await.unwrap());
+    let to_gnb = gnb.local_addr().unwrap();
+    let bridges = [
+        tokio::spawn({
+            let (upf, network) = (upf.clone(), network.clone());
+            async move {
+                let mut datagram = vec![0; 65535];
+                while let Ok(size) = upf.recv(&mut datagram).await {
+                    let packet = Packet::decode(&datagram[..size]).unwrap();
+                    network.send(&packet.payload).await.unwrap();
+                }
+            }
+        }),
+        tokio::spawn({
+            let (upf, network) = (upf.clone(), network.clone());
+            async move {
+                let mut frame = vec![0; 65535];
+                while let Ok(size) = network.recv(&mut frame).await {
+                    let packet = Packet::downlink(downlink_teid, 9, frame[..size].to_vec());
+                    upf.send_to(&packet.encode().unwrap(), to_gnb)
+                        .await
+                        .unwrap();
+                }
+            }
+        }),
+    ];
+
+    let server = TcpSocket::new_v4().unwrap();
+    server.bind_device(Some(b"oxr2")).unwrap();
+    server.bind("192.168.77.1:5001".parse().unwrap()).unwrap();
+    let listener = server.listen(1).unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut data = vec![0; 1 << 20];
+        stream.read_exact(&mut data).await.unwrap();
+        stream.write_all(&data).await.unwrap();
+    });
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind_device(Some(b"oxr1")).unwrap();
+    let address = "192.168.77.1:5001".parse().unwrap();
+    let mut stream = timeout(SECOND, socket.connect(address))
+        .await
+        .unwrap()
+        .unwrap();
+    let sent: Vec<u8> = (0..1 << 20).map(|i| (i % 251) as u8).collect();
+    let mut echoed = vec![0; sent.len()];
+    timeout(4 * SECOND, async {
+        stream.write_all(&sent).await.unwrap();
+        stream.read_exact(&mut echoed).await.unwrap();
+    })
+    .await
+    .unwrap();
+    assert!(sent == echoed, "TCP data changed in the tunnel");
+    server.await.unwrap();
+    let stats = fast_path.stats();
+    assert_eq!((stats.uplink_drops, stats.uplink_oversized), (0, 0));
+    assert!(
+        stats.uplink_packets > 700 && stats.downlink_packets > 700,
+        "{stats:?}"
+    );
+    for bridge in bridges {
+        bridge.abort();
+    }
+    drop(ue);
 }
 
 /// The downlink of a UPF is one flow of G-PDUs, which one CPU receives, as

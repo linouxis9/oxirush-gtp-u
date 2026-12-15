@@ -199,8 +199,7 @@ pub enum Routing {
     /// A UE's Ethernet session (TS 23.501 §5.6.10.2): the device is a TAP,
     /// whose packets are Ethernet frames, with no address, route or rule.
     /// With `vrf`, the TAP joins the UE's VRF, whose table gets no route of
-    /// it. The eBPF fast path does not carry a TAP: `FastPath::add_tun`
-    /// refuses it.
+    /// it. The eBPF fast path carries its frames as a TUN's packets.
     UeEthernet {
         /// The UE's VRF, if the UE's sessions have one.
         vrf: Option<Vrf>,

@@ -1,11 +1,12 @@
 //! The targets that `encap` gives the uplink packets, run on packets of
-//! their own (`BPF_PROG_TEST_RUN`), against [`Shortcut::target`].
+//! their own (`BPF_PROG_TEST_RUN`), against [`Shortcut::target`], and those
+//! of a TAP's frames against [`Shortcut::target_frame`].
 
 use std::net::SocketAddr;
 
 use super::*;
 use crate::filter::{Direction, FilterList, PacketFilter};
-use crate::shortcut::corpus::{TEIDS, corpus, ipv4, ipv6, shortcut, transport};
+use crate::shortcut::corpus::{MACS, TEIDS, corpus, frame_corpus, ipv4, ipv6, shortcut, transport};
 use crate::shortcut::{Target as To, Tunnel};
 
 /// What `encap` did with a packet.
@@ -114,6 +115,54 @@ fn encap(fast_path: &FastPath, tun: u32, packet: &[u8]) -> Done {
     }
 }
 
+/// What `encap` does with frame `frame` of TAP `tap`, which comes to it
+/// behind the stage's header, as `uplink_frame` writes it. A G-PDU carries
+/// the frame whole.
+fn encap_frame(fast_path: &FastPath, tap: u32, frame: &[u8]) -> Done {
+    let fd = {
+        let mut ebpf = lock(&fast_path.inner.programs);
+        let encap = program(&mut ebpf, "encap").unwrap();
+        encap.fd().unwrap().as_fd().as_raw_fd()
+    };
+    let staged = [&[0; 12][..], &[0x08, 0x00], frame].concat();
+    match run(fd, &staged, tap | FRAMES) {
+        (TC_ACT_SHOT, ..) => Done::Discarded,
+        (TC_ACT_REDIRECT, out, u32::MAX) => {
+            assert_eq!(
+                out, frame,
+                "a frame to the reader is not as it left the TAP"
+            );
+            Done::Reader
+        }
+        (TC_ACT_REDIRECT, out, _) => {
+            let gtp = 14 + 20 + 8;
+            let teid = u32::from_be_bytes(out[gtp + 4..gtp + 8].try_into().unwrap());
+            let with_container = out[gtp] & 0x04 != 0;
+            let qfi = with_container.then(|| out[gtp + 14] & 0x3f);
+            let header = if with_container { 16 } else { 8 };
+            assert_eq!(
+                out[gtp + header..],
+                *frame,
+                "a G-PDU that does not carry its frame"
+            );
+            Done::Sent { teid, qfi }
+        }
+        (verdict, ..) => panic!("encap returned {verdict}"),
+    }
+}
+
+/// What `encap` is to do with `frame` of a TAP by `shortcut`: as userspace
+/// classes it.
+fn expected_frame(shortcut: &Shortcut, frame: &[u8]) -> Done {
+    match shortcut.target_frame(frame) {
+        To::Tunnel { index, qfi } => Done::Sent {
+            teid: TEIDS[index],
+            qfi,
+        },
+        To::Discard => Done::Discarded,
+    }
+}
+
 /// What `encap` is to do with `packet` by `shortcut`: as userspace classes
 /// it.
 fn expected(shortcut: &Shortcut, packet: &[u8]) -> Done {
@@ -128,6 +177,21 @@ fn expected(shortcut: &Shortcut, packet: &[u8]) -> Done {
 
 /// A fast path in a namespace of this thread's, with a TUN on it.
 fn fast_path() -> (FastPath, crate::tun::TunPort, tokio::runtime::Runtime) {
+    fast_path_with(crate::tun::Routing::Upf {
+        ue_address: Ipv4Addr::new(10, 45, 0, 2),
+    })
+}
+
+/// A fast path in a namespace of this thread's, with a TAP on it.
+fn tap_fast_path() -> (FastPath, crate::tun::TunPort, tokio::runtime::Runtime) {
+    fast_path_with(crate::tun::Routing::UeEthernet { vrf: None })
+}
+
+/// A fast path in a namespace of this thread's, with a device of
+/// `routing` on it.
+fn fast_path_with(
+    routing: crate::tun::Routing,
+) -> (FastPath, crate::tun::TunPort, tokio::runtime::Runtime) {
     isolate();
     Netlink::new().unwrap().set_up(1).unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -136,9 +200,6 @@ fn fast_path() -> (FastPath, crate::tun::TunPort, tokio::runtime::Runtime) {
         .unwrap();
     let port = {
         let _runtime = runtime.enter();
-        let routing = crate::tun::Routing::Upf {
-            ue_address: Ipv4Addr::new(10, 45, 0, 2),
-        };
         crate::tun::TunPort::create(crate::tun::TunConfig::new("oxc1", routing)).unwrap()
     };
     let fast_path = FastPath::load().unwrap();
@@ -316,6 +377,134 @@ fn encap_classes_as_userspace_does() {
                 );
             }
         }
+    });
+}
+
+/// On lists of every component of IP and of Ethernet and frames of every
+/// form, `encap` gives each frame of a TAP the target that userspace gives
+/// it, and its G-PDU carries the frame whole.
+#[test]
+#[ignore = "needs root"]
+fn encap_classes_frames_as_userspace_does() {
+    crate::bounded(|| {
+        let (fast_path, port, _runtime) = tap_fast_path();
+        let tap = port.index();
+        for (list, (shortcut, frames)) in frame_corpus().iter().enumerate() {
+            fast_path.shortcut(tap, shortcut).unwrap();
+            for frame in frames {
+                assert_eq!(
+                    encap_frame(&fast_path, tap, frame),
+                    expected_frame(shortcut, frame),
+                    "list {list}: {:?}, frame {frame:02x?}",
+                    shortcut.uplink
+                );
+            }
+        }
+    });
+}
+
+/// A frame whose short-cut is gone goes back to the TAP's reader as it
+/// left the TAP, without the stage's header; with its short-cut it goes
+/// to N3.
+#[test]
+#[ignore = "needs root"]
+fn a_frame_without_its_short_cut_goes_to_the_reader_as_it_left_the_tap() {
+    crate::bounded(|| {
+        let (fast_path, port, _runtime) = tap_fast_path();
+        let tap = port.index();
+        let arp = [&MACS[2][..], &MACS[0], &[0x08, 0x06], &[1; 28]].concat();
+        assert_eq!(encap_frame(&fast_path, tap, &arp), Done::Reader);
+        let all = FilterList::new().otherwise(To::Tunnel {
+            index: 1,
+            qfi: None,
+        });
+        fast_path.shortcut(tap, &shortcut(all)).unwrap();
+        let sent = Done::Sent {
+            teid: TEIDS[1],
+            qfi: None,
+        };
+        assert_eq!(encap_frame(&fast_path, tap, &arp), sent);
+        fast_path.end_shortcut(tap);
+        assert_eq!(encap_frame(&fast_path, tap, &arp), Done::Reader);
+    });
+}
+
+/// A G-PDU from 192.0.2.2 to 127.0.0.1 for TEID `teid`, around `payload`.
+fn g_pdu_of(teid: u32, payload: &[u8]) -> Vec<u8> {
+    let mut gtp = vec![0x30, 0xff];
+    gtp.extend((payload.len() as u16).to_be_bytes());
+    gtp.extend(teid.to_be_bytes());
+    gtp.extend(payload);
+    let mut udp = vec![0x08, 0x68, 0x08, 0x68];
+    udp.extend((8 + gtp.len() as u16).to_be_bytes());
+    udp.extend([0, 0]);
+    udp.extend(gtp);
+    let mut ip = vec![
+        0x45, 0, 0, 0, 0, 0, 0, 0, 64, 17, 0, 0, 192, 0, 2, 2, 127, 0, 0, 1,
+    ];
+    ip[2..4].copy_from_slice(&(20 + udp.len() as u16).to_be_bytes());
+    let sum = (ip.chunks(2)).fold(0u32, |sum, word| {
+        sum + u32::from(u16::from_be_bytes([word[0], word[1]]))
+    });
+    let sum = (sum & 0xffff) + (sum >> 16);
+    ip[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+    ip.extend(udp);
+    // To loopback's address, which a test run takes the frame on.
+    [&[0; 6][..], &[2, 0, 0, 0, 0, 2], &[0x08, 0x00], &ip].concat()
+}
+
+/// `decap` hands a TAP the frame of its tunnel's G-PDU, tags and all, and
+/// leaves to userspace a frame shorter than the programs carry and a
+/// G-PDU with octets after it.
+#[test]
+#[ignore = "needs root"]
+fn decap_hands_a_tap_the_frame_of_its_tunnel() {
+    crate::bounded(|| {
+        let (fast_path, port, _runtime) = tap_fast_path();
+        let all = FilterList::new().otherwise(To::Tunnel {
+            index: 0,
+            qfi: None,
+        });
+        fast_path.shortcut(port.index(), &shortcut(all)).unwrap();
+        let fd = {
+            let mut ebpf = lock(&fast_path.inner.programs);
+            let decap = program(&mut ebpf, "decap").unwrap();
+            decap.fd().unwrap().as_fd().as_raw_fd()
+        };
+        let packet = ipv4(
+            [192, 0, 2, 1],
+            [10, 45, 0, 2],
+            17,
+            0,
+            0,
+            &transport(17, [53, 4000], 0),
+        );
+        let tagged = [
+            &MACS[0][..],
+            &MACS[1],
+            &[0x81, 0, 0x50, 100, 0x08, 0x00],
+            &packet,
+        ]
+        .concat();
+        let arp = [&MACS[2][..], &MACS[1], &[0x08, 0x06], &[1; 28]].concat();
+        for frame in [tagged, arp] {
+            let (verdict, out, _) = run(fd, &g_pdu_of(1, &frame), 0);
+            assert_eq!((verdict, out), (TC_ACT_REDIRECT, frame));
+        }
+        let short = [&MACS[0][..], &MACS[1], &[0x88, 0xcc], &[0; 19]].concat();
+        let trailed = [
+            g_pdu_of(
+                1,
+                &[&MACS[0][..], &MACS[1], &[0x88, 0xcc], &[0; 46]].concat(),
+            ),
+            vec![0; 2],
+        ]
+        .concat();
+        for g_pdu in [g_pdu_of(1, &short), trailed] {
+            let (verdict, out, _) = run(fd, &g_pdu, 0);
+            assert_eq!((verdict, out), (u32::MAX, g_pdu));
+        }
+        assert_eq!(fast_path.stats().downlink_packets, 2);
     });
 }
 

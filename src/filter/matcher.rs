@@ -119,8 +119,9 @@ pub const TAGS: usize = 4;
 /// The Ethernet components of a packet filter, each with its bit in
 /// `components`. A MAC address is the number of its 48 bits; a single
 /// address is the range of itself. The PCP and the DEI of a tag are the
-/// four bits of the TCI after its VID, under their mask.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+/// four bits of the TCI after its VID, under their mask. The default has
+/// no component.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[repr(C, align(8))]
 pub struct EthernetFilter {
     /// The lowest and the highest destination MAC address.
@@ -163,9 +164,11 @@ impl EthernetFilter {
     pub fn matches(&self, key: &EthernetKey) -> bool {
         let has = |component: u8| self.components & component != 0;
         let read = |what: u8| key.read & what != 0;
-        let in_range = |[low, high]: [u64; 2], address: u64| low <= address && address <= high;
-        (!has(DESTINATION_MAC) || in_range(self.destination, key.destination))
-            && (!has(SOURCE_MAC) || in_range(self.source, key.source))
+        // By reference: a copy of each range would take the stack of the
+        // programs, which walk the filters unrolled.
+        let in_range = |range: &[u64; 2], address: u64| range[0] <= address && address <= range[1];
+        (!has(DESTINATION_MAC) || in_range(&self.destination, key.destination))
+            && (!has(SOURCE_MAC) || in_range(&self.source, key.source))
             && (!has(C_TAG_VID) || read(C_TAG) && key.c_tag_vid == self.c_tag_vid)
             && (!has(S_TAG_VID) || read(S_TAG) && key.s_tag_vid == self.s_tag_vid)
             && (!has(C_TAG_PCP_DEI)

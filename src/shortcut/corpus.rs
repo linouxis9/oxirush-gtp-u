@@ -1,5 +1,6 @@
 //! A corpus of uplink filters and packets, the same for each run, on which
-//! each backend classes as [`Shortcut::target`] does.
+//! each backend classes as [`Shortcut::target`] does, and one of frames, on
+//! which the eBPF programs class as [`Shortcut::target_frame`] does.
 
 use std::net::{Ipv6Addr, SocketAddr};
 
@@ -255,6 +256,78 @@ pub(crate) fn corpus(most: usize) -> Vec<(Shortcut, Vec<Vec<u8>>)> {
         }
         let packets = (0..60).map(|_| packet(&mut numbers)).collect();
         lists.push((shortcut(uplink), packets));
+    }
+    lists
+}
+
+/// The MAC addresses of the frames here.
+#[cfg(feature = "ebpf")]
+pub(crate) const MACS: [[u8; 6]; 3] = [[2, 0, 0, 0, 0, 1], [2, 0, 0, 0, 0, 0xfe], [0xff; 6]];
+#[cfg(feature = "ebpf")]
+const VIDS: [u16; 3] = [7, 100, 4095];
+
+/// A filter of [`filter`] with up to two Ethernet components besides.
+#[cfg(feature = "ebpf")]
+fn frame_filter(numbers: &mut Numbers) -> PacketFilter {
+    let mut filter = filter(numbers);
+    for _ in 0..numbers.below(3) {
+        filter = match numbers.below(7) {
+            0 => filter.destination_mac(numbers.pick(&MACS)),
+            1 => filter.source_macs([2, 0, 0, 0, 0, 0], [2, 0, 0, 0, 0, 0x7f]),
+            2 => filter.c_tag_vid(numbers.pick(&VIDS)),
+            3 => filter.s_tag_vid(numbers.pick(&VIDS)),
+            4 => filter.c_tag_pcp_dei(Some(numbers.pick(&[0, 2, 7])), None),
+            5 => filter.s_tag_pcp_dei(None, Some(true)),
+            _ => filter.ethertype(numbers.pick(&[0x0800, 0x86dd, 0x0806])),
+        };
+    }
+    filter
+}
+
+/// A frame of every form: with up to five tags of either kind, of an IP
+/// packet whose EtherType says its family or another, of ARP or of LLDP.
+#[cfg(feature = "ebpf")]
+fn frame(numbers: &mut Numbers) -> Vec<u8> {
+    let mut frame = [numbers.pick(&MACS), numbers.pick(&MACS)].concat();
+    for _ in 0..numbers.pick(&[0, 0, 1, 1, 2, 5]) {
+        let tpid: u16 = numbers.pick(&[0x8100, 0x88a8]);
+        let control = u16::from(numbers.pick(&[0u8, 5, 0xf])) << 12 | numbers.pick(&VIDS);
+        frame.extend(tpid.to_be_bytes());
+        frame.extend(control.to_be_bytes());
+    }
+    let packet = packet(numbers);
+    let (ipv4, ipv6) = (0x0800u16, 0x86ddu16);
+    let (ethertype, payload) = match numbers.below(6) {
+        0 => (0x0806, vec![0; 28]),
+        1 => (0x88cc, vec![0; 32]),
+        2 if packet[0] >> 4 == 4 => (ipv6, packet),
+        2 => (ipv4, packet),
+        _ if packet[0] >> 4 == 4 => (ipv4, packet),
+        _ => (ipv6, packet),
+    };
+    frame.extend(ethertype.to_be_bytes());
+    frame.extend(payload);
+    frame
+}
+
+/// The corpus of frames: 80 short-cuts of the three tunnels of [`TEIDS`],
+/// with filters of every component of IP and of Ethernet, each with 60
+/// frames of every form.
+#[cfg(feature = "ebpf")]
+pub(crate) fn frame_corpus() -> Vec<(Shortcut, Vec<Vec<u8>>)> {
+    let mut numbers = Numbers(0x2545_f491_4f6c_dd1d);
+    let mut lists = Vec::new();
+    for _ in 0..80 {
+        let mut uplink = FilterList::new();
+        for _ in 0..numbers.below(13) {
+            uplink.push(frame_filter(&mut numbers), target(&mut numbers));
+        }
+        if numbers.below(10) < 7 {
+            uplink = uplink.otherwise(target(&mut numbers));
+        }
+        let shortcut = shortcut(uplink);
+        let frames = (0..60).map(|_| frame(&mut numbers)).collect();
+        lists.push((shortcut, frames));
     }
     lists
 }

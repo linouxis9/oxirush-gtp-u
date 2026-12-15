@@ -1,5 +1,6 @@
 //! The eBPF fast path of a gNB's or an eNB's tunnels: TCX programs that carry
-//! the packets of a tunnel between its TUN and the network, in the kernel.
+//! the packets of a tunnel between its TUN and the network, in the kernel,
+//! and the frames of an Ethernet session's TAP.
 //!
 //! [`FastPath`] knows nothing of an [`Endpoint`](crate::Endpoint): the
 //! program drives it with what it gave the endpoint. [`FastPath::add_tun`]
@@ -222,13 +223,14 @@ use std::time::{Duration, Instant};
 
 use aya::maps::{
     Array, ArrayOfMaps, CpuMap, HashMap as Map, IterableMap, Map as AnyMap, MapData, PerCpuArray,
+    ProgramArray,
 };
 use aya::programs::tc::{SchedClassifierLinkId, TcAttachOptions};
 use aya::programs::{LinkOrder, SchedClassifier, TcAttachType, Xdp, XdpMode};
 use aya::{Ebpf, EbpfLoader, Pod};
 
 use crate::RemoteTunnel;
-use crate::filter::matcher::Filter;
+use crate::filter::matcher::{EthernetFilter, Filter};
 use crate::netlink::{LinkEvents, Netlink};
 use crate::path::lock;
 use crate::shortcut::{self, Shortcut};
@@ -237,8 +239,9 @@ mod bound;
 pub use bound::BoundSockets;
 mod layout;
 use layout::{
-    Carried, DISCARD, DOWNLINK_PACKETS, DownlinkKey, Entry, FILTERS, NO_CONTAINER, STATE_NUMBERS,
-    TUNNELS, Target, TunState, UPLINK_DISCARDS, UPLINK_DROPS, UPLINK_OVERSIZED, UPLINK_PACKETS,
+    Carried, DISCARD, DOWNLINK_PACKETS, DownlinkKey, Entry, FILTERS, FRAMES, FrameFilters,
+    NO_CONTAINER, STATE_NUMBERS, TUNNELS, Target, TunState, UPLINK_DISCARDS, UPLINK_DROPS,
+    UPLINK_OVERSIZED, UPLINK_PACKETS,
 };
 
 /// Built from `ebpf/programs.rs` by the crate in `ebpf/` (`ebpf/build.sh`).
@@ -256,6 +259,8 @@ const STAGE_ALIAS: &str = "oxirush-gtp-u fast path stage";
 unsafe impl Pod for TunState {}
 // SAFETY: as above.
 unsafe impl Pod for DownlinkKey {}
+// SAFETY: as above.
+unsafe impl Pod for FrameFilters {}
 
 /// What the programs did with the packets, summed over the CPUs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -381,6 +386,9 @@ struct Shortcuts {
     downlinks: Map<MapData, DownlinkKey, u32>,
     /// `STATES`: the states, by their number.
     states: Map<MapData, u32, TunState>,
+    /// `FRAME_FILTERS`: the Ethernet components of a TAP's filters, by the
+    /// number of its state.
+    frame_filters: Map<MapData, u32, FrameFilters>,
     /// The short-cut TUNs.
     tuns: HashMap<u32, Resolved>,
     /// The TUN of each short-cut tunnel.
@@ -391,7 +399,7 @@ struct Shortcuts {
     /// configuration (RTNL), which each attach of `uplink` holds through a
     /// grace period.
     n3s: HashMap<u32, (u16, usize)>,
-    /// The numbers below `next` that no state has.
+    /// The numbers below `next` that no state has, without [`FRAMES`].
     free: Vec<u32>,
     next: u32,
     /// The states that no map names any longer, which [`reclaim`] deletes
@@ -404,11 +412,16 @@ struct Shortcuts {
 /// The state of a short-cut TUN, and its number in `STATES`.
 #[derive(Clone)]
 struct Resolved {
+    /// With [`FRAMES`] for a TAP.
     number: u32,
+    /// Whether the TUN is a TAP, whose packets are Ethernet frames.
+    frames: bool,
     /// The N3 address of the RAN node, in network order.
     local: [u8; 4],
     tunnels: Vec<Carried>,
     entries: Vec<Entry>,
+    /// The Ethernet components of a TAP's entries, where one has any.
+    ethernet: Option<Box<FrameFilters>>,
     otherwise: Target,
 }
 
@@ -423,12 +436,19 @@ impl Resolved {
             .collect()
     }
 
+    /// The key of TUN `tun` in `UPLINKS`, and the mark of its packets at
+    /// the stage: its index, with [`FRAMES`] for a TAP.
+    fn mark(&self, tun: u32) -> u32 {
+        if self.frames { tun | FRAMES } else { tun }
+    }
+
     /// The state, for TUN `tun`.
     fn state(&self, tun: u32) -> Box<TunState> {
         // SAFETY: plain data of integers and arrays of them, which zeroes
         // make valid.
         let mut state: Box<TunState> = Box::new(unsafe { std::mem::zeroed() });
-        state.tun = tun;
+        state.tun = self.mark(tun);
+        state.ethernet = u8::from(self.ethernet.is_some());
         state.local = self.local;
         state.tunnels = self.tunnels.len() as u8;
         state.filters = self.entries.len() as u8;
@@ -466,8 +486,17 @@ impl Shortcuts {
                 ));
             }
         };
+        let number = if resolved.frames {
+            number | FRAMES
+        } else {
+            number
+        };
         let former = self.tuns.remove(&tun);
         if let Some(former) = &former {
+            // A TAP's former key, where the index was a TUN's.
+            if former.frames != resolved.frames {
+                let _ = self.uplinks.remove(&former.mark(tun));
+            }
             self.forget(&former.tunnels);
             for key in former.keys() {
                 if !keys.contains(&key) && self.owners.remove(&key).is_some() {
@@ -481,8 +510,9 @@ impl Shortcuts {
             *n3 = (tunnel.mtu, n3.1 + 1);
         }
         let state = resolved.state(tun);
+        let (mark, ethernet) = (resolved.mark(tun), resolved.ethernet.clone());
         self.tuns.insert(tun, Resolved { number, ..resolved });
-        let result = self.publish(tun, number, &state, &keys);
+        let result = self.publish(tun, mark, number, &state, ethernet.as_deref(), &keys);
         if result.is_err() {
             self.remove(tun);
         }
@@ -490,14 +520,23 @@ impl Shortcuts {
     }
 
     /// The writes of [`write`](Self::write), in an order in which a packet
-    /// finds no number of a state that is not there yet.
+    /// finds no number of a state that is not there yet, nor a state whose
+    /// Ethernet components are not there yet: of TUN `tun`, whose key in
+    /// `UPLINKS` is `mark`.
     fn publish(
         &mut self,
         tun: u32,
+        mark: u32,
         number: u32,
         state: &TunState,
+        ethernet: Option<&FrameFilters>,
         keys: &[DownlinkKey],
     ) -> io::Result<()> {
+        if let Some(ethernet) = ethernet {
+            self.frame_filters
+                .insert(number, ethernet, 0)
+                .map_err(io::Error::other)?;
+        }
         self.states
             .insert(number, state, 0)
             .map_err(io::Error::other)?;
@@ -508,7 +547,7 @@ impl Shortcuts {
             self.owners.insert(*key, tun);
         }
         self.uplinks
-            .insert(tun, number, 0)
+            .insert(mark, number, 0)
             .map_err(io::Error::other)
     }
 
@@ -518,7 +557,7 @@ impl Shortcuts {
         let Some(resolved) = self.tuns.remove(&tun) else {
             return;
         };
-        let _ = self.uplinks.remove(&tun);
+        let _ = self.uplinks.remove(&resolved.mark(tun));
         for key in resolved.keys() {
             if self.owners.get(&key) == Some(&tun) {
                 self.owners.remove(&key);
@@ -634,7 +673,10 @@ fn reclaim(shortcuts: &Mutex<Shortcuts>, retiring: &std::sync::Condvar, stop: &A
             let mut guard = lock(shortcuts);
             for number in batch {
                 let _ = guard.states.remove(&number);
-                guard.free.push(number);
+                if number & FRAMES != 0 {
+                    let _ = guard.frame_filters.remove(&number);
+                }
+                guard.free.push(number & !FRAMES);
             }
         }
         std::thread::sleep(RECLAIM_EVERY);
@@ -725,6 +767,19 @@ struct Tun {
     /// The number of the `add_tun` that put it on: a TUN that Linux gives
     /// the index of a former one has another.
     added: u64,
+    /// Whether it is a TAP, whose packets are Ethernet frames.
+    frames: bool,
+}
+
+impl Tun {
+    /// The program of its egress.
+    fn program(&self) -> &'static str {
+        if self.frames {
+            "uplink_frame"
+        } else {
+            "uplink"
+        }
+    }
 }
 
 /// The `uplink` program of a TUN.
@@ -829,11 +884,30 @@ impl FastPath {
             .map_max_entries("TARGETS", cpus + 1)
             .load(OBJECT)
             .map_err(|error| other("load the eBPF programs", error))?;
-        for name in ["uplink", "encap", "decap", "deliver"] {
+        for name in [
+            "uplink",
+            "uplink_frame",
+            "encap",
+            "encap_frame",
+            "decap",
+            "deliver",
+        ] {
             program(&mut ebpf, name)?
                 .load()
                 .map_err(|error| other("load the eBPF programs", error))?;
         }
+        // `encap` hands a TAP's frame to `encap_frame`. The map stays with
+        // `ebpf`: Linux empties a map of programs when its last descriptor
+        // in userspace closes.
+        let encap_frame = program(&mut ebpf, "encap_frame")?
+            .fd()
+            .map_err(|error| other("load the eBPF programs", error))?
+            .try_clone()?;
+        let frame_programs = (ebpf.map_mut("FRAME_PROGRAMS"))
+            .ok_or_else(|| io::Error::other("no eBPF map FRAME_PROGRAMS"))?;
+        ProgramArray::try_from(frame_programs)
+            .and_then(|mut programs| programs.set(0, &encap_frame, 0))
+            .map_err(|error| other("load the eBPF programs", error))?;
         if options.steer_downlink {
             xdp(&mut ebpf, "steer")?
                 .load()
@@ -857,11 +931,13 @@ impl FastPath {
         };
         let (uplinks, downlinks) = (map("UPLINKS")?, map("DOWNLINKS")?);
         let (states, stats) = (map("STATES")?, map("STATS")?);
+        let frame_filters = map("FRAME_FILTERS")?;
         let retiring = Arc::new(std::sync::Condvar::new());
         let shortcuts = Arc::new(Mutex::new(Shortcuts {
             uplinks: Map::try_from(uplinks).map_err(io::Error::other)?,
             downlinks: Map::try_from(downlinks).map_err(io::Error::other)?,
             states: Map::try_from(states).map_err(io::Error::other)?,
+            frame_filters: Map::try_from(frame_filters).map_err(io::Error::other)?,
             tuns: HashMap::new(),
             owners: HashMap::new(),
             n3s: HashMap::new(),
@@ -966,7 +1042,8 @@ impl FastPath {
     /// ([`TunPort::index`](crate::tun::TunPort::index), or what
     /// [`Endpoint::attach_tun`](crate::Endpoint::attach_tun) returns): the
     /// programs carry its packets once [`shortcut`](Self::shortcut) gives it
-    /// a tunnel. It returns at once: a thread of the fast path attaches the
+    /// a tunnel. A TAP's packets are its Ethernet frames, which its G-PDUs
+    /// carry whole. It returns at once: a thread of the fast path attaches the
     /// TUN's `uplink` program, after the TUNs added before it, each in about
     /// a grace period of RCU (milliseconds). Until then the TUN's reader
     /// takes its uplink ([`FastPathStats::uplinks_waiting`]). Call it once,
@@ -974,18 +1051,10 @@ impl FastPath {
     ///
     /// # Errors
     ///
-    /// - [`Unsupported`](io::ErrorKind::Unsupported): the device is a TAP
-    ///   ([`Routing::UeEthernet`](crate::tun::Routing::UeEthernet)), whose
-    ///   frames its reader carries.
-    /// - Another error: no device has the index.
+    /// No device has the index.
     pub fn add_tun(&self, tun: u32) -> io::Result<()> {
         let name = name_of(tun)?;
-        if has_frames(&name)? {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!("{name} carries Ethernet frames: the fast path carries a TUN's IP packets"),
-            ));
-        }
+        let frames = has_frames(&name)?;
         let (steering, added) = {
             let mut state = lock(&self.inner.state);
             if state.tuns.contains_key(&tun) {
@@ -999,6 +1068,7 @@ impl FastPath {
                 Tun {
                     uplink: UplinkProgram::Waiting,
                     added,
+                    frames,
                 },
             );
             (state.steering, added)
@@ -1046,11 +1116,14 @@ impl FastPath {
             state.end_shortcut(tun);
             state.tuns.remove(&tun)
         };
-        if let Some(Tun {
-            uplink: UplinkProgram::On(uplink),
-            ..
-        }) = removed
-            && let Ok(program) = program(&mut programs, "uplink")
+        if let Some(
+            tun @ Tun {
+                uplink: UplinkProgram::On(_),
+                ..
+            },
+        ) = removed
+            && let Ok(program) = program(&mut programs, tun.program())
+            && let UplinkProgram::On(uplink) = tun.uplink
         {
             let _ = program.detach(uplink);
         }
@@ -1213,12 +1286,12 @@ impl State {
                 );
             }
         };
-        if !self.tuns.contains_key(&tun) {
+        let Some(frames) = self.tuns.get(&tun).map(|tun| tun.frames) else {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("interface {tun} is not on the fast path"),
             ));
-        }
+        };
         if shortcut.tunnels.len() > TUNNELS {
             return unsupported(format!(
                 "a short-cut of {} tunnels: the fast path carries {TUNNELS} at most",
@@ -1226,14 +1299,23 @@ impl State {
             ));
         }
         // A filter of the downlink alone is never evaluated for the uplink.
-        let entries: Vec<Entry> = (shortcut.uplink.entries().iter())
-            .filter(|(filter, _)| filter.direction().is_uplink())
-            .map(|(filter, target)| Entry {
-                filter: filter.ip_filter(),
+        // A TAP's has its Ethernet components beside, where one has any.
+        let uplink =
+            (shortcut.uplink.entries().iter()).filter(|(filter, _)| filter.direction().is_uplink());
+        let mut entries = Vec::new();
+        let mut ethernet = Vec::new();
+        for (filter, target) in uplink {
+            let (ip, frame) = match frames {
+                true => filter.frame_filter(),
+                false => (filter.ip_filter(), EthernetFilter::default()),
+            };
+            entries.push(Entry {
+                filter: ip,
                 target: target_of(*target),
                 padding: [0; 6],
-            })
-            .collect();
+            });
+            ethernet.push(frame);
+        }
         if entries.len() > FILTERS {
             return unsupported(format!(
                 "a short-cut of {} uplink filters: the fast path carries {FILTERS} at most",
@@ -1264,11 +1346,20 @@ impl State {
         let mut n3s: Vec<u32> = tunnels.iter().map(|tunnel| tunnel.n3).collect();
         n3s.sort_unstable();
         n3s.dedup();
+        let ethernet = (ethernet.iter().any(|filter| filter.components != 0)).then(|| {
+            let mut filters = Box::new(FrameFilters {
+                entry: [EthernetFilter::default(); FILTERS],
+            });
+            filters.entry[..ethernet.len()].copy_from_slice(&ethernet);
+            filters
+        });
         let resolved = Resolved {
             number: 0,
+            frames,
             local: local.ip().octets(),
             tunnels,
             entries,
+            ethernet,
             otherwise: (shortcut.uplink.unmatched())
                 .map_or(target_of(shortcut::Target::Discard), |target| {
                     target_of(*target)
@@ -1844,17 +1935,17 @@ fn attach_uplinks(inner: &Weak<Inner>, to_attach: &std::sync::mpsc::Receiver<(u3
         // `remove_tun` may take it off meanwhile, and `add_tun` put on
         // another TUN of the same index.
         let waits = |state: &State| {
-            state.tuns.get(&tun).is_some_and(|tun| {
-                tun.added == added && matches!(tun.uplink, UplinkProgram::Waiting)
-            })
+            (state.tuns.get(&tun))
+                .filter(|tun| tun.added == added && matches!(tun.uplink, UplinkProgram::Waiting))
+                .map(Tun::program)
         };
-        if !waits(&lock(&inner.state)) {
+        let Some(name) = waits(&lock(&inner.state)) else {
             continue;
-        }
+        };
         let attached = name_of(tun)
-            .and_then(|name| attach(&mut programs, "uplink", &name, TcAttachType::Egress));
+            .and_then(|interface| attach(&mut programs, name, &interface, TcAttachType::Egress));
         let mut state = lock(&inner.state);
-        let waited = waits(&state);
+        let waited = waits(&state).is_some();
         if waited {
             state.waiting -= 1;
         }
@@ -1867,7 +1958,7 @@ fn attach_uplinks(inner: &Weak<Inner>, to_attach: &std::sync::mpsc::Receiver<(u3
             // The program of a TUN that went meanwhile.
             Ok(link) => {
                 drop(state);
-                if let Ok(program) = program(&mut programs, "uplink") {
+                if let Ok(program) = program(&mut programs, name) {
                     let _ = program.detach(link);
                 }
             }
@@ -2697,10 +2788,14 @@ mod tests {
         assert_eq!(u16::from_le_bytes([OBJECT[18], OBJECT[19]]), 247);
         for name in [
             "uplink",
+            "uplink_frame",
             "encap",
+            "encap_frame",
             "decap",
             "UPLINKS",
             "DOWNLINKS",
+            "FRAME_FILTERS",
+            "FRAME_PROGRAMS",
             "STATS",
             "STAGE",
         ] {
@@ -2797,9 +2892,11 @@ mod tests {
     fn resolved(tunnels: Vec<Carried>) -> Resolved {
         Resolved {
             number: 0,
+            frames: false,
             local: [127, 0, 0, 1],
             tunnels,
             entries: Vec::new(),
+            ethernet: None,
             otherwise: target_of(shortcut::Target::Tunnel {
                 index: 0,
                 qfi: Some(9),

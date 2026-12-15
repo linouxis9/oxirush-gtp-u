@@ -133,20 +133,10 @@ impl PacketFilter {
             traffic_class_mask: 0,
             padding: 0,
         };
-        let ethernet = EthernetFilter {
-            destination: [0; 2],
-            source: [0; 2],
-            c_tag_vid: 0,
-            s_tag_vid: 0,
-            ethertype: 0,
-            components: 0,
-            c_tag_pcp_dei: 0,
-            c_tag_pcp_dei_mask: 0,
-            s_tag_pcp_dei: 0,
-            s_tag_pcp_dei_mask: 0,
-            padding: [0; 5],
-        };
-        Self { ip, ethernet }
+        Self {
+            ip,
+            ethernet: EthernetFilter::default(),
+        }
     }
 
     /// The filter's direction.
@@ -168,6 +158,14 @@ impl PacketFilter {
             filter.families = 0;
         }
         filter
+    }
+
+    /// The filter as the eBPF programs compare a TAP's frame with it: its
+    /// components of IP, which read the frame's IP packet, and those of
+    /// Ethernet.
+    #[cfg_attr(not(fast_path), allow(dead_code))]
+    pub(crate) fn frame_filter(&self) -> (Filter, EthernetFilter) {
+        (self.ip, self.ethernet)
     }
 
     /// With the component "IPv4 local address": the UE's address, under

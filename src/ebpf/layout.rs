@@ -1,8 +1,9 @@
 // What the eBPF programs (`programs.rs`, which includes this file) and
 // their loader share: the map layouts and the counters. Both include the
-// filters of `filter/matcher.rs` as `super::Filter`.
+// filters of `filter/matcher.rs` as `super::Filter` and
+// `super::EthernetFilter`.
 
-use super::Filter;
+use super::{EthernetFilter, Filter};
 
 /// The most short-cut TUNs, and the most short-cut tunnels.
 pub const SHORTCUTS: u32 = 65536;
@@ -15,6 +16,12 @@ pub const TUNNELS: usize = 11;
 /// The most uplink filters of a short-cut TUN: twice the 16 that an SMF
 /// may assume for a PDU session (TS 24.501 §6.4.1.2).
 pub const FILTERS: usize = 32;
+/// The bit of a TAP's frames: a TAP carries the Ethernet frames of a UE's
+/// Ethernet session, a TUN IP packets. The key of a TAP in `UPLINKS`, the
+/// mark of its frames at the stage and [`TunState::tun`] are its interface
+/// with this bit, and so are the numbers of its states. An interface's
+/// index and a state's number are below it.
+pub const FRAMES: u32 = 1 << 31;
 /// The tunnel of a [`Target`] that discards the packet.
 pub const DISCARD: u8 = 0xff;
 /// The QFI of a G-PDU without a PDU Session Container (S1-U).
@@ -64,8 +71,9 @@ pub struct Entry {
 #[derive(Clone, Copy)]
 #[repr(C, align(8))]
 pub struct TunState {
-    /// The TUN's interface, which the programs compare with the packet's:
-    /// an element of `UPLINKS` read as another key took it names the state
+    /// The TUN's interface, a TAP's with [`FRAMES`]: the mark of its
+    /// packets at the stage, which the programs compare with the packet's.
+    /// An element of `UPLINKS` read as another key took it names the state
     /// of another TUN.
     pub tun: u32,
     /// The N3 address of the RAN node, in network order.
@@ -75,11 +83,24 @@ pub struct TunState {
     pub filters: u8,
     /// The target of a packet that matches no entry.
     pub otherwise: Target,
-    pub padding: [u8; 4],
+    /// 1 where the uplink filters of a TAP have Ethernet components, which
+    /// map `FRAME_FILTERS` holds by the state's number.
+    pub ethernet: u8,
+    pub padding: [u8; 3],
     pub tunnel: [Carried; TUNNELS],
     pub padding_entries: [u8; 4],
     /// The uplink filters, in the order of the walk.
     pub entry: [Entry; FILTERS],
+}
+
+/// The Ethernet components of the uplink filters of a TAP, in map
+/// `FRAME_FILTERS` by the number of its state, which the loader writes
+/// before the state and deletes with it: those of
+/// [`TunState::entry`]`[i]` in `entry[i]`.
+#[derive(Clone, Copy)]
+#[repr(C, align(8))]
+pub struct FrameFilters {
+    pub entry: [EthernetFilter; FILTERS],
 }
 
 /// The key of map `DOWNLINKS`, whose value is the number of the state of

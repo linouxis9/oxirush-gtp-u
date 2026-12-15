@@ -184,8 +184,14 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   frames `TunPort` and the endpoint carry as they are. It has no address,
   route or rule, and joins the UE's VRF if it is given one. It gets the
   IPv6 settings of a TUN with IPv6 but no link-local address, so that
-  Linux sends nothing through it by itself. `FastPath::add_tun` and
-  `DataPath::create_tun` refuse it with `Unsupported`.
+  Linux sends nothing through it by itself. `DataPath::create_tun` refuses
+  it with `Unsupported`.
+- The fast path carries a TAP: `FastPath::add_tun` takes one, and its
+  G-PDUs carry its frames whole, with the VLAN tag that Linux holds beside
+  a frame put in it. `encap` classes a frame by the components of IP and of
+  Ethernet as `FilterList::uplink_frame` does, and
+  `Shortcut::target_frame` is the class of a frame that the programs leave
+  to the TAP's reader.
 
 ### Changed
 
