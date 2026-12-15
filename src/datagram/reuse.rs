@@ -5,20 +5,8 @@
 
 use std::io;
 use std::mem::size_of;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-
-/// Bind a socket that others of this process may join (`SO_REUSEPORT`) to
-/// `address`, which no socket may hold: the socket binds without
-/// `SO_REUSEPORT`, so that an address that a socket holds is refused as
-/// before, whatever that socket is, and takes `SO_REUSEPORT` once bound.
-/// The first [`member`] that binds its address puts the two in a group.
-pub(crate) fn bind_shared(address: SocketAddr) -> io::Result<UdpSocket> {
-    let socket = UdpSocket::bind(address)?;
-    set_int(&socket, libc::SOL_SOCKET, libc::SO_REUSEPORT, 1)?;
-    socket.set_nonblocking(true)?;
-    Ok(socket)
-}
 
 /// A socket of `address` with `SO_REUSEPORT`, which joins the sockets of
 /// that address that have it, non-blocking.
@@ -161,6 +149,7 @@ pub(crate) fn attach(socket: &impl AsRawFd, program: &[libc::sock_filter]) -> io
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::UdpSocket;
     use crate::Packet;
     use std::time::Duration;
 
@@ -176,19 +165,18 @@ mod tests {
         Some(buffer[..size].to_vec())
     }
 
-    /// An address that a socket holds is refused, and the sockets that join
+    /// A socket without SO_REUSEPORT is refused, and the sockets that join
     /// it get the G-PDUs and the End Marker of a TEID each by the TEID, in
     /// their order, and the first socket every other message.
     #[test]
     fn the_sockets_of_an_address_get_the_g_pdus_of_their_teids() {
-        let first = bind_shared("127.0.0.1:0".parse().unwrap()).unwrap();
+        // A socket that takes SO_REUSEPORT once bound, as an endpoint's.
+        let first = UdpSocket::bind("127.0.0.1:0").unwrap();
         let address = first.local_addr().unwrap();
+        set_int(&first, libc::SOL_SOCKET, libc::SO_REUSEPORT, 1).unwrap();
+        first.set_nonblocking(true).unwrap();
         let refused = UdpSocket::bind(address).unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::AddrInUse);
-        assert_eq!(
-            bind_shared(address).unwrap_err().kind(),
-            io::ErrorKind::AddrInUse
-        );
         let first = OwnedFd::from(first);
         let members: Vec<OwnedFd> = (0..3).map(|_| member(address).unwrap()).collect();
         attach(&first, &by_teid(3)).unwrap();

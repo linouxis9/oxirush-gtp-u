@@ -269,6 +269,7 @@ impl DataPath {
                 format!("the data path reads {local} already"),
             ));
         }
+        endpoint.share()?;
         let sockets: Vec<Arc<OwnedFd>> = (0..self.threads.len())
             .map(|_| socket(local).map(Arc::new))
             .collect::<io::Result<_>>()?;
@@ -1101,6 +1102,27 @@ mod tests {
         packet.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
         packet.extend_from_slice(&[kind, 0, 0, 0, 0, 0, 0, 0]);
         packet
+    }
+
+    /// An endpoint takes no other socket of its address (`SO_REUSEPORT`)
+    /// until a data path reads it.
+    #[test]
+    fn an_endpoint_is_shared_once_a_data_path_reads_it() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (gnb, _received) = crate::Endpoint::bind("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
+            let local = gnb.local_addr().unwrap();
+            let refused = reuse::member(local).unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::AddrInUse);
+            let data_path = DataPath::new().unwrap();
+            data_path.add_endpoint(&gnb).unwrap();
+            reuse::member(local).unwrap();
+        });
     }
 
     /// A thread that ends before the data path is counted, and the

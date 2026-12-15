@@ -254,7 +254,7 @@ impl Endpoint {
     /// # }
     /// ```
     pub async fn bind(address: SocketAddr) -> io::Result<(Self, mpsc::Receiver<ReceivedPacket>)> {
-        let socket = Arc::new(DatagramSocket::bind_with(address, true).await?);
+        let socket = Arc::new(DatagramSocket::bind(address).await?);
         let routes = Arc::new(RouteTable::default());
         let paths = Arc::new(Paths::new());
         let (tx, rx) = mpsc::channel(QUEUE);
@@ -294,6 +294,12 @@ impl Endpoint {
     /// The socket's local address.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.shared.socket.local_addr()
+    }
+
+    /// Let the threads of a data path join the endpoint's socket.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    pub(crate) fn share(&self) -> io::Result<()> {
+        self.shared.socket.share()
     }
 
     /// Where another reader of the endpoint's address sends the datagrams

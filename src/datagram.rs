@@ -104,33 +104,13 @@ impl Replies {
 
 impl DatagramSocket {
     pub(crate) async fn bind(address: SocketAddr) -> io::Result<Self> {
-        Self::bind_with(address, false).await
-    }
-
-    /// Bind as [`bind`](Self::bind) does, with `shared` a socket that the
-    /// threads of a [`DataPath`](crate::data_path::DataPath) can join
-    /// (`SO_REUSEPORT`), where the `tun` feature has one.
-    pub(crate) async fn bind_with(address: SocketAddr, shared: bool) -> io::Result<Self> {
         if address.ip().to_canonical().is_unspecified() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "GTP-U requires a specific bind address",
             ));
         }
-        #[cfg(all(target_os = "linux", feature = "tun"))]
-        let socket = match shared {
-            true => {
-                let socket = reuse::bind_shared(address)?;
-                socket.set_nonblocking(true)?;
-                UdpSocket::from_std(socket)?
-            }
-            false => UdpSocket::bind(address).await?,
-        };
-        #[cfg(not(all(target_os = "linux", feature = "tun")))]
-        let socket = {
-            let _ = shared;
-            UdpSocket::bind(address).await?
-        };
+        let socket = UdpSocket::bind(address).await?;
         let ipv6 = socket.local_addr()?.is_ipv6();
         #[cfg(target_os = "linux")]
         receive_options(&socket, ipv6)?;
@@ -140,6 +120,14 @@ impl DatagramSocket {
             counters: Counters::default(),
             replies: Replies::new(),
         })
+    }
+
+    /// Let the threads of a [`DataPath`](crate::data_path::DataPath) join
+    /// the socket (`SO_REUSEPORT`): a socket of its address that has it
+    /// joins once bound.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    pub(crate) fn share(&self) -> io::Result<()> {
+        reuse::set_int(&self.socket, libc::SOL_SOCKET, libc::SO_REUSEPORT, 1)
     }
 
     pub(crate) fn counters(&self) -> &Counters {

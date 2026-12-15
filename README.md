@@ -697,10 +697,11 @@ fn main() -> std::io::Result<()> {
   may reorder a few packets of a flow, and attaching XDP changes what some
   drivers do: virtio_net turns off the offloads that its host gives it on
   receive, which `ethtool -k` does not show.
-- A `DataPath` binds the address of each endpoint that it carries with
-  `SO_REUSEPORT`, a socket for each of its threads. Another process of the
-  same user can then bind that address and port and take a share of its
-  datagrams. An address that a socket already holds is still refused.
+- `DataPath::add_endpoint` gives the endpoint's socket `SO_REUSEPORT` and
+  binds its address again, a socket for each thread. Another process of
+  the same user can then bind that address and port, take a share of its
+  datagrams, and replace the program that picks their socket. An endpoint
+  without a data path has no `SO_REUSEPORT`.
 - Linux waits for RCU readers twice for each VRF that it removes
   (`vrf_dev_uninit`, drivers/net/vrf.c), even when it removes many at
   once: about 25 ms a VRF, unless the host expedites RCU.

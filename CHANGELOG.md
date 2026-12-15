@@ -144,10 +144,9 @@ All notable changes to `oxirush-gtp-u` are recorded here.
 
 ### Changed
 
-- With the `tun` feature on Linux, an endpoint's socket has
-  `SO_REUSEPORT`, so that the threads of a `DataPath` can join it; an
-  address that a socket holds is still refused, as a plain bind tries it
-  first.
+- `DataPath::add_endpoint` gives the endpoint's socket `SO_REUSEPORT`, so
+  that the data path's threads can join it; an endpoint without a data
+  path has none, and an address that a socket holds is still refused.
 - An endpoint reads the datagrams that wait on its socket 32 at a time, with
   one `recvmmsg` on Linux, where it read one a system call.
 - An endpoint's socket, and the test peer's, ask Linux for a receive buffer
