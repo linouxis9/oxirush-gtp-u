@@ -106,7 +106,16 @@ async fn the_data_path_carries_a_short_cut_tunnel_both_ways() {
             .unwrap();
         assert_eq!(&buffer[..size], index.to_be_bytes());
     }
-    let stats = data_path.stats();
+    // A thread counts a burst once it has written it: the UE may read the
+    // packets first.
+    let mut stats = data_path.stats();
+    for _ in 0..100 {
+        if stats.uplink_packets >= 200 && stats.downlink_packets >= 200 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        stats = data_path.stats();
+    }
     assert!(
         stats.uplink_packets >= 200 && stats.downlink_packets >= 200,
         "{stats:?}"
