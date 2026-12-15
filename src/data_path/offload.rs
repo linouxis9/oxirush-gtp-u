@@ -617,13 +617,17 @@ mod tests {
     #[test]
     fn a_tcp_data_offset_under_five_is_written_as_it_came() {
         for offset in [0u8, 3, 4] {
-            let segments: Vec<Vec<u8>> = (0..2u32)
-                .map(|index| {
-                    let mut segment = tcp(false, 1000 + index * 100, 0x10, &[1; 100]);
-                    segment[32] = offset << 4;
-                    segment
-                })
-                .collect();
+            // Sound, and the second right after the first by the data
+            // offset, so that only that offset keeps them apart.
+            let segment = |sequence| {
+                let mut segment = tcp(false, sequence, 0x10, &[1; 100]);
+                segment[32] = offset << 4;
+                checksum(&mut segment, TCP, 20, 16);
+                segment
+            };
+            let first = segment(1000);
+            let after = first.len() - 20 - usize::from(offset) * 4;
+            let segments = [first, segment(1000 + after as u32)];
             let written = coalesce(&segments, false);
             assert_eq!(written.len(), 2, "{offset}");
             assert_eq!(written[0].1, segments[0]);

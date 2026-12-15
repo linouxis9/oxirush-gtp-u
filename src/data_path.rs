@@ -1641,7 +1641,7 @@ mod tests {
     }
 
     /// A thread that ends before the data path is counted, and the
-    /// endpoint then gets every datagram, which no thread reads.
+    /// endpoint's socket then takes every datagram, which no thread reads.
     #[test]
     fn a_thread_that_ends_is_counted_and_its_datagrams_go_to_the_endpoint() {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1660,7 +1660,7 @@ mod tests {
             let teids: Vec<u32> = (1..=8)
                 .map(|session| gnb.install(1, session, remote, None).unwrap())
                 .collect();
-            // The first thread, whose socket the data path keeps.
+            // The first thread, whose socket closes as it ends.
             data_path.threads[0].send(Command::Fail);
             let deadline = std::time::Instant::now() + Duration::from_secs(3);
             while data_path.stats().threads_ended == 0 {
@@ -1678,7 +1678,10 @@ mod tests {
                     .unwrap();
                 assert_eq!(message.packet.payload, b"after");
             }
-            assert_eq!(data_path.stats().threads_ended, 1);
+            let stats = data_path.stats();
+            assert_eq!(stats.threads_ended, 1);
+            // The endpoint's socket took them, and no thread left them.
+            assert_eq!(stats.downlink_left, 0, "{stats:?}");
         });
     }
 
