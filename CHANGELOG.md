@@ -119,6 +119,8 @@ All notable changes to `oxirush-gtp-u` are recorded here.
 
 ### Changed
 
+- An endpoint reads the datagrams that wait on its socket 32 at a time, with
+  one `recvmmsg` on Linux, where it read one a system call.
 - `InformationElementType::TEID_DATA_I` is named "Tunnel Endpoint
   Identifier Data I", as TS 29.281 table 8.1-1 names it, where it was
   "TEID Data I"; so are the errors about it.

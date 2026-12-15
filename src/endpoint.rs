@@ -12,7 +12,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 use tracing::{debug, trace, warn};
 
 use crate::ReceiveStats;
-use crate::datagram::{DatagramSocket, Received};
+use crate::datagram::{Batch, DatagramSocket, Received};
 #[cfg(all(target_os = "linux", feature = "tun"))]
 use crate::tun::{TunConfig, TunPort};
 use crate::types::Teid;
@@ -704,107 +704,124 @@ async fn receive(
     paths: Arc<Paths>,
     tx: mpsc::Sender<ReceivedPacket>,
 ) -> io::Result<()> {
-    let mut buffer = vec![0; 65536];
+    let mut batch = Batch::new();
     loop {
-        let Some(Received {
-            packet,
-            from,
-            congested_not_ect,
-        }) = socket.receive(&mut buffer).await?
-        else {
-            continue;
-        };
-        trace!(
-            "N3 received {} TEID {:#010x} ({} bytes) from {from}",
-            packet.message_type,
-            packet.teid,
-            packet.payload.len()
-        );
-        let counters = socket.counters();
-        let key = match packet.message_type {
-            MessageType::G_PDU | MessageType::END_MARKER | MessageType::TUNNEL_STATUS => {
-                let found = routes.session(packet.teid);
-                match found {
-                    Some(key) => key,
-                    None if packet.message_type == MessageType::G_PDU => {
-                        debug!(
-                            "N3 G-PDU for unknown TEID {:#010x} from {from}",
-                            packet.teid
-                        );
-                        socket.unknown_teid(packet.teid, from).await;
-                        continue;
-                    }
-                    // TS 29.281 §7.3.2.1 and §7.3.3: ignored.
-                    None => {
-                        counters.ignored_messages.fetch_add(1, Ordering::Relaxed);
-                        debug!(
-                            "N3 {} for unknown TEID {:#010x} from {from}",
-                            packet.message_type, packet.teid
-                        );
-                        continue;
-                    }
-                }
-            }
-            MessageType::ERROR_INDICATION => match routes.error_indication_session(&packet) {
-                Some(key) => key,
-                None => {
-                    counters
-                        .unmatched_error_indications
-                        .fetch_add(1, Ordering::Relaxed);
-                    debug!("N3 Error Indication from {from} matches no tunnel");
-                    continue;
-                }
-            },
-            MessageType::ECHO_RESPONSE if paths.echo_response(&packet, from) => continue,
-            MessageType::SUPPORTED_EXTENSION_HEADERS_NOTIFICATION
-                if paths.notification(&packet, from) =>
-            {
-                continue;
-            }
-            // An Echo Response that answers no request is a duplicate,
-            // which TS 29.281 §11 discards.
-            message_type => {
-                counters.ignored_messages.fetch_add(1, Ordering::Relaxed);
-                debug!("N3 ignored message type {message_type} from {from}");
-                continue;
-            }
-        };
-        if congested_not_ect {
-            socket.congested_not_ect();
-            if routes.first_congested_not_ect(key) {
-                let (ran_id, session_id) = key;
-                warn!(
-                    "N3 tunnel of RAN UE {ran_id} session {session_id}: {from} marked a G-PDU \
-                     Congestion Experienced around a packet that is not ECN-capable, which the \
-                     endpoint drops (RFC 6040 §4.2); the next ones of the tunnel are counted \
-                     (ce_on_not_ect)"
-                );
-            }
-            continue;
+        socket.read(&mut batch).await?;
+        for (datagram, from, outer) in batch.datagrams() {
+            take(&socket, &routes, &paths, &tx, datagram, from, outer).await;
         }
-        // A tunnel's IP packets go to its TUN, if it has one. A G-PDU
-        // without a T-PDU has only its extension headers to give, such as
-        // a frame of a RAN protocol: it goes to the receiver.
-        #[cfg(all(target_os = "linux", feature = "tun"))]
-        let tun = match packet.message_type {
-            MessageType::G_PDU if !packet.payload.is_empty() => routes.tun(key),
-            _ => None,
-        };
-        #[cfg(all(target_os = "linux", feature = "tun"))]
-        if let Some(port) = tun {
-            if let Err(error) = port.send(packet.payload).await {
-                debug!("N3 TUN {} write failed: {error}", port.name());
-            }
-            continue;
-        }
-        let (ran_id, session_id) = key;
-        socket.observe(&tx, || ReceivedPacket {
-            ran_id,
-            session_id,
-            packet: packet.into_owned(),
-            from,
-        });
     }
+}
+
+/// Take a datagram that the socket read: a tunnel's message goes to its TUN
+/// or to the receiver.
+async fn take(
+    socket: &DatagramSocket,
+    routes: &RouteTable,
+    paths: &Paths,
+    tx: &mpsc::Sender<ReceivedPacket>,
+    datagram: &mut [u8],
+    from: SocketAddr,
+    outer: u8,
+) {
+    let Some(Received {
+        packet,
+        from,
+        congested_not_ect,
+    }) = socket.take(datagram, from, outer).await
+    else {
+        return;
+    };
+    trace!(
+        "N3 received {} TEID {:#010x} ({} bytes) from {from}",
+        packet.message_type,
+        packet.teid,
+        packet.payload.len()
+    );
+    let counters = socket.counters();
+    let key = match packet.message_type {
+        MessageType::G_PDU | MessageType::END_MARKER | MessageType::TUNNEL_STATUS => {
+            let found = routes.session(packet.teid);
+            match found {
+                Some(key) => key,
+                None if packet.message_type == MessageType::G_PDU => {
+                    debug!(
+                        "N3 G-PDU for unknown TEID {:#010x} from {from}",
+                        packet.teid
+                    );
+                    socket.unknown_teid(packet.teid, from).await;
+                    return;
+                }
+                // TS 29.281 §7.3.2.1 and §7.3.3: ignored.
+                None => {
+                    counters.ignored_messages.fetch_add(1, Ordering::Relaxed);
+                    debug!(
+                        "N3 {} for unknown TEID {:#010x} from {from}",
+                        packet.message_type, packet.teid
+                    );
+                    return;
+                }
+            }
+        }
+        MessageType::ERROR_INDICATION => match routes.error_indication_session(&packet) {
+            Some(key) => key,
+            None => {
+                counters
+                    .unmatched_error_indications
+                    .fetch_add(1, Ordering::Relaxed);
+                debug!("N3 Error Indication from {from} matches no tunnel");
+                return;
+            }
+        },
+        MessageType::ECHO_RESPONSE if paths.echo_response(&packet, from) => return,
+        MessageType::SUPPORTED_EXTENSION_HEADERS_NOTIFICATION
+            if paths.notification(&packet, from) =>
+        {
+            return;
+        }
+        // An Echo Response that answers no request is a duplicate,
+        // which TS 29.281 §11 discards.
+        message_type => {
+            counters.ignored_messages.fetch_add(1, Ordering::Relaxed);
+            debug!("N3 ignored message type {message_type} from {from}");
+            return;
+        }
+    };
+    if congested_not_ect {
+        socket.congested_not_ect();
+        if routes.first_congested_not_ect(key) {
+            let (ran_id, session_id) = key;
+            warn!(
+                "N3 tunnel of RAN UE {ran_id} session {session_id}: {from} marked a G-PDU \
+                 Congestion Experienced around a packet that is not ECN-capable, which the \
+                 endpoint drops (RFC 6040 §4.2); the next ones of the tunnel are counted \
+                 (ce_on_not_ect)"
+            );
+        }
+        return;
+    }
+    // A tunnel's IP packets go to its TUN, if it has one. A G-PDU
+    // without a T-PDU has only its extension headers to give, such as
+    // a frame of a RAN protocol: it goes to the receiver.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    let tun = match packet.message_type {
+        MessageType::G_PDU if !packet.payload.is_empty() => routes.tun(key),
+        _ => None,
+    };
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    if let Some(port) = tun {
+        if let Err(error) = port.send(packet.payload).await {
+            debug!("N3 TUN {} write failed: {error}", port.name());
+        }
+        return;
+    }
+    let (ran_id, session_id) = key;
+    socket.observe(tx, || ReceivedPacket {
+        ran_id,
+        session_id,
+        packet: packet.into_owned(),
+        from,
+    });
 }
 
 /// Send what Linux routes into a tunnel's TUN as the tunnel's uplink

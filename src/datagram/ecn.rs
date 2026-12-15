@@ -66,7 +66,7 @@ pub(crate) fn congested(datagram: &mut [u8]) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{receive, receive_ecn, send};
+pub(crate) use linux::{Control, address, ecn, receive, receive_ecn, send};
 
 /// The socket's side: the outer ECN field of what it receives, and of what
 /// it sends, by ancillary data.
@@ -108,7 +108,7 @@ mod linux {
     }
 
     /// Room for one control message of an int, aligned as a header.
-    type Control = [u64; 4];
+    pub(crate) type Control = [u64; 4];
 
     /// Receive a datagram into `buffer`: its length, its source and its
     /// outer ECN field.
@@ -145,7 +145,7 @@ mod linux {
     }
 
     /// The ECN field that the control messages of `message` give.
-    fn ecn(message: &libc::msghdr) -> u8 {
+    pub(crate) fn ecn(message: &libc::msghdr) -> u8 {
         let mut ecn = 0;
         // SAFETY: the control messages that recvmsg wrote, within their
         // buffer, read as the macros walk them.
@@ -168,7 +168,7 @@ mod linux {
         ecn
     }
 
-    fn address(name: &libc::sockaddr_storage) -> io::Result<SocketAddr> {
+    pub(crate) fn address(name: &libc::sockaddr_storage) -> io::Result<SocketAddr> {
         match libc::c_int::from(name.ss_family) {
             libc::AF_INET => {
                 // SAFETY: an address of that family.

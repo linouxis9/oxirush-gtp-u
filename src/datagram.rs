@@ -14,7 +14,10 @@ use crate::path::{self, lock};
 use crate::stats::Counters;
 use crate::{MessageType, PORT, Packet, ReceiveStats};
 
+mod batch;
 mod ecn;
+
+pub(crate) use batch::Batch;
 
 /// A datagram that a socket received and that its role takes.
 pub(crate) struct Received<'a> {
@@ -132,31 +135,54 @@ impl DatagramSocket {
                 Err(error) => return Err(error),
             }
         };
+        Ok(self.take(&mut buffer[..size], from, outer).await)
+    }
+
+    /// Read into `batch` the datagrams that wait, at least one; each then
+    /// goes through [`take`](Self::take).
+    pub(crate) async fn read(&self, batch: &mut Batch) -> io::Result<()> {
+        loop {
+            match batch.read(&self.socket).await {
+                Ok(_) => return Ok(()),
+                Err(error) if path::transient(&error) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Take `datagram`, from `from` with outer ECN field `outer`: as
+    /// [`receive`](Self::receive) does after its read.
+    pub(crate) async fn take<'a>(
+        &self,
+        datagram: &'a mut [u8],
+        from: SocketAddr,
+        outer: u8,
+    ) -> Option<Received<'a>> {
         self.counters
             .received_datagrams
             .fetch_add(1, Ordering::Relaxed);
-        let congested_not_ect = outer == ecn::CE && ecn::congested(&mut buffer[..size]);
-        let buffer: &'a [u8] = buffer;
-        let packet = match Packet::decode_borrowed(&buffer[..size]) {
+        let congested_not_ect = outer == ecn::CE && ecn::congested(datagram);
+        let datagram: &'a [u8] = datagram;
+        let packet = match Packet::decode_borrowed(datagram) {
             Ok(packet) => packet,
             Err(error) => {
                 self.counters
                     .malformed_datagrams
                     .fetch_add(1, Ordering::Relaxed);
                 debug!("GTP-U dropped a malformed message from {from}: {error}");
-                path::answer_length_error(self, &buffer[..size], from).await;
-                return Ok(None);
+                path::answer_length_error(self, datagram, from).await;
+                return None;
             }
         };
         if path::answer(self, &packet, from).await {
             self.counters.path_messages.fetch_add(1, Ordering::Relaxed);
-            return Ok(None);
+            return None;
         }
-        Ok(Some(Received {
+        Some(Received {
             packet,
             from: path::canonical(from),
             congested_not_ect,
-        }))
+        })
     }
 
     /// A datagram into `buffer`: its length, its source and its outer ECN
