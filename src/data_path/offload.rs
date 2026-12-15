@@ -223,6 +223,13 @@ pub(super) fn finish(packet: &mut [u8], vnet: Vnet) {
         return;
     }
     let sum = !fold(add(0, &packet[start..]));
+    // A UDP checksum, the one at offset 6, of 0 says that there is none:
+    // the same sum is 0xffff (RFC 768).
+    let sum = if sum == 0 && vnet.csum_offset == 6 {
+        0xffff
+    } else {
+        sum
+    };
     packet[field..field + 2].copy_from_slice(&sum.to_be_bytes());
 }
 
@@ -716,5 +723,28 @@ mod tests {
         };
         assert_eq!(cut(vnet, &partial), std::slice::from_ref(&packet));
         assert_eq!(cut(Vnet::default(), &packet), [packet]);
+        // A UDP datagram whose sum is 0xffff: its checksum is written as
+        // 0xffff, since 0 says that it has none (RFC 768, RFC 8200 §8.1).
+        let mut partial = udp(&[0, 0]);
+        let sum = fold(pseudo(&partial, UDP, partial.len() - 20));
+        partial[26..28].copy_from_slice(&sum.to_be_bytes());
+        let word = 0xffff - fold(add(0, &partial[20..]));
+        partial[28..30].copy_from_slice(&word.to_be_bytes());
+        let finished = cut(vnet, &partial);
+        assert_eq!(finished[0][26..28], [0xff, 0xff]);
+        // A TCP segment's stays 0, which a TCP checksum may be.
+        let mut segment = tcp(false, 1000, 0x10, &[0, 0]);
+        let sum = fold(pseudo(&segment, TCP, segment.len() - 20));
+        segment[36..38].copy_from_slice(&sum.to_be_bytes());
+        let word = 0xffff - fold(add(0, &segment[20..]));
+        let end = segment.len();
+        segment[end - 2..].copy_from_slice(&word.to_be_bytes());
+        let vnet = Vnet {
+            flags: NEEDS_CSUM,
+            csum_start: 20,
+            csum_offset: 16,
+            ..Vnet::default()
+        };
+        assert_eq!(cut(vnet, &segment)[0][36..38], [0, 0]);
     }
 }
