@@ -203,14 +203,14 @@ mod tests {
         assert!(got >= default.unwrap());
     }
 
-    /// One read takes every datagram that waits, up to `DATAGRAMS`, each
-    /// whole with its source, in the order that they came.
+    /// One read takes every datagram that waits, up to `DATAGRAMS`, an empty
+    /// one too, each whole with its source, in the order that they came.
     #[tokio::test]
     async fn a_read_takes_the_datagrams_that_wait_in_their_order() {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let to = socket.local_addr().unwrap();
-        let sizes = [1, 1400, 9000, 65507, 3];
+        let sizes = [1, 1400, 0, 9000, 65507, 3];
         for (index, size) in sizes.iter().enumerate() {
             peer.send_to(&vec![index as u8; *size], to).await.unwrap();
         }
