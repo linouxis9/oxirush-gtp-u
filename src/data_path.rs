@@ -82,7 +82,7 @@ use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread::JoinHandle;
 
 use tokio::sync::mpsc as channel;
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 mod offload;
 
@@ -126,6 +126,10 @@ pub struct DataPathStats {
     pub left_drops: u64,
     /// Packets that a TUN or a socket did not take.
     pub errors: u64,
+    /// Threads that ended before the data path, by a fault that the log
+    /// names. The endpoints then get every datagram, but the queues of the
+    /// TUNs that such a thread read are no longer read.
+    pub threads_ended: u64,
 }
 
 #[derive(Default)]
@@ -138,6 +142,7 @@ struct Counters {
     downlink_joined: AtomicU64,
     left_drops: AtomicU64,
     errors: AtomicU64,
+    threads_ended: AtomicU64,
 }
 
 fn add(counter: &AtomicU64, count: u64) {
@@ -180,6 +185,9 @@ enum Command {
     },
     RemoveTun(u32),
     Stop,
+    /// A fault of the thread, which a test makes.
+    #[cfg(test)]
+    Fail,
 }
 
 struct Thread {
@@ -397,6 +405,7 @@ impl DataPath {
             downlink_joined: c.downlink_joined.load(Ordering::Relaxed),
             left_drops: c.left_drops.load(Ordering::Relaxed),
             errors: c.errors.load(Ordering::Relaxed),
+            threads_ended: c.threads_ended.load(Ordering::Relaxed),
         }
     }
 }
@@ -468,6 +477,28 @@ struct Worker {
     lengths: Vec<usize>,
     messages: Vec<Message>,
     coalescer: offload::Coalescer,
+    /// Whether the data path stopped the thread: a thread that ends
+    /// otherwise is counted, and gives the endpoints every datagram.
+    stopped: bool,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if self.stopped {
+            return;
+        }
+        add(&self.counters.threads_ended, 1);
+        // The program of a group is any socket's of it to set.
+        for (socket, _) in self.sockets.iter().flatten() {
+            if let Err(error) = reuse::attach(&**socket, &reuse::to_first()) {
+                warn!("data path thread: {error}");
+            }
+        }
+        error!(
+            "a thread of the data path ended: the endpoints get every datagram, and the TUN \
+             queues that it read are no longer read (threads_ended)"
+        );
+    }
 }
 
 /// A datagram, or the G-PDUs of one send (`UDP_SEGMENT`), of the uplink.
@@ -540,6 +571,7 @@ impl Worker {
             lengths: Vec::new(),
             messages: Vec::new(),
             coalescer: offload::Coalescer::new(),
+            stopped: false,
         };
         worker.watch(worker.wake.as_raw_fd(), WAKE)?;
         let handle = std::thread::Builder::new()
@@ -657,7 +689,12 @@ impl Worker {
                     );
                 }
                 Command::RemoveTun(index) => self.remove_tun(index),
-                Command::Stop => return false,
+                Command::Stop => {
+                    self.stopped = true;
+                    return false;
+                }
+                #[cfg(test)]
+                Command::Fail => panic!("a fault that a test makes"),
             }
         }
         true
@@ -1035,6 +1072,7 @@ mod tests {
     use super::*;
     use crate::ip;
     use std::net::{Ipv6Addr, SocketAddrV4};
+    use std::time::Duration;
 
     fn ipv4(protocol: u8, kind: u8) -> Vec<u8> {
         let from = SocketAddrV4::new([198, 18, 0, 1].into(), 9);
@@ -1051,6 +1089,48 @@ mod tests {
         packet.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
         packet.extend_from_slice(&[kind, 0, 0, 0, 0, 0, 0, 0]);
         packet
+    }
+
+    /// A thread that ends before the data path is counted, and the
+    /// endpoint then gets every datagram, which no thread reads.
+    #[test]
+    fn a_thread_that_ends_is_counted_and_its_datagrams_go_to_the_endpoint() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (gnb, mut received) = crate::Endpoint::bind("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
+            let local = gnb.local_addr().unwrap();
+            let data_path = DataPath::new().unwrap();
+            data_path.add_endpoint(&gnb).unwrap();
+            let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let remote = crate::RemoteTunnel::new(peer.local_addr().unwrap(), 0x3001);
+            let teids: Vec<u32> = (1..=8)
+                .map(|session| gnb.install(1, session, remote, None).unwrap())
+                .collect();
+            // The first thread, whose socket the data path keeps.
+            data_path.threads[0].send(Command::Fail);
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while data_path.stats().threads_ended == 0 {
+                assert!(std::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            for teid in &teids {
+                let g_pdu = Packet::g_pdu(*teid, b"after".to_vec());
+                peer.send_to(&g_pdu.encode().unwrap(), local).unwrap();
+            }
+            for _ in &teids {
+                let message = tokio::time::timeout(Duration::from_secs(3), received.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(message.packet.payload, b"after");
+            }
+            assert_eq!(data_path.stats().threads_ended, 1);
+        });
     }
 
     /// The data path carries what `decap` carries and leaves the rest.
