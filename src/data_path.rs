@@ -482,6 +482,12 @@ fn forget(tables: &mut Tables, tun: u32) {
 fn socket(local: SocketAddr) -> io::Result<OwnedFd> {
     let socket = reuse::member(local)?;
     crate::datagram::receive_options(&socket, local.is_ipv6())?;
+    // Room for the sends of a burst of the uplink: 8 MiB where the process
+    // may have it (SO_SNDBUFFORCE), else what the host allows.
+    let size = (8 << 20) as libc::c_int;
+    if reuse::set_int(&socket, libc::SOL_SOCKET, libc::SO_SNDBUFFORCE, size).is_err() {
+        reuse::set_int(&socket, libc::SOL_SOCKET, libc::SO_SNDBUF, size)?;
+    }
     Ok(socket)
 }
 
@@ -1034,6 +1040,7 @@ fn send(
         }
     }
     let (mut next, mut went, mut lost) = (0, 0, 0);
+    let mut waited = false;
     while next < count {
         // SAFETY: the messages point to buffers that outlive the call.
         let sent = unsafe {
@@ -1044,15 +1051,81 @@ fn send(
                 0,
             )
         };
-        // A message that Linux refused is lost, and the next ones go.
-        let (sent, gone) = match usize::try_from(sent) {
-            Ok(sent) if sent > 0 => (sent, &mut went),
-            _ => (1, &mut lost),
+        if let Ok(sent) = usize::try_from(sent)
+            && sent > 0
+        {
+            went += (messages[next..next + sent].iter())
+                .map(|message| message.count)
+                .sum::<usize>();
+            next += sent;
+            waited = false;
+            continue;
+        }
+        let message = &messages[next];
+        match io::Error::last_os_error().raw_os_error() {
+            // The socket's buffer is full: it waits for room once.
+            Some(libc::EAGAIN | libc::ENOBUFS) if !waited => {
+                waited = true;
+                let mut ready = libc::pollfd {
+                    fd: socket,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                // SAFETY: one pollfd, which the call writes.
+                unsafe { libc::poll(&raw mut ready, 1, 10) };
+                continue;
+            }
+            // G-PDUs larger than the path's MTU, which Linux sends one by
+            // one, in fragments, but not together.
+            Some(libc::EINVAL | libc::EMSGSIZE) if message.segment != 0 => {
+                let header = &mut headers[next].msg_hdr;
+                let segment = usize::from(message.segment);
+                let (one, none) = apart(socket, header, segment, message.ecn != 0);
+                went += one;
+                lost += none;
+            }
+            // A message that Linux refused is lost, and the next ones go.
+            _ => lost += message.count,
+        }
+        next += 1;
+        waited = false;
+    }
+    (went, lost)
+}
+
+/// Send the G-PDUs of `header`, of `segment` octets but for the last, one
+/// by one, with its ECN field where it has one (`ecn`), the first of its
+/// control messages: those that went, and those that did not.
+#[allow(unsafe_code)]
+fn apart(socket: RawFd, header: &mut libc::msghdr, segment: usize, ecn: bool) -> (usize, usize) {
+    // SAFETY: the message's one part, filled by `send`, whose bytes
+    // outlive the call.
+    let bytes = unsafe {
+        let part = *header.msg_iov;
+        std::slice::from_raw_parts(part.iov_base.cast::<u8>(), part.iov_len)
+    };
+    // The ECN field alone, without UDP_SEGMENT, which comes after it.
+    if ecn {
+        // SAFETY: a size computation.
+        header.msg_controllen =
+            unsafe { libc::CMSG_SPACE(size_of::<libc::c_int>() as u32) } as usize;
+    } else {
+        header.msg_control = std::ptr::null_mut();
+        header.msg_controllen = 0;
+    }
+    let (mut went, mut lost) = (0, 0);
+    for chunk in bytes.chunks(segment) {
+        let mut one = libc::iovec {
+            iov_base: chunk.as_ptr().cast_mut().cast(),
+            iov_len: chunk.len(),
         };
-        *gone += (messages[next..next + sent].iter())
-            .map(|message| message.count)
-            .sum::<usize>();
-        next += sent;
+        header.msg_iov = &raw mut one;
+        // SAFETY: a header whose name, part and control outlive the call.
+        if unsafe { libc::sendmsg(socket, header, 0) } < 0 {
+            lost += 1;
+        } else {
+            went += 1;
+        }
     }
     (went, lost)
 }

@@ -256,6 +256,21 @@ async fn an_end_marker_comes_after_the_g_pdus_of_its_tunnel() {
 #[tokio::test]
 #[ignore = "needs CAP_NET_ADMIN"]
 async fn a_tcp_stream_crosses_the_data_path_both_ways() {
+    tcp_stream(None).await;
+}
+
+/// A TCP stream through a TUN whose MTU is larger than what fits one G-PDU
+/// on N3: Linux refuses the sends of several G-PDUs (`UDP_SEGMENT`) larger
+/// than its path's MTU, and the data path sends them one by one, which
+/// Linux fragments. The stream arrives byte for byte.
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN"]
+async fn a_tcp_stream_crosses_a_tun_larger_than_n3() {
+    tcp_stream(Some(1500)).await;
+}
+
+/// 4 MiB each way through a TUN of the MTU that fits N3, or `tun_mtu`.
+async fn tcp_stream(tun_mtu: Option<u32>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     isolate();
     let upf_namespace = downlink::n3_veth("1500");
@@ -287,7 +302,7 @@ async fn a_tcp_stream_crosses_the_data_path_both_ways() {
         },
     );
     upf.attach_tun(remote.teid, n6).unwrap();
-    let mtu = gnb.tun_mtu(1, 1).unwrap();
+    let mtu = tun_mtu.unwrap_or(gnb.tun_mtu(1, 1).unwrap());
     let routing = Routing::UeVrf {
         vrf: Vrf::create("oxr1", 29100).unwrap(),
         addresses: Addresses::ipv4(downlink::UE),
@@ -341,9 +356,9 @@ async fn a_tcp_stream_crosses_the_data_path_both_ways() {
     server.await.unwrap();
     let stats = data_path.stats();
     assert_eq!((stats.errors, stats.left_drops), (0, 0), "{stats:?}");
-    // 4 MiB each way, in G-PDUs of at most 1,456 octets of packet.
+    // 4 MiB each way, in G-PDUs of at most 1,500 octets of packet.
     assert!(
-        stats.uplink_packets > 2800 && stats.downlink_packets > 2800,
+        stats.uplink_packets > 2700 && stats.downlink_packets > 2700,
         "{stats:?}"
     );
     // Linux joined segments of the uplink, and the data path those of the
