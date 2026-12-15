@@ -16,8 +16,15 @@ use crate::{MessageType, PORT, Packet, ReceiveStats};
 
 mod batch;
 mod ecn;
+#[cfg(all(target_os = "linux", feature = "tun"))]
+#[allow(unsafe_code)]
+pub(crate) mod reuse;
 
 pub(crate) use batch::Batch;
+#[cfg(all(target_os = "linux", feature = "tun"))]
+pub(crate) use batch::DATAGRAMS;
+#[cfg(all(target_os = "linux", feature = "tun"))]
+pub(crate) use ecn::{CE, congested, of as ecn_of};
 
 /// A datagram that a socket received and that its role takes.
 pub(crate) struct Received<'a> {
@@ -27,6 +34,16 @@ pub(crate) struct Received<'a> {
     /// ECN-capable, which the role drops once it has found its tunnel
     /// (RFC 6040 §4.2).
     pub(crate) congested_not_ect: bool,
+}
+
+/// Have `socket` give the outer ECN field of each datagram, and a large
+/// receive buffer.
+#[cfg(target_os = "linux")]
+pub(crate) fn receive_options(socket: &impl std::os::fd::AsRawFd, ipv6: bool) -> io::Result<()> {
+    ecn::receive_ecn(socket, ipv6)?;
+    let size = batch::receive_buffer(socket)?;
+    debug!("GTP-U socket: a receive buffer of {size} octets");
+    Ok(())
 }
 
 /// The socket and protocol processing, without a role's registry or task owner.
@@ -87,21 +104,36 @@ impl Replies {
 
 impl DatagramSocket {
     pub(crate) async fn bind(address: SocketAddr) -> io::Result<Self> {
+        Self::bind_with(address, false).await
+    }
+
+    /// Bind as [`bind`](Self::bind) does, with `shared` a socket that the
+    /// threads of a [`DataPath`](crate::data_path::DataPath) can join
+    /// (`SO_REUSEPORT`), where the `tun` feature has one.
+    pub(crate) async fn bind_with(address: SocketAddr, shared: bool) -> io::Result<Self> {
         if address.ip().to_canonical().is_unspecified() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "GTP-U requires a specific bind address",
             ));
         }
-        let socket = UdpSocket::bind(address).await?;
+        #[cfg(all(target_os = "linux", feature = "tun"))]
+        let socket = match shared {
+            true => {
+                let socket = reuse::bind_shared(address)?;
+                socket.set_nonblocking(true)?;
+                UdpSocket::from_std(socket)?
+            }
+            false => UdpSocket::bind(address).await?,
+        };
+        #[cfg(not(all(target_os = "linux", feature = "tun")))]
+        let socket = {
+            let _ = shared;
+            UdpSocket::bind(address).await?
+        };
         let ipv6 = socket.local_addr()?.is_ipv6();
         #[cfg(target_os = "linux")]
-        ecn::receive_ecn(&socket, ipv6)?;
-        #[cfg(target_os = "linux")]
-        {
-            let size = batch::receive_buffer(&socket)?;
-            debug!("GTP-U socket {address}: a receive buffer of {size} octets");
-        }
+        receive_options(&socket, ipv6)?;
         Ok(Self {
             socket,
             ipv6,

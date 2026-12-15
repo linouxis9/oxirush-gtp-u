@@ -24,11 +24,10 @@ use tokio::net::{TcpListener, TcpSocket, UdpSocket};
 use tokio::process::Command;
 use tokio::time::timeout;
 
+mod downlink;
+use downlink::{N6, SERVER6, UE, UE6, checksummed, fragments, ipv6, udp6};
+
 const SECOND: Duration = Duration::from_secs(3);
-/// An N6 address of the namespace: Linux answers for it.
-const N6: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
-const UE: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
-const UE6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0x18, 0, 0, 0, 0, 2);
 const UPF: &str = "127.0.0.8:2152";
 
 /// Move this thread, and the processes it starts, to a new network
@@ -421,42 +420,6 @@ fn incoming_cpu(socket: &UdpSocket) -> libc::c_int {
     };
     assert_eq!(status, 0, "{}", io::Error::last_os_error());
     cpu
-}
-
-/// IPv6 packet `packet` as two fragments with identification `id`
-/// (RFC 8200 §4.5): the first `first` octets of its payload, a multiple of
-/// 8, and the rest.
-fn fragments(packet: &[u8], first: usize, id: u32) -> [Vec<u8>; 2] {
-    let (header, payload) = packet.split_at(40);
-    let address = |at: usize| Ipv6Addr::from(<[u8; 16]>::try_from(&header[at..at + 16]).unwrap());
-    let fragment = |offset: usize, more: bool, part: &[u8]| {
-        let mut fragment = vec![header[6], 0];
-        fragment.extend_from_slice(&(offset as u16 | u16::from(more)).to_be_bytes());
-        fragment.extend_from_slice(&id.to_be_bytes());
-        fragment.extend_from_slice(part);
-        ipv6(address(8), address(24), 44, &fragment)
-    };
-    [
-        fragment(0, true, &payload[..first]),
-        fragment(first, false, &payload[first..]),
-    ]
-}
-
-/// The two fragments of the IPv4 `packet`, the first with `first` octets of
-/// its payload.
-fn fragments4(packet: &[u8], first: usize) -> [Vec<u8>; 2] {
-    let (header, payload) = packet.split_at(20);
-    let fragment = |offset: usize, more: bool, part: &[u8]| {
-        let mut fragment = [header, part].concat();
-        fragment[2..4].copy_from_slice(&((20 + part.len()) as u16).to_be_bytes());
-        let field = (offset / 8) as u16 | if more { 0x2000 } else { 0 };
-        fragment[6..8].copy_from_slice(&field.to_be_bytes());
-        checksummed(fragment)
-    };
-    [
-        fragment(0, true, &payload[..first]),
-        fragment(first, false, &payload[first..]),
-    ]
 }
 
 /// The test UPF with a session whose N6 is a TUN of the namespace.
@@ -863,87 +826,7 @@ async fn only_plain_g_pdus_of_short_cut_tunnels_leave_userspace() {
     add_tun(&fast_path, port.index());
     shortcut(&fast_path, &gnb, (1, 1), remote, Some(9), port.index()).unwrap();
 
-    let inner = ip::udp(SocketAddrV4::new(N6, 9), SocketAddrV4::new(UE, 9), b"x").unwrap();
-    // What `decap` reads of an ICMP Echo Reply: protocol 1, and type 0 where
-    // the source port of a UDP datagram is.
-    let udp = ip::udp(SocketAddrV4::new(N6, 0), SocketAddrV4::new(UE, 0), b"ping");
-    let mut echo_reply = udp.unwrap();
-    echo_reply[9] = 1;
-    let echo_reply = checksummed(echo_reply);
-    // An ICMP message in two fragments, the second of which begins with 7
-    // where the first has the type.
-    let udp = ip::udp(SocketAddrV4::new(N6, 0), SocketAddrV4::new(UE, 0), &[7; 24]);
-    let mut long = udp.unwrap();
-    long[9] = 1;
-    let icmp = fragments4(&checksummed(long), 16);
-    let mut sequenced = Packet::downlink(teid, 9, inner.clone());
-    sequenced.sequence = Some(7);
-    // In IPv6: the ICMPv6 Echo Reply, Router Solicitation and Router
-    // Advertisement, for `ping` and the words of a router; a packet with an
-    // extension header, which may hide one of them; and a fragment of an
-    // ICMPv6 message, or of a packet that begins with an extension header.
-    let n6 = *SERVER6.ip();
-    let icmpv6 = |kind: u8| ipv6(n6, UE6, 58, &[kind, 0, 0, 0, 0, 0, 0, 0]);
-    let behind = |next: u8| ipv6(n6, UE6, next, &[58, 0, 0, 0, 0, 0, 0, 0, 129, 0, 0, 0]);
-    let echo = ipv6(
-        n6,
-        UE6,
-        58,
-        &[129, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-    );
-    // A Destination Options header, with a PadN option, before an Echo Reply.
-    let options = ipv6(
-        n6,
-        UE6,
-        60,
-        &[58, 0, 1, 4, 0, 0, 0, 0, 129, 0, 0, 0, 0, 0, 0, 0],
-    );
-    for (what, packet) in [
-        ("another tunnel", Packet::downlink(other, 9, inner.clone())),
-        ("an Echo Reply", Packet::downlink(teid, 9, echo_reply)),
-        (
-            "the first fragment of an ICMP message",
-            Packet::downlink(teid, 9, icmp[0].clone()),
-        ),
-        (
-            "the last fragment of an ICMP message",
-            Packet::downlink(teid, 9, icmp[1].clone()),
-        ),
-        (
-            "an ICMPv6 Echo Reply",
-            Packet::downlink(teid, 9, icmpv6(129)),
-        ),
-        (
-            "a Router Solicitation",
-            Packet::downlink(teid, 9, icmpv6(133)),
-        ),
-        (
-            "a Router Advertisement",
-            Packet::downlink(teid, 9, icmpv6(134)),
-        ),
-        (
-            "a Hop-by-Hop Options header",
-            Packet::downlink(teid, 9, behind(0)),
-        ),
-        ("a Routing header", Packet::downlink(teid, 9, behind(43))),
-        (
-            "the first fragment of an Echo Reply",
-            Packet::downlink(teid, 9, fragments(&echo, 8, 1)[0].clone()),
-        ),
-        (
-            "the last fragment of an Echo Reply",
-            Packet::downlink(teid, 9, fragments(&echo, 8, 1)[1].clone()),
-        ),
-        (
-            "a fragment that begins with a Destination Options header",
-            Packet::downlink(teid, 9, fragments(&options, 8, 2)[0].clone()),
-        ),
-        (
-            "a Destination Options header",
-            Packet::downlink(teid, 9, behind(60)),
-        ),
-        ("an End Marker", Packet::end_marker(other)),
-    ] {
+    for (what, packet) in downlink::left(teid, other) {
         peer.send_to(&packet.encode().unwrap(), gnb.local_addr().unwrap())
             .await
             .unwrap();
@@ -951,35 +834,16 @@ async fn only_plain_g_pdus_of_short_cut_tunnels_leave_userspace() {
         assert!(seen.is_ok(), "{what} did not reach userspace");
     }
     assert_eq!(fast_path.stats().downlink_packets, 0);
-    // With a sequence number, as without, and in IPv6: the kernel delivers
-    // it, an ICMPv6 Echo Request too, and the fragments of a UDP datagram,
-    // in IPv4 and in IPv6.
-    let source = SocketAddrV6::new(n6, 9, 0, 0);
-    let inner6 = udp6(source, SocketAddrV6::new(UE6, 9, 0, 0), b"x");
-    let [first, last] = fragments(
-        &udp6(source, SocketAddrV6::new(UE6, 9, 0, 0), &[6; 24]),
-        16,
-        3,
-    );
-    let udp = ip::udp(SocketAddrV4::new(N6, 9), SocketAddrV4::new(UE, 9), &[6; 24]);
-    let [first4, last4] = fragments4(&udp.unwrap(), 16);
-    for packet in [
-        sequenced,
-        Packet::g_pdu(teid, inner),
-        Packet::g_pdu(teid, inner6),
-        Packet::g_pdu(teid, icmpv6(128)),
-        Packet::g_pdu(teid, first),
-        Packet::g_pdu(teid, last),
-        Packet::g_pdu(teid, first4),
-        Packet::g_pdu(teid, last4),
-    ] {
+    let carried = downlink::carried(teid);
+    let count = carried.len() as u64;
+    for packet in carried {
         peer.send_to(&packet.encode().unwrap(), gnb.local_addr().unwrap())
             .await
             .unwrap();
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(received.try_recv().is_err());
-    assert_eq!(fast_path.stats().downlink_packets, 8);
+    assert_eq!(fast_path.stats().downlink_packets, count);
 
     // A TUN with a longer MTU than a veth's default: its packets cross the
     // stage all the same.
@@ -1425,73 +1289,12 @@ fn inject_on(name: &CStr, frame: &[u8]) {
     assert_eq!(sent, frame.len() as isize, "send a frame: {error}");
 }
 
-/// The checksum of the IPv4 header at the start of `packet`, set.
-fn checksummed(mut packet: Vec<u8>) -> Vec<u8> {
-    packet[10..12].fill(0);
-    let sum = packet[..20]
-        .chunks(2)
-        .map(|word| u32::from(u16::from_be_bytes([word[0], word[1]])))
-        .sum::<u32>();
-    let sum = (sum & 0xffff) + (sum >> 16);
-    let sum = !((sum & 0xffff) + (sum >> 16)) as u16;
-    packet[10..12].copy_from_slice(&sum.to_be_bytes());
-    packet
-}
-
-/// A server of the data network, in IPv6.
-const SERVER6: SocketAddrV6 =
-    SocketAddrV6::new(Ipv6Addr::new(0x2001, 0xdb8, 0x113, 0, 0, 0, 0, 9), 9, 0, 0);
-
-/// An IPv6 packet from `source` to `destination` with `next` header and
-/// `payload`, and a hop limit of 64.
-fn ipv6(source: Ipv6Addr, destination: Ipv6Addr, next: u8, payload: &[u8]) -> Vec<u8> {
-    let mut packet = vec![0x60, 0, 0, 0];
-    packet.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-    packet.extend_from_slice(&[next, 64]);
-    packet.extend_from_slice(&source.octets());
-    packet.extend_from_slice(&destination.octets());
-    packet.extend_from_slice(payload);
-    packet
-}
-
 /// An IPv6 packet with the flow label that Linux gives a flow zeroed.
 fn unlabelled(packet: &[u8]) -> Vec<u8> {
     let mut packet = packet.to_vec();
     packet[1] &= 0xf0;
     packet[2..4].fill(0);
     packet
-}
-
-/// A UDP datagram in IPv6, with its checksum, as Linux sends it but for the
-/// flow label.
-fn udp6(source: SocketAddrV6, destination: SocketAddrV6, payload: &[u8]) -> Vec<u8> {
-    let length = (8 + payload.len()) as u16;
-    let mut udp = Vec::new();
-    udp.extend_from_slice(&source.port().to_be_bytes());
-    udp.extend_from_slice(&destination.port().to_be_bytes());
-    udp.extend_from_slice(&length.to_be_bytes());
-    udp.extend_from_slice(&[0, 0]);
-    udp.extend_from_slice(payload);
-    // RFC 8200 §8.1: over the pseudo-header of the two addresses, the
-    // length and the next header.
-    let mut words = Vec::new();
-    words.extend_from_slice(&source.ip().octets());
-    words.extend_from_slice(&destination.ip().octets());
-    words.extend_from_slice(&u32::from(length).to_be_bytes());
-    words.extend_from_slice(&[0, 0, 0, 17]);
-    words.extend_from_slice(&udp);
-    if words.len() % 2 == 1 {
-        words.push(0);
-    }
-    let sum = words
-        .chunks(2)
-        .map(|word| u32::from(u16::from_be_bytes([word[0], word[1]])))
-        .sum::<u32>();
-    let sum = (sum & 0xffff) + (sum >> 16);
-    let sum = !((sum & 0xffff) + (sum >> 16)) as u16;
-    let sum = if sum == 0 { 0xffff } else { sum };
-    udp[6..8].copy_from_slice(&sum.to_be_bytes());
-    ipv6(*source.ip(), *destination.ip(), 17, &udp)
 }
 
 /// `decap` checks the outer IPv4 header as Linux does before it delivers a

@@ -250,6 +250,9 @@ struct Inner {
     routing: RoutingLease,
     device: TunDevice,
     index: u32,
+    /// What a [`DataPath`](crate::data_path::DataPath) that reads the TUN
+    /// leaves to the port's reader.
+    left: Option<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Vec<u8>>>>,
 }
 
 impl Drop for Inner {
@@ -274,6 +277,17 @@ impl TunPort {
     ///
     /// Outside a Tokio runtime.
     pub fn create(config: TunConfig) -> io::Result<Self> {
+        Self::create_with(config, 1, None)
+    }
+
+    /// Create the TUN with `queues` queues, whose reader gets the packets of
+    /// `left` in place of the TUN's own, as
+    /// [`create`](Self::create) does.
+    pub(crate) fn create_with(
+        config: TunConfig,
+        queues: usize,
+        left: Option<tokio::sync::mpsc::Receiver<Vec<u8>>>,
+    ) -> io::Result<Self> {
         routing::validate(&config)?;
         let names: Vec<&str> = [Some(&*config.name), config.altname.as_deref()]
             .into_iter()
@@ -281,7 +295,7 @@ impl TunPort {
             .collect();
         retire::clear(&names, Some(routing::table_of(&config.routing)));
         let mut netlink = Netlink::new()?;
-        let mut device = TunDevice::create(&config.name)?;
+        let mut device = TunDevice::create(&config.name, queues)?;
         let mut index = netlink.index_of(&config.name)?;
         // A TUN on a chain that the fast path keeps goes, and Linux gives
         // the next one the next free index.
@@ -293,7 +307,7 @@ impl TunPort {
             // this one starts may hold its descriptor for a while.
             netlink.delete_link(index)?;
             drop(device);
-            device = TunDevice::create(&config.name)?;
+            device = TunDevice::create(&config.name, queues)?;
             index = netlink.index_of(&config.name)?;
         }
         let routing = RoutingLease::create(config, netlink, index, device.fd())?;
@@ -302,8 +316,22 @@ impl TunPort {
                 routing,
                 device,
                 index,
+                left: left.map(tokio::sync::Mutex::new),
             }),
         })
+    }
+
+    /// The descriptors of the TUN's queues, the device's first.
+    pub(crate) fn queues(&self) -> Vec<std::os::fd::RawFd> {
+        use std::os::fd::AsRawFd;
+        let first = self.inner.device.fd().as_raw_fd();
+        let others = self
+            .inner
+            .device
+            .queues()
+            .iter()
+            .map(|queue| queue.as_raw_fd());
+        std::iter::once(first).chain(others).collect()
     }
 
     /// The interface name.
@@ -320,7 +348,13 @@ impl TunPort {
     /// packet longer than `buffer` is cut to it: 65,535 bytes hold any, and
     /// 1,500 those of a TUN whose MTU was not changed.
     pub async fn recv(&self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.inner.device.recv(buffer).await
+        let Some(left) = &self.inner.left else {
+            return self.inner.device.recv(buffer).await;
+        };
+        let packet = (left.lock().await.recv().await).ok_or(io::ErrorKind::UnexpectedEof)?;
+        let length = packet.len().min(buffer.len());
+        buffer[..length].copy_from_slice(&packet[..length]);
+        Ok(length)
     }
 
     /// Hand a raw IPv4 or IPv6 packet to Linux, as if the TUN received it.

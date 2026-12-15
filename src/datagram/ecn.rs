@@ -83,7 +83,7 @@ mod linux {
 
     /// Have `socket` give the TOS octet, or the traffic class, of each
     /// datagram that it receives.
-    pub(crate) fn receive_ecn(socket: &UdpSocket, ipv6: bool) -> io::Result<()> {
+    pub(crate) fn receive_ecn(socket: &impl AsRawFd, ipv6: bool) -> io::Result<()> {
         let mut options = vec![(libc::IPPROTO_IP, libc::IP_RECVTOS)];
         if ipv6 {
             options.push((libc::IPPROTO_IPV6, libc::IPV6_RECVTCLASS));

@@ -39,6 +39,15 @@ impl Batch {
             .map(|(room, &(size, from, ecn))| (&mut room[..size], from, ecn))
     }
 
+    /// Read what socket `fd` has now, without waiting:
+    /// [`WouldBlock`](io::ErrorKind::WouldBlock) for nothing.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    pub(crate) fn read_now(&mut self, fd: std::os::fd::RawFd) -> io::Result<usize> {
+        self.received.clear();
+        linux::read_now(fd, &mut self.buffer, &mut self.received)?;
+        Ok(self.received.len())
+    }
+
     /// Read what the socket has, at least one datagram.
     pub(crate) async fn read(&mut self, socket: &UdpSocket) -> io::Result<usize> {
         self.received.clear();
@@ -72,7 +81,7 @@ mod linux {
     /// `net.core.rmem_max` where the process may (`CAP_NET_ADMIN`), else up
     /// to it. Returns the size that Linux gave, which it doubles for its own
     /// accounting.
-    pub(crate) fn receive_buffer(socket: &UdpSocket) -> io::Result<usize> {
+    pub(crate) fn receive_buffer(socket: &impl AsRawFd) -> io::Result<usize> {
         let fd = socket.as_raw_fd();
         let size = super::RECEIVE_BUFFER as libc::c_int;
         let set = |name| {
@@ -116,46 +125,56 @@ mod linux {
     ) -> io::Result<()> {
         socket
             .async_io(Interest::READABLE, || {
-                // SAFETY: plain data, for which all zeros is valid.
-                let mut names: [libc::sockaddr_storage; DATAGRAMS] = unsafe { zeroed() };
-                let mut controls: [Control; DATAGRAMS] = [[0; 4]; DATAGRAMS];
-                // SAFETY: as above.
-                let mut messages: [libc::mmsghdr; DATAGRAMS] = unsafe { zeroed() };
-                // SAFETY: as above.
-                let mut parts: [libc::iovec; DATAGRAMS] = unsafe { zeroed() };
-                for (index, room) in buffer.chunks_mut(ROOM).enumerate() {
-                    parts[index] = libc::iovec {
-                        iov_base: room.as_mut_ptr().cast(),
-                        iov_len: room.len(),
-                    };
-                    let header = &mut messages[index].msg_hdr;
-                    header.msg_name = (&raw mut names[index]).cast();
-                    header.msg_namelen = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-                    header.msg_iov = &raw mut parts[index];
-                    header.msg_iovlen = 1;
-                    header.msg_control = controls[index].as_mut_ptr().cast();
-                    header.msg_controllen = size_of::<Control>();
-                }
-                // SAFETY: the messages point to buffers that outlive the call.
-                let count = unsafe {
-                    libc::recvmmsg(
-                        socket.as_raw_fd(),
-                        messages.as_mut_ptr(),
-                        DATAGRAMS as libc::c_uint,
-                        libc::MSG_DONTWAIT,
-                        std::ptr::null_mut(),
-                    )
-                };
-                if count < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                for (index, message) in messages.iter().enumerate().take(count as usize) {
-                    let from = address(&names[index])?;
-                    received.push((message.msg_len as usize, from, ecn(&message.msg_hdr)));
-                }
-                Ok(())
+                read_now(socket.as_raw_fd(), buffer, received)
             })
             .await
+    }
+
+    /// `recvmmsg` into the rooms of `buffer` what descriptor `fd` has now:
+    /// [`WouldBlock`](io::ErrorKind::WouldBlock) for nothing.
+    pub(super) fn read_now(
+        fd: std::os::fd::RawFd,
+        buffer: &mut [u8],
+        received: &mut Vec<(usize, SocketAddr, u8)>,
+    ) -> io::Result<()> {
+        // SAFETY: plain data, for which all zeros is valid.
+        let mut names: [libc::sockaddr_storage; DATAGRAMS] = unsafe { zeroed() };
+        let mut controls: [Control; DATAGRAMS] = [[0; 4]; DATAGRAMS];
+        // SAFETY: as above.
+        let mut messages: [libc::mmsghdr; DATAGRAMS] = unsafe { zeroed() };
+        // SAFETY: as above.
+        let mut parts: [libc::iovec; DATAGRAMS] = unsafe { zeroed() };
+        for (index, room) in buffer.chunks_mut(ROOM).enumerate() {
+            parts[index] = libc::iovec {
+                iov_base: room.as_mut_ptr().cast(),
+                iov_len: room.len(),
+            };
+            let header = &mut messages[index].msg_hdr;
+            header.msg_name = (&raw mut names[index]).cast();
+            header.msg_namelen = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            header.msg_iov = &raw mut parts[index];
+            header.msg_iovlen = 1;
+            header.msg_control = controls[index].as_mut_ptr().cast();
+            header.msg_controllen = size_of::<Control>();
+        }
+        // SAFETY: the messages point to buffers that outlive the call.
+        let count = unsafe {
+            libc::recvmmsg(
+                fd,
+                messages.as_mut_ptr(),
+                DATAGRAMS as libc::c_uint,
+                libc::MSG_DONTWAIT,
+                std::ptr::null_mut(),
+            )
+        };
+        if count < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        for (index, message) in messages.iter().enumerate().take(count as usize) {
+            let from = address(&names[index])?;
+            received.push((message.msg_len as usize, from, ecn(&message.msg_hdr)));
+        }
+        Ok(())
     }
 }
 

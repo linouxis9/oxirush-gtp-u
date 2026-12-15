@@ -1,0 +1,956 @@
+//! The data path in userspace: threads that carry the packets of a tunnel
+//! between its TUN and N3 without the program's tasks, as the eBPF fast
+//! path does in the kernel.
+//!
+//! [`DataPath`] knows nothing of a UE or of a program's steps: the program
+//! drives it with what it gave its endpoints, as it drives
+//! [`ebpf::FastPath`](crate::ebpf::FastPath), with the same calls.
+//! [`DataPath::add_endpoint`] has its threads read an endpoint's address
+//! beside it, [`DataPath::create_tun`] makes a TUN that its threads read,
+//! [`DataPath::shortcut`] gives a TUN a tunnel of an endpoint,
+//! [`DataPath::end_shortcut`] leaves it to the TUN's reader again, and
+//! [`DataPath::remove_tun`] takes the TUN off before it closes.
+//!
+//! ```no_run
+//! use oxirush_gtp_u::data_path::DataPath;
+//! use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig};
+//! use oxirush_gtp_u::{Endpoint, RemoteTunnel};
+//!
+//! # #[tokio::main(flavor = "current_thread")]
+//! # async fn main() -> std::io::Result<()> {
+//! let local = "192.0.2.1:2152".parse().unwrap();
+//! let (gnb, _received) = Endpoint::bind(local).await?;
+//! let data_path = DataPath::new()?;
+//! data_path.add_endpoint(&gnb)?;
+//!
+//! let remote = RemoteTunnel::new("192.0.2.2:2152".parse().unwrap(), 0x1001);
+//! let teid = gnb.install(1, 5, remote, Some(9))?;
+//! let routing = Routing::UePolicy {
+//!     addresses: Addresses::ipv4("10.45.0.2".parse().unwrap()),
+//!     table: 100,
+//!     priority: 100,
+//! };
+//! let tun = data_path.create_tun(TunConfig::new("ue0", routing))?;
+//! data_path.shortcut(tun.index(), local, teid, remote, Some(9))?;
+//!
+//! // When the tunnel goes: its short-cut and its TUN first
+//! data_path.end_shortcut(tun.index());
+//! data_path.remove_tun(tun.index());
+//! tun.close()?;
+//! gnb.remove(1, 5);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # The threads
+//!
+//! A data path has a thread for each CPU that the process may run on, eight
+//! at most. Each thread has a socket of each endpoint's address, which
+//! joins the endpoint's own (`SO_REUSEPORT`), and a queue of each TUN (a
+//! TUN of several queues, `IFF_MULTI_QUEUE`), and carries both ways: what
+//! its socket receives to its queue of the TUN, and what its queues give to
+//! its socket. A program on the sockets of each address picks the socket of
+//! each datagram: the endpoint's for a message that is not a G-PDU, and for
+//! a G-PDU the socket of a thread by its TEID, so that a tunnel's G-PDUs
+//! keep their order. Linux hands a flow's uplink to the queue that its
+//! downlink came to, so both ways of a flow keep to one thread.
+//!
+//! # What it leaves
+//!
+//! It leaves what the eBPF programs leave, the same way. To the endpoint,
+//! whose receiver gets them: messages other than G-PDUs, G-PDUs on a TEID
+//! that no TUN short-cuts, with extension headers other than one PDU
+//! Session Container, or whose length is not their datagram's, and inner
+//! packets that are neither IPv4 nor IPv6, ICMP and ICMPv6 Echo Replies,
+//! every fragment of an ICMP or ICMPv6 message, ICMPv6 Router Solicitations
+//! and Advertisements, and an IPv6 packet with an extension header, or a
+//! fragment of one that begins with an extension header. A G-PDU marked
+//! Congestion Experienced passes the mark down to an inner packet that is
+//! ECN-capable (RFC 6040 §4.2) and leaves to the endpoint one that is not,
+//! which the endpoint drops. To the TUN's reader
+//! ([`TunPort::recv`]): every packet of a TUN that short-cuts no tunnel.
+//! Unlike the programs, it carries a packet of any length.
+
+use std::collections::HashMap;
+use std::io;
+use std::mem::size_of;
+use std::net::SocketAddr;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::thread::JoinHandle;
+
+use tokio::sync::mpsc as channel;
+use tracing::{debug, warn};
+
+use crate::datagram::{Batch, reuse};
+use crate::endpoint::Left;
+use crate::path::lock;
+use crate::tun::{TunConfig, TunPort};
+use crate::{Endpoint, Packet, RemoteTunnel};
+
+/// The threads of a data path at most.
+const THREADS: usize = 8;
+/// The packets of a TUN that its reader can lag behind before more are
+/// dropped.
+const LEFT: usize = 1024;
+/// Packets a thread reads from a queue in a row.
+const BURST: usize = 32;
+/// The room of a packet of a TUN, and of the GTP-U header in front of it.
+const ROOM: usize = 65536;
+const HEADER: usize = 16;
+
+/// Counters of a data path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DataPathStats {
+    /// Packets of TUNs that the threads sent as G-PDUs.
+    pub uplink_packets: u64,
+    /// G-PDUs whose packets the threads wrote to TUNs.
+    pub downlink_packets: u64,
+    /// Packets of TUNs that the threads left to the TUNs' readers.
+    pub uplink_left: u64,
+    /// Datagrams that the threads left to the endpoints.
+    pub downlink_left: u64,
+    /// What the threads left and dropped: the reader of the TUN, or the
+    /// endpoint, was that far behind.
+    pub left_drops: u64,
+    /// Packets that a TUN or a socket did not take.
+    pub errors: u64,
+}
+
+#[derive(Default)]
+struct Counters {
+    uplink_packets: AtomicU64,
+    downlink_packets: AtomicU64,
+    uplink_left: AtomicU64,
+    downlink_left: AtomicU64,
+    left_drops: AtomicU64,
+    errors: AtomicU64,
+}
+
+fn add(counter: &AtomicU64, count: u64) {
+    if count > 0 {
+        counter.fetch_add(count, Ordering::Relaxed);
+    }
+}
+
+/// Where the threads send the uplink of a TUN that short-cuts a tunnel.
+#[derive(Clone, Copy)]
+struct Uplink {
+    endpoint: usize,
+    /// The tunnel's GTP-U header, whose length is that of a header alone.
+    header: [u8; HEADER],
+    length: usize,
+    to: SocketAddr,
+}
+
+/// What the threads read for each packet.
+#[derive(Default)]
+struct Tables {
+    /// The TUN of each endpoint's TEID.
+    downlinks: HashMap<(usize, u32), u32>,
+    uplinks: HashMap<u32, Uplink>,
+    /// The tunnel that each TUN short-cuts.
+    shortcuts: HashMap<u32, (usize, u32)>,
+}
+
+enum Command {
+    Socket {
+        endpoint: usize,
+        socket: Arc<OwnedFd>,
+        left: channel::Sender<Left>,
+    },
+    Tun {
+        index: u32,
+        queue: RawFd,
+        port: TunPort,
+        left: channel::Sender<Vec<u8>>,
+    },
+    RemoveTun(u32),
+    Stop,
+}
+
+struct Thread {
+    commands: mpsc::Sender<Command>,
+    wake: Arc<OwnedFd>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Thread {
+    fn send(&self, command: Command) {
+        if self.commands.send(command).is_ok() {
+            wake(&self.wake);
+        }
+    }
+}
+
+/// An endpoint that the threads read beside it.
+struct Address {
+    local: SocketAddr,
+    ipv6: bool,
+    /// A socket of the threads, which detaches the group's program when the
+    /// data path goes.
+    member: Arc<OwnedFd>,
+}
+
+/// The userspace data path of a gNB's or an eNB's tunnels. Dropping it
+/// stops its threads; its TUNs then leave every packet to their readers no
+/// longer: remove them first.
+pub struct DataPath {
+    threads: Vec<Thread>,
+    tables: Arc<RwLock<Tables>>,
+    counters: Arc<Counters>,
+    addresses: Mutex<Vec<Address>>,
+    /// The TUNs that the data path made, by index.
+    tuns: Mutex<HashMap<u32, TunPort>>,
+}
+
+impl DataPath {
+    /// Start the threads of a data path: one for each CPU that the process
+    /// may run on, eight at most.
+    pub fn new() -> io::Result<Self> {
+        let count = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(THREADS);
+        let tables = Arc::new(RwLock::new(Tables::default()));
+        let counters = Arc::new(Counters::default());
+        let threads = (0..count)
+            .map(|index| Worker::spawn(index, tables.clone(), counters.clone()))
+            .collect::<io::Result<_>>()?;
+        Ok(Self {
+            threads,
+            tables,
+            counters,
+            addresses: Mutex::default(),
+            tuns: Mutex::default(),
+        })
+    }
+
+    /// The data path's threads.
+    pub fn threads(&self) -> usize {
+        self.threads.len()
+    }
+
+    /// Have the threads read the address of `endpoint` beside it: the
+    /// G-PDUs of the tunnels that TUNs short-cut go to them, and they hand
+    /// the endpoint what they leave.
+    ///
+    /// # Errors
+    ///
+    /// [`AlreadyExists`](io::ErrorKind::AlreadyExists) for an address that
+    /// the data path reads already, and the error of a socket that Linux
+    /// refused.
+    pub fn add_endpoint(&self, endpoint: &Endpoint) -> io::Result<()> {
+        let local = endpoint.local_addr()?;
+        let mut addresses = lock(&self.addresses);
+        if addresses.iter().any(|address| address.local == local) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("the data path reads {local} already"),
+            ));
+        }
+        let sockets: Vec<Arc<OwnedFd>> = (0..self.threads.len())
+            .map(|_| socket(local).map(Arc::new))
+            .collect::<io::Result<_>>()?;
+        reuse::attach(&*sockets[0], &reuse::by_teid(sockets.len() as u32))?;
+        let index = addresses.len();
+        for (thread, socket) in self.threads.iter().zip(&sockets) {
+            thread.send(Command::Socket {
+                endpoint: index,
+                socket: socket.clone(),
+                left: endpoint.left(),
+            });
+        }
+        addresses.push(Address {
+            local,
+            ipv6: local.is_ipv6(),
+            member: sockets[0].clone(),
+        });
+        Ok(())
+    }
+
+    /// Make a TUN as [`TunPort::create`] does, which the threads read: a
+    /// queue each. Its reader gets what they leave.
+    ///
+    /// # Panics
+    ///
+    /// Outside a Tokio runtime.
+    pub fn create_tun(&self, config: TunConfig) -> io::Result<TunPort> {
+        let (left, left_rx) = channel::channel(LEFT);
+        let port = TunPort::create_with(config, self.threads.len(), Some(left_rx))?;
+        let index = port.index();
+        for (thread, queue) in self.threads.iter().zip(port.queues()) {
+            thread.send(Command::Tun {
+                index,
+                queue,
+                port: port.clone(),
+                left: left.clone(),
+            });
+        }
+        lock(&self.tuns).insert(index, port.clone());
+        Ok(port)
+    }
+
+    /// Carry the tunnel of local TEID `local_teid` of the endpoint at
+    /// `local` toward `remote`, with uplink QoS flow `qfi` (none for S1-U),
+    /// through TUN `tun`, in the place of the TUN's former tunnel and of the
+    /// tunnel's former TUN.
+    ///
+    /// # Errors
+    ///
+    /// [`NotFound`](io::ErrorKind::NotFound) for a TUN that the data path
+    /// did not make or that it removed, or an endpoint that it does not
+    /// read; [`InvalidInput`](io::ErrorKind::InvalidInput) for a QFI above
+    /// 63.
+    pub fn shortcut(
+        &self,
+        tun: u32,
+        local: SocketAddr,
+        local_teid: u32,
+        remote: RemoteTunnel,
+        qfi: Option<u8>,
+    ) -> io::Result<()> {
+        if !lock(&self.tuns).contains_key(&tun) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("the data path has no TUN {tun}"),
+            ));
+        }
+        let (endpoint, ipv6) = lock(&self.addresses)
+            .iter()
+            .enumerate()
+            .find(|(_, address)| address.local == local)
+            .map(|(index, address)| (index, address.ipv6))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("the data path does not read {local}"),
+                )
+            })?;
+        let packet = match qfi {
+            Some(qfi) => {
+                crate::path::qfi(qfi)?;
+                Packet::uplink(remote.teid, qfi, &[][..])
+            }
+            None => Packet::g_pdu(remote.teid, &[][..]),
+        };
+        let encoded = packet.encode().map_err(io::Error::other)?;
+        let mut header = [0; HEADER];
+        header[..encoded.len()].copy_from_slice(&encoded);
+        let uplink = Uplink {
+            endpoint,
+            header,
+            length: encoded.len(),
+            to: crate::path::destination(ipv6, remote.address),
+        };
+        let mut tables = self.tables.write().unwrap_or_else(|e| e.into_inner());
+        forget(&mut tables, tun);
+        if let Some(former) = tables.downlinks.insert((endpoint, local_teid), tun) {
+            tables.uplinks.remove(&former);
+            tables.shortcuts.remove(&former);
+        }
+        tables.uplinks.insert(tun, uplink);
+        tables.shortcuts.insert(tun, (endpoint, local_teid));
+        Ok(())
+    }
+
+    /// Leave the packets of TUN `tun` to its reader, until a short-cut.
+    pub fn end_shortcut(&self, tun: u32) {
+        forget(
+            &mut self.tables.write().unwrap_or_else(|e| e.into_inner()),
+            tun,
+        );
+    }
+
+    /// Take TUN `tun` off the data path, before it closes: Linux may give
+    /// its index to another one.
+    pub fn remove_tun(&self, tun: u32) {
+        self.end_shortcut(tun);
+        if lock(&self.tuns).remove(&tun).is_some() {
+            for thread in &self.threads {
+                thread.send(Command::RemoveTun(tun));
+            }
+        }
+    }
+
+    /// The data path's counters.
+    pub fn stats(&self) -> DataPathStats {
+        let c = &self.counters;
+        DataPathStats {
+            uplink_packets: c.uplink_packets.load(Ordering::Relaxed),
+            downlink_packets: c.downlink_packets.load(Ordering::Relaxed),
+            uplink_left: c.uplink_left.load(Ordering::Relaxed),
+            downlink_left: c.downlink_left.load(Ordering::Relaxed),
+            left_drops: c.left_drops.load(Ordering::Relaxed),
+            errors: c.errors.load(Ordering::Relaxed),
+        }
+    }
+}
+
+impl Drop for DataPath {
+    fn drop(&mut self) {
+        // The endpoints' sockets get every datagram again before the
+        // threads' sockets close.
+        for address in lock(&self.addresses).iter() {
+            if let Err(error) = reuse::attach(&*address.member, &reuse::to_first()) {
+                warn!("data path of {}: {error}", address.local);
+            }
+        }
+        for thread in &self.threads {
+            thread.send(Command::Stop);
+        }
+        for thread in &mut self.threads {
+            if let Some(handle) = thread.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for DataPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DataPath")
+            .field("threads", &self.threads.len())
+            .finish()
+    }
+}
+
+fn forget(tables: &mut Tables, tun: u32) {
+    tables.uplinks.remove(&tun);
+    if let Some(at) = tables.shortcuts.remove(&tun) {
+        tables.downlinks.remove(&at);
+    }
+}
+
+/// A socket of a thread on the address `local`.
+fn socket(local: SocketAddr) -> io::Result<OwnedFd> {
+    let socket = reuse::member(local)?;
+    crate::datagram::receive_options(&socket, local.is_ipv6())?;
+    Ok(socket)
+}
+
+#[allow(unsafe_code)]
+fn wake(fd: &OwnedFd) {
+    let one: u64 = 1;
+    // SAFETY: eight octets to an eventfd.
+    let _ = unsafe { libc::write(fd.as_raw_fd(), (&raw const one).cast(), 8) };
+}
+
+/// What a thread has: its sockets by endpoint, and its queues by TUN.
+struct Worker {
+    epoll: OwnedFd,
+    wake: Arc<OwnedFd>,
+    commands: mpsc::Receiver<Command>,
+    tables: Arc<RwLock<Tables>>,
+    counters: Arc<Counters>,
+    sockets: Vec<Option<(Arc<OwnedFd>, channel::Sender<Left>)>>,
+    tuns: HashMap<u32, Queue>,
+    batch: Batch,
+    /// The packets of a TUN that a thread read in a row, each after room
+    /// for its GTP-U header.
+    packets: Vec<Vec<u8>>,
+}
+
+struct Queue {
+    fd: RawFd,
+    /// Holds the queue's descriptor open.
+    _port: TunPort,
+    left: channel::Sender<Vec<u8>>,
+}
+
+const WAKE: u64 = u64::MAX;
+const TUN: u64 = 1 << 32;
+
+#[allow(unsafe_code)]
+impl Worker {
+    fn spawn(
+        index: usize,
+        tables: Arc<RwLock<Tables>>,
+        counters: Arc<Counters>,
+    ) -> io::Result<Thread> {
+        // SAFETY: calls that make descriptors, which are checked.
+        let (epoll, wake) = unsafe {
+            (
+                libc::epoll_create1(libc::EPOLL_CLOEXEC),
+                libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK),
+            )
+        };
+        if epoll < 0 || wake < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: new descriptors, which nothing else owns.
+        let (epoll, wake) = unsafe {
+            (
+                OwnedFd::from_raw_fd(epoll),
+                Arc::new(OwnedFd::from_raw_fd(wake)),
+            )
+        };
+        let (commands, receiver) = mpsc::channel();
+        let worker = Worker {
+            epoll,
+            wake: wake.clone(),
+            commands: receiver,
+            tables,
+            counters,
+            sockets: Vec::new(),
+            tuns: HashMap::new(),
+            batch: Batch::new(),
+            packets: (0..BURST).map(|_| vec![0; HEADER + ROOM]).collect(),
+        };
+        worker.watch(worker.wake.as_raw_fd(), WAKE)?;
+        let handle = std::thread::Builder::new()
+            .name(format!("gtp-u data {index}"))
+            .spawn(move || worker.run())?;
+        Ok(Thread {
+            commands,
+            wake,
+            handle: Some(handle),
+        })
+    }
+
+    fn watch(&self, fd: RawFd, token: u64) -> io::Result<()> {
+        let mut event = libc::epoll_event {
+            events: libc::EPOLLIN as u32,
+            u64: token,
+        };
+        // SAFETY: an event, which the call copies.
+        if unsafe { libc::epoll_ctl(self.epoll.as_raw_fd(), libc::EPOLL_CTL_ADD, fd, &mut event) }
+            != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn unwatch(&self, fd: RawFd) {
+        // SAFETY: a descriptor that the epoll may hold.
+        unsafe {
+            libc::epoll_ctl(
+                self.epoll.as_raw_fd(),
+                libc::EPOLL_CTL_DEL,
+                fd,
+                std::ptr::null_mut(),
+            );
+        }
+    }
+
+    fn run(mut self) {
+        // SAFETY: plain data, for which all zeros is valid.
+        let mut events: [libc::epoll_event; 64] = unsafe { std::mem::zeroed() };
+        loop {
+            // SAFETY: room for the events, which the call writes.
+            let ready = unsafe {
+                libc::epoll_wait(
+                    self.epoll.as_raw_fd(),
+                    events.as_mut_ptr(),
+                    events.len() as i32,
+                    -1,
+                )
+            };
+            if ready < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                warn!("data path thread: {error}");
+                return;
+            }
+            for event in &events[..ready as usize] {
+                let token = event.u64;
+                if token == WAKE {
+                    if !self.commands() {
+                        return;
+                    }
+                } else if token & TUN != 0 {
+                    self.uplink(token as u32);
+                } else {
+                    self.downlink(token as usize);
+                }
+            }
+        }
+    }
+
+    /// Take the commands that wait; `false` to stop.
+    fn commands(&mut self) -> bool {
+        let mut count = 0u64;
+        // SAFETY: eight octets from an eventfd.
+        unsafe { libc::read(self.wake.as_raw_fd(), (&raw mut count).cast(), 8) };
+        while let Ok(command) = self.commands.try_recv() {
+            match command {
+                Command::Socket {
+                    endpoint,
+                    socket,
+                    left,
+                } => {
+                    if let Err(error) = self.watch(socket.as_raw_fd(), endpoint as u64) {
+                        warn!("data path thread: {error}");
+                        continue;
+                    }
+                    if self.sockets.len() <= endpoint {
+                        self.sockets.resize_with(endpoint + 1, || None);
+                    }
+                    self.sockets[endpoint] = Some((socket, left));
+                }
+                Command::Tun {
+                    index,
+                    queue,
+                    port,
+                    left,
+                } => {
+                    if let Err(error) = self.watch(queue, TUN | u64::from(index)) {
+                        warn!("data path thread: {error}");
+                        continue;
+                    }
+                    self.tuns.insert(
+                        index,
+                        Queue {
+                            fd: queue,
+                            _port: port,
+                            left,
+                        },
+                    );
+                }
+                Command::RemoveTun(index) => self.remove_tun(index),
+                Command::Stop => return false,
+            }
+        }
+        true
+    }
+
+    fn remove_tun(&mut self, index: u32) {
+        if let Some(queue) = self.tuns.remove(&index) {
+            self.unwatch(queue.fd);
+        }
+    }
+
+    /// Carry what the socket of `endpoint` received.
+    fn downlink(&mut self, endpoint: usize) {
+        let Some((socket, left)) = self.sockets.get(endpoint).and_then(Option::as_ref) else {
+            return;
+        };
+        let fd = socket.as_raw_fd();
+        let left = left.clone();
+        let (mut carried, mut leaving, mut errors) = (0, 0, 0);
+        for _ in 0..4 {
+            let count = match self.batch.read_now(fd) {
+                Ok(count) => count,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => {
+                    debug!("data path socket: {error}");
+                    break;
+                }
+            };
+            let tables = self.tables.read().unwrap_or_else(|e| e.into_inner());
+            for (datagram, from, outer) in self.batch.datagrams() {
+                let queue = carried_downlink(datagram, outer).and_then(|(teid, start)| {
+                    let tun = tables.downlinks.get(&(endpoint, teid))?;
+                    Some((self.tuns.get(tun)?.fd, start))
+                });
+                match queue {
+                    Some((queue, start)) if mark(datagram, outer) => {
+                        let inner = &datagram[start..];
+                        // SAFETY: a packet to a TUN's queue.
+                        let written =
+                            unsafe { libc::write(queue, inner.as_ptr().cast(), inner.len()) };
+                        if written < 0 {
+                            errors += 1;
+                        } else {
+                            carried += 1;
+                        }
+                    }
+                    _ => {
+                        leaving += 1;
+                        if left.try_send((datagram.to_vec(), from, outer)).is_err() {
+                            add(&self.counters.left_drops, 1);
+                        }
+                    }
+                }
+            }
+            if count < crate::datagram::DATAGRAMS {
+                break;
+            }
+        }
+        add(&self.counters.downlink_packets, carried);
+        add(&self.counters.downlink_left, leaving);
+        add(&self.counters.errors, errors);
+    }
+
+    /// Carry what queue `tun` has.
+    fn uplink(&mut self, tun: u32) {
+        let Some(queue) = self.tuns.get(&tun) else {
+            return;
+        };
+        let fd = queue.fd;
+        let mut lengths = [0usize; BURST];
+        let mut count = 0;
+        while count < BURST {
+            let room = &mut self.packets[count][HEADER..];
+            // SAFETY: room for a packet, which the call writes.
+            let read = unsafe { libc::read(fd, room.as_mut_ptr().cast(), room.len()) };
+            if read <= 0 {
+                if read < 0 && io::Error::last_os_error().kind() != io::ErrorKind::WouldBlock {
+                    // The TUN went.
+                    self.remove_tun(tun);
+                }
+                break;
+            }
+            lengths[count] = read as usize;
+            count += 1;
+        }
+        if count == 0 {
+            return;
+        }
+        let uplink = (self.tables.read().unwrap_or_else(|e| e.into_inner()))
+            .uplinks
+            .get(&tun)
+            .copied();
+        let socket = uplink.and_then(|uplink| {
+            let (socket, _) = self.sockets.get(uplink.endpoint)?.as_ref()?;
+            Some((uplink, socket.as_raw_fd()))
+        });
+        let Some((uplink, socket)) = socket else {
+            let Some(queue) = self.tuns.get(&tun) else {
+                return;
+            };
+            for (packet, length) in self.packets.iter().zip(&lengths[..count]) {
+                let packet = packet[HEADER..HEADER + length].to_vec();
+                if queue.left.try_send(packet).is_err() {
+                    add(&self.counters.left_drops, 1);
+                }
+            }
+            add(&self.counters.uplink_left, count as u64);
+            return;
+        };
+        let start = HEADER - uplink.length;
+        for (packet, length) in self.packets.iter_mut().zip(&lengths[..count]) {
+            packet[start..HEADER].copy_from_slice(&uplink.header[..uplink.length]);
+            let gtp = (uplink.length - 8 + length) as u16;
+            packet[start + 2..start + 4].copy_from_slice(&gtp.to_be_bytes());
+        }
+        let sent = send(
+            socket,
+            &self.packets[..count],
+            &lengths[..count],
+            start,
+            uplink.to,
+        );
+        add(&self.counters.uplink_packets, sent as u64);
+        add(&self.counters.errors, (count - sent) as u64);
+    }
+}
+
+/// Send each of `packets`, from `start` for its header and `length` octets
+/// of packet, to `to` in one `sendmmsg`, each with its packet's ECN field:
+/// how many went.
+#[allow(unsafe_code)]
+fn send(
+    socket: RawFd,
+    packets: &[Vec<u8>],
+    lengths: &[usize],
+    start: usize,
+    to: SocketAddr,
+) -> usize {
+    let (name, name_length) = reuse::socket_address(to);
+    let count = packets.len();
+    // SAFETY: plain data, for which all zeros is valid.
+    let mut messages: [libc::mmsghdr; BURST] = unsafe { std::mem::zeroed() };
+    let mut parts: [libc::iovec; BURST] = unsafe { std::mem::zeroed() };
+    let mut controls: [[u64; 4]; BURST] = [[0; 4]; BURST];
+    let (level, kind) = match to {
+        SocketAddr::V6(to) if to.ip().to_ipv4_mapped().is_none() => {
+            (libc::IPPROTO_IPV6, libc::IPV6_TCLASS)
+        }
+        _ => (libc::IPPROTO_IP, libc::IP_TOS),
+    };
+    for index in 0..count {
+        let packet = &packets[index];
+        parts[index] = libc::iovec {
+            iov_base: packet[start..].as_ptr().cast_mut().cast(),
+            iov_len: HEADER - start + lengths[index],
+        };
+        let header = &mut messages[index].msg_hdr;
+        header.msg_name = (&raw const name).cast_mut().cast();
+        header.msg_namelen = name_length;
+        header.msg_iov = &raw mut parts[index];
+        header.msg_iovlen = 1;
+        let ecn = crate::datagram::ecn_of(&packet[HEADER..HEADER + lengths[index]]);
+        if ecn != 0 {
+            header.msg_control = controls[index].as_mut_ptr().cast();
+            // SAFETY: the room of one control message of an int, which the
+            // control buffer has, filled as the macros lay it out.
+            unsafe {
+                header.msg_controllen = libc::CMSG_SPACE(size_of::<libc::c_int>() as u32) as usize;
+                let control = libc::CMSG_FIRSTHDR(header);
+                (*control).cmsg_level = level;
+                (*control).cmsg_type = kind;
+                (*control).cmsg_len = libc::CMSG_LEN(size_of::<libc::c_int>() as u32) as usize;
+                libc::CMSG_DATA(control)
+                    .cast::<libc::c_int>()
+                    .write_unaligned(libc::c_int::from(ecn));
+            }
+        }
+    }
+    let mut sent = 0;
+    while sent < count {
+        // SAFETY: the messages point to buffers that outlive the call.
+        let went = unsafe {
+            libc::sendmmsg(
+                socket,
+                messages[sent..].as_mut_ptr(),
+                (count - sent) as u32,
+                0,
+            )
+        };
+        if went <= 0 {
+            break;
+        }
+        sent += went as usize;
+    }
+    sent
+}
+
+/// The TEID of `datagram` and where its inner packet starts, where the data
+/// path carries it, as the eBPF program `decap` does: a G-PDU whose length
+/// is its datagram's, with no extension header or one PDU Session
+/// Container, around an IPv4 or IPv6 packet that is not one of those that
+/// the programs leave to userspace (the module's list).
+pub(crate) fn carried_downlink(datagram: &[u8], outer: u8) -> Option<(u32, usize)> {
+    let header = datagram.get(..8)?;
+    if header[0] & 0xf0 != 0x30 || header[1] != 0xff {
+        return None;
+    }
+    let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
+    if length + 8 != datagram.len() {
+        return None;
+    }
+    let teid = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+    let start = if header[0] & 0x07 == 0 {
+        8
+    } else if header[0] & 0x04 == 0 {
+        12
+    } else {
+        let container = datagram.get(8..16)?;
+        if container[3] != 0x85 || container[4] != 1 || container[7] != 0 {
+            return None;
+        }
+        16
+    };
+    let inner = datagram.get(start..)?;
+    let congested = outer == crate::datagram::CE;
+    let first = *inner.first()?;
+    match first >> 4 {
+        4 => {
+            let ip = inner.get(..20)?;
+            let header = usize::from(ip[0] & 0x0f) * 4;
+            let fragment = u16::from_be_bytes([ip[6], ip[7]]) & 0x3fff;
+            // ICMP: an Echo Reply, or a fragment.
+            if ip[9] == 1 && (fragment != 0 || inner.get(header).is_none_or(|kind| *kind == 0)) {
+                return None;
+            }
+            if congested && ip[1] & 0b11 == 0 {
+                return None;
+            }
+        }
+        6 => {
+            let ip = inner.get(..40)?;
+            let extension = |next: u8| matches!(next, 0 | 43 | 44 | 60);
+            match ip[6] {
+                44 => {
+                    let next = inner.get(40);
+                    if next.is_none_or(|next| *next == 58 || extension(*next)) {
+                        return None;
+                    }
+                }
+                next if extension(next) => return None,
+                58 if inner
+                    .get(40)
+                    .is_none_or(|kind| matches!(kind, 129 | 133 | 134)) =>
+                {
+                    return None;
+                }
+                _ => {}
+            }
+            if congested && ip[1] >> 4 & 0b11 == 0 {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    Some((teid, start))
+}
+
+/// Pass Congestion Experienced of the G-PDU of `datagram` down to its inner
+/// packet (RFC 6040 §4.2): whether the packet goes on.
+fn mark(datagram: &mut [u8], outer: u8) -> bool {
+    outer != crate::datagram::CE || !crate::datagram::congested(datagram)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ip;
+    use std::net::{Ipv6Addr, SocketAddrV4};
+
+    fn ipv4(protocol: u8, kind: u8) -> Vec<u8> {
+        let from = SocketAddrV4::new([198, 18, 0, 1].into(), 9);
+        let to = SocketAddrV4::new([10, 45, 0, 2].into(), 4000);
+        let mut packet = ip::udp(from, to, b"data").unwrap();
+        packet[9] = protocol;
+        packet[20] = kind;
+        packet
+    }
+
+    fn ipv6(next: u8, kind: u8) -> Vec<u8> {
+        let mut packet = vec![0x60, 0, 0, 0, 0, 8, next, 64];
+        packet.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
+        packet.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
+        packet.extend_from_slice(&[kind, 0, 0, 0, 0, 0, 0, 0]);
+        packet
+    }
+
+    /// The data path carries what `decap` carries and leaves the rest.
+    #[test]
+    fn the_data_path_leaves_what_the_programs_leave() {
+        let carried =
+            |packet: Packet<Vec<u8>>, outer: u8| carried_downlink(&packet.encode().unwrap(), outer);
+        let g_pdu = |inner: Vec<u8>| Packet::g_pdu(0x1001, inner);
+        let n3 = |inner: Vec<u8>| Packet::downlink(0x1001, 9, inner);
+        // Carried: UDP, TCP, an ICMP Echo Request, ICMPv6 that is not an
+        // Echo Reply, RS or RA; with no extension header or with a PDU
+        // Session Container.
+        assert_eq!(carried(g_pdu(ipv4(17, 0)), 0), Some((0x1001, 8)));
+        assert_eq!(carried(n3(ipv4(17, 0)), 0), Some((0x1001, 16)));
+        assert_eq!(carried(n3(ipv4(6, 0)), 0), Some((0x1001, 16)));
+        assert_eq!(carried(n3(ipv4(1, 8)), 0), Some((0x1001, 16)));
+        assert_eq!(carried(n3(ipv6(17, 0)), 0), Some((0x1001, 16)));
+        assert_eq!(carried(n3(ipv6(58, 128)), 0), Some((0x1001, 16)));
+        assert_eq!(carried(n3(ipv6(44, 17)), 0), Some((0x1001, 16)));
+        // ECT(0) under CE: carried, the mark passed down.
+        let mut ect = ipv4(17, 0);
+        ect[1] = 0b10;
+        assert!(carried(n3(ect), crate::datagram::CE).is_some());
+        // Left: an Echo Reply, an ICMP fragment, ICMPv6 Echo Reply, RS, RA,
+        // an IPv6 extension header, a fragment of ICMPv6 or behind an
+        // extension header, Not-ECT under CE, neither IPv4 nor IPv6, a
+        // message that is not a G-PDU, a length that is not the datagram's.
+        assert_eq!(carried(n3(ipv4(1, 0)), 0), None);
+        let mut fragment = ipv4(1, 8);
+        fragment[6] = 0x20;
+        assert_eq!(carried(n3(fragment), 0), None);
+        for kind in [129, 133, 134] {
+            assert_eq!(carried(n3(ipv6(58, kind)), 0), None);
+        }
+        for next in [0, 43, 60] {
+            assert_eq!(carried(n3(ipv6(next, 0)), 0), None);
+        }
+        assert_eq!(carried(n3(ipv6(44, 58)), 0), None);
+        assert_eq!(carried(n3(ipv6(44, 43)), 0), None);
+        assert_eq!(carried(n3(ipv4(17, 0)), crate::datagram::CE), None);
+        assert_eq!(carried(n3(vec![0x12; 30]), 0), None);
+        assert_eq!(carried(Packet::echo_request(1), 0), None);
+        let mut long = n3(ipv4(17, 0)).encode().unwrap();
+        long.push(0);
+        assert_eq!(carried_downlink(&long, 0), None);
+    }
+}

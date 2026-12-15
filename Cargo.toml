@@ -85,6 +85,10 @@ name = "tun_linux"
 required-features = ["tun"]
 
 [[test]]
+name = "data_path_linux"
+required-features = ["tun"]
+
+[[test]]
 name = "tun_ipv6"
 required-features = ["tun"]
 

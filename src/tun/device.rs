@@ -3,53 +3,75 @@
 use super::error::context;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::sync::Arc;
 use tokio::io::{Interest, unix::AsyncFd};
 
 pub(super) struct TunDevice {
     io: AsyncFd<File>,
+    /// The other queues of a TUN of several (`IFF_MULTI_QUEUE`).
+    queues: Vec<Arc<OwnedFd>>,
+}
+
+/// Open a queue of TUN `name`, the device itself for the first, with
+/// `flags` besides `IFF_TUN | IFF_NO_PI`.
+fn open_queue(name: &str, flags: libc::c_int) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/net/tun")?;
+    // SAFETY: ifreq is plain data, for which all zeros is valid.
+    let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+    // The name is at most 15 bytes, so the last byte stays NUL.
+    for (target, byte) in request.ifr_name.iter_mut().zip(name.bytes()) {
+        *target = byte as libc::c_char;
+    }
+    request.ifr_ifru.ifru_flags = (libc::IFF_TUN | libc::IFF_NO_PI | flags) as libc::c_short;
+    // SAFETY: TUNSETIFF reads and writes the ifreq, which outlives the
+    // call, on a valid /dev/net/tun descriptor.
+    if unsafe { libc::ioctl(file.as_raw_fd(), libc::TUNSETIFF, &mut request) } < 0 {
+        let error = io::Error::last_os_error();
+        return Err(match error.raw_os_error() {
+            Some(libc::EBUSY) => io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("network interface {name} already exists"),
+            ),
+            _ => context(error, format_args!("create TUN {name}")),
+        });
+    }
+    set_nonblocking(&file)?;
+    Ok(file)
 }
 
 impl TunDevice {
-    pub(super) fn create(name: &str) -> io::Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/net/tun")?;
-        // SAFETY: ifreq is plain data, for which all zeros is valid.
-        let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
-        // The name is at most 15 bytes, so the last byte stays NUL.
-        for (target, byte) in request.ifr_name.iter_mut().zip(name.bytes()) {
-            *target = byte as libc::c_char;
-        }
+    /// Make TUN `name`, with `queues` queues: more than one makes a TUN of
+    /// several (`IFF_MULTI_QUEUE`), whose queues Linux hands the flows of
+    /// what it routes to the TUN, each flow to one.
+    pub(super) fn create(name: &str, queues: usize) -> io::Result<Self> {
+        let several = if queues > 1 { libc::IFF_MULTI_QUEUE } else { 0 };
         // IFF_TUN_EXCL: fail instead of attaching to an existing device.
-        request.ifr_ifru.ifru_flags =
-            (libc::IFF_TUN | libc::IFF_NO_PI | libc::IFF_TUN_EXCL) as libc::c_short;
-        // SAFETY: TUNSETIFF reads and writes the ifreq, which outlives the
-        // call, on a valid /dev/net/tun descriptor.
-        if unsafe { libc::ioctl(file.as_raw_fd(), libc::TUNSETIFF, &mut request) } < 0 {
-            let error = io::Error::last_os_error();
-            return Err(match error.raw_os_error() {
-                Some(libc::EBUSY) => io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!("network interface {name} already exists"),
-                ),
-                _ => context(error, format_args!("create TUN {name}")),
-            });
-        }
-        set_nonblocking(&file)?;
+        let file = open_queue(name, libc::IFF_TUN_EXCL | several)?;
+        let queues = (1..queues)
+            .map(|_| open_queue(name, several).map(|queue| Arc::new(OwnedFd::from(queue))))
+            .collect::<io::Result<_>>()?;
         // Tokio 1.53.3 deprecates `AsyncFd::new` for a value that may close its
         // descriptor while it is registered. A `File` keeps it open until the
         // `AsyncFd` drops it, after the registration. `AsyncFd::register`,
         // which says so, is not in the versions of Tokio before it.
         #[allow(deprecated)]
         let io = AsyncFd::new(file)?;
-        Ok(Self { io })
+        Ok(Self { io, queues })
     }
 
     /// The TUN's descriptor.
     pub(super) fn fd(&self) -> BorrowedFd<'_> {
         self.io.get_ref().as_fd()
+    }
+
+    /// The other queues of a TUN of several, after the first, which
+    /// [`fd`](Self::fd) is.
+    pub(super) fn queues(&self) -> &[Arc<OwnedFd>] {
+        &self.queues
     }
 
     /// Read a raw IPv4 or IPv6 packet that Linux routed to the TUN.
@@ -108,7 +130,7 @@ mod tests {
             "a network namespace of its own: {}",
             io::Error::last_os_error()
         );
-        let tun = TunDevice::create("oxnonblocking").unwrap();
+        let tun = TunDevice::create("oxnonblocking", 1).unwrap();
         // SAFETY: F_GETFL only reads the flags of this valid descriptor.
         let flags = unsafe { libc::fcntl(tun.io.as_raw_fd(), libc::F_GETFL) };
         assert!(flags >= 0, "{}", io::Error::last_os_error());

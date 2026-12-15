@@ -6,6 +6,19 @@ All notable changes to `oxirush-gtp-u` are recorded here.
 
 ### Added
 
+- `data_path::DataPath` (feature `tun`, Linux): threads that carry the
+  tunnels that TUNs short-cut between their TUNs and N3 in userspace, both
+  ways, without the program's tasks. It has the calls of
+  `ebpf::FastPath`: `add_endpoint` has its threads read an endpoint's
+  address beside it, each thread with a socket of its own that joins the
+  endpoint's (`SO_REUSEPORT`), where a classic BPF program gives the
+  G-PDUs of a TEID to one thread, in their order, and every other message
+  to the endpoint; `create_tun` makes a TUN of a queue for each thread
+  (`IFF_MULTI_QUEUE`); `shortcut`, `end_shortcut` and `remove_tun`. It
+  leaves to the endpoint and to the TUN's reader what the eBPF programs
+  leave, which a test checks on the same G-PDUs for both. A thread reads
+  32 datagrams with one `recvmmsg` and sends 32 G-PDUs with one
+  `sendmmsg`.
 - With the feature `tree`, `Packet` has a tree (`tree::Tree`):
   `{"message": NAME, "header": {...}, "ies": {...}}`, or `"t-pdu"` for a
   G-PDU, with the names of TS 29.281 and TS 38.415. A message comes back
@@ -119,6 +132,10 @@ All notable changes to `oxirush-gtp-u` are recorded here.
 
 ### Changed
 
+- With the `tun` feature on Linux, an endpoint's socket has
+  `SO_REUSEPORT`, so that the threads of a `DataPath` can join it; an
+  address that a socket holds is still refused, as a plain bind tries it
+  first.
 - An endpoint reads the datagrams that wait on its socket 32 at a time, with
   one `recvmmsg` on Linux, where it read one a system call.
 - An endpoint's socket, and the test peer's, ask Linux for a receive buffer

@@ -130,6 +130,9 @@ pub mod ip;
 mod packet;
 mod types;
 
+#[cfg(all(target_os = "linux", feature = "tun"))]
+#[allow(unsafe_code)]
+pub mod data_path;
 #[cfg(feature = "endpoint")]
 mod datagram;
 pub mod icmp;

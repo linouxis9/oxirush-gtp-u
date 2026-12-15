@@ -30,6 +30,16 @@ use routes::{SessionKey, TunAttachment};
 /// newer ones are dropped.
 const QUEUE: usize = 256;
 
+/// The datagrams that the threads of a data path can hand the endpoint's
+/// task before they drop more: those that they do not carry.
+#[cfg(all(target_os = "linux", feature = "tun"))]
+const LEFT: usize = 4096;
+
+/// A datagram that another reader of the endpoint's address leaves to the
+/// endpoint's task: its octets, its source and its outer ECN field.
+#[cfg(all(target_os = "linux", feature = "tun"))]
+pub(crate) type Left = (Vec<u8>, SocketAddr, u8);
+
 /// The far end of a tunnel: the peer's GTP-U address and the TEID it
 /// assigned (an F-TEID). `Debug` prints the TEID in hexadecimal.
 ///
@@ -187,6 +197,11 @@ pub struct Endpoint {
 
 struct Shared {
     socket: Arc<DatagramSocket>,
+    /// Where the threads of a data path send what they leave.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    left: mpsc::Sender<Left>,
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    left_worker: AbortHandle,
     routes: Arc<RouteTable>,
     paths: Arc<Paths>,
     worker: AbortHandle,
@@ -197,6 +212,8 @@ struct Shared {
 impl Drop for Shared {
     fn drop(&mut self) {
         self.worker.abort();
+        #[cfg(all(target_os = "linux", feature = "tun"))]
+        self.left_worker.abort();
         self.paths.end_supervisions();
         // The TUNs' readers hold the routes, which hold them.
         self.routes.close_tuns();
@@ -237,14 +254,29 @@ impl Endpoint {
     /// # }
     /// ```
     pub async fn bind(address: SocketAddr) -> io::Result<(Self, mpsc::Receiver<ReceivedPacket>)> {
-        let socket = Arc::new(DatagramSocket::bind(address).await?);
+        let socket = Arc::new(DatagramSocket::bind_with(address, true).await?);
         let routes = Arc::new(RouteTable::default());
         let paths = Arc::new(Paths::new());
         let (tx, rx) = mpsc::channel(QUEUE);
+        #[cfg(all(target_os = "linux", feature = "tun"))]
+        let (left, left_rx) = mpsc::channel(LEFT);
+        #[cfg(all(target_os = "linux", feature = "tun"))]
+        let left_worker = tokio::spawn(take_left(
+            socket.clone(),
+            routes.clone(),
+            paths.clone(),
+            tx.clone(),
+            left_rx,
+        ))
+        .abort_handle();
         let completion = tokio::spawn(receive(socket.clone(), routes.clone(), paths.clone(), tx));
         let worker = completion.abort_handle();
         let shared = Shared {
             socket,
+            #[cfg(all(target_os = "linux", feature = "tun"))]
+            left,
+            #[cfg(all(target_os = "linux", feature = "tun"))]
+            left_worker,
             routes,
             paths,
             worker,
@@ -262,6 +294,13 @@ impl Endpoint {
     /// The socket's local address.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.shared.socket.local_addr()
+    }
+
+    /// Where another reader of the endpoint's address sends the datagrams
+    /// that it leaves to the endpoint's task.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    pub(crate) fn left(&self) -> mpsc::Sender<Left> {
+        self.shared.left.clone()
     }
 
     /// Receive counters, including overload drops. Clones share the counters.
@@ -282,6 +321,8 @@ impl Endpoint {
     pub async fn shutdown(&self) -> io::Result<()> {
         self.shared.stopped.store(true, Ordering::Relaxed);
         self.shared.worker.abort();
+        #[cfg(all(target_os = "linux", feature = "tun"))]
+        self.shared.left_worker.abort();
         self.shared.paths.end_supervisions();
         self.shared.routes.close_tuns();
         let mut completion = self.shared.completion.lock().await;
@@ -710,6 +751,21 @@ async fn receive(
         for (datagram, from, outer) in batch.datagrams() {
             take(&socket, &routes, &paths, &tx, datagram, from, outer).await;
         }
+    }
+}
+
+/// Take the datagrams that another reader of the endpoint's address leaves
+/// to it, as the socket's own.
+#[cfg(all(target_os = "linux", feature = "tun"))]
+async fn take_left(
+    socket: Arc<DatagramSocket>,
+    routes: Arc<RouteTable>,
+    paths: Arc<Paths>,
+    tx: mpsc::Sender<ReceivedPacket>,
+    mut left: mpsc::Receiver<Left>,
+) {
+    while let Some((mut datagram, from, outer)) = left.recv().await {
+        take(&socket, &routes, &paths, &tx, &mut datagram, from, outer).await;
     }
 }
 
