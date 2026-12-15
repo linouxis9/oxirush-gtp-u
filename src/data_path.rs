@@ -175,6 +175,10 @@ struct Tables {
     uplinks: HashMap<u32, Uplink>,
     /// The tunnel that each TUN short-cuts.
     shortcuts: HashMap<u32, (usize, u32)>,
+    /// How long a thread waits between its lookups of a read and its
+    /// writes, which a test makes.
+    #[cfg(test)]
+    after_lookup: std::time::Duration,
 }
 
 enum Command {
@@ -815,6 +819,8 @@ impl Worker {
         let mut gone = false;
         // The queues of TUNs that went while the thread had them.
         let mut went: Vec<RawFd> = Vec::new();
+        // The queues that refused packets, and how many.
+        let mut refused: Vec<(RawFd, u64)> = Vec::new();
         // A write of `count` packets, joined or alone.
         let mut write = |queue: RawFd, packet: &[u8], count: u64| {
             // SAFETY: a packet to a TUN's queue.
@@ -827,7 +833,7 @@ impl Worker {
                 // drop, as those of a TUN that the thread no longer has.
                 Some(libc::EBADFD) if !went.contains(&queue) => went.push(queue),
                 Some(libc::EBADFD) => {}
-                _ => errors += count,
+                _ => refused.push((queue, count)),
             }
         };
         for _ in 0..4 {
@@ -850,6 +856,12 @@ impl Worker {
                             Some((*tables.downlinks.get(&(endpoint, teid))?, start))
                         }));
                 }
+            }
+            #[cfg(test)]
+            {
+                // The guard goes before the wait, which a write waits for.
+                let pause = self.tables.read().unwrap().after_lookup;
+                std::thread::sleep(pause);
             }
             for ((datagram, from, outer), found) in self.batch.datagrams().zip(&self.found) {
                 let queue = found.and_then(|(tun, start)| {
@@ -883,6 +895,19 @@ impl Worker {
             self.coalescer.flush(&mut write);
             if count < crate::datagram::DATAGRAMS {
                 break;
+            }
+        }
+        if !refused.is_empty() {
+            // A TUN that the program took off the data path meanwhile, as
+            // it does before it deletes it: Linux refuses its packets (EIO
+            // once it sets it down), which are no drop.
+            let tables = self.tables.read().unwrap_or_else(|e| e.into_inner());
+            for (queue, count) in refused {
+                let tun =
+                    (self.tuns.iter()).find_map(|(tun, known)| (known.fd == queue).then_some(*tun));
+                if tun.is_some_and(|tun| tables.shortcuts.contains_key(&tun)) {
+                    errors += count;
+                }
             }
         }
         for queue in went {
@@ -1417,6 +1442,61 @@ mod tests {
                 assert!(output.status.success());
                 std::thread::sleep(Duration::from_millis(600));
                 let stats = data_path.stats();
+                assert_eq!(stats.downlink_drops, 0, "{stats:?}");
+            });
+        });
+    }
+
+    /// The G-PDUs of a TUN that the program took off the data path while
+    /// a thread had them are no drop, though Linux refuses them: with EIO,
+    /// as while it deletes the TUN, which it sets down first.
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN"]
+    fn the_packets_of_a_tun_taken_off_meanwhile_are_no_drop() {
+        crate::bounded(|| {
+            namespace("link set lo up");
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let (gnb, _received) = crate::Endpoint::bind("127.0.0.1:0".parse().unwrap())
+                    .await
+                    .unwrap();
+                let local = gnb.local_addr().unwrap();
+                let data_path = DataPath::new().unwrap();
+                data_path.add_endpoint(&gnb).unwrap();
+                let peer = std::net::UdpSocket::bind("127.0.0.9:0").unwrap();
+                let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x3001);
+                let teid = gnb.install(1, 1, remote, None).unwrap();
+                let ue = std::net::Ipv4Addr::new(198, 19, 1, 2);
+                let routing = crate::tun::Routing::UePolicy {
+                    addresses: crate::tun::Addresses::ipv4(ue),
+                    table: 29102,
+                    priority: 15102,
+                };
+                let tun = data_path
+                    .create_tun(TunConfig::new("oxg2", routing))
+                    .unwrap();
+                data_path
+                    .shortcut(tun.index(), local, teid, remote, None)
+                    .unwrap();
+                let output = std::process::Command::new("ip")
+                    .args(["link", "set", "oxg2", "down"])
+                    .output()
+                    .unwrap();
+                assert!(output.status.success());
+                data_path.tables.write().unwrap().after_lookup = Duration::from_millis(300);
+                let server = SocketAddrV4::new([203, 0, 113, 1].into(), 9000);
+                let inner = ip::udp(server, SocketAddrV4::new(ue, 9), &[1; 1200]);
+                let g_pdu = Packet::g_pdu(teid, inner.unwrap()).encode().unwrap();
+                peer.send_to(&g_pdu, local).unwrap();
+                // A thread found the TUN, and waits to write to it.
+                std::thread::sleep(Duration::from_millis(100));
+                data_path.remove_tun(tun.index());
+                std::thread::sleep(Duration::from_millis(500));
+                let stats = data_path.stats();
+                assert_eq!(stats.downlink_packets, 0, "{stats:?}");
                 assert_eq!(stats.downlink_drops, 0, "{stats:?}");
             });
         });
