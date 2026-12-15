@@ -6,7 +6,7 @@
 #![cfg(target_os = "linux")]
 
 use std::io;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::Duration;
 
 use oxirush_gtp_u::data_path::DataPath;
@@ -391,4 +391,110 @@ async fn tcp_stream(tun_mtu: Option<u32>) {
         "{stats:?}"
     );
     data_path.remove_tun(tun.index());
+}
+
+/// Send `datagrams` to `to` from `socket` with one `sendmmsg`, so that they
+/// wait together for one read.
+fn send_together(socket: &std::net::UdpSocket, datagrams: &[Vec<u8>], to: std::net::SocketAddr) {
+    use std::os::fd::AsRawFd;
+    let SocketAddr::V4(to) = to else {
+        unreachable!()
+    };
+    // SAFETY: plain data, for which all zeros is valid.
+    let mut name: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    name.sin_family = libc::AF_INET as libc::sa_family_t;
+    name.sin_port = to.port().to_be();
+    name.sin_addr.s_addr = u32::from(*to.ip()).to_be();
+    let mut parts: Vec<libc::iovec> = (datagrams.iter())
+        .map(|datagram| libc::iovec {
+            iov_base: datagram.as_ptr().cast_mut().cast(),
+            iov_len: datagram.len(),
+        })
+        .collect();
+    let mut headers: Vec<libc::mmsghdr> = (parts.iter_mut())
+        .map(|part| {
+            // SAFETY: plain data, for which all zeros is valid.
+            let mut header: libc::mmsghdr = unsafe { std::mem::zeroed() };
+            header.msg_hdr.msg_name = (&raw mut name).cast();
+            header.msg_hdr.msg_namelen = size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            header.msg_hdr.msg_iov = part;
+            header.msg_hdr.msg_iovlen = 1;
+            header
+        })
+        .collect();
+    // SAFETY: the headers point to buffers that outlive the call.
+    let sent = unsafe {
+        libc::sendmmsg(
+            socket.as_raw_fd(),
+            headers.as_mut_ptr(),
+            headers.len() as u32,
+            0,
+        )
+    };
+    assert_eq!(
+        sent,
+        datagrams.len() as i32,
+        "{}",
+        io::Error::last_os_error()
+    );
+}
+
+/// The End Marker of a short-cut tunnel reaches the endpoint's receiver
+/// once the G-PDUs that came before it are in the TUN, also those that the
+/// data path joins.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs CAP_NET_ADMIN"]
+async fn the_end_marker_of_a_short_cut_tunnel_comes_after_its_g_pdus_in_the_tun() {
+    isolate();
+    let (gnb, mut received) = Endpoint::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let local = gnb.local_addr().unwrap();
+    let data_path = DataPath::new().unwrap();
+    data_path.add_endpoint(&gnb).unwrap();
+    let peer = std::net::UdpSocket::bind("127.0.0.9:0").unwrap();
+    let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x3001);
+    let tun = data_path.create_tun(ue_tun("oxd1", 1)).unwrap();
+    let ue = std::net::UdpSocket::bind((Ipv4Addr::new(198, 19, 1, 1), 0)).unwrap();
+    ue.set_nonblocking(true).unwrap();
+    let SocketAddr::V4(at) = ue.local_addr().unwrap() else {
+        unreachable!()
+    };
+    let mut buffer = [0; 2048];
+    for round in 0..250u8 {
+        let teid = gnb.install(1, round + 1, remote, None).unwrap();
+        data_path
+            .shortcut(tun.index(), local, teid, remote, Some(9))
+            .unwrap();
+        // G-PDUs that the data path joins, its End Marker, and G-PDUs
+        // after it, which the thread reads with them.
+        let g_pdu = |index: u8| {
+            let inner = ip::udp(SERVER, at, &[index; 1200]).unwrap();
+            Packet::g_pdu(teid, inner).encode().unwrap()
+        };
+        let mut datagrams: Vec<Vec<u8>> = (0..10).map(g_pdu).collect();
+        datagrams.push(Packet::end_marker(teid).encode().unwrap());
+        datagrams.extend((10..31).map(g_pdu));
+        send_together(&peer, &datagrams, local);
+        let message = timeout(Duration::from_secs(3), received.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            message.packet.message_type,
+            oxirush_gtp_u::MessageType::END_MARKER
+        );
+        // The ten before it at least.
+        let mut count = 0;
+        while ue.recv(&mut buffer).is_ok() {
+            count += 1;
+        }
+        assert!(
+            count >= 10,
+            "round {round}: {count}, {:?}",
+            data_path.stats()
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        while ue.recv(&mut buffer).is_ok() {}
+    }
 }

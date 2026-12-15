@@ -810,14 +810,20 @@ impl Worker {
                         carried += 1;
                         write(queue, &datagram[start..]);
                     }
-                    _ => match left.try_send((datagram.to_vec(), from, outer)) {
-                        Ok(()) => leaving += 1,
-                        Err(channel::error::TrySendError::Full(_)) => {
-                            add(&self.counters.downlink_drops, 1);
+                    _ => {
+                        // What the thread joined of the read goes first, so
+                        // that an End Marker comes after the G-PDUs of its
+                        // tunnel.
+                        self.coalescer.flush(&mut write);
+                        match left.try_send((datagram.to_vec(), from, outer)) {
+                            Ok(()) => leaving += 1,
+                            Err(channel::error::TrySendError::Full(_)) => {
+                                add(&self.counters.downlink_drops, 1);
+                            }
+                            // The endpoint shut down, and reads nothing.
+                            Err(channel::error::TrySendError::Closed(_)) => gone = true,
                         }
-                        // The endpoint shut down, and reads nothing.
-                        Err(channel::error::TrySendError::Closed(_)) => gone = true,
-                    },
+                    }
                 }
             }
             self.coalescer.flush(&mut write);
