@@ -35,6 +35,9 @@ use std::net::SocketAddr;
 use crate::RemoteTunnel;
 use crate::filter::FilterList;
 
+#[cfg(test)]
+pub(crate) mod corpus;
+
 /// Where an uplink packet of a short-cut TUN goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
