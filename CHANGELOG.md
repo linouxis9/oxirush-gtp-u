@@ -8,12 +8,12 @@ All notable changes to `oxirush-gtp-u` are recorded here.
 
 - `data_path::DataPath` (feature `tun`, Linux): threads that carry the
   tunnels that TUNs short-cut between their TUNs and N3 in userspace, both
-  ways, without the program's tasks. It has the calls of
-  `ebpf::FastPath`: `add_endpoint` has its threads read an endpoint's
-  address beside it, each thread with a socket of its own that joins the
-  endpoint's (`SO_REUSEPORT`), where a classic BPF program gives the
-  G-PDUs and the End Marker of a TEID to one thread, in their order, and
-  every other message to the endpoint; an End Marker, and a G-PDU of a
+  ways, without the program's tasks. It has the calls of `ebpf::FastPath`:
+  `add_endpoint` has its threads read an endpoint's address beside it,
+  each thread with a socket of its own that joins the endpoint's
+  (`SO_REUSEPORT`), where a classic BPF program gives the G-PDUs, the End
+  Marker and the Tunnel Status of a TEID to one thread, in their order,
+  and every other message to the endpoint; an End Marker, and a G-PDU of a
   tunnel that no TUN short-cuts, go from that thread to the endpoint
   through one queue, so that the End Marker comes after the G-PDUs that
   came before it; `create_tun` makes a TUN of a queue for each thread

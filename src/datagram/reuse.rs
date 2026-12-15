@@ -88,10 +88,11 @@ pub(crate) fn socket_address(address: SocketAddr) -> (libc::sockaddr_storage, li
 
 /// The program that picks, among the sockets of an address, that of each
 /// datagram (`SO_ATTACH_REUSEPORT_CBPF`): the first socket, the endpoint's,
-/// for a message that is neither a G-PDU nor an End Marker, and for those
-/// socket 1 + their TEID modulo `threads`, so that a tunnel's G-PDUs and its
-/// End Marker keep to one socket, in their order. Linux runs it on the UDP payload; a datagram too short for the
-/// octets that it reads goes to the first socket.
+/// for a message other than a G-PDU, an End Marker or a Tunnel Status, and
+/// for those socket 1 + their TEID modulo `threads`, so that the messages
+/// of a tunnel keep to one socket, in their order. Linux runs it on the UDP
+/// payload; a datagram too short for the octets that it reads goes to the
+/// first socket.
 pub(crate) fn by_teid(threads: u32) -> Vec<libc::sock_filter> {
     let op = |code: u32, jt: u8, jf: u8, k: u32| libc::sock_filter {
         code: code as u16,
@@ -100,10 +101,11 @@ pub(crate) fn by_teid(threads: u32) -> Vec<libc::sock_filter> {
         k,
     };
     vec![
-        // The message type: a G-PDU or an End Marker.
+        // The message type: a G-PDU, an End Marker or a Tunnel Status.
         op(libc::BPF_LD | libc::BPF_B | libc::BPF_ABS, 0, 0, 1),
-        op(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, 2, 0, 0xff),
-        op(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, 1, 0, 0xfe),
+        op(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, 3, 0, 0xff),
+        op(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, 2, 0, 0xfe),
+        op(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, 1, 0, 0xfd),
         op(libc::BPF_RET | libc::BPF_K, 0, 0, 0),
         // The TEID.
         op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 4),
@@ -165,9 +167,15 @@ mod tests {
         Some(buffer[..size].to_vec())
     }
 
+    /// A Tunnel Status of tunnel `teid`, without an IE.
+    fn tunnel_status(teid: u32) -> Vec<u8> {
+        [&[0x30, 0xfd, 0, 0][..], &teid.to_be_bytes()].concat()
+    }
+
     /// A socket without SO_REUSEPORT is refused, and the sockets that join
-    /// it get the G-PDUs and the End Marker of a TEID each by the TEID, in
-    /// their order, and the first socket every other message.
+    /// it get the G-PDUs, the End Marker and the Tunnel Status of a TEID
+    /// each by the TEID, in their order, and the first socket every other
+    /// message.
     #[test]
     fn the_sockets_of_an_address_get_the_g_pdus_of_their_teids() {
         // A socket that takes SO_REUSEPORT once bound, as an endpoint's.
@@ -188,6 +196,7 @@ mod tests {
             }
             let end_marker = Packet::end_marker(teid).encode().unwrap();
             peer.send_to(&end_marker, address).unwrap();
+            peer.send_to(&tunnel_status(teid), address).unwrap();
         }
         peer.send_to(&Packet::echo_request(1).encode().unwrap(), address)
             .unwrap();
@@ -204,6 +213,7 @@ mod tests {
                 (end_marker.message_type, end_marker.teid),
                 (crate::MessageType::END_MARKER, teid)
             );
+            assert_eq!(receive(socket).unwrap(), tunnel_status(teid));
         }
         assert!(members.iter().all(|socket| receive(socket).is_none()));
         let echo = Packet::decode(&receive(&first).unwrap()).unwrap();
