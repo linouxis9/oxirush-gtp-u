@@ -58,19 +58,6 @@ use tokio::sync::watch;
 
 mod device;
 mod error;
-
-/// The code of the system call that failed with `error`, also where the
-/// error says what failed.
-pub(crate) fn os_error(error: &io::Error) -> Option<i32> {
-    error::os_error(error)
-}
-
-/// `error` with what failed, `what`, which keeps the code of the system
-/// call ([`os_error`]).
-#[cfg(test)]
-pub(crate) fn with_context(error: io::Error, what: &str) -> io::Error {
-    error::context(error, what)
-}
 mod retire;
 mod routing;
 mod vrf;
@@ -79,6 +66,26 @@ use device::TunDevice;
 pub use retire::retired;
 use routing::RoutingLease;
 pub use vrf::Vrf;
+
+/// Whether Linux refused the TUN device of `error` itself with EINVAL, as
+/// it refuses a TUN of several queues (`TUNSETIFF`) or its offloads
+/// (`TUNSETOFFLOAD`), and not its routing.
+pub(crate) fn refused(error: &io::Error) -> bool {
+    error::refused(error)
+}
+
+/// `error` as the creation of a TUN device gives it, with what failed,
+/// `what`.
+#[cfg(test)]
+pub(crate) fn device_error(error: io::Error, what: &str) -> io::Error {
+    error::device(error::context(error, what))
+}
+
+/// `error` as the routing of a TUN gives it, with what failed, `what`.
+#[cfg(test)]
+pub(crate) fn routing_error(error: io::Error, what: &str) -> io::Error {
+    error::context(error, what)
+}
 
 /// The IPv6 of a UE session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -310,7 +317,8 @@ impl TunPort {
             .collect();
         retire::clear(&names, Some(routing::table_of(&config.routing)));
         let mut netlink = Netlink::new()?;
-        let mut device = TunDevice::create(&config.name, queues, offloads)?;
+        let mut device =
+            TunDevice::create(&config.name, queues, offloads).map_err(error::device)?;
         let mut index = netlink.index_of(&config.name)?;
         // A TUN on a chain that the fast path keeps goes, and Linux gives
         // the next one the next free index.
@@ -322,7 +330,7 @@ impl TunPort {
             // this one starts may hold its descriptor for a while.
             netlink.delete_link(index)?;
             drop(device);
-            device = TunDevice::create(&config.name, queues, offloads)?;
+            device = TunDevice::create(&config.name, queues, offloads).map_err(error::device)?;
             index = netlink.index_of(&config.name)?;
         }
         let routing = RoutingLease::create(config, netlink, index, device.fd())?;

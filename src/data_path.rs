@@ -332,7 +332,7 @@ impl DataPath {
         match self.create_tun_with(config.clone(), true) {
             // A Linux without IFF_MULTI_QUEUE, IFF_VNET_HDR or
             // TUNSETOFFLOAD: a TUN of one queue, plain.
-            Err(error) if refused(&error) => {
+            Err(error) if crate::tun::refused(&error) => {
                 if !self.plain.swap(true, Ordering::Relaxed) {
                     warn!(
                         "TUNs of the data path: {error}; a TUN has one queue and no offloads, \
@@ -495,14 +495,6 @@ impl std::fmt::Debug for DataPath {
             .field("threads", &self.threads.len())
             .finish()
     }
-}
-
-/// Whether Linux refused a TUN of several queues or its offloads
-/// (`EINVAL`), which a TUN of one queue without offloads takes the place
-/// of: from `TUNSETIFF`, whose error says which TUN, or from
-/// `TUNSETOFFLOAD`.
-fn refused(error: &io::Error) -> bool {
-    crate::tun::os_error(error) == Some(libc::EINVAL)
 }
 
 fn forget(tables: &mut Tables, tun: u32) {
@@ -1310,21 +1302,49 @@ mod tests {
 
     /// Linux's refusal of a TUN of several queues, which `TUNSETIFF` gives
     /// with the name of the TUN, and of its offloads, which
-    /// `TUNSETOFFLOAD` gives as it is, both lead to a TUN of one queue.
+    /// `TUNSETOFFLOAD` gives as it is, both lead to a TUN of one queue;
+    /// an EINVAL of the TUN's routing does not.
     #[test]
     fn a_refusal_of_either_call_leads_to_a_plain_tun() {
+        use crate::tun::{device_error, refused, routing_error};
         let einval = || io::Error::from_raw_os_error(libc::EINVAL);
-        assert!(refused(&einval()));
-        assert!(refused(&crate::tun::with_context(
-            einval(),
-            "create TUN oxu1"
-        )));
-        let other = io::Error::from_raw_os_error(libc::EPERM);
-        assert!(!refused(&crate::tun::with_context(
-            other,
-            "create TUN oxu1"
-        )));
+        assert!(refused(&device_error(einval(), "create TUN oxu1")));
+        let eperm = io::Error::from_raw_os_error(libc::EPERM);
+        assert!(!refused(&device_error(eperm, "create TUN oxu1")));
+        assert!(!refused(&routing_error(einval(), "give oxu1 the MTU 60")));
+        assert!(!refused(&einval()));
         assert!(!refused(&io::Error::other("no code")));
+    }
+
+    /// A TUN whose routing Linux refuses with EINVAL, as an MTU under
+    /// IPv4's 68 octets, is no refusal of a TUN of several queues: it
+    /// fails, and the TUNs after it keep their queues and offloads.
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN"]
+    fn a_refused_routing_leaves_the_tuns_their_queues() {
+        crate::bounded(|| {
+            namespace("link set lo up");
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _runtime = runtime.enter();
+            let data_path = DataPath::new().unwrap();
+            let routing = || crate::tun::Routing::UePolicy {
+                addresses: crate::tun::Addresses::ipv4([198, 19, 2, 1].into()),
+                table: 29101,
+                priority: 15101,
+            };
+            let error = data_path
+                .create_tun(TunConfig::new("oxr1", routing()).with_mtu(60))
+                .unwrap_err();
+            assert_eq!(error.raw_os_error(), None, "{error}");
+            assert!(!data_path.plain.load(Ordering::Relaxed), "{error}");
+            let tun = data_path
+                .create_tun(TunConfig::new("oxr1", routing()))
+                .unwrap();
+            assert_eq!(tun.queues().len(), data_path.threads.len());
+        });
     }
 
     /// Move this thread to a network namespace of its own, and run the
