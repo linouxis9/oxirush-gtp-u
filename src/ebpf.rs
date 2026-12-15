@@ -971,8 +971,21 @@ impl FastPath {
     /// a grace period of RCU (milliseconds). Until then the TUN's reader
     /// takes its uplink ([`FastPathStats::uplinks_waiting`]). Call it once,
     /// when the TUN is created.
+    ///
+    /// # Errors
+    ///
+    /// - [`Unsupported`](io::ErrorKind::Unsupported): the device is a TAP
+    ///   ([`Routing::UeEthernet`](crate::tun::Routing::UeEthernet)), whose
+    ///   frames its reader carries.
+    /// - Another error: no device has the index.
     pub fn add_tun(&self, tun: u32) -> io::Result<()> {
         let name = name_of(tun)?;
+        if has_frames(&name)? {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("{name} carries Ethernet frames: the fast path carries a TUN's IP packets"),
+            ));
+        }
         let (steering, added) = {
             let mut state = lock(&self.inner.state);
             if state.tuns.contains_key(&tun) {
@@ -2002,10 +2015,24 @@ fn ethtool(name: &str, data: &mut [u32], what: &str) -> io::Result<()> {
     const SIOCETHTOOL: libc::Ioctl = 0x8946;
     // SAFETY: ifreq is plain data, for which all zeros is valid.
     let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+    request.ifr_ifru.ifru_data = data.as_mut_ptr().cast();
+    // SAFETY: the data that the request points to outlives the call.
+    unsafe { interface_ioctl(name, SIOCETHTOOL, &mut request) }.map_err(|e| context(e, what))
+}
+
+/// Run `ioctl` `code` on device `name` with `request`, whose name it sets.
+///
+/// # Safety
+///
+/// What `request` points to must be what `code` reads and writes.
+unsafe fn interface_ioctl(
+    name: &str,
+    code: libc::Ioctl,
+    request: &mut libc::ifreq,
+) -> io::Result<()> {
     for (target, byte) in request.ifr_name.iter_mut().zip(name.bytes()) {
         *target = byte as libc::c_char;
     }
-    request.ifr_ifru.ifru_data = data.as_mut_ptr().cast();
     // SAFETY: a new descriptor, owned from here on.
     let socket = unsafe {
         let socket = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
@@ -2014,11 +2041,23 @@ fn ethtool(name: &str, data: &mut [u32], what: &str) -> io::Result<()> {
         }
         OwnedFd::from_raw_fd(socket)
     };
-    // SAFETY: the request and the data it points to outlive the call.
-    if unsafe { libc::ioctl(socket.as_raw_fd(), SIOCETHTOOL, &mut request) } < 0 {
-        return Err(context(io::Error::last_os_error(), what));
+    // SAFETY: the caller's.
+    if unsafe { libc::ioctl(socket.as_raw_fd(), code, request) } < 0 {
+        return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Whether device `name` is a TAP, or another device of Ethernet frames,
+/// in place of a TUN, whose packets are IP packets.
+fn has_frames(name: &str) -> io::Result<bool> {
+    // SAFETY: ifreq is plain data, for which all zeros is valid.
+    let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+    // SAFETY: SIOCGIFHWADDR writes the address of the request's union.
+    unsafe { interface_ioctl(name, libc::SIOCGIFHWADDR, &mut request) }?;
+    // SAFETY: the call wrote the hardware address.
+    let family = unsafe { request.ifr_ifru.ifru_hwaddr.sa_family };
+    Ok(family == libc::ARPHRD_ETHER)
 }
 
 /// Whether device `name` has feature `feature` on, by the name that

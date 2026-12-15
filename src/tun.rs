@@ -1,9 +1,10 @@
-//! Linux TUN devices and their routing, for UE and UPF sessions.
+//! Linux TUN devices and their routing, for UE and UPF sessions, and the
+//! TAP of a UE's Ethernet session.
 //!
 //! `Endpoint::attach_tun` and `UpfSimulator::attach_tun` make a TUN and carry
 //! its packets. [`TunPort::create`] makes one for a program that carries them
 //! itself, with [`recv`](TunPort::recv) and [`send`](TunPort::send). Each
-//! takes a [`TunConfig`] with one of three routings, which it sets up over
+//! takes a [`TunConfig`] with one of four routings, which it sets up over
 //! rtnetlink and needs `CAP_NET_ADMIN` for:
 //!
 //! - [`Routing::UePolicy`] gives the TUN a UE session's [`Addresses`], and
@@ -17,6 +18,10 @@
 //!   that Linux is the network behind the test peer, as N6 is behind a UPF.
 //!   To reach another network, enable IPv4 forwarding and add the routes or
 //!   NAT that network needs.
+//! - [`Routing::UeEthernet`] makes a TAP, whose packets are the Ethernet
+//!   frames of a UE's Ethernet session, with no address, route or rule. It
+//!   joins the UE's VRF if it is given one. What a user gives it then, an
+//!   address or a bridge, is the user's.
 //!
 //! A TUN without IPv6 has none, so Linux sends nothing through it unasked,
 //! even on a host that forwards IPv6. A session's IPv6 is one of two
@@ -37,7 +42,10 @@
 //! [`TunPort::ipv6_addresses`] says which global IPv6 addresses Linux gave
 //! the TUN; in policy mode, each has its rule by source.
 //!
-//! `recv` and `send` exchange raw IP packets with Linux. A [`TunPort`] is
+//! `recv` and `send` exchange raw IP packets with Linux, or a TAP's Ethernet
+//! frames, without a preamble or a frame check sequence. A TAP gets the
+//! IPv6 settings of a TUN with IPv6, but no link-local address: Linux sends
+//! nothing through it by itself, as through a TUN. A [`TunPort`] is
 //! `Clone`, for a task that reads it and one that writes. `close` removes
 //! the TUN's rules at once and hands the TUN to a thread of the process,
 //! and so does dropping the last clone, which logs what it could not
@@ -188,9 +196,18 @@ pub enum Routing {
         /// The UE's address.
         ue_address: Ipv4Addr,
     },
+    /// A UE's Ethernet session (TS 23.501 §5.6.10.2): the device is a TAP,
+    /// whose packets are Ethernet frames, with no address, route or rule.
+    /// With `vrf`, the TAP joins the UE's VRF, whose table gets no route of
+    /// it. The eBPF fast path does not carry a TAP: `FastPath::add_tun`
+    /// refuses it.
+    UeEthernet {
+        /// The UE's VRF, if the UE's sessions have one.
+        vrf: Option<Vrf>,
+    },
 }
 
-/// A TUN device to create.
+/// A TUN device to create, or a TAP for [`Routing::UeEthernet`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TunConfig {
@@ -315,10 +332,11 @@ impl TunPort {
             .into_iter()
             .flatten()
             .collect();
-        retire::clear(&names, Some(routing::table_of(&config.routing)));
+        retire::clear(&names, routing::table_of(&config.routing));
         let mut netlink = Netlink::new()?;
+        let tap = matches!(config.routing, Routing::UeEthernet { .. });
         let mut device =
-            TunDevice::create(&config.name, queues, offloads).map_err(error::device)?;
+            TunDevice::create(&config.name, queues, offloads, tap).map_err(error::device)?;
         let mut index = netlink.index_of(&config.name)?;
         // A TUN on a chain that the fast path keeps goes, and Linux gives
         // the next one the next free index.
@@ -330,7 +348,8 @@ impl TunPort {
             // this one starts may hold its descriptor for a while.
             netlink.delete_link(index)?;
             drop(device);
-            device = TunDevice::create(&config.name, queues, offloads).map_err(error::device)?;
+            device =
+                TunDevice::create(&config.name, queues, offloads, tap).map_err(error::device)?;
             index = netlink.index_of(&config.name)?;
         }
         let routing = RoutingLease::create(config, netlink, index, device.fd())?;
@@ -381,9 +400,10 @@ impl TunPort {
         self.inner.index
     }
 
-    /// Read a raw IPv4 or IPv6 packet that Linux routed to the TUN. A
-    /// packet longer than `buffer` is cut to it: 65,535 bytes hold any, and
-    /// 1,500 those of a TUN whose MTU was not changed.
+    /// Read a raw IPv4 or IPv6 packet that Linux routed to the TUN, or a
+    /// frame that Linux sent out of the TAP. A packet longer than `buffer`
+    /// is cut to it: 65,535 bytes hold any, and 1,500 those of a TUN whose
+    /// MTU was not changed.
     pub async fn recv(&self, buffer: &mut [u8]) -> io::Result<usize> {
         let Some(left) = &self.inner.left else {
             return self.inner.device.recv(buffer).await;
@@ -394,7 +414,8 @@ impl TunPort {
         Ok(length)
     }
 
-    /// Hand a raw IPv4 or IPv6 packet to Linux, as if the TUN received it.
+    /// Hand a raw IPv4 or IPv6 packet to Linux, as if the TUN received it,
+    /// or a frame, as if the TAP received it.
     pub async fn send(&self, packet: &[u8]) -> io::Result<()> {
         self.inner.device.send(packet).await
     }

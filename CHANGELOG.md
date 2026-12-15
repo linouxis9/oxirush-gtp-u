@@ -170,6 +170,12 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   the fragments of one in IPv4 and 60 s in IPv6, and counts the fragments
   that it drops for its bounds. `ip::fragment_protocol` tells the protocol
   of the datagram that a packet is a fragment of.
+- `tun::Routing::UeEthernet`: a TAP for a UE's Ethernet session, whose
+  frames `TunPort` and the endpoint carry as they are. It has no address,
+  route or rule, and joins the UE's VRF if it is given one. It gets the
+  IPv6 settings of a TUN with IPv6 but no link-local address, so that
+  Linux sends nothing through it by itself. `FastPath::add_tun` and
+  `DataPath::create_tun` refuse it with `Unsupported`.
 
 ### Changed
 

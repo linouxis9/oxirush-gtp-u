@@ -95,7 +95,7 @@ pub(super) fn validate(config: &TunConfig) -> io::Result<()> {
                 )));
             }
         }
-        Routing::Upf { .. } => {}
+        Routing::Upf { .. } | Routing::UeEthernet { .. } => {}
     }
     if let Some(mtu) = config.mtu
         && mtu < IPV6_MIN_MTU
@@ -115,7 +115,7 @@ const IPV6_MIN_MTU: u32 = 1280;
 fn ipv6_of(routing: &Routing) -> Option<Ipv6> {
     match routing {
         Routing::UePolicy { addresses, .. } | Routing::UeVrf { addresses, .. } => addresses.ipv6,
-        Routing::Upf { .. } => None,
+        Routing::Upf { .. } | Routing::UeEthernet { .. } => None,
     }
 }
 
@@ -218,8 +218,8 @@ struct Cleanup {
     // port moves to a task running in another namespace.
     netlink: Netlink,
     index: Option<u32>,
-    /// The table of the TUN's routes.
-    table: u32,
+    /// The table of the TUN's routes; none for a TAP.
+    table: Option<u32>,
     /// The TUN's alternative name, which `set_altname` replaces.
     altname: Option<String>,
     rule: Option<Rule>,
@@ -241,12 +241,14 @@ pub(super) fn remove_link(netlink: &mut Netlink, index: u32, name: &str) -> io::
     }
 }
 
-/// The table of the routes of a TUN of `routing`.
-pub(super) fn table_of(routing: &Routing) -> u32 {
+/// The table of the routes of a TUN of `routing`; none for a TAP, which
+/// has no route.
+pub(super) fn table_of(routing: &Routing) -> Option<u32> {
     match routing {
-        Routing::UePolicy { table, .. } => *table,
-        Routing::UeVrf { vrf, .. } => vrf.table(),
-        Routing::Upf { .. } => MAIN_TABLE,
+        Routing::UePolicy { table, .. } => Some(*table),
+        Routing::UeVrf { vrf, .. } => Some(vrf.table()),
+        Routing::Upf { .. } => Some(MAIN_TABLE),
+        Routing::UeEthernet { .. } => None,
     }
 }
 
@@ -346,6 +348,13 @@ impl RoutingLease {
                 .map_err(|e| context(e, format_args!("watch the IPv6 addresses of {name}")))?;
             *watched = Some(registration);
             self.addresses = addresses;
+        } else if let Routing::UeEthernet { .. } = routing {
+            // A TAP keeps IPv6 for what a user gives it, but gets no
+            // link-local address of Linux's own: Linux sends no duplicate
+            // address detection, Router Solicitation or MLD report into
+            // the session by itself.
+            write_ipv6_settings(name)
+                .map_err(|e| context(e, format_args!("set up IPv6 on {name}")))?;
         } else {
             // The TUN has no IPv6: Linux sends no Router Solicitation through
             // it, and no MLD report, which a host that forwards IPv6 sends
@@ -353,7 +362,8 @@ impl RoutingLease {
             disable_ipv6(name).map_err(|e| context(e, format_args!("disable IPv6 on {name}")))?;
         }
         // A UE session's addresses, and the table and the metric of its
-        // default routes; or the UE address of the test peer's session.
+        // default routes; or the UE address of the test peer's session, and
+        // nothing for a TAP.
         let session = match routing {
             Routing::UePolicy {
                 addresses, table, ..
@@ -370,7 +380,16 @@ impl RoutingLease {
                 *saved_vrf = Some(vrf);
                 Ok((addresses, table, Some(metric)))
             }
-            Routing::Upf { ue_address } => Err(ue_address),
+            Routing::Upf { ue_address } => Err(Some(ue_address)),
+            Routing::UeEthernet { vrf } => {
+                if let Some(vrf) = vrf {
+                    netlink.set_controller(index, vrf.index()).map_err(|e| {
+                        context(e, format_args!("put {name} in VRF {}", vrf.name()))
+                    })?;
+                    *saved_vrf = Some(vrf);
+                }
+                Err(None)
+            }
         };
         if let Ok((addresses, _, _)) = &session {
             if let Some(address) = addresses.ipv4 {
@@ -400,11 +419,12 @@ impl RoutingLease {
             .map_err(|e| context(e, format_args!("set {name} up")))?;
         let (addresses, table, metric) = match session {
             Ok(session) => session,
-            Err(ue_address) => {
+            Err(Some(ue_address)) => {
                 return netlink
                     .add_route(ue_address, index, MAIN_TABLE)
                     .map_err(|e| context(e, format_args!("add route {ue_address}/32 via {name}")));
             }
+            Err(None) => return Ok(()),
         };
         let families = [
             (false, addresses.ipv4.is_some()),

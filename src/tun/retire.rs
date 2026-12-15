@@ -40,8 +40,9 @@ pub(super) struct Device {
     pub index: u32,
     pub name: String,
     pub altname: Option<String>,
-    /// The table of its routes: a TUN's routing's, a VRF's own.
-    pub table: u32,
+    /// The table of its routes: a TUN's routing's, a VRF's own; none for
+    /// a TAP, which has no route.
+    pub table: Option<u32>,
     pub kind: Kind,
 }
 
@@ -67,7 +68,7 @@ struct State {
     waiting: Vec<Item>,
     /// The devices that the thread took and has not removed yet: their ID,
     /// names and table.
-    removing: Vec<(u64, String, Option<String>, u32)>,
+    removing: Vec<(u64, String, Option<String>, Option<u32>)>,
     /// A caller waits: the thread gathers no more.
     hurry: bool,
 }
@@ -121,8 +122,8 @@ pub(super) fn retire(netlink: &Netlink, device: Device) -> Result<(), Device> {
 /// name or alternative name, or `table` as its table: a device or a route
 /// made for them now would clash with it.
 pub(super) fn clear(names: &[&str], table: Option<u32>) {
-    let clashes = |name: &str, altname: Option<&str>, of: u32| {
-        table == Some(of) || names.iter().any(|&n| n == name || Some(n) == altname)
+    let clashes = |name: &str, altname: Option<&str>, of: Option<u32>| {
+        table.is_some() && table == of || names.iter().any(|&n| n == name || Some(n) == altname)
     };
     let mut state = lock(&STATE);
     loop {
@@ -253,7 +254,7 @@ fn remove(mut chunk: Vec<Item>, group: u32) {
             let Device { index, name, .. } = &item.device;
             match item.device.kind {
                 Kind::Tun { .. } => (*index, name.clone(), None),
-                Kind::Vrf => (*index, name.clone(), Some(item.device.table)),
+                Kind::Vrf => (*index, name.clone(), item.device.table),
             }
         })
         .collect();

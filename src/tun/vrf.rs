@@ -308,7 +308,7 @@ impl Drop for Inner {
             index: self.index,
             name: self.name.clone(),
             altname: None,
-            table: self.table,
+            table: Some(self.table),
             kind: Kind::Vrf,
         };
         if retire::retire(netlink, device).is_ok() {

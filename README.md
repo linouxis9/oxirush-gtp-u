@@ -587,6 +587,25 @@ A program that reads the TUN itself makes it with `TunPort::create`, calls
 `add_link_local` once it carries what the TUN gives, and learns the
 addresses from `ipv6_addresses`.
 
+An Ethernet session gets a TAP, whose frames the endpoint carries in the
+tunnel as they are. It has no address, route or rule, and Linux sends
+nothing through it by itself: an address or a bridge that a user gives it
+decides what goes into the session. The fast path and the data path leave
+it to the endpoint.
+
+```rust,no_run
+# #[cfg(target_os = "linux")]
+# fn attach(gnb: &oxirush_gtp_u::Endpoint, vrf: oxirush_gtp_u::tun::Vrf) -> std::io::Result<()> {
+use oxirush_gtp_u::tun::{Routing, TunConfig};
+
+// In the UE's VRF, with the Ethernet frame payload MTU of the session
+let config = TunConfig::new("ue1", Routing::UeEthernet { vrf: Some(vrf) }).with_mtu(1500);
+gnb.attach_tun(1, 6, config)?;
+// Then, for instance: ip addr add 192.168.1.2/24 dev ue1
+# Ok(())
+# }
+```
+
 A TUN that closes and a VRF whose last clone goes are removed in the
 background, by a thread of the process that removes them in batches: each
 batch is one deletion of a device group, which Linux makes in one pass.
@@ -822,6 +841,8 @@ fn main() -> std::io::Result<()> {
 - It has no GTP' and no versions 0 and 2 of GTP.
 - `filter` reads no Ethernet component, and evaluates no filter of the
   direction "pre Rel-7 TFT filter" for the uplink.
+- A TAP's frames go through the endpoint, in userspace: the fast path and
+  the data path refuse a TAP.
 - The UDP helpers of `ip` and the test peer's TUN are IPv4 only; a UE's TUN
   has IPv4, IPv6 or both. The fast path carries both in its G-PDUs, whose
   own IP is IPv4. `icmp` has ICMPv6, of the echo

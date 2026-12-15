@@ -395,10 +395,23 @@ impl DataPath {
     /// Make a TUN as [`TunPort::create`] does, which the threads read: a
     /// queue each. Its reader gets what they leave.
     ///
+    /// # Errors
+    ///
+    /// - [`Unsupported`](io::ErrorKind::Unsupported): a TAP
+    ///   ([`Routing::UeEthernet`](crate::tun::Routing::UeEthernet)), whose
+    ///   frames the threads do not carry: [`TunPort::create`] makes it.
+    /// - Another error: as [`TunPort::create`].
+    ///
     /// # Panics
     ///
     /// Outside a Tokio runtime.
     pub fn create_tun(&self, config: TunConfig) -> io::Result<TunPort> {
+        if let crate::tun::Routing::UeEthernet { .. } = config.routing {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the data path carries a TUN's IP packets, not a TAP's frames",
+            ));
+        }
         match self.create_tun_with(config.clone(), true) {
             // A Linux without IFF_MULTI_QUEUE, IFF_VNET_HDR or
             // TUNSETOFFLOAD: a TUN of one queue, plain.

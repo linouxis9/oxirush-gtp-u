@@ -280,6 +280,24 @@ async fn the_first_short_cut_through_an_n3_interface_attaches_its_program() {
     assert_eq!(ingress_programs("lo"), 1);
 }
 
+/// A TAP's packets are Ethernet frames, which the programs would take for
+/// IP packets: the fast path refuses it, and its reader carries it.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn the_fast_path_refuses_a_tap() {
+    isolate();
+    let fast_path = FastPath::load().unwrap();
+    let port = TunPort::create(TunConfig::new("oxt0", Routing::UeEthernet { vrf: None })).unwrap();
+    let error = fast_path.add_tun(port.index()).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{error}");
+    assert_eq!(fast_path.stats().uplinks_waiting, 0);
+    // A TUN beside it is taken.
+    let tun = ue_tun(&fast_path, Addresses::ipv4(UE));
+    assert_eq!(programs("oxu1", TcAttachType::Egress), 1);
+    assert_eq!(programs("oxt0", TcAttachType::Egress), 0);
+    drop((tun, port));
+}
+
 /// The downlink of a UPF is one flow of G-PDUs, which one CPU receives, as
 /// a network card's queue has it: the packets that they carry spread over
 /// the CPUs that receive what the TUN receives, by their own flows.

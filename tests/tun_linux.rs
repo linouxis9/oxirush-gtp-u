@@ -456,8 +456,9 @@ async fn every_tun_has_no_queue() {
         Routing::Upf {
             ue_address: Ipv4Addr::new(198, 19, 0, 6),
         },
+        Routing::UeEthernet { vrf: None },
     ];
-    for (routing, name) in routings.into_iter().zip(["oxq0", "oxq1", "oxq2"]) {
+    for (routing, name) in routings.into_iter().zip(["oxq0", "oxq1", "oxq2", "oxq3"]) {
         let port = TunPort::create(TunConfig::new(name, routing)).unwrap();
         // A TUN never stops its queue, so a qdisc would hold no packet: the
         // TUN comes up without the host's default one.
@@ -834,6 +835,124 @@ async fn linux_sends_nothing_unasked_through_a_tun_on_a_host_that_forwards() {
         "unexpected packet: {read:?} {:02x?}",
         &buffer[..64]
     );
+}
+
+/// What `ip ARGS` prints.
+fn ip_output(args: &[&str]) -> String {
+    let output = std::process::Command::new("ip")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "ip {}", args.join(" "));
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// The Ethernet address of device `name`.
+fn mac_of(name: &str) -> [u8; 6] {
+    let link = ip_output(&["-o", "link", "show", name]);
+    let words: Vec<&str> = link.split_whitespace().collect();
+    let at = words.iter().position(|word| *word == "link/ether").unwrap();
+    let octets: Vec<u8> = (words[at + 1].split(':'))
+        .map(|octet| u8::from_str_radix(octet, 16).unwrap())
+        .collect();
+    octets.try_into().unwrap()
+}
+
+/// An ARP request or reply (RFC 826) of IPv4 over Ethernet, in a frame from
+/// `sender` to `destination`.
+fn arp(
+    operation: u16,
+    destination: [u8; 6],
+    (sender, sender_ip): ([u8; 6], Ipv4Addr),
+    (target, target_ip): ([u8; 6], Ipv4Addr),
+) -> Vec<u8> {
+    let mut frame = Vec::new();
+    frame.extend_from_slice(&destination);
+    frame.extend_from_slice(&sender);
+    frame.extend_from_slice(&[0x08, 0x06, 0, 1, 0x08, 0, 6, 4]);
+    frame.extend_from_slice(&operation.to_be_bytes());
+    frame.extend_from_slice(&sender);
+    frame.extend_from_slice(&sender_ip.octets());
+    frame.extend_from_slice(&target);
+    frame.extend_from_slice(&target_ip.octets());
+    frame
+}
+
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN"]
+async fn a_tap_of_an_ethernet_session_exchanges_its_frames_with_linux() {
+    isolate();
+    let port = TunPort::create(TunConfig::new("oxt0", Routing::UeEthernet { vrf: None })).unwrap();
+    // A link of Ethernet, without an address of IPv4 or IPv6.
+    let tap = mac_of("oxt0");
+    assert_eq!(ip_output(&["-o", "addr", "show", "dev", "oxt0"]), "");
+    // An address that a user gives the TAP is the user's, and Linux answers
+    // ARP for it in a frame of the TAP.
+    ip(&["addr", "add", "198.19.1.1/24", "dev", "oxt0"]);
+    let (peer, peer_ip) = ([0x02, 0, 0, 0, 0, 1], Ipv4Addr::new(198, 19, 1, 2));
+    let address = Ipv4Addr::new(198, 19, 1, 1);
+    let request = arp(1, [0xff; 6], (peer, peer_ip), ([0; 6], address));
+    port.send(&request).await.unwrap();
+    let mut frame = vec![0u8; 65535];
+    let expected = arp(2, peer, (tap, address), (peer, peer_ip));
+    let reply = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let length = port.recv(&mut frame).await.unwrap();
+            // Linux pads a frame to the least of Ethernet, 60 octets.
+            if frame[12..14] == [0x08, 0x06] && frame[..length].starts_with(&expected) {
+                return length;
+            }
+        }
+    })
+    .await;
+    assert!(reply.is_ok(), "no ARP reply of {address}");
+    drop(port);
+    assert!(gone("oxt0"));
+}
+
+/// A TAP has IPv6 for what a user gives it, but no link-local address of
+/// Linux's own: Linux sends no duplicate address detection, Router
+/// Solicitation or MLD report through it, even on a host that forwards.
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN"]
+async fn linux_sends_nothing_unasked_through_a_tap_on_a_host_that_forwards() {
+    isolate();
+    fs::write("/proc/sys/net/ipv6/conf/all/forwarding", "1").unwrap();
+    fs::write("/proc/sys/net/ipv4/ip_forward", "1").unwrap();
+    let port = TunPort::create(TunConfig::new("oxt1", Routing::UeEthernet { vrf: None })).unwrap();
+    let mut buffer = vec![0u8; 65535];
+    let read = tokio::time::timeout(Duration::from_secs(4), port.recv(&mut buffer)).await;
+    assert!(
+        read.is_err(),
+        "unexpected frame: {read:?} {:02x?}",
+        &buffer[..64]
+    );
+    let settings = "/proc/sys/net/ipv6/conf/oxt1/disable_ipv6";
+    assert_eq!(fs::read_to_string(settings).unwrap().trim(), "0");
+}
+
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN and the vrf module"]
+async fn a_tap_joins_the_ue_s_vrf_without_a_route() {
+    isolate();
+    let vrf = Vrf::create("oxr3", 29010).unwrap();
+    let routing = Routing::UeEthernet { vrf: Some(vrf) };
+    let port = TunPort::create(TunConfig::new("oxt2", routing)).unwrap();
+    let link = ip_output(&["-o", "link", "show", "oxt2"]);
+    assert!(link.contains("master oxr3"), "{link}");
+    // Linux gives a device with IPv6 a route of the multicast prefix in its
+    // master's table, and no other.
+    for family in ["-4", "-6"] {
+        let routes = ip_output(&[family, "route", "show", "table", "29010"]);
+        let tap: Vec<&str> = (routes.lines())
+            .filter(|route| route.contains("oxt2") && !route.starts_with("multicast ff00::/8 "))
+            .collect();
+        assert!(tap.is_empty(), "{routes}");
+    }
+    // The VRF goes with the last of its devices.
+    drop(port);
+    assert!(gone("oxt2"));
+    assert!(gone("oxr3"));
 }
 
 #[tokio::test]
