@@ -704,6 +704,12 @@ fn main() -> std::io::Result<()> {
   without a data path has no `SO_REUSEPORT`.
 - A TUN of a data path takes a descriptor for each of its threads, eight
   at most: a process that makes many raises its limit of open files.
+- When a thread of a data path ends by a fault, or the data path goes,
+  the endpoint's socket takes every datagram again. The datagrams that
+  waited for a thread are then lost, and an End Marker can overtake
+  G-PDUs of its tunnel that a thread had not handed to the endpoint. A
+  thread that ends counts in `DataPathStats::threads_ended`, and a data
+  path goes after its TUNs, so no short-cut tunnel is left then.
 - Linux waits for RCU readers twice for each VRF that it removes
   (`vrf_dev_uninit`, drivers/net/vrf.c), even when it removes many at
   once: about 25 ms a VRF, unless the host expedites RCU.

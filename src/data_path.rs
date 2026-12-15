@@ -448,7 +448,10 @@ impl DataPath {
 impl Drop for DataPath {
     fn drop(&mut self) {
         // The endpoints' sockets get every datagram again before the
-        // threads' sockets close.
+        // threads' sockets close. What waited for a thread is lost, and an
+        // End Marker that comes now can overtake the G-PDUs of its tunnel
+        // that a thread holds: keeping their order would have the endpoint
+        // wait for the threads, which it reads beside.
         for address in lock(&self.addresses).iter() {
             let Some(member) = address.member.upgrade() else {
                 continue;
