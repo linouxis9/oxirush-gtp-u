@@ -188,9 +188,10 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   QFI, or discards it and counts it in the new
   `ReceiveStats::tun_uplink_discards`; the downlink of each tunnel of the
   short-cut goes into the TUN. What the fast path leaves to the TUN's
-  reader thus goes where the programs would send it. A TUN that had one of
-  the tunnels loses its whole short-cut, and the short-cut goes with the
-  TUN.
+  reader thus goes where the programs would send it. It may be given
+  before the TUN, whose first packets it then classes. A TUN that had one
+  of the tunnels loses its whole short-cut, and the short-cut goes with
+  the tunnel.
 - `Payload`: what the G-PDUs of a tunnel carry, by the type of its PDU
   session or PDN connection: `Ip`, `Ethernet` or `Unstructured`.
   `Endpoint::install` and `install_with_teid` take it. Only IP packets

@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use oxirush_gtp_u::filter::{Direction, FilterList, PacketFilter};
 use oxirush_gtp_u::shortcut::{Shortcut, Target, Tunnel};
-use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig, TunPort, Vrf};
+use oxirush_gtp_u::tun::{Addresses, Ipv6, Routing, TunConfig, TunPort, Vrf};
 use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
 use oxirush_gtp_u::{Endpoint, ExtensionHeader, Packet, Payload, RemoteTunnel, ip};
 use tokio::net::UdpSocket;
@@ -1278,6 +1278,60 @@ async fn an_endpoint_s_tun_carries_the_tunnels_of_its_short_cut_by_its_filters()
     assert!(received.try_recv().is_err(), "a G-PDU reached the receiver");
 }
 
+/// A short-cut given before its TUN classes the TUN's first packets: the
+/// Router Solicitations, the MLD reports and the duplicate address
+/// detection of the link-local address that Linux sends from the TUN's
+/// start go where the short-cut sends ICMPv6, and nothing goes in the TUN's
+/// own tunnel. Until the TUN comes, the downlink of the short-cut's tunnels
+/// goes to the receiver.
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN"]
+async fn a_short_cut_given_before_its_tun_classes_the_tun_s_first_packets() {
+    isolate();
+    let peer = UdpSocket::bind("127.0.0.9:0").await.unwrap();
+    let (gnb, mut received) = Endpoint::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let remotes = [0x6001, 0x6002].map(|teid| RemoteTunnel::new(peer.local_addr().unwrap(), teid));
+    let first = gnb.install(1, 5, remotes[0], Some(9), Payload::Ip).unwrap();
+    let second = gnb.install(1, 6, remotes[1], Some(9), Payload::Ip).unwrap();
+    let tunnels = vec![
+        Tunnel::new(first, remotes[0]),
+        Tunnel::new(second, remotes[1]),
+    ];
+    // ICMPv6 in the second tunnel, of QoS flow 5, and the rest discarded.
+    let icmpv6 = PacketFilter::new(Direction::Uplink).protocol(58);
+    let uplink = FilterList::new().with(
+        icmpv6,
+        Target::Tunnel {
+            index: 1,
+            qfi: Some(5),
+        },
+    );
+    let local = gnb.local_addr().unwrap();
+    gnb.shortcut(1, 5, &Shortcut::new(local, tunnels, uplink))
+        .unwrap();
+    downlink(&peer, &gnb, second, vec![0x60, 0, 0, 0]).await;
+    let came = timeout(SECOND, received.recv()).await.unwrap().unwrap();
+    assert_eq!(came.packet.teid, second);
+
+    let routing = Routing::UePolicy {
+        addresses: Addresses::ipv6(Ipv6::InterfaceIdentifier(0x1111_2222_3333_4444)),
+        table: 29150,
+        priority: 15150,
+    };
+    gnb.attach_tun(1, 5, TunConfig::new("oxe1", routing))
+        .unwrap();
+    // A Router Solicitation comes within a second, after a delay of up to
+    // one.
+    let mut solicited = false;
+    while !solicited {
+        let (teid, qfi, packet) = uplink_at(&peer).await;
+        assert_eq!((teid, qfi), (0x6002, Some(5)));
+        solicited = packet.get(40) == Some(&133);
+    }
+}
+
 /// A short-cut that the endpoint cannot carry is refused, and the TUN keeps
 /// the one that it had.
 #[tokio::test]
@@ -1303,12 +1357,10 @@ async fn a_short_cut_that_the_endpoint_cannot_carry_is_refused() {
     ];
     let kind = |result: io::Result<()>| result.unwrap_err().kind();
 
-    // A tunnel without a TUN, and no tunnel.
+    // No tunnel.
     let shortcut = sip_shortcut(local, both.clone());
-    assert_eq!(kind(gnb.shortcut(1, 5, &shortcut)), io::ErrorKind::NotFound);
     assert_eq!(kind(gnb.shortcut(9, 9, &shortcut)), io::ErrorKind::NotFound);
     gnb.attach_tun(1, 5, ue_tun("oxe1", 1)).unwrap();
-    assert_eq!(kind(gnb.shortcut(1, 6, &shortcut)), io::ErrorKind::NotFound);
     gnb.shortcut(1, 5, &shortcut).unwrap();
 
     // A local TEID of no tunnel, another address, a target of no tunnel,

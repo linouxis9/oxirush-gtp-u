@@ -704,10 +704,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         table: 100,
         priority: 100,
     };
+    let shortcut = Shortcut::one(local, teid, remote, Some(9));
+    // The endpoint's reader classes the TUN's packets from the first.
+    gnb.shortcut(1, 5, &shortcut)?;
     let tun = gnb.attach_tun(1, 5, TunConfig::new("ue0", routing))?;
     fast_path.add_tun(tun)?;
-    let shortcut = Shortcut::one(local, teid, remote, Some(9));
-    gnb.shortcut(1, 5, &shortcut)?;
     fast_path.shortcut(tun, &shortcut)?;
     // `add_tun` returns before the TUN has its program, and the endpoint
     // carries the TUN's packets until then.

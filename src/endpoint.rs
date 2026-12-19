@@ -794,9 +794,15 @@ impl Endpoint {
     /// headers it does not read far enough, and a packet on its way when
     /// the backend's short-cut ends.
     ///
+    /// It may be given before the TUN, and then classes the TUN's first
+    /// packets: the Router Solicitations, MLD reports and duplicate address
+    /// detection that Linux sends from the TUN's start, and what a program
+    /// sends once the TUN routes. Until the TUN comes, the downlink of its
+    /// tunnels goes where it went.
+    ///
     /// It replaces the TUN's short-cut at once. A TUN that had one of the
     /// tunnels loses its whole short-cut. The short-cut lasts as long as the
-    /// TUN: the endpoint has no `end_shortcut`, since the TUN's reader
+    /// tunnel: the endpoint has no `end_shortcut`, since the TUN's reader
     /// carries the TUN whether a backend short-cuts it or not, and
     /// [`Shortcut::one`] of the TUN's own tunnel gives the TUN that tunnel
     /// alone again. Call it again after an [`install`](Self::install) that
@@ -823,8 +829,6 @@ impl Endpoint {
     ///     table: 100,
     ///     priority: 100,
     /// };
-    /// enb.attach_tun(1, 5, TunConfig::new("ue0", routing))?;
-    ///
     /// let tunnels = vec![
     ///     Tunnel::new(default, RemoteTunnel::new(sgw, 0x2001)),
     ///     Tunnel::new(dedicated, RemoteTunnel::new(sgw, 0x2002)),
@@ -834,6 +838,7 @@ impl Endpoint {
     ///     .with(sip, Target::Tunnel { index: 1, qfi: None })
     ///     .otherwise(Target::Tunnel { index: 0, qfi: None });
     /// enb.shortcut(1, 5, &Shortcut::new(local, tunnels, uplink))?;
+    /// enb.attach_tun(1, 5, TunConfig::new("ue0", routing))?;
     /// # Ok(())
     /// # }
     /// ```
@@ -847,8 +852,8 @@ impl Endpoint {
     ///   not the endpoint's; or one of its tunnels carries another
     ///   [`Payload`] than the TUN's tunnel.
     /// - [`NotFound`](io::ErrorKind::NotFound): the endpoint has no such
-    ///   tunnel, the tunnel has no TUN, or no tunnel of the endpoint has one
-    ///   of the local TEIDs of `shortcut`.
+    ///   tunnel, or no tunnel of the endpoint has one of the local TEIDs of
+    ///   `shortcut`.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     pub fn shortcut(&self, ran_id: u32, session_id: u8, shortcut: &Shortcut) -> io::Result<()> {
         shortcut.check()?;

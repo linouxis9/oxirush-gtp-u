@@ -94,11 +94,12 @@ struct Routes {
     congested_not_ect: HashSet<SessionKey>,
     /// The tunnels whose G-PDUs the tap has, with those that found it full.
     tapped: HashMap<SessionKey, u64>,
-    /// The short-cut of each tunnel whose TUN has one.
+    /// The short-cut of each tunnel whose TUN has one, or is to have one
+    /// when it comes.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     shortcuts: HashMap<SessionKey, Arc<Shortcut>>,
     /// The tunnel whose TUN takes the downlink of each local TEID of a
-    /// short-cut.
+    /// short-cut, once it has a TUN.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     carried: HashMap<u32, SessionKey>,
 }
@@ -203,6 +204,16 @@ impl Routes {
             ));
         }
         Ok(())
+    }
+
+    /// The tunnel whose TUN takes the downlink of `local_teid`, of tunnel
+    /// `key`: that of the short-cut that has the tunnel, once it has a TUN,
+    /// else the tunnel itself.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    fn downlink_owner(&self, local_teid: u32, key: SessionKey) -> SessionKey {
+        (self.carried.get(&local_teid).copied())
+            .filter(|owner| self.tuns.contains_key(owner))
+            .unwrap_or(key)
     }
 
     /// Take the short-cut of the TUN of tunnel `key`, if it has one, and
@@ -471,11 +482,12 @@ impl RouteTable {
     }
 
     /// The TUN that takes the downlink of `local_teid`, of tunnel `key`:
-    /// that of the short-cut that has the tunnel, else the tunnel's own.
+    /// that of the short-cut that has the tunnel, once it has a TUN, else
+    /// the tunnel's own.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     pub(super) fn downlink_tun(&self, local_teid: u32, key: SessionKey) -> Option<TunPort> {
         let routes = lock(&self.routes);
-        let owner = routes.carried.get(&local_teid).copied().unwrap_or(key);
+        let owner = routes.downlink_owner(local_teid, key);
         routes.tuns.get(&owner).map(|tun| tun.port.clone())
     }
 
@@ -488,22 +500,17 @@ impl RouteTable {
         Some((route, routes.shortcuts.get(&key).cloned()))
     }
 
-    /// Give the TUN of tunnel `key` short-cut `shortcut`, which
-    /// [`Shortcut::check`] accepted: the downlink of each of its tunnels
-    /// goes into the TUN, and its reader classes the uplink. A TUN that had
-    /// one of the tunnels loses its whole short-cut.
+    /// Give the TUN of tunnel `key`, or the TUN that it is to have,
+    /// short-cut `shortcut`, which [`Shortcut::check`] accepted: the
+    /// downlink of each of its tunnels goes into the TUN, and its reader
+    /// classes the uplink. A TUN that had one of the tunnels loses its
+    /// whole short-cut.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     pub(super) fn shortcut(&self, key: SessionKey, shortcut: Shortcut) -> io::Result<()> {
         let mut routes = lock(&self.routes);
         let routes = &mut *routes;
         let (ran_id, session_id) = key;
         let owner = routes.by_session.get(&key).ok_or_else(|| no_tunnel(key))?;
-        if !routes.tuns.contains_key(&key) {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("RAN UE {ran_id} session {session_id} has no TUN"),
-            ));
-        }
         for tunnel in &shortcut.tunnels {
             let teid = tunnel.local_teid;
             let carried = (routes.by_teid.get(&teid)).and_then(|key| routes.by_session.get(key));
