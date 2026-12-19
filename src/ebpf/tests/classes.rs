@@ -653,6 +653,10 @@ fn steer_leaves_a_tap_s_g_pdu_whole() {
             qfi: None,
         });
         fast_path.shortcut(port.index(), &shortcut(all)).unwrap();
+        // A test run receives its frame on loopback, of index 1, and
+        // `g_pdu_of` sends it to all zeros.
+        let shortcuts = lock(&fast_path.inner.state).shortcuts.clone();
+        (lock(&shortcuts).decapsulate_to(1, [0; 6])).unwrap();
         let fd = {
             let mut ebpf = lock(&fast_path.inner.programs);
             let cpus = ebpf.map_mut("CPUS").unwrap();
@@ -662,9 +666,6 @@ fn steer_leaves_a_tap_s_g_pdu_whole() {
             let mut list: Array<&mut MapData, u32> = Array::try_from(list).unwrap();
             list.set(1, 0, 0).unwrap();
             list.set(0, 1, 0).unwrap();
-            // A test run receives its frame on loopback, of index 1, and
-            // `g_pdu_of` sends it to all zeros.
-            decapsulate_to(&mut ebpf, 1, [0; 6]).unwrap();
             let steer = xdp(&mut ebpf, "steer").unwrap();
             steer.fd().unwrap().as_fd().as_raw_fd()
         };

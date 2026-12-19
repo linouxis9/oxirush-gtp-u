@@ -209,12 +209,14 @@
 //! `load` starts a thread that follows the MTU of the N3 interfaces, which
 //! Linux announces over rtnetlink, and writes it into the short-cuts: a
 //! program cannot read it but through a helper that is for GPL programs
-//! alone, and the programs are Apache-2.0. The thread ends within a second
-//! of the last clone of the fast path. When it loses the announcements it
-//! asks for the MTU of each N3 interface again, and when its socket fails it
-//! takes another, once a second at most: a second failure within the second
-//! ends it, with a warning, and [`FastPath::follows_mtus`] then has the
-//! error. From then on the short-cuts keep the MTU that they have.
+//! alone, and the programs are Apache-2.0. It follows the Ethernet address
+//! of an N3 interface of `steer` too, for which `steer` decapsulates. The
+//! thread ends within a second of the last clone of the fast path. When it
+//! loses the announcements it asks for each N3 interface again, and when
+//! its socket fails it takes another, once a second at most: a second
+//! failure within the second ends it, with a warning, and
+//! [`FastPath::follows_mtus`] then has the error. From then on the
+//! short-cuts keep the MTU that they have, and `steer` the address.
 //!
 //! `load` and `add_tun` also spread what the stage's far end and the TUN
 //! receive over the CPUs the process may use (RPS), when `/sys` shows the
@@ -255,7 +257,7 @@ use aya::{Ebpf, EbpfLoader, Pod};
 
 use crate::RemoteTunnel;
 use crate::filter::matcher::{EthernetFilter, Filter};
-use crate::netlink::{LinkEvents, Netlink};
+use crate::netlink::{Link, LinkEvents, Netlink};
 use crate::path::lock;
 use crate::shortcut::{self, Shortcut};
 
@@ -427,6 +429,12 @@ struct Shortcuts {
     /// configuration (RTNL), which each attach of `uplink` holds through a
     /// grace period.
     n3s: HashMap<u32, (u16, usize)>,
+    /// `N3_ADDRESSES`: the Ethernet address of each N3 interface for which
+    /// `steer` decapsulates.
+    n3_addresses: Map<MapData, u32, [u8; 8]>,
+    /// The N3 interfaces for which `steer` decapsulates, with the address
+    /// that `n3_addresses` has.
+    steered: HashMap<u32, [u8; 6]>,
     /// The numbers below `next` that no state has, without [`FRAMES`].
     free: Vec<u32>,
     next: u32,
@@ -632,6 +640,30 @@ impl Shortcuts {
         if let Some((former, _)) = self.n3s.get_mut(&n3) {
             *former = u16::try_from(mtu).unwrap_or(u16::MAX);
         }
+    }
+
+    /// Have `steer` decapsulate the G-PDUs that N3 interface `name`
+    /// receives for its own Ethernet address. The address is read under
+    /// this lock, which the thread that follows the links takes for each
+    /// announcement: no change of it goes unseen.
+    fn decapsulate_for(&mut self, name: &str) -> io::Result<()> {
+        let (index, address) = address_of(name)?;
+        self.decapsulate_to(index, address)
+    }
+
+    /// Have `steer` decapsulate the G-PDUs that N3 interface `index`
+    /// receives for Ethernet address `address`.
+    fn decapsulate_to(&mut self, index: u32, address: [u8; 6]) -> io::Result<()> {
+        if self.steered.get(&index) == Some(&address) {
+            return Ok(());
+        }
+        let mut value = [0; 8];
+        value[..6].copy_from_slice(&address);
+        (self.n3_addresses)
+            .insert(index, value, 0)
+            .map_err(io::Error::other)?;
+        self.steered.insert(index, address);
+        Ok(())
     }
 }
 
@@ -968,7 +1000,7 @@ impl FastPath {
         };
         let (uplinks, downlinks) = (map("UPLINKS")?, map("DOWNLINKS")?);
         let (states, stats) = (map("STATES")?, map("STATS")?);
-        let frame_filters = map("FRAME_FILTERS")?;
+        let (frame_filters, n3_addresses) = (map("FRAME_FILTERS")?, map("N3_ADDRESSES")?);
         let retiring = Arc::new(std::sync::Condvar::new());
         let shortcuts = Arc::new(Mutex::new(Shortcuts {
             uplinks: Map::try_from(uplinks).map_err(io::Error::other)?,
@@ -978,6 +1010,8 @@ impl FastPath {
             tuns: HashMap::new(),
             owners: HashMap::new(),
             n3s: HashMap::new(),
+            n3_addresses: Map::try_from(n3_addresses).map_err(io::Error::other)?,
+            steered: HashMap::new(),
             free: Vec::new(),
             next: 0,
             retired: Vec::new(),
@@ -998,7 +1032,7 @@ impl FastPath {
                 requests: Netlink::new()?,
             };
             move || {
-                if let Err(error) = follow_mtus(&*shortcuts, &stop, &mut links) {
+                if let Err(error) = follow_links(&*shortcuts, &stop, &mut links) {
                     tracing::warn!(
                         "the fast path no longer follows the MTU of the N3 interfaces: {error}"
                     );
@@ -1043,8 +1077,10 @@ impl FastPath {
     /// Whether the thread that follows the MTU of the N3 interfaces still
     /// does: the error that ended it otherwise. From then on the short-cuts
     /// keep the MTU that they have, and a G-PDU that no longer fits a
-    /// smaller one is dropped where Linux would have fragmented it; a new
-    /// `load` has a thread of its own.
+    /// smaller one is dropped where Linux would have fragmented it; `steer`
+    /// keeps the Ethernet address of its interface, and after a change
+    /// leaves the G-PDUs to the new one whole, for `decap`. A new `load`
+    /// has a thread of its own.
     pub fn follows_mtus(&self) -> io::Result<()> {
         match &*lock(&self.inner.mtus) {
             None => Ok(()),
@@ -1451,23 +1487,25 @@ fn target_of(target: shortcut::Target) -> Target {
     }
 }
 
-/// What the thread that follows the MTUs reads: the announcements of the
+/// What the thread that follows the links reads: the announcements of the
 /// links, and the answers to its requests.
 trait Links {
-    /// The links of the next announcement, with their MTU.
-    fn next(&mut self) -> io::Result<Vec<(u32, u32)>>;
+    /// The links of the next announcement.
+    fn next(&mut self) -> io::Result<Vec<Link>>;
     /// Listen to the announcements on a new socket.
     fn listen_again(&mut self) -> io::Result<()>;
-    /// The MTU of link `index`.
-    fn mtu_of(&mut self, index: u32) -> io::Result<u32>;
+    /// Link `index`.
+    fn link(&mut self, index: u32) -> io::Result<Link>;
 }
 
-/// What it writes: the short-cuts through each N3 interface.
-trait N3Mtus {
-    /// The N3 interfaces of the short-cuts.
+/// What it writes: the short-cuts through each N3 interface, and the
+/// address for which `steer` decapsulates on each.
+trait N3Links {
+    /// The N3 interfaces of the short-cuts and of `steer`.
     fn n3s(&self) -> BTreeSet<u32>;
-    /// Give the short-cuts through each interface of `changed` its MTU.
-    fn apply(&self, changed: Vec<(u32, u32)>);
+    /// Give the short-cuts through each interface of `changed` its MTU,
+    /// and `steer` its Ethernet address.
+    fn apply(&self, changed: Vec<Link>);
 }
 
 struct Rtnetlink {
@@ -1476,7 +1514,7 @@ struct Rtnetlink {
 }
 
 impl Links for Rtnetlink {
-    fn next(&mut self) -> io::Result<Vec<(u32, u32)>> {
+    fn next(&mut self) -> io::Result<Vec<Link>> {
         self.events.next()
     }
 
@@ -1485,20 +1523,31 @@ impl Links for Rtnetlink {
         Ok(())
     }
 
-    fn mtu_of(&mut self, index: u32) -> io::Result<u32> {
-        self.requests.mtu_of(index)
+    fn link(&mut self, index: u32) -> io::Result<Link> {
+        self.requests.link(index)
     }
 }
 
-impl N3Mtus for Mutex<Shortcuts> {
+impl N3Links for Mutex<Shortcuts> {
     fn n3s(&self) -> BTreeSet<u32> {
-        lock(self).n3s.keys().copied().collect()
+        let shortcuts = lock(self);
+        let steered = shortcuts.steered.keys();
+        shortcuts.n3s.keys().chain(steered).copied().collect()
     }
 
-    fn apply(&self, changed: Vec<(u32, u32)>) {
+    fn apply(&self, changed: Vec<Link>) {
         let mut shortcuts = lock(self);
-        for (n3, mtu) in changed {
-            shortcuts.apply_mtu(n3, mtu);
+        for link in changed {
+            shortcuts.apply_mtu(link.index, link.mtu);
+            if let Some(address) = link.address
+                && shortcuts.steered.contains_key(&link.index)
+                && let Err(error) = shortcuts.decapsulate_to(link.index, address)
+            {
+                tracing::warn!(
+                    "`steer` keeps the former Ethernet address of interface {}: {error}",
+                    link.index
+                );
+            }
         }
     }
 }
@@ -1506,13 +1555,20 @@ impl N3Mtus for Mutex<Shortcuts> {
 /// Keep the MTU of each short-cut's N3 interface as Linux announces it,
 /// until `stop`: `encap` leaves a G-PDU too long for it to userspace,
 /// whose socket fragments it. A program reads no MTU of its own but
-/// through a helper that is for GPL programs alone, `bpf_check_mtu`.
+/// through a helper that is for GPL programs alone, `bpf_check_mtu`. Keep
+/// the Ethernet address of each N3 interface of `steer` too, for which it
+/// decapsulates: a G-PDU to the former address after a change is another
+/// host's.
 ///
-/// When announcements were lost it asks for every MTU again. An error that
+/// When announcements were lost it asks for every link again. An error that
 /// the socket does not recover from gives it another, after which it asks
 /// again too; a second such error within a second ends it, with that
 /// error.
-fn follow_mtus(uplinks: &impl N3Mtus, stop: &AtomicBool, links: &mut impl Links) -> io::Result<()> {
+fn follow_links(
+    uplinks: &impl N3Links,
+    stop: &AtomicBool,
+    links: &mut impl Links,
+) -> io::Result<()> {
     let mut listened_again: Option<std::time::Instant> = None;
     while !stop.load(Ordering::Relaxed) {
         let changed = match links.next() {
@@ -1537,12 +1593,12 @@ fn follow_mtus(uplinks: &impl N3Mtus, stop: &AtomicBool, links: &mut impl Links)
     Ok(())
 }
 
-/// The MTU of each N3 interface of the short-cuts, asked again.
-fn ask(uplinks: &impl N3Mtus, links: &mut impl Links) -> Vec<(u32, u32)> {
+/// Each N3 interface of the short-cuts and of `steer`, asked again.
+fn ask(uplinks: &impl N3Links, links: &mut impl Links) -> Vec<Link> {
     uplinks
         .n3s()
         .into_iter()
-        .filter_map(|n3| links.mtu_of(n3).ok().map(|mtu| (n3, mtu)))
+        .filter_map(|n3| links.link(n3).ok())
         .collect()
 }
 
@@ -1641,12 +1697,14 @@ fn steer_downlink(inner: &Arc<Inner>, name: &str, ours: bool) -> io::Result<()> 
         list.set(0, targets.len() as u32, 0)
             .map_err(io::Error::other)?;
     }
-    let (index, address) = address_of(name)?;
-    decapsulate_to(&mut ebpf, index, address)?;
     xdp(&mut ebpf, "steer")?
         .attach(name, XdpMode::Driver)
         .map_err(|error| other(&format!("attach steer to {name}"), error))?;
     drop(ebpf);
+    // Until then `steer` finds no address of its interface, and passes
+    // every frame.
+    let shortcuts = lock(&inner.state).shortcuts.clone();
+    lock(&shortcuts).decapsulate_for(name)?;
     tracing::info!(
         "the downlink of interface {name} goes to the CPU of its inner flow, over {} CPUs, \
          while the CPU that runs `decap` does not keep up",
@@ -2197,18 +2255,6 @@ fn has_frames(name: &str) -> io::Result<bool> {
     Ok(family == libc::ARPHRD_ETHER)
 }
 
-/// Have `steer` decapsulate the G-PDUs that N3 interface `index` receives
-/// for Ethernet address `address`, its own.
-fn decapsulate_to(ebpf: &mut Ebpf, index: u32, address: [u8; 6]) -> io::Result<()> {
-    let map = (ebpf.map_mut("N3_ADDRESSES"))
-        .ok_or_else(|| io::Error::other("no eBPF map N3_ADDRESSES"))?;
-    let mut addresses: Map<&mut MapData, u32, [u8; 8]> =
-        Map::try_from(map).map_err(io::Error::other)?;
-    let mut value = [0; 8];
-    value[..6].copy_from_slice(&address);
-    addresses.insert(index, value, 0).map_err(io::Error::other)
-}
-
 /// The index and the Ethernet address of device `name`.
 fn address_of(name: &str) -> io::Result<(u32, [u8; 6])> {
     let read = |code| {
@@ -2298,7 +2344,7 @@ mod tests {
             let lo = links.requests.index_of("lo").unwrap();
             let mtu = std::fs::read_to_string("/sys/class/net/lo/mtu").unwrap();
             assert_eq!(
-                links.mtu_of(lo).unwrap(),
+                links.link(lo).unwrap().mtu,
                 mtu.trim().parse::<u32>().unwrap()
             );
         });
@@ -2752,7 +2798,7 @@ mod tests {
     /// Links whose announcements are scripted: once they have none left,
     /// the thread is told to stop.
     struct Scripted {
-        next: std::collections::VecDeque<io::Result<Vec<(u32, u32)>>>,
+        next: std::collections::VecDeque<io::Result<Vec<Link>>>,
         listen_again: std::collections::VecDeque<io::Result<()>>,
         mtus: HashMap<u32, u32>,
         stop: Arc<AtomicBool>,
@@ -2760,7 +2806,7 @@ mod tests {
     }
 
     impl Links for Scripted {
-        fn next(&mut self) -> io::Result<Vec<(u32, u32)>> {
+        fn next(&mut self) -> io::Result<Vec<Link>> {
             self.next.pop_front().unwrap_or_else(|| {
                 self.stop.store(true, Ordering::Relaxed);
                 Err(io::ErrorKind::TimedOut.into())
@@ -2772,31 +2818,36 @@ mod tests {
             self.listen_again.pop_front().unwrap_or(Ok(()))
         }
 
-        fn mtu_of(&mut self, index: u32) -> io::Result<u32> {
-            self.mtus
-                .get(&index)
-                .copied()
-                .ok_or_else(|| io::ErrorKind::NotFound.into())
+        fn link(&mut self, index: u32) -> io::Result<Link> {
+            let mtu = (self.mtus.get(&index)).ok_or(io::ErrorKind::NotFound)?;
+            Ok(link(index, *mtu))
         }
     }
 
-    /// The short-cuts through N3 interfaces 3 and 7, and what was applied.
+    /// A link without an Ethernet address.
+    fn link(index: u32, mtu: u32) -> Link {
+        Link {
+            index,
+            mtu,
+            address: None,
+        }
+    }
+
+    /// The short-cuts through N3 interfaces 3 and 7, and the MTUs that were
+    /// applied.
     struct Applied(Mutex<Vec<(u32, u32)>>);
 
-    impl N3Mtus for Applied {
+    impl N3Links for Applied {
         fn n3s(&self) -> BTreeSet<u32> {
             BTreeSet::from([3, 7])
         }
 
-        fn apply(&self, changed: Vec<(u32, u32)>) {
-            lock(&self.0).extend(changed);
+        fn apply(&self, changed: Vec<Link>) {
+            lock(&self.0).extend(changed.iter().map(|link| (link.index, link.mtu)));
         }
     }
 
-    fn scripted(
-        next: Vec<io::Result<Vec<(u32, u32)>>>,
-        listen_again: Vec<io::Result<()>>,
-    ) -> Scripted {
+    fn scripted(next: Vec<io::Result<Vec<Link>>>, listen_again: Vec<io::Result<()>>) -> Scripted {
         Scripted {
             next: next.into(),
             listen_again: listen_again.into(),
@@ -2806,7 +2857,7 @@ mod tests {
         }
     }
 
-    fn os(code: i32) -> io::Result<Vec<(u32, u32)>> {
+    fn os(code: i32) -> io::Result<Vec<Link>> {
         Err(io::Error::from_raw_os_error(code))
     }
 
@@ -2817,15 +2868,15 @@ mod tests {
         let applied = Applied(Mutex::new(Vec::new()));
         let mut links = scripted(
             vec![
-                Ok(vec![(3, 1400)]),
+                Ok(vec![link(3, 1400)]),
                 os(libc::ENOBUFS),
                 os(libc::EBADF),
-                Ok(vec![(7, 1280)]),
+                Ok(vec![link(7, 1280)]),
             ],
             vec![],
         );
         let stop = links.stop.clone();
-        follow_mtus(&applied, &stop, &mut links).unwrap();
+        follow_links(&applied, &stop, &mut links).unwrap();
         assert_eq!(links.listened_again, 1);
         assert_eq!(
             *lock(&applied.0),
@@ -2847,7 +2898,7 @@ mod tests {
         let applied = Applied(Mutex::new(Vec::new()));
         let mut links = scripted(vec![os(libc::EBADF), os(libc::EIO)], vec![]);
         let stop = links.stop.clone();
-        let error = follow_mtus(&applied, &stop, &mut links).unwrap_err();
+        let error = follow_links(&applied, &stop, &mut links).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EIO));
         assert_eq!(links.listened_again, 1);
 
@@ -2856,7 +2907,7 @@ mod tests {
             vec![Err(io::ErrorKind::PermissionDenied.into())],
         );
         let stop = links.stop.clone();
-        let error = follow_mtus(&applied, &stop, &mut links).unwrap_err();
+        let error = follow_links(&applied, &stop, &mut links).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     }
 
@@ -3233,7 +3284,7 @@ mod tests {
                 list.set(0, 1, 0).unwrap();
             }
             // A test run receives its frame on loopback, of index 1.
-            decapsulate_to(&mut ebpf, 1, [2, 0, 0, 0, 0, 1]).unwrap();
+            (lock(&shortcuts).decapsulate_to(1, [2, 0, 0, 0, 0, 1])).unwrap();
             let fd = {
                 use std::os::fd::AsFd as _;
                 let steer = xdp(&mut ebpf, "steer").unwrap();
@@ -3420,7 +3471,7 @@ mod tests {
                 list.set(1, 0, 0).unwrap();
                 list.set(0, 1, 0).unwrap();
             }
-            decapsulate_to(&mut ebpf, 1, [2, 0, 0, 0, 0, 1]).unwrap();
+            (lock(&shortcuts).decapsulate_to(1, [2, 0, 0, 0, 0, 1])).unwrap();
             let fd = {
                 use std::os::fd::AsFd as _;
                 let steer = xdp(&mut ebpf, "steer").unwrap();
@@ -3574,9 +3625,10 @@ mod tests {
                 .unwrap();
             until("decap is not on n3x", || decap_on("n3x") == 1);
             let (index, own) = address_of("n3x").unwrap();
+            let shortcuts = lock(&fast_path.inner.state).shortcuts.clone();
+            lock(&shortcuts).decapsulate_for("n3x").unwrap();
             {
                 let mut ebpf = lock(&fast_path.inner.programs);
-                decapsulate_to(&mut ebpf, index, own).unwrap();
                 xdp(&mut ebpf, "steer")
                     .unwrap()
                     .attach("n3x", XdpMode::Driver)
@@ -3616,10 +3668,7 @@ mod tests {
                 inject_on("n3x-peer", &frame(elsewhere, b"elsewhere"));
                 // The address of another host, given to `steer` as N3's:
                 // only the metadata take the packet to its TUN.
-                {
-                    let mut ebpf = lock(&fast_path.inner.programs);
-                    decapsulate_to(&mut ebpf, index, elsewhere).unwrap();
-                }
+                (lock(&shortcuts).decapsulate_to(index, elsewhere)).unwrap();
                 inject_on("n3x-peer", &frame(elsewhere, b"by its metadata"));
                 received("by its metadata").await;
             });
@@ -3714,6 +3763,60 @@ mod tests {
         let stat = "00000010 00000000 00000003 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000\n\
                     00000020 00000000 0000000a 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000002\n";
         assert_eq!(squeezes(stat), HashMap::from([(0, 3), (2, 10)]));
+    }
+
+    /// `steer` decapsulates for the Ethernet address that its N3 interface
+    /// has now: the thread that follows the links writes a new one, and
+    /// asks for it again once announcements were lost. Another interface's
+    /// address is not `steer`'s.
+    #[test]
+    #[ignore = "needs root"]
+    fn steer_follows_the_ethernet_address_of_its_n3_interface() {
+        crate::bounded(|| {
+            isolate();
+            let ip = |args: &str| {
+                let status = std::process::Command::new("ip")
+                    .args(args.split(' '))
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "ip {args}");
+            };
+            ip("link add n3m address 02:00:00:00:00:31 type veth peer name n3m-peer");
+            let fast_path = FastPath::load().unwrap();
+            let shortcuts = lock(&fast_path.inner.state).shortcuts.clone();
+            lock(&shortcuts).decapsulate_for("n3m").unwrap();
+            let (index, _) = address_of("n3m").unwrap();
+            let (peer, _) = address_of("n3m-peer").unwrap();
+            let written = |index| {
+                let shortcuts = lock(&shortcuts);
+                let value = shortcuts.n3_addresses.get(&index, 0).ok();
+                value.map(|value| value[..6].to_vec())
+            };
+            assert_eq!(written(index), Some(vec![2, 0, 0, 0, 0, 0x31]));
+            // Announced in this order.
+            ip("link set n3m-peer address 02:00:00:00:00:33");
+            ip("link set n3m address 02:00:00:00:00:32");
+            until("steer kept the former address", || {
+                written(index) == Some(vec![2, 0, 0, 0, 0, 0x32])
+            });
+            assert_eq!(written(peer), None);
+            // Asked again, as after lost announcements.
+            let mut links = Rtnetlink {
+                events: LinkEvents::new().unwrap(),
+                requests: Netlink::new().unwrap(),
+            };
+            ip("link set n3m address 02:00:00:00:00:34");
+            let asked = ask(&*shortcuts, &mut links);
+            assert_eq!(
+                asked
+                    .iter()
+                    .map(|link| (link.index, link.address))
+                    .collect::<Vec<_>>(),
+                [(index, Some([2, 0, 0, 0, 0, 0x34]))]
+            );
+            shortcuts.apply(asked);
+            assert_eq!(written(index), Some(vec![2, 0, 0, 0, 0, 0x34]));
+        });
     }
 
     /// With the option on, a veth N3 is not steered: no XDP program on it.

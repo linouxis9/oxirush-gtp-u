@@ -432,15 +432,15 @@ impl Netlink {
     /// The MTU of link `index`.
     #[cfg(fast_path)]
     pub fn mtu_of(&mut self, index: u32) -> io::Result<u32> {
+        self.link(index).map(|link| link.mtu)
+    }
+
+    /// Link `index`, with its MTU and its Ethernet address.
+    #[cfg(fast_path)]
+    pub fn link(&mut self, index: u32) -> io::Result<Link> {
         let mut message = LinkMessage::default();
         message.header.index = index;
-        self.get_link(message)?
-            .attributes
-            .into_iter()
-            .find_map(|attribute| match attribute {
-                LinkAttribute::Mtu(mtu) => Some(mtu),
-                _ => None,
-            })
+        link_of(&self.get_link(message)?)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing link MTU"))
     }
 
@@ -752,20 +752,47 @@ impl LinkEvents {
         })
     }
 
-    /// The links whose announcement the next datagram has, with their MTU,
-    /// within [`ANSWER`]: `TimedOut` past it. `ENOBUFS` says that
-    /// announcements were lost.
-    pub fn next(&mut self) -> io::Result<Vec<(u32, u32)>> {
+    /// The links whose announcement the next datagram has, within
+    /// [`ANSWER`]: `TimedOut` past it. `ENOBUFS` says that announcements
+    /// were lost.
+    pub fn next(&mut self) -> io::Result<Vec<Link>> {
         receive(&self.socket, &mut self.buffer)?;
-        Ok(link_mtus(&self.buffer))
+        Ok(announced(&self.buffer))
     }
 }
 
-/// The index and the MTU of each link of the `RTM_NEWLINK` messages of
-/// `datagram`.
+/// A link as Linux gives it: its index, its MTU, and its Ethernet address
+/// where it has one.
 #[cfg(fast_path)]
-fn link_mtus(mut datagram: &[u8]) -> Vec<(u32, u32)> {
-    let mut mtus = Vec::new();
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Link {
+    pub index: u32,
+    pub mtu: u32,
+    pub address: Option<[u8; 6]>,
+}
+
+/// The link of `message`, if it has an MTU.
+#[cfg(fast_path)]
+fn link_of(message: &LinkMessage) -> Option<Link> {
+    let (mut mtu, mut address) = (None, None);
+    for attribute in &message.attributes {
+        match attribute {
+            LinkAttribute::Mtu(value) => mtu = Some(*value),
+            LinkAttribute::Address(value) => address = <[u8; 6]>::try_from(&value[..]).ok(),
+            _ => {}
+        }
+    }
+    Some(Link {
+        index: message.header.index,
+        mtu: mtu?,
+        address,
+    })
+}
+
+/// The links of the `RTM_NEWLINK` messages of `datagram` that have an MTU.
+#[cfg(fast_path)]
+fn announced(mut datagram: &[u8]) -> Vec<Link> {
+    let mut links = Vec::new();
     // Each message starts with its length, which a message that does not
     // parse still gives.
     while let Some(length) = datagram
@@ -777,15 +804,9 @@ fn link_mtus(mut datagram: &[u8]) -> Vec<(u32, u32)> {
             payload: NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLink(link)),
             ..
         }) = message
-            && let Some(mtu) = link
-                .attributes
-                .iter()
-                .find_map(|attribute| match attribute {
-                    LinkAttribute::Mtu(mtu) => Some(*mtu),
-                    _ => None,
-                })
+            && let Some(link) = link_of(&link)
         {
-            mtus.push((link.header.index, mtu));
+            links.push(link);
         }
         // Messages are aligned to 4 octets.
         let length = (length as usize + 3) & !3;
@@ -794,7 +815,7 @@ fn link_mtus(mut datagram: &[u8]) -> Vec<(u32, u32)> {
         }
         datagram = &datagram[length..];
     }
-    mtus
+    links
 }
 
 fn family(address: IpAddr) -> AddressFamily {
@@ -931,11 +952,11 @@ pub(crate) const CHAIN_ATTEMPTS: usize = 8;
 mod tests {
     use super::*;
 
-    /// The announcements of two links, one of which changed its MTU, and of
-    /// an address, in one datagram.
+    /// The announcements of three links, one of which has no MTU and one an
+    /// Ethernet address, and of an IP address, in one datagram.
     #[cfg(fast_path)]
     #[test]
-    fn the_mtu_of_announced_links_is_read() {
+    fn the_mtu_and_the_address_of_announced_links_are_read() {
         let message = |payload: RouteNetlinkMessage| {
             let mut message = NetlinkMessage::new(NetlinkHeader::default(), payload.into());
             message.finalize();
@@ -943,25 +964,39 @@ mod tests {
             message.serialize(&mut bytes);
             bytes
         };
-        let link = |index, mtu: Option<u32>| {
+        let link = |index, mtu: Option<u32>, address: Option<Vec<u8>>| {
             let mut link = LinkMessage::default();
             link.header.index = index;
             link.attributes
                 .push(LinkAttribute::IfName(format!("n3{index}")));
+            link.attributes.extend(address.map(LinkAttribute::Address));
             link.attributes.extend(mtu.map(LinkAttribute::Mtu));
             RouteNetlinkMessage::NewLink(link)
         };
         let mut address = AddressMessage::default();
         address.header.index = 7;
         let datagram = [
-            message(link(7, Some(1400))),
+            message(link(7, Some(1400), Some(vec![2, 0, 0, 0, 0, 7]))),
             message(RouteNetlinkMessage::NewAddress(address)),
-            message(link(9, None)),
-            message(link(1, Some(65536))),
+            message(link(9, None, Some(vec![2, 0, 0, 0, 0, 9]))),
+            message(link(1, Some(65536), Some(vec![0; 6]))),
+            message(link(4, Some(1280), None)),
         ]
         .concat();
-        assert_eq!(link_mtus(&datagram), [(7, 1400), (1, 65536)]);
-        assert_eq!(link_mtus(&datagram[..3]), []);
+        let link = |index, mtu, address| Link {
+            index,
+            mtu,
+            address,
+        };
+        assert_eq!(
+            announced(&datagram),
+            [
+                link(7, 1400, Some([2, 0, 0, 0, 0, 7])),
+                link(1, 65536, Some([0; 6])),
+                link(4, 1280, None)
+            ]
+        );
+        assert_eq!(announced(&datagram[..3]), []);
     }
 
     /// Linux announces the change of a link's MTU to the socket of the
@@ -992,8 +1027,8 @@ mod tests {
             assert!(status.success());
             let announced = loop {
                 let changed = events.next().unwrap();
-                if let Some(&(_, mtu)) = changed.iter().find(|(index, _)| *index == lo) {
-                    break mtu;
+                if let Some(link) = changed.iter().find(|link| link.index == lo) {
+                    break link.mtu;
                 }
             };
             assert_eq!(announced, 1400);
