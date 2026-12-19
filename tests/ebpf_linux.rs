@@ -2980,6 +2980,18 @@ async fn a_short_cut_waits_for_no_attach_of_an_uplink() {
 #[ignore = "needs root"]
 async fn tuns_and_vrfs_keep_off_the_chains_of_the_stage_and_n3() {
     isolate();
+    // 300 TUNs hold about 900 descriptors, and the tests that run beside
+    // this one share the process's limit: `sudo` gives some hosts a soft
+    // limit of 1,024.
+    let mut files = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let status = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut files) };
+    assert_eq!(status, 0, "getrlimit: {}", io::Error::last_os_error());
+    files.rlim_cur = files.rlim_max;
+    let status = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &files) };
+    assert_eq!(status, 0, "setrlimit: {}", io::Error::last_os_error());
     let fast_path = FastPath::load().unwrap();
     let (_gnb, _peer, port, _teid) = short_cut_tunnel(&fast_path, 0x7401).await;
     let near = stages()
