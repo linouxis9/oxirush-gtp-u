@@ -150,6 +150,20 @@ The TUNs keep Linux's MTU, 1,500, unless `--mtu` gives another: a full
 segment of 1,500 octets does not fit in a G-PDU on a veth of 1,500, and
 goes through userspace on both sides, in G-PDUs that Linux fragments.
 
+`--streams N` has `--tcp` measure N streams through the one tunnel of the
+first TUN, with one host: each from its own port of the UE, so that a data
+path that spreads a tunnel's downlink by flow can give them to several
+threads. The senders and receivers of the streams take the CPUs of the
+UE's programs (`--app-cpus`) and of the far side (`--far-gen-cpus` and
+`--far-cpu`) in turn, one stream on each first. The case gives the total
+goodput and that of each stream (`stream_gbps`), and `far_cpus_busy`
+says whether the far side, rather than the path, was the bound.
+
+The TCP rows of the crate's README run `--tcp --streams 4 --mtu 1400
+--rtt-samples 0`: with a TUN of 1,400 octets, a full segment fits in a
+G-PDU on the veth of 1,500, so the far UPF carries the streams in the
+kernel and the near side is the bound.
+
 The near side's delivery is counted where the far side cannot lose it: the
 uplink as the packets that `n3` transmitted, the downlink as the datagrams
 that reached the UE's sockets, read or dropped there. The backend `direct`

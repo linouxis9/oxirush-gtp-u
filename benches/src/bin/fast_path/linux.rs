@@ -26,7 +26,10 @@
 //! the same inner 5-tuple, and one socket of the UE receives it.
 //!
 //! `--tcp` measures one TCP stream through the first TUN instead, each way
-//! of `--directions`: a UE's program connects to a server behind a UPF of
+//! of `--directions`, and `--streams N` that many in the one tunnel, with
+//! one host: each stream has its own port, its sender and its receiver,
+//! on the CPUs of the UE's programs and of the far side in turn. A UE's
+//! program connects to a server behind a UPF of
 //! the far side at 10.200.0.4, which is this crate's fast path in that
 //! namespace, so that the far side carries the stream in the kernel too,
 //! and a slow path in userspace for what the fast path leaves.
@@ -161,7 +164,7 @@ struct Args {
     ipv6: bool,
     /// The inner flows of each way.
     flows: usize,
-    /// One TCP stream instead of the datagrams.
+    /// TCP streams instead of the datagrams.
     tcp: bool,
     /// Each UE has a TAP, whose frames the tunnels carry.
     tap: bool,
@@ -169,6 +172,8 @@ struct Args {
     /// fail at their last component, before the target of the rest: what
     /// the classes cost `encap`.
     filters: usize,
+    /// The TCP streams through the first TUN, with one host.
+    streams: usize,
     /// The uplink's datagrams that a UE's program sends in one message,
     /// by UDP_SEGMENT.
     udp_segment: usize,
@@ -298,6 +303,7 @@ fn parse() -> Args {
         tcp: false,
         tap: false,
         filters: 0,
+        streams: 1,
         udp_segment: 1,
         setup_only: false,
         mtu: None,
@@ -361,6 +367,7 @@ fn parse() -> Args {
             "--tcp" => args.tcp = true,
             "--tap" => args.tap = true,
             "--filters" => args.filters = value().parse().unwrap(),
+            "--streams" => args.streams = value().parse().unwrap(),
             "--udp-segment" => args.udp_segment = value().parse().unwrap(),
             "--setup-only" => args.setup_only = true,
             "--mtu" => args.mtu = Some(value().parse().unwrap()),
@@ -443,6 +450,9 @@ fn parse() -> Args {
             "--tap carries IPv4 datagrams, through the backend ebpf or userspace, with --rtt-samples 0",
         );
     }
+    if args.streams == 0 || args.streams > 1 && !args.tcp {
+        usage("--streams needs one stream at least, and --tcp");
+    }
     if args.tcp && args.backend == Backend::Direct {
         usage("--tcp needs a tunnel: the backend ebpf, userspace or go-gtp");
     }
@@ -457,7 +467,7 @@ fn parse() -> Args {
             || args.directions.len() != 1
             || matches!(args.backend, Backend::GoGtp | Backend::Direct)
             || if args.tcp {
-                args.tuns != 1
+                args.tuns != 1 || args.streams != 1
             } else {
                 args.upfs != 1
             })
@@ -474,7 +484,7 @@ fn usage(error: &str) -> ! {
     eprintln!(
         "fast_path: {error}\n\
          usage: fast_path --backend ebpf|userspace|data-path|go-gtp|direct [--tuns N] [--family 4|6]\n\
-         \x20 [--sizes 64,512,1400] [--flows N] [--upfs N] [--tcp] [--mtu N] [--relay PATH]\n\
+         \x20 [--sizes 64,512,1400] [--flows N] [--upfs N] [--tcp [--streams N]] [--mtu N] [--relay PATH]\n\
          \x20 [--directions uplink,downlink] [--trial S] [--cpu-trial S] [--loss F] [--iterations N]\n\
          \x20 [--rtt-samples N] [--rtt-rate PPS] [--dump DIR] [--app-cpus L] [--path-cpus L]\n\
          \x20 [--n3-cpus L] [--far-gen-cpus L] [--far-cpu C] [--reflect-cpu C]\n\
@@ -3213,7 +3223,7 @@ fn listen(far: &Far, server: SocketAddr) -> OwnedFd {
         option(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_REUSEADDR, &1);
         bind(fd.as_raw_fd(), server);
         // SAFETY: a socket of this process.
-        assert_eq!(unsafe { libc::listen(fd.as_raw_fd(), 1) }, 0);
+        assert_eq!(unsafe { libc::listen(fd.as_raw_fd(), 64) }, 0);
         fd
     })
 }
@@ -3462,61 +3472,83 @@ fn busy_cpus(
     (busy, format!("{{{}}}", cpus.join(",")))
 }
 
-/// One TCP stream through the first TUN, `direction` the way of its data:
-/// the UE's program connects to the server and sends, or receives what the
-/// server sends. After a second of start, it runs `--cpu-trial` seconds and
-/// gives the goodput, the segments that `n3` carried each way, the sender's
-/// retransmissions and the CPUs.
+/// The `--streams` TCP streams through the first TUN, `direction` the way
+/// of their data: the UE's programs connect to the server and send, or
+/// receive what the server sends. After a second of start, it runs
+/// `--cpu-trial` seconds and gives the goodput of all and of each stream,
+/// the segments that `n3` carried each way, the senders' retransmissions
+/// and the CPUs.
 fn stream(args: &Args, gnb: &Gnb, far: &Far, direction: Direction) -> String {
     let server = SocketAddr::new(args.server(), STREAM_PORT);
     let listener = listen(far, server);
-    let client = ue_client(args, gnb, server);
-    let accepted = accept(&listener);
-    let (sender, receiver, sender_cpu, receiver_cpu) = match direction {
-        Direction::Uplink => (client, accepted, args.app_cpus[0], args.far_cpu),
-        Direction::Downlink => (accepted, client, args.far_cpu, args.app_cpus[0]),
-    };
-    option(
-        sender.as_raw_fd(),
-        libc::SOL_SOCKET,
-        libc::SO_SNDTIMEO,
-        &TIMEOUT,
-    );
-    let (done, received) = (
-        Arc::new(AtomicBool::new(false)),
-        Arc::new(AtomicU64::new(0)),
-    );
-    let reading = receive(
-        receiver.as_raw_fd(),
-        receiver_cpu,
-        done.clone(),
-        received.clone(),
-    );
+    let mut far_cpus = args.far_gen_cpus.clone();
+    far_cpus.push(args.far_cpu);
+    let pairs: Vec<(OwnedFd, OwnedFd, usize, usize)> = (0..args.streams)
+        .map(|index| {
+            let client = ue_client(args, gnb, server);
+            let accepted = accept(&listener);
+            let (app, far) = (
+                args.app_cpus[index % args.app_cpus.len()],
+                far_cpus[index % far_cpus.len()],
+            );
+            match direction {
+                Direction::Uplink => (client, accepted, app, far),
+                Direction::Downlink => (accepted, client, far, app),
+            }
+        })
+        .collect();
+    let done = Arc::new(AtomicBool::new(false));
+    let received: Vec<Arc<AtomicU64>> = (0..args.streams)
+        .map(|_| Arc::new(AtomicU64::new(0)))
+        .collect();
+    let reading: Vec<_> = (pairs.iter().zip(&received))
+        .map(|((sender, receiver, _, cpu), received)| {
+            option(
+                sender.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDTIMEO,
+                &TIMEOUT,
+            );
+            receive(receiver.as_raw_fd(), *cpu, done.clone(), received.clone())
+        })
+        .collect();
     let meter = Meter {
         args,
         gnb,
         far: Some(far.net()),
     };
-    let sending = sender.as_raw_fd();
+    let senders: Vec<(RawFd, usize)> = (pairs.iter())
+        .map(|(sender, _, cpu, _)| (sender.as_raw_fd(), *cpu))
+        .collect();
+    let each = || -> Vec<u64> {
+        (received.iter())
+            .map(|count| count.load(Ordering::Relaxed))
+            .collect()
+    };
     let run = |seconds: f64| {
         meter.trial(
             direction,
             None,
             seconds,
             |_, stop| {
-                vec![std::thread::spawn(move || {
-                    pin(&[sender_cpu]);
-                    let user = user_time();
-                    let offered = AtomicU64::new(0);
-                    send_stream(sending, &stop, &offered);
-                    Generated {
-                        offered: offered.into_inner(),
-                        user: user_time() - user,
-                        far_busiest: None,
-                    }
-                })]
+                (senders.iter())
+                    .map(|&(sending, cpu)| {
+                        let stop = stop.clone();
+                        std::thread::spawn(move || {
+                            pin(&[cpu]);
+                            let user = user_time();
+                            let offered = AtomicU64::new(0);
+                            send_stream(sending, &stop, &offered);
+                            Generated {
+                                offered: offered.into_inner(),
+                                user: user_time() - user,
+                                far_busiest: None,
+                            }
+                        })
+                    })
+                    .collect()
             },
-            || received.load(Ordering::Relaxed),
+            || each().iter().sum(),
         )
     };
     run(1.0);
@@ -3526,29 +3558,38 @@ fn stream(args: &Args, gnb: &Gnb, far: &Far, direction: Direction) -> String {
             counter("/sys/class/net/n3/statistics/rx_packets"),
         )
     };
-    let before = n3();
+    let (before, streams_before) = (n3(), each());
     let trial = run(args.cpu_trial);
-    let after = n3();
-    let info = tcp_info(sending);
+    let (after, streams_after) = (n3(), each());
+    let infos: Vec<libc::tcp_info> = (senders.iter()).map(|&(fd, _)| tcp_info(fd)).collect();
     done.store(true, Ordering::Relaxed);
-    let _ = reading.join();
+    for thread in reading {
+        let _ = thread.join();
+    }
     let (sent, received) = (after.0 - before.0, after.1 - before.1);
     let (data, acks) = match direction {
         Direction::Uplink => (sent, received),
         Direction::Downlink => (received, sent),
     };
     let per_second = |count: u64| count as f64 / trial.seconds;
+    let each_gbps: Vec<String> = (streams_after.iter().zip(&streams_before))
+        .map(|(after, before)| format!("{:.3}", per_second(after - before) * 8.0 / 1e9))
+        .collect();
     format!(
-        "{{\"case\":\"tcp\",\"backend\":\"{:?}\",\"family\":{},\"direction\":\"{direction:?}\",\"mtu\":{},\"seconds\":{:.3},\"gbps\":{:.3},\"data_pps\":{:.0},\"ack_pps\":{:.0},\"mss\":{},\"retransmits\":{},\"near_cpus_busy\":{:.3},\"far_cpus_busy\":{:.3},\"cpus\":{},\"received\":{{{}}},\"fast_path_uplink\":{},\"fast_path_downlink\":{}}}",
+        "{{\"case\":\"tcp\",\"backend\":\"{:?}\",\"family\":{},\"direction\":\"{direction:?}\",\"mtu\":{},\"streams\":{},\"seconds\":{:.3},\"gbps\":{:.3},\"stream_gbps\":[{}],\"data_pps\":{:.0},\"ack_pps\":{:.0},\"mss\":{},\"retransmits\":{},\"near_cpus_busy\":{:.3},\"far_cpus_busy\":{:.3},\"cpus\":{},\"received\":{{{}}},\"fast_path_uplink\":{},\"fast_path_downlink\":{}}}",
         args.backend,
         args.family(),
         args.mtu.unwrap_or(1500),
+        args.streams,
         trial.seconds,
         per_second(trial.delivered) * 8.0 / 1e9,
+        each_gbps.join(","),
         per_second(data),
         per_second(acks),
-        info.tcpi_snd_mss,
-        info.tcpi_total_retrans,
+        infos[0].tcpi_snd_mss,
+        (infos.iter())
+            .map(|info| info.tcpi_total_retrans)
+            .sum::<u32>(),
         trial.near_busy / (trial.window * 1e9),
         trial.far_busy / (trial.window * 1e9),
         trial.cpus_json(),
