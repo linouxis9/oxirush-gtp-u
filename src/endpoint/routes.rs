@@ -11,7 +11,7 @@ use std::sync::Mutex;
 
 use crate::path::lock;
 #[cfg(all(target_os = "linux", feature = "tun"))]
-use crate::shortcut::Shortcut;
+use crate::shortcut::{Shortcut, Target};
 #[cfg(all(target_os = "linux", feature = "tun"))]
 use crate::tun::TunPort;
 use crate::{InformationElement, Packet};
@@ -42,6 +42,27 @@ pub(super) fn uplink<P: AsRef<[u8]>>(teid: u32, qfi: Option<u8>, payload: P) -> 
         Some(qfi) => Packet::uplink(teid, qfi, payload),
         None => Packet::g_pdu(teid, payload),
     }
+}
+
+/// The uplink G-PDU of `packet` of a tunnel of `payload`, an IP packet of
+/// its TUN or a frame of its TAP, as short-cut `shortcut` classes it, and
+/// the peer that it goes to: `None` where the short-cut discards it.
+#[cfg(all(target_os = "linux", feature = "tun"))]
+pub(super) fn shortcut_uplink<'a>(
+    shortcut: &Shortcut,
+    payload: Payload,
+    packet: &'a [u8],
+) -> Option<(Packet<&'a [u8]>, std::net::SocketAddr)> {
+    let target = match payload {
+        Payload::Ethernet => shortcut.target_frame(packet),
+        _ => shortcut.target(packet),
+    };
+    let Target::Tunnel { index, qfi } = target else {
+        return None;
+    };
+    // `Shortcut::check` keeps the index within the tunnels.
+    let remote = shortcut.tunnels[index].remote;
+    Some((uplink(remote.teid, qfi, packet), remote.address))
 }
 
 /// A tunnel's TUN, or its TAP for [`Payload::Ethernet`], and the task that
@@ -651,6 +672,40 @@ impl RouteTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On the corpora of the eBPF programs' classes, the TUN's reader sends
+    /// each uplink packet of a tunnel of IP, and each frame of a tunnel of
+    /// Ethernet, in the G-PDU of the target that [`Shortcut::target`] or
+    /// [`Shortcut::target_frame`] gives it, or discards it.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    #[test]
+    fn the_reader_sends_each_packet_and_frame_in_the_g_pdu_of_its_target() {
+        use crate::shortcut::corpus::{TEIDS, corpus, frame_corpus};
+        let lists = (corpus(32).into_iter().map(|list| (Payload::Ip, list))).chain(
+            frame_corpus()
+                .into_iter()
+                .map(|list| (Payload::Ethernet, list)),
+        );
+        for (list, (payload, (shortcut, packets))) in lists.enumerate() {
+            for packet in &packets {
+                let found = shortcut_uplink(&shortcut, payload, packet).map(|(g_pdu, to)| {
+                    assert_eq!(g_pdu.payload, &packet[..]);
+                    (g_pdu.teid, g_pdu.qfi(), to)
+                });
+                let target = match payload {
+                    Payload::Ethernet => shortcut.target_frame(packet),
+                    _ => shortcut.target(packet),
+                };
+                let expected = match target {
+                    Target::Tunnel { index, qfi } => {
+                        Some((TEIDS[index], qfi, shortcut.tunnels[index].remote.address))
+                    }
+                    Target::Discard => None,
+                };
+                assert_eq!(found, expected, "list {list}, packet {packet:02x?}");
+            }
+        }
+    }
 
     #[test]
     fn teid_allocation_skips_zero_and_live_teids() {

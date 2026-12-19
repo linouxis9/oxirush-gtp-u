@@ -14,7 +14,7 @@ use tracing::{debug, trace, warn};
 use crate::ReceiveStats;
 use crate::datagram::{Batch, DatagramSocket, Outcome, Taken};
 #[cfg(all(target_os = "linux", feature = "tun"))]
-use crate::shortcut::{Shortcut, Target};
+use crate::shortcut::Shortcut;
 use crate::tap::{Class, Disposition, Reason, Tap, TapStats, TappedDatagram};
 #[cfg(all(target_os = "linux", feature = "tun"))]
 use crate::tun::{Routing, TunConfig, TunPort};
@@ -1285,17 +1285,11 @@ async fn forward_tun(
         let (uplink, to) = match shortcut {
             None => (route.uplink(packet), route.remote.address),
             Some(shortcut) => {
-                let target = match route.payload {
-                    Payload::Ethernet => shortcut.target_frame(packet),
-                    _ => shortcut.target(packet),
-                };
-                let Target::Tunnel { index, qfi } = target else {
+                let Some(sent) = routes::shortcut_uplink(&shortcut, route.payload, packet) else {
                     (socket.counters().tun_uplink_discards).fetch_add(1, Ordering::Relaxed);
                     continue;
                 };
-                // `Shortcut::check` keeps the index within the tunnels.
-                let remote = shortcut.tunnels[index].remote;
-                (routes::uplink(remote.teid, qfi, packet), remote.address)
+                sent
             }
         };
         let ip = route.payload == Payload::Ip;

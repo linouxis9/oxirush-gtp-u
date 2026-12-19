@@ -384,18 +384,15 @@ pub(crate) fn corpus(most: usize) -> Vec<(Shortcut, Vec<Vec<u8>>)> {
 /// The MAC addresses of the frames here. The last reads as the first
 /// octets of an IPv4 header of Congestion Experienced, which a frame does
 /// not have.
-#[cfg(feature = "ebpf")]
 pub(crate) const MACS: [[u8; 6]; 4] = [
     [2, 0, 0, 0, 0, 1],
     [2, 0, 0, 0, 0, 0xfe],
     [0xff; 6],
     [0x46, 3, 0, 0, 0, 2],
 ];
-#[cfg(feature = "ebpf")]
 const VIDS: [u16; 3] = [7, 100, 4095];
 
 /// A filter of [`filter`] with up to two Ethernet components besides.
-#[cfg(feature = "ebpf")]
 fn frame_filter(numbers: &mut Numbers) -> PacketFilter {
     let mut filter = filter(numbers);
     for _ in 0..numbers.below(3) {
@@ -416,7 +413,6 @@ fn frame_filter(numbers: &mut Numbers) -> PacketFilter {
 /// packet whose EtherType says its family or another, of ARP or of LLDP;
 /// and cut short, below the 34 octets of an Ethernet header and an IPv4
 /// header but no shorter than the Ethernet header, as Linux sends a frame.
-#[cfg(feature = "ebpf")]
 fn frame(numbers: &mut Numbers) -> Vec<u8> {
     let mut frame = [numbers.pick(&MACS), numbers.pick(&MACS)].concat();
     for _ in 0..numbers.pick(&[0, 0, 1, 1, 2, 3, 4, 5]) {
@@ -474,7 +470,6 @@ pub(crate) fn frame_read_by_the_programs(frame: &[u8]) -> bool {
 /// The corpus of frames: 80 short-cuts of the three tunnels of [`TEIDS`],
 /// with filters of every component of IP and of Ethernet, each with 60
 /// frames of every form.
-#[cfg(feature = "ebpf")]
 pub(crate) fn frame_corpus() -> Vec<(Shortcut, Vec<Vec<u8>>)> {
     let mut numbers = Numbers(0x2545_f491_4f6c_dd1d);
     let mut lists = Vec::new();
