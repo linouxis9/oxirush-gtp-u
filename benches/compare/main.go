@@ -1,5 +1,6 @@
 // The side of go-gtp in the comparison that ../compare.sh runs: the cases of
-// ../src/bin/compare.rs, on the same G-PDUs, with the same output.
+// ../src/bin/compare.rs, on the same G-PDUs, with the payload and the buffers
+// where that side has them, and with the same output.
 //
 //	go run . decode-container 10000000
 package main
@@ -13,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unsafe"
 
 	"github.com/wmnsk/go-gtp/gtpv1"
 	"github.com/wmnsk/go-gtp/gtpv1/message"
@@ -58,7 +60,9 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
-	payload := make([]byte, 1400)
+	// The payload starts on a cache line.
+	room := make([]byte, 1400+line)
+	payload := room[aligned(room, 0) : aligned(room, 0)+1400]
 	for i := range payload {
 		payload[i] = 0x45
 	}
@@ -68,14 +72,18 @@ func main() {
 		message.NewExtensionHeader(message.ExtHeaderTypePDUSessionContainer, []byte{0x10, 0x09}, 0))
 	plainOctets, _ := plain.Marshal()
 	containerOctets, _ := container.Marshal()
-	buffer := make([]byte, 2048)
+	buffer := make([]byte, 4096)
 
 	var result measured
 	switch name {
 	case "encode-plain":
-		result = encode(plain, buffer, iterations)
+		result = encode(plain, buffer[aligned(buffer, 0):], iterations)
 	case "encode-container":
-		result = encode(container, buffer, iterations)
+		result = encode(container, buffer[aligned(buffer, 0):], iterations)
+	case "encode-plain-aligned":
+		result = encode(plain, buffer[aligned(buffer, len(plainOctets)-1400):], iterations)
+	case "encode-container-aligned":
+		result = encode(container, buffer[aligned(buffer, len(containerOctets)-1400):], iterations)
 	case "decode-plain":
 		result = decode(plainOctets, iterations)
 	case "decode-container":
@@ -89,6 +97,15 @@ func main() {
 	fmt.Printf("%s %d %.1f %.2f %.1f %d\n", name, iterations,
 		float64(result.elapsed.Nanoseconds())/float64(iterations),
 		per(result.allocations), per(result.octets), maxRSS())
+}
+
+// The octets of a cache line.
+const line = 64
+
+// The index in buffer from which the octet `before` octets ahead is on a
+// cache line.
+func aligned(buffer []byte, before int) int {
+	return (line - int((uintptr(unsafe.Pointer(&buffer[0]))+uintptr(before))%line)) % line
 }
 
 func encode(header *message.Header, buffer []byte, iterations int) measured {
@@ -110,7 +127,7 @@ func decode(octets []byte, iterations int) measured {
 		if err != nil {
 			panic(err)
 		}
-		sink += len(header.Payload)
+		sink += int(header.TEID) + len(header.Payload)
 	}
 	return m.stop()
 }

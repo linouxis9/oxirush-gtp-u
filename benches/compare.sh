@@ -9,11 +9,12 @@
 # falls on both. The table has the median time of the rounds and their
 # spread, the lowest and the highest; the time of go-gtp against this
 # crate's is the ratio of the medians, given only where the two spreads do
-# not overlap. Cycles and instructions per operation are the median of those
-# of perf stat, between a run of N operations and one of 2N in each round,
-# which leaves out the start of each program: PERF="sudo -n perf" where the
-# kernel keeps perf from users (kernel.perf_event_paranoid above 2). Needs
-# cargo and go.
+# not overlap. The cases of `alone` have no counterpart in go-gtp and run on
+# this crate's side only. Cycles and instructions per operation are the
+# median of those of perf stat, between a run of N operations and one of 2N
+# in each round, which leaves out the start of each program: PERF="sudo -n
+# perf" where the kernel keeps perf from users (kernel.perf_event_paranoid
+# above 2). Needs cargo and go.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 core=${1:-3}
@@ -38,7 +39,8 @@ counted() { # program case iterations
 	done | awk -v n="$3" 'NR == 1 { c = $1; i = $2 } NR == 2 { printf "%.0f %.0f", ($1 - c) / n, ($2 - i) / n }'
 }
 
-cases="encode-plain encode-container decode-plain decode-container round-trip"
+cases="encode-plain encode-plain-aligned encode-container encode-container-aligned decode-plain decode-container decode-qfi round-trip"
+alone="decode-qfi"
 rows=$scratch/rows
 echo "load before: $(cut -d' ' -f1-3 /proc/loadavg); core $core, $rounds rounds"
 round=0
@@ -46,6 +48,7 @@ while [ "$round" -lt "$rounds" ]; do
 	for case in $cases; do
 		case $case in round-trip) n=20000 ;; *) n=5000000 ;; esac
 		for side in ours theirs; do
+			[ "$side" = theirs ] && case " $alone " in *" $case "*) continue ;; esac
 			eval program=\$$side
 			# ns/op allocations/op octets/op max-rss-KiB, cycles, instructions
 			set -- $(taskset -c "$core" "$program" "$case" "$n" | cut -d' ' -f3-) $(counted "$program" "$case" "$n" 2>/dev/null || echo - -)
@@ -60,9 +63,12 @@ echo "| Case | | ns | Lowest and highest | cycles | instructions | allocations |
 echo "|---|---|---|---|---|---|---|---|---|---|"
 for case in $cases; do
 	for side in ours theirs; do
+		[ "$side" = theirs ] && case " $alone " in *" $case "*) continue ;; esac
 		name=oxirush-gtp-u
 		[ "$side" = theirs ] && name="go-gtp v0.8.12"
-		awk -F'|' -v wanted="$case" -v side="$side" -v name="$name" '
+		only=0
+		case " $alone " in *" $case "*) only=1 ;; esac
+		awk -F'|' -v wanted="$case" -v side="$side" -v name="$name" -v only="$only" '
 			function median(list, count,    sorted, i, j, t) {
 				for (i = 1; i <= count; i++) sorted[i] = list[i]
 				for (i = 2; i <= count; i++)
@@ -81,6 +87,7 @@ for case in $cases; do
 			END {
 				m = median(ns, n)
 				ratio = ""
+				if (side == "ours" && only) ratio = "no counterpart in go-gtp"
 				if (side != "ours")
 					ratio = (low > ourhigh || high < ourlow) ? sprintf("%.2f", m / median(ours, o)) : "spreads overlap"
 				printf "| %s | %s | %.1f | %.1f to %.1f | %s | %s | %s | %s | %s | %s |\n", wanted, name, m, low, high,
