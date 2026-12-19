@@ -5,14 +5,15 @@
 //! [`FastPath`] knows nothing of an [`Endpoint`](crate::Endpoint): the
 //! program drives it with what it gave the endpoint. [`FastPath::add_tun`]
 //! puts a TUN on the fast path, once, and [`FastPath::shortcut`] gives it
-//! its tunnels and the classes of its uplink
-//! ([`Shortcut`](crate::shortcut::Shortcut)), after `install`, again after
-//! each `install` that changes a tunnel's remote end, and at each change of
-//! the UE's QoS rules or TFTs. [`FastPath::end_shortcut`] leaves the
-//! tunnels to userspace again, before the endpoint removes them, and
+//! its tunnels and the classes of its uplink ([`Shortcut`]), after
+//! `install`, again after each `install` that changes a tunnel's remote end
+//! or QFI, and at each change of the UE's QoS rules or TFTs. [`FastPath::end_shortcut`] leaves
+//! the tunnels to userspace again, before the endpoint removes them, and
 //! [`FastPath::remove_tun`] takes the TUN off the fast path before it closes.
 //! What the programs leave alone still goes through userspace, the
-//! endpoint's socket and the TUN's reader.
+//! endpoint's socket and the TUN's reader, which classes it by the same
+//! short-cut once [`Endpoint::shortcut`](crate::Endpoint::shortcut) has it:
+//! give the endpoint each short-cut too, the first before the TUN.
 //!
 //! [`BoundSockets`] binds the sockets of a program, and of its children, to
 //! a TUN or to the VRF of TUNs, so that a program that knows nothing of
@@ -38,9 +39,11 @@
 //!     table: 100,
 //!     priority: 100,
 //! };
+//! let shortcut = Shortcut::one(local, teid, remote, Some(9));
+//! gnb.shortcut(1, 5, &shortcut)?;
 //! let tun = gnb.attach_tun(1, 5, TunConfig::new("ue0", routing))?;
 //! fast_path.add_tun(tun)?;
-//! fast_path.shortcut(tun, &Shortcut::one(local, teid, remote, Some(9)))?;
+//! fast_path.shortcut(tun, &shortcut)?;
 //!
 //! // When the tunnel goes: its short-cut and its TUN first
 //! fast_path.end_shortcut(tun);

@@ -264,15 +264,23 @@ impl Routes {
     fn keeps_its_device(&self, key: SessionKey, payload: Payload) -> io::Result<()> {
         #[cfg(all(target_os = "linux", feature = "tun"))]
         if let Some(route) = self.by_session.get(&key)
-            && (self.has_device(key) || self.carried.contains_key(&route.local_teid))
             && route.payload != payload
         {
             let (ran_id, session_id) = key;
+            let device = match self.carried.get(&route.local_teid) {
+                Some(&(owner_ran, owner_session)) if (owner_ran, owner_session) != key => {
+                    format!(
+                        "the short-cut of RAN UE {owner_ran} session {owner_session} that carries it"
+                    )
+                }
+                _ if self.has_device(key) => "its device".to_owned(),
+                Some(_) => "its short-cut".to_owned(),
+                None => return Ok(()),
+            };
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
-                    "RAN UE {ran_id} session {session_id} has a device of {}, which cannot \
-                     carry {}",
+                    "RAN UE {ran_id} session {session_id} carries {}, and {device} cannot carry {}",
                     route.payload.describe(),
                     payload.describe()
                 ),

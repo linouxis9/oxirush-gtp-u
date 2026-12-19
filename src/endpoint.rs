@@ -641,9 +641,9 @@ impl Endpoint {
     /// local TEID that something else assigned. A TEID owned by another
     /// session is rejected; validation errors leave the existing route
     /// unchanged. A local TEID of 0, a QFI above 63 and a `payload` that
-    /// the tunnel's TUN or TAP does not carry are
-    /// [`InvalidInput`](io::ErrorKind::InvalidInput), the last two as for
-    /// [`install`](Self::install).
+    /// the tunnel's TUN or TAP, or the device of the short-cut that carries
+    /// it, does not carry are [`InvalidInput`](io::ErrorKind::InvalidInput),
+    /// the last two as for [`install`](Self::install).
     pub fn install_with_teid(
         &self,
         ran_id: u32,
@@ -694,7 +694,9 @@ impl Endpoint {
     /// - `qfi` is above 63. The error holds the codec's
     ///   [`Error::OutOfRange`](crate::Error::OutOfRange) for the QFI, which
     ///   is what encoding a G-PDU with it returns.
-    /// - The tunnel has a TUN or a TAP, which does not carry `payload`.
+    /// - The tunnel has a TUN or a TAP, or a short-cut of another tunnel's
+    ///   carries it ([`shortcut`](Self::shortcut)), and that device does
+    ///   not carry `payload`.
     pub fn install(
         &self,
         ran_id: u32,
@@ -793,10 +795,15 @@ impl Endpoint {
     /// Give the endpoint the short-cut that the TUN's backend has
     /// ([`FastPath::shortcut`](crate::ebpf::FastPath::shortcut)): what the
     /// backend leaves to the TUN's reader then goes where the backend would
-    /// send it. That is every packet before the backend's program is on the
-    /// TUN, a TUN whose short-cut the backend cannot carry, a packet whose
-    /// headers it does not read far enough, and a packet on its way when
-    /// the backend's short-cut ends.
+    /// send it. For the eBPF programs that is:
+    ///
+    /// - every packet before the program is on the TUN, and of a TUN whose
+    ///   short-cut they cannot carry;
+    /// - a packet whose headers they do not read far enough, one that does
+    ///   not fit N3, and one that a helper of Linux cannot make longer;
+    /// - a packet on its way when the short-cut ends;
+    /// - of a TAP, a frame shorter than 34 octets, a GSO frame that is not
+    ///   TCP, and a frame with a VLAN tag both beside it and in it.
     ///
     /// It may be given before the TUN, and then classes the TUN's first
     /// packets: the Router Solicitations, MLD reports and duplicate address
@@ -812,9 +819,11 @@ impl Endpoint {
     /// tunnel: the endpoint has no `end_shortcut`, since the TUN's reader
     /// carries the TUN whether a backend short-cuts it or not, and
     /// [`Shortcut::one`] of the TUN's own tunnel gives the TUN that tunnel
-    /// alone again. Call it again after an [`install`](Self::install) that
-    /// changes a remote end, and at each change of the UE's QoS rules or
-    /// TFTs.
+    /// alone again, with the remote end and the QFI that it names. Unlike a
+    /// TUN without a short-cut, whose reader follows each `install` of its
+    /// tunnel, a TUN with one keeps them until its next short-cut: call it
+    /// again after an [`install`](Self::install) that changes a remote end
+    /// or a QFI, and at each change of the UE's QoS rules or TFTs.
     ///
     /// ```no_run
     /// # #[tokio::main(flavor = "current_thread")]

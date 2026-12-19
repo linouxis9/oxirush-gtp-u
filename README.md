@@ -729,10 +729,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`shortcut` again after an `install` that changes the tunnel, and
-`end_shortcut` and `remove_tun` before the tunnel and its TUN go. The
-endpoint's short-cut goes with the TUN, and `Shortcut::one` of the TUN's
-own tunnel gives the TUN that tunnel alone again.
+`shortcut` again after an `install` that changes the tunnel, on both,
+and `end_shortcut` and `remove_tun` before the tunnel and its TUN go. The
+endpoint's short-cut goes with the tunnel. `Shortcut::one` of the TUN's
+own tunnel gives the TUN that tunnel alone again, with the remote end and
+the QFI that it names until the next short-cut.
 
 A UE with dedicated bearers, or with QoS rules of their own filters, has
 several tunnels or QoS flows behind one TUN. `Shortcut::new` gives the
