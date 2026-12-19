@@ -21,7 +21,8 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   and an End Marker waits until every other thread has carried what it
   read before it, 100 ms at most, so that it comes after the G-PDUs that
   came before it; `create_tun` makes a TUN of a queue for each thread
-  (`IFF_MULTI_QUEUE`); `shortcut`, `end_shortcut` and `remove_tun`. It
+  (`IFF_MULTI_QUEUE`), and returns once every thread has its queue;
+  `shortcut`, `end_shortcut` and `remove_tun`. It
   leaves to the endpoint and to the TUN's reader what the eBPF programs
   leave, which a test checks on the same G-PDUs for both. A thread reads
   32 datagrams with one `recvmmsg` and sends 32 G-PDUs with one

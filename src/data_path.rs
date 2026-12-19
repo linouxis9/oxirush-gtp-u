@@ -117,6 +117,10 @@ const LEFT: usize = 1024;
 /// Packets a thread reads from a queue in a row.
 const BURST: usize = 32;
 
+/// How long `create_tun` waits for the threads to take the TUN's queues,
+/// at most.
+const TAKEN: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// How long an End Marker waits for the other threads to carry what they
 /// read before it, at most.
 const DRAIN: std::time::Duration = std::time::Duration::from_millis(100);
@@ -276,6 +280,8 @@ enum Command {
         read: bool,
         port: TunPort,
         left: channel::Sender<Vec<u8>>,
+        /// Told when the thread has the queue.
+        taken: mpsc::Sender<()>,
     },
     RemoveTun(u32),
     /// Carry what the socket of `endpoint` holds, then take one from
@@ -464,7 +470,10 @@ impl DataPath {
         let index = port.index();
         let queues = port.queues();
         // Every thread writes the downlink of the TUN to a queue; the
-        // thread of each queue reads it.
+        // thread of each queue reads it. The TUN is returned once every
+        // thread has its queue, so that none leaves to the endpoint a
+        // G-PDU of a short-cut that comes at once.
+        let (taken, has) = mpsc::channel();
         for (at, thread) in self.threads.iter().enumerate() {
             thread.send(Command::Tun {
                 index,
@@ -472,7 +481,17 @@ impl DataPath {
                 read: at < queues.len(),
                 port: port.clone(),
                 left: left.clone(),
+                taken: taken.clone(),
             });
+        }
+        // A thread that ended drops its commands, and with them its sender.
+        drop(taken);
+        let until = std::time::Instant::now() + TAKEN;
+        for _ in &self.threads {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if has.recv_timeout(left).is_err() {
+                break;
+            }
         }
         lock(&self.tuns).insert(index, port.clone());
         Ok(port)
@@ -995,21 +1014,29 @@ impl Worker {
                     read,
                     port,
                     left,
+                    taken,
                 } => {
-                    if read && let Err(error) = self.watch(queue, TUN | u64::from(index)) {
-                        warn!("data path thread: {error}");
-                        continue;
+                    let watched = if read {
+                        self.watch(queue, TUN | u64::from(index))
+                    } else {
+                        Ok(())
+                    };
+                    match watched {
+                        Err(error) => warn!("data path thread: {error}"),
+                        Ok(()) => {
+                            self.tuns.insert(
+                                index,
+                                Queue {
+                                    fd: queue,
+                                    vnet: port.offloads().is_some(),
+                                    uso: port.offloads().unwrap_or(false),
+                                    _port: port,
+                                    left,
+                                },
+                            );
+                        }
                     }
-                    self.tuns.insert(
-                        index,
-                        Queue {
-                            fd: queue,
-                            vnet: port.offloads().is_some(),
-                            uso: port.offloads().unwrap_or(false),
-                            _port: port,
-                            left,
-                        },
-                    );
+                    let _ = taken.send(());
                 }
                 Command::RemoveTun(index) => self.remove_tun(index),
                 Command::Drain {
@@ -1807,6 +1834,69 @@ mod tests {
                     .unwrap();
                 assert_eq!(message.packet.message_type, crate::MessageType::G_PDU);
                 assert_eq!(message.packet.teid, first);
+            });
+        });
+    }
+
+    /// A TUN that `create_tun` returns is every thread's: a G-PDU of its
+    /// short-cut that comes at once goes into it, not to the endpoint,
+    /// however late a thread takes the TUN.
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN"]
+    fn a_tun_is_every_threads_when_create_tun_returns() {
+        crate::bounded(|| {
+            namespace("link set lo up");
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let (gnb, mut received) = crate::Endpoint::bind("127.0.0.1:0".parse().unwrap())
+                    .await
+                    .unwrap();
+                let local = gnb.local_addr().unwrap();
+                let data_path = DataPath::new().unwrap();
+                data_path.add_endpoint(&gnb).unwrap();
+                let peer = std::net::UdpSocket::bind("127.0.0.9:0").unwrap();
+                let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x3001);
+                let teid = gnb.install(1, 1, remote, None, crate::Payload::Ip).unwrap();
+                let ue = std::net::Ipv4Addr::new(198, 19, 1, 8);
+                let routing = crate::tun::Routing::UePolicy {
+                    addresses: crate::tun::Addresses::ipv4(ue),
+                    table: 29108,
+                    priority: 15108,
+                };
+                // The threads take their commands late.
+                for thread in &data_path.threads {
+                    thread.send(Command::Pause(Duration::from_millis(200)));
+                }
+                let at = std::time::Instant::now();
+                let tun = data_path
+                    .create_tun(TunConfig::new("oxg8", routing))
+                    .unwrap();
+                assert!(
+                    at.elapsed() >= Duration::from_millis(150),
+                    "{:?}",
+                    at.elapsed()
+                );
+                data_path
+                    .shortcut(tun.index(), &Shortcut::one(local, teid, remote, None))
+                    .unwrap();
+                let inner = ip::udp(
+                    SocketAddrV4::new([203, 0, 113, 1].into(), 9000),
+                    SocketAddrV4::new(ue, 9),
+                    &[1; 100],
+                );
+                let g_pdu = Packet::g_pdu(teid, inner.unwrap()).encode().unwrap();
+                peer.send_to(&g_pdu, local).unwrap();
+                std::thread::sleep(Duration::from_millis(100));
+                assert!(received.try_recv().is_err());
+                assert_eq!(
+                    data_path.stats().downlink_packets,
+                    1,
+                    "{:?}",
+                    data_path.stats()
+                );
             });
         });
     }
