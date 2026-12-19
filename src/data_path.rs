@@ -572,9 +572,8 @@ struct Worker {
     coalescer: offload::Coalescer,
     /// The TUN of each datagram of a read, and where its packet starts.
     found: Vec<Option<(u32, usize)>>,
-    /// When the uplink sends of the thread's round stop waiting for room in
-    /// a full socket, once one waited.
-    send_until: Option<std::time::Instant>,
+    /// How long the uplink sends wait for room in a full socket.
+    waits: Waits,
     /// Whether the data path stopped the thread, or it has not run yet: a
     /// thread that ends otherwise is counted, and gives the endpoints
     /// every datagram.
@@ -668,7 +667,7 @@ impl Worker {
             messages: Vec::new(),
             coalescer: offload::Coalescer::new(),
             found: Vec::with_capacity(crate::datagram::DATAGRAMS),
-            send_until: None,
+            waits: Waits::default(),
             // A worker whose thread does not start did not end by a fault.
             stopped: true,
         };
@@ -735,7 +734,7 @@ impl Worker {
                 warn!("data path thread: {error}");
                 return;
             }
-            self.send_until = None;
+            self.waits.until = None;
             for event in &events[..ready as usize] {
                 let token = event.u64;
                 if token == WAKE {
@@ -1054,7 +1053,7 @@ impl Worker {
             &self.cut,
             &self.messages,
             uplink.to,
-            &mut self.send_until,
+            &mut self.waits,
         );
         add(&self.counters.uplink_packets, sent as u64);
         add(&self.counters.uplink_drops, unsent as u64);
@@ -1092,9 +1091,20 @@ impl Worker {
 }
 
 /// Send `messages` to `to` with `sendmmsg`, each with its ECN field: the
+/// How long the sends of a thread wait for room in a full socket.
+#[derive(Default)]
+struct Waits {
+    /// When the waits of the thread's round end, once one waited: 10 ms
+    /// after the first.
+    until: Option<std::time::Instant>,
+    /// The sockets that a wait did not free, which the sends do not wait
+    /// for until one of them goes.
+    stalled: Vec<RawFd>,
+}
+
 /// G-PDUs that went, and those that did not. A full socket's waits end at
-/// `until`, which the first wait of the sends that share it sets 10 ms
-/// ahead.
+/// `waits.until`, and a socket that stays full through a wait is not
+/// waited for again until a send goes.
 #[allow(unsafe_code)]
 fn send(
     socket: RawFd,
@@ -1102,7 +1112,7 @@ fn send(
     cut: &[u8],
     messages: &[Message],
     to: SocketAddr,
-    until: &mut Option<std::time::Instant>,
+    waits: &mut Waits,
 ) -> (usize, usize) {
     let (name, name_length) = reuse::socket_address(to);
     let count = messages.len();
@@ -1185,6 +1195,7 @@ fn send(
                 .sum::<usize>();
             next += sent;
             waited = false;
+            waits.stalled.retain(|stalled| *stalled != socket);
             continue;
         }
         let message = &messages[next];
@@ -1193,10 +1204,10 @@ fn send(
             Some(libc::EAGAIN | libc::ENOBUFS) if !waited => {
                 waited = true;
                 let now = std::time::Instant::now();
-                let left = until
+                let left = (waits.until)
                     .get_or_insert(now + std::time::Duration::from_millis(10))
                     .saturating_duration_since(now);
-                if !left.is_zero() {
+                if !left.is_zero() && !waits.stalled.contains(&socket) {
                     let mut ready = libc::pollfd {
                         fd: socket,
                         events: libc::POLLOUT,
@@ -1204,7 +1215,9 @@ fn send(
                     };
                     let left = left.as_millis().max(1) as libc::c_int;
                     // SAFETY: one pollfd, which the call writes.
-                    unsafe { libc::poll(&raw mut ready, 1, left) };
+                    if unsafe { libc::poll(&raw mut ready, 1, left) } == 0 {
+                        waits.stalled.push(socket);
+                    }
                     continue;
                 }
                 lost += message.count;
@@ -1599,7 +1612,14 @@ mod tests {
                 .collect();
             let to = "10.98.0.2:2152".parse().unwrap();
             let started = std::time::Instant::now();
-            let (went, lost) = send(socket.as_raw_fd(), &[], &cut, &messages, to, &mut None);
+            let (went, lost) = send(
+                socket.as_raw_fd(),
+                &[],
+                &cut,
+                &messages,
+                to,
+                &mut Waits::default(),
+            );
             let took = started.elapsed();
             assert_eq!(went + lost, 32);
             assert!(lost > 0, "{went} went");
@@ -1608,8 +1628,9 @@ mod tests {
     }
 
     /// A socket whose buffer stays full holds up the sends of a thread's
-    /// round, one for each TUN that it reads, for 10 ms in all: the thread
-    /// has its downlink to read too.
+    /// round, one for each TUN that it reads, for 10 ms in all, and those
+    /// of the next rounds not at all: the thread has its downlink to read
+    /// too.
     #[test]
     #[ignore = "needs CAP_NET_ADMIN"]
     fn a_full_socket_holds_up_the_sends_of_a_round_for_a_bounded_time() {
@@ -1640,14 +1661,24 @@ mod tests {
                 })
                 .collect();
             let to = "10.98.0.2:2152".parse().unwrap();
-            let mut until = None;
+            let mut waits = Waits::default();
             let started = std::time::Instant::now();
             // The sends of eight TUNs, in one round.
             for _ in 0..8 {
-                send(socket.as_raw_fd(), &[], &cut, &messages, to, &mut until);
+                send(socket.as_raw_fd(), &[], &cut, &messages, to, &mut waits);
             }
             let took = started.elapsed();
             assert!(took < Duration::from_millis(30), "{took:?}");
+            // The wait did not free it: the next rounds do not wait.
+            for _ in 0..3 {
+                waits.until = None;
+                let started = std::time::Instant::now();
+                for _ in 0..8 {
+                    send(socket.as_raw_fd(), &[], &cut, &messages, to, &mut waits);
+                }
+                let took = started.elapsed();
+                assert!(took < Duration::from_millis(3), "{took:?}");
+            }
         });
     }
 
@@ -1675,7 +1706,14 @@ mod tests {
                 ecn: 0,
             };
             let to = "10.99.0.2:2152".parse().unwrap();
-            let sent = send(socket.as_raw_fd(), &[], &cut, &[together], to, &mut None);
+            let sent = send(
+                socket.as_raw_fd(),
+                &[],
+                &cut,
+                &[together],
+                to,
+                &mut Waits::default(),
+            );
             assert_eq!(sent, (3, 0));
         });
     }
