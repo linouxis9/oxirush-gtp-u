@@ -43,8 +43,8 @@
 //! TUN: the tunnels carry frames. The TAP has the UE's address, and the
 //! server as its gateway, whose MAC address its neighbour table holds, so
 //! that Linux sends no ARP; the downlink's frames go from that address to
-//! the TAP's. It carries IPv4 datagrams, through the backends `ebpf` and
-//! `userspace`, without round trips.
+//! the TAP's. It carries IPv4 datagrams, through the backends `ebpf`,
+//! `data-path` and `userspace`, without round trips.
 //!
 //! With `--n3 DEVICE --far HOST --far-n3 DEVICE`, the two sides run on two
 //! hosts, and N3 is a device of each, a network card, which the benchmark
@@ -444,10 +444,13 @@ fn parse() -> Args {
         && (args.tcp
             || args.ipv6
             || args.rtt_samples > 0
-            || !matches!(args.backend, Backend::Ebpf | Backend::Userspace))
+            || !matches!(
+                args.backend,
+                Backend::Ebpf | Backend::DataPath | Backend::Userspace
+            ))
     {
         usage(
-            "--tap carries IPv4 datagrams, through the backend ebpf or userspace, with --rtt-samples 0",
+            "--tap carries IPv4 datagrams, through the backend ebpf, data-path or userspace, with --rtt-samples 0",
         );
     }
     if args.streams == 0 || args.streams > 1 && !args.tcp {
