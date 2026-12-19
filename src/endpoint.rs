@@ -279,6 +279,9 @@ struct Shared {
     left: mpsc::Sender<Left>,
     #[cfg(all(target_os = "linux", feature = "tun"))]
     left_worker: AbortHandle,
+    /// The program of the endpoint's socket and of a data path's.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    steering: Arc<crate::datagram::reuse::Steering>,
     routes: Arc<RouteTable>,
     paths: Arc<Paths>,
     tap: Arc<Tap<LocalTunnel>>,
@@ -357,6 +360,8 @@ impl Endpoint {
             left,
             #[cfg(all(target_os = "linux", feature = "tun"))]
             left_worker,
+            #[cfg(all(target_os = "linux", feature = "tun"))]
+            steering: Default::default(),
             routes,
             paths,
             tap,
@@ -382,6 +387,37 @@ impl Endpoint {
     #[cfg(all(target_os = "linux", feature = "tun"))]
     pub(crate) fn share(&self, shared: bool) -> io::Result<()> {
         self.shared.socket.share(shared)
+    }
+
+    /// Have the `threads` sockets that joined the endpoint's share its
+    /// datagrams, by the flows of its tunnels of IP.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    pub(crate) fn steer(&self, threads: u32) -> io::Result<()> {
+        let routes = &self.shared.routes;
+        (self.shared.steering).start(&*self.shared.socket, threads, || routes.not_ip())
+    }
+
+    /// The program of the endpoint's socket, which the threads give the
+    /// endpoint back.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    pub(crate) fn steering(&self) -> Arc<crate::datagram::reuse::Steering> {
+        self.shared.steering.clone()
+    }
+
+    /// Write the program again where the tunnels that are not of IP
+    /// changed.
+    fn steer_again(&self) {
+        #[cfg(all(target_os = "linux", feature = "tun"))]
+        {
+            let routes = &self.shared.routes;
+            if !routes.not_ip_changed() {
+                return;
+            }
+            let steering = &self.shared.steering;
+            if let Err(error) = steering.update(&*self.shared.socket, || routes.not_ip()) {
+                tracing::warn!("endpoint: {error}");
+            }
+        }
     }
 
     /// Where another reader of the endpoint's address sends the datagrams
@@ -654,14 +690,18 @@ impl Endpoint {
         payload: Payload,
     ) -> io::Result<()> {
         let key = (ran_id, session_id);
-        (self.shared.routes).install_with_teid(key, local_teid, remote, qfi, payload)
+        (self.shared.routes).install_with_teid(key, local_teid, remote, qfi, payload)?;
+        self.steer_again();
+        Ok(())
     }
 
     /// Set up the tunnel of RAN UE `ran_id` and PDU session `session_id`
     /// toward `remote`, with uplink QoS flow `qfi` (0..=63), for the
     /// `payload` of its session, and return its local TEID. For an existing
     /// tunnel this updates the remote end, QFI and payload, and keeps the
-    /// TEID. The S1-U tunnel of an eNB UE and E-RAB has no QFI: its uplink
+    /// TEID. A data path spreads the downlink of a tunnel of IP over its
+    /// threads by the packets' flows, and keeps that of another on one
+    /// thread. The S1-U tunnel of an eNB UE and E-RAB has no QFI: its uplink
     /// G-PDUs carry no PDU Session Container.
     ///
     /// ```
@@ -708,9 +748,9 @@ impl Endpoint {
         if let Some(qfi) = qfi {
             crate::path::qfi(qfi)?;
         }
-        self.shared
-            .routes
-            .install((ran_id, session_id), remote, qfi, payload)
+        let teid = (self.shared.routes).install((ran_id, session_id), remote, qfi, payload)?;
+        self.steer_again();
+        Ok(teid)
     }
 
     /// Give a tunnel a Linux TUN, made as `config` says: what Linux routes
@@ -940,12 +980,14 @@ impl Endpoint {
     /// get an Error Indication.
     pub fn remove(&self, ran_id: u32, session_id: u8) {
         self.shared.routes.remove((ran_id, session_id));
+        self.steer_again();
     }
 
     /// Remove every tunnel of RAN UE `ran_id`, as [`remove`](Self::remove)
     /// does.
     pub fn remove_ran(&self, ran_id: u32) {
         self.shared.routes.remove_ran(ran_id);
+        self.steer_again();
     }
 
     /// Send an owned or borrowed IP packet as an uplink G-PDU in a tunnel.

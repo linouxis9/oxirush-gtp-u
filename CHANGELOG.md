@@ -11,11 +11,15 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   ways, without the program's tasks. It has the calls of `ebpf::FastPath`:
   `add_endpoint` has its threads read an endpoint's address beside it,
   each thread with a socket of its own that joins the endpoint's
-  (`SO_REUSEPORT`), where a classic BPF program gives the G-PDUs, the End
-  Marker and the Tunnel Status of a TEID to one thread, in their order,
-  and every other message to the endpoint; an End Marker, and a G-PDU of a
-  tunnel that no TUN short-cuts, go from that thread to the endpoint
-  through one queue, so that the End Marker comes after the G-PDUs that
+  (`SO_REUSEPORT`), where a classic BPF program gives the G-PDUs of a
+  tunnel of IP to the threads by their packets' flows (a TCP segment by
+  its addresses and ports, any other packet and every fragment by its
+  addresses), the G-PDUs of another tunnel, the End Marker and the Tunnel
+  Status to one thread by their TEID, in their order, and every other
+  message to the endpoint; an End Marker, and a G-PDU of a tunnel that no
+  TUN short-cuts, go from the threads to the endpoint through one queue,
+  and an End Marker waits until every other thread has carried what it
+  read before it, 100 ms at most, so that it comes after the G-PDUs that
   came before it; `create_tun` makes a TUN of a queue for each thread
   (`IFF_MULTI_QUEUE`); `shortcut`, `end_shortcut` and `remove_tun`. It
   leaves to the endpoint and to the TUN's reader what the eBPF programs
@@ -221,7 +225,8 @@ All notable changes to `oxirush-gtp-u` are recorded here.
 ### Changed
 
 - `Endpoint::install` and `install_with_teid` take the tunnel's `Payload`
-  last.
+  last. A data path spreads the downlink of a tunnel of IP alone over its
+  threads.
 - `FastPath::shortcut` takes a TUN and a `Shortcut`, where it took the
   TUN, the endpoint's address, a TEID, a remote end and a QFI:
   `Shortcut::one` gives it what these gave. It replaces what the TUN

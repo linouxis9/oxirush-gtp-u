@@ -84,6 +84,10 @@ fn remote_key(remote: &RemoteTunnel) -> RemoteKey {
 struct Routes {
     by_session: HashMap<SessionKey, Route>,
     by_teid: HashMap<u32, SessionKey>,
+    /// The local TEIDs of the tunnels that do not carry IP.
+    not_ip: BTreeSet<u32>,
+    /// Whether `not_ip` changed since it was last read.
+    not_ip_changed: bool,
     /// The tunnels to each far end, as an Error Indication names it.
     by_remote: HashMap<RemoteKey, BTreeSet<SessionKey>>,
     teids: Teids,
@@ -148,6 +152,7 @@ impl Routes {
         self.by_teid.remove(&route.local_teid);
         #[cfg(all(target_os = "linux", feature = "tun"))]
         self.carried.remove(&route.local_teid);
+        self.not_ip_changed |= self.not_ip.remove(&route.local_teid);
         let remote = remote_key(&route.remote);
         if let Some(tunnels) = self.by_remote.get_mut(&remote) {
             tunnels.remove(&key);
@@ -172,6 +177,9 @@ impl Routes {
         }
         self.by_session.insert(key, route);
         self.by_teid.insert(route.local_teid, key);
+        if route.payload != Payload::Ip {
+            self.not_ip_changed |= self.not_ip.insert(route.local_teid);
+        }
         (self.by_remote.entry(remote_key(&route.remote)))
             .or_default()
             .insert(key);
@@ -420,6 +428,21 @@ impl RouteTable {
         if let Some(drops) = lock(&self.routes).tapped.get_mut(&key) {
             *drops += 1;
         }
+    }
+
+    /// The local TEIDs of the tunnels that do not carry IP.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    pub(super) fn not_ip(&self) -> Vec<u32> {
+        let mut routes = lock(&self.routes);
+        routes.not_ip_changed = false;
+        routes.not_ip.iter().copied().collect()
+    }
+
+    /// Whether the tunnels that do not carry IP changed since
+    /// `not_ip` read them.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    pub(super) fn not_ip_changed(&self) -> bool {
+        lock(&self.routes).not_ip_changed
     }
 
     pub(super) fn session(&self, local_teid: u32) -> Option<SessionKey> {

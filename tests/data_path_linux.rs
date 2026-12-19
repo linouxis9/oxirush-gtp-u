@@ -497,13 +497,28 @@ async fn the_end_marker_of_a_short_cut_tunnel_comes_after_its_g_pdus_in_the_tun(
         datagrams.push(Packet::end_marker(teid).encode().unwrap());
         datagrams.extend((10..31).map(g_pdu));
         send_together(&peer, &datagrams, local);
-        let message = timeout(Duration::from_secs(3), received.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        // A G-PDU that an earlier round sent after its End Marker, and that
+        // a thread read once the TUN short-cut this round's tunnel, comes to
+        // the endpoint, as a G-PDU of no short-cut does.
+        let message = loop {
+            let message = timeout(Duration::from_secs(3), received.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if message.packet.message_type != oxirush_gtp_u::MessageType::G_PDU
+                || message.packet.teid == teid
+            {
+                break message;
+            }
+        };
         assert_eq!(
             message.packet.message_type,
-            oxirush_gtp_u::MessageType::END_MARKER
+            oxirush_gtp_u::MessageType::END_MARKER,
+            "round {round}: teid {:x} (this {teid:x}), length {}, payload {:?}, {:?}",
+            message.packet.teid,
+            message.packet.payload.len(),
+            &message.packet.payload[..message.packet.payload.len().min(30)],
+            data_path.stats()
         );
         // The ten before it at least.
         let mut count = 0;

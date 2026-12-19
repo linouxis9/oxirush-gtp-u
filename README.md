@@ -935,6 +935,14 @@ fn main() -> std::io::Result<()> {
   without a data path has no `SO_REUSEPORT`.
 - A TUN of a data path takes a descriptor for each of its threads, eight
   at most: a process that makes many raises its limit of open files.
+- A data path spreads the downlink of a tunnel of IP over its threads by
+  flow, and keeps that of a tunnel of Ethernet or Unstructured to one
+  thread by its TEID. `Endpoint::install` writes the program of the
+  endpoint's sockets again when the tunnels that do not carry IP change;
+  with more than 200 of them, every tunnel of the endpoint keeps to one
+  thread. An End Marker waits for the other threads to carry what they
+  read before it, 100 ms at most: past that, it goes with a warning and
+  can overtake G-PDUs of its tunnel.
 - When a thread of a data path ends by a fault, or the data path goes,
   the endpoint's socket takes every datagram again. The datagrams that
   waited for a thread are then lost, and an End Marker can overtake

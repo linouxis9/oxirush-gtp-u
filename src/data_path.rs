@@ -53,11 +53,22 @@
 //! its socket receives to its queue of the TUN, and what its queues give to
 //! its socket. A program on the sockets of each address picks the socket of
 //! each datagram: the endpoint's for a message other than a G-PDU, an End
-//! Marker or a Tunnel Status, and for those the socket of a thread by their
-//! TEID. A thread passes what it leaves of them to the endpoint through one
-//! queue, so that a tunnel's G-PDUs and its End Marker keep their order.
-//! Linux hands a flow's uplink to the queue that its downlink came to, so
-//! both ways of a flow keep to one thread.
+//! Marker or a Tunnel Status, and for those the socket of a thread. The
+//! G-PDU of a tunnel of IP ([`Payload::Ip`](crate::Payload)) whose packet
+//! is plain IPv4 or IPv6 goes by the packet's flow, so that the flows of
+//! one tunnel share the threads: a TCP segment by its addresses and ports,
+//! any other packet and every fragment by its addresses alone, so that a
+//! UDP flow keeps to one thread whether Linux cut its datagrams or not.
+//! Every other G-PDU, an End Marker and a Tunnel Status go by their TEID,
+//! in their order: those of a tunnel of Ethernet or Unstructured, a G-PDU
+//! with a sequence number or with an extension header other than one of 4
+//! octets, and every G-PDU of an endpoint that has more than 200 tunnels
+//! that do not carry IP. A thread passes what it leaves of them to the
+//! endpoint through one queue. An End Marker waits until each other thread
+//! has carried what its socket held when it came, 100 ms at most, so that
+//! it comes after the G-PDUs of its tunnel, short-cut or not. Linux hands a
+//! flow's uplink to the queue that its downlink came to, so both ways of a
+//! flow keep to one thread.
 //!
 //! # What it leaves
 //!
@@ -82,7 +93,7 @@ use std::io;
 use std::mem::size_of;
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread::JoinHandle;
 
@@ -105,6 +116,10 @@ const THREADS: usize = 8;
 const LEFT: usize = 1024;
 /// Packets a thread reads from a queue in a row.
 const BURST: usize = 32;
+
+/// How long an End Marker waits for the other threads to carry what they
+/// read before it, at most.
+const DRAIN: std::time::Duration = std::time::Duration::from_millis(100);
 /// The room of a packet of a TUN, and of the GTP-U header in front of it.
 const ROOM: usize = 65536;
 const HEADER: usize = 16;
@@ -252,6 +267,7 @@ enum Command {
         endpoint: usize,
         socket: Arc<OwnedFd>,
         left: channel::Sender<Left>,
+        steering: Arc<reuse::Steering>,
     },
     Tun {
         index: u32,
@@ -262,6 +278,14 @@ enum Command {
         left: channel::Sender<Vec<u8>>,
     },
     RemoveTun(u32),
+    /// Carry what the socket of `endpoint` holds, then take one from
+    /// `waits` and wake `home`: an End Marker of another thread waits for
+    /// it.
+    Drain {
+        endpoint: usize,
+        waits: Arc<AtomicUsize>,
+        home: Arc<OwnedFd>,
+    },
     Stop,
     /// A fault of the thread, which a test makes.
     #[cfg(test)]
@@ -303,6 +327,7 @@ struct Address {
     /// A socket of the threads, which detaches the group's program when the
     /// data path goes, while a thread holds it.
     member: std::sync::Weak<OwnedFd>,
+    steering: Arc<reuse::Steering>,
 }
 
 /// The userspace data path of a gNB's or an eNB's tunnels. Dropping it
@@ -367,7 +392,7 @@ impl DataPath {
             .map(|_| socket(local).map(Arc::new))
             .collect::<io::Result<Vec<_>>>()
             .and_then(|sockets| {
-                reuse::attach(&*sockets[0], &reuse::by_teid(sockets.len() as u32))?;
+                endpoint.steer(sockets.len() as u32)?;
                 Ok(sockets)
             });
         // The threads' sockets closed: no other socket joins the endpoint's.
@@ -382,12 +407,14 @@ impl DataPath {
                 endpoint: index,
                 socket: socket.clone(),
                 left: endpoint.left(),
+                steering: endpoint.steering(),
             });
         }
         addresses.push(Address {
             local,
             ipv6: local.is_ipv6(),
             member: Arc::downgrade(&sockets[0]),
+            steering: endpoint.steering(),
         });
         Ok(())
     }
@@ -563,7 +590,7 @@ impl Drop for DataPath {
             let Some(member) = address.member.upgrade() else {
                 continue;
             };
-            if let Err(error) = reuse::attach(&*member, &reuse::to_first()) {
+            if let Err(error) = address.steering.stop(&*member) {
                 warn!("data path of {}: {error}", address.local);
             }
         }
@@ -609,9 +636,30 @@ fn spawn(
     tables: &Arc<RwLock<Tables>>,
     counters: &Arc<Counters>,
 ) -> io::Result<Vec<Thread>> {
-    (0..count)
-        .map(|index| Worker::spawn(index, tables.clone(), counters.clone()))
-        .collect()
+    let peers = Arc::new(std::sync::OnceLock::new());
+    let threads = (0..count)
+        .map(|index| Worker::spawn(index, tables.clone(), counters.clone(), peers.clone()))
+        .collect::<io::Result<Vec<_>>>()?;
+    let _ = peers.set(
+        (threads.iter())
+            .map(|thread| (thread.commands.clone(), thread.wake.clone()))
+            .collect(),
+    );
+    Ok(threads)
+}
+
+/// The threads of a data path, as each sends to the others: their commands
+/// and their wake.
+type Peers = std::sync::OnceLock<Vec<(mpsc::Sender<Command>, Arc<OwnedFd>)>>;
+
+/// An End Marker that waits for the other threads to carry what they read
+/// before it.
+struct Marker {
+    endpoint: usize,
+    datagram: Left,
+    /// The threads that have not answered.
+    waits: Arc<AtomicUsize>,
+    since: std::time::Instant,
 }
 
 /// A socket of a thread on the address `local`.
@@ -638,6 +686,10 @@ fn wake(fd: &OwnedFd) {
     let _ = unsafe { libc::write(fd.as_raw_fd(), (&raw const one).cast(), 8) };
 }
 
+/// A thread's socket of an endpoint, where it leaves what it does not
+/// carry, and the endpoint's program.
+type Member = (Arc<OwnedFd>, channel::Sender<Left>, Arc<reuse::Steering>);
+
 /// What a thread has: its sockets by endpoint, and its queues by TUN.
 struct Worker {
     epoll: OwnedFd,
@@ -645,7 +697,7 @@ struct Worker {
     commands: mpsc::Receiver<Command>,
     tables: Arc<RwLock<Tables>>,
     counters: Arc<Counters>,
-    sockets: Vec<Option<(Arc<OwnedFd>, channel::Sender<Left>)>>,
+    sockets: Vec<Option<Member>>,
     tuns: HashMap<u32, Queue>,
     batch: Batch,
     /// The packets of a TUN that a thread read in a row, each after room
@@ -664,6 +716,10 @@ struct Worker {
     /// thread that ends otherwise is counted, and gives the endpoints
     /// every datagram.
     stopped: bool,
+    index: usize,
+    peers: Arc<Peers>,
+    /// The End Markers that the thread holds, in their order.
+    markers: Vec<Marker>,
 }
 
 impl Drop for Worker {
@@ -673,8 +729,8 @@ impl Drop for Worker {
         }
         add(&self.counters.threads_ended, 1);
         // The program of a group is any socket's of it to set.
-        for (socket, _) in self.sockets.iter().flatten() {
-            if let Err(error) = reuse::attach(&**socket, &reuse::to_first()) {
+        for (socket, _, steering) in self.sockets.iter().flatten() {
+            if let Err(error) = steering.stop(&**socket) {
                 warn!("data path thread: {error}");
             }
         }
@@ -723,6 +779,7 @@ impl Worker {
         index: usize,
         tables: Arc<RwLock<Tables>>,
         counters: Arc<Counters>,
+        peers: Arc<Peers>,
     ) -> io::Result<Thread> {
         let owned = |fd: libc::c_int| {
             if fd < 0 {
@@ -757,6 +814,9 @@ impl Worker {
             waits: Waits::default(),
             // A worker whose thread does not start did not end by a fault.
             stopped: true,
+            index,
+            peers,
+            markers: Vec::new(),
         };
         worker.watch(worker.wake.as_raw_fd(), WAKE)?;
         #[cfg(test)]
@@ -810,7 +870,7 @@ impl Worker {
                     self.epoll.as_raw_fd(),
                     events.as_mut_ptr(),
                     events.len() as i32,
-                    -1,
+                    self.timeout(),
                 )
             };
             if ready < 0 {
@@ -834,7 +894,77 @@ impl Worker {
                     self.downlink(token as usize);
                 }
             }
+            self.release();
         }
+    }
+
+    /// The milliseconds until the first End Marker that the thread holds
+    /// goes without the answers that it waits for, or none (-1).
+    fn timeout(&self) -> libc::c_int {
+        self.markers.first().map_or(-1, |marker| {
+            let left = DRAIN.saturating_sub(marker.since.elapsed());
+            left.as_millis().max(1) as libc::c_int
+        })
+    }
+
+    /// Hand the endpoints the End Markers that the other threads answered,
+    /// and those that waited for them long enough.
+    fn release(&mut self) {
+        let (mut leaving, mut drops) = (0, 0);
+        let sockets = &self.sockets;
+        self.markers.retain_mut(|marker| {
+            let answered = marker.waits.load(Ordering::Acquire) == 0;
+            if !answered && marker.since.elapsed() < DRAIN {
+                return true;
+            }
+            if !answered {
+                warn!(
+                    "data path thread: an End Marker went after {DRAIN:?} without the \
+                     answer of every other thread: it may overtake G-PDUs of its tunnel"
+                );
+            }
+            let left = sockets.get(marker.endpoint).and_then(Option::as_ref);
+            if let Some((_, left, _)) = left {
+                let datagram = std::mem::take(&mut marker.datagram.0);
+                match left.try_send((datagram, marker.datagram.1, marker.datagram.2)) {
+                    Ok(()) => leaving += 1,
+                    Err(channel::error::TrySendError::Full(_)) => drops += 1,
+                    Err(channel::error::TrySendError::Closed(_)) => {}
+                }
+            }
+            false
+        });
+        add(&self.counters.downlink_left, leaving);
+        add(&self.counters.downlink_drops, drops);
+    }
+
+    /// Hold an End Marker of `endpoint` until every other thread carried
+    /// what its socket holds.
+    fn hold(&mut self, endpoint: usize, datagram: Left) {
+        let peers = self.peers.get().map_or(&[][..], Vec::as_slice);
+        let waits = Arc::new(AtomicUsize::new(peers.len().saturating_sub(1)));
+        for (at, (commands, wakes)) in peers.iter().enumerate() {
+            if at == self.index {
+                continue;
+            }
+            let drain = Command::Drain {
+                endpoint,
+                waits: waits.clone(),
+                home: self.wake.clone(),
+            };
+            if commands.send(drain).is_ok() {
+                wake(wakes);
+            } else {
+                // A thread that ended reads nothing.
+                waits.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        self.markers.push(Marker {
+            endpoint,
+            datagram,
+            waits,
+            since: std::time::Instant::now(),
+        });
     }
 
     /// Take the commands that wait; `false` to stop.
@@ -848,6 +978,7 @@ impl Worker {
                     endpoint,
                     socket,
                     left,
+                    steering,
                 } => {
                     if let Err(error) = self.watch(socket.as_raw_fd(), endpoint as u64) {
                         warn!("data path thread: {error}");
@@ -856,7 +987,7 @@ impl Worker {
                     if self.sockets.len() <= endpoint {
                         self.sockets.resize_with(endpoint + 1, || None);
                     }
-                    self.sockets[endpoint] = Some((socket, left));
+                    self.sockets[endpoint] = Some((socket, left, steering));
                 }
                 Command::Tun {
                     index,
@@ -881,6 +1012,21 @@ impl Worker {
                     );
                 }
                 Command::RemoveTun(index) => self.remove_tun(index),
+                Command::Drain {
+                    endpoint,
+                    waits,
+                    home,
+                } => {
+                    // What the socket held when the End Marker came, and
+                    // what the thread read of it.
+                    for _ in 0..16 {
+                        if self.downlink(endpoint) < 4 * crate::datagram::DATAGRAMS {
+                            break;
+                        }
+                    }
+                    waits.fetch_sub(1, Ordering::AcqRel);
+                    wake(&home);
+                }
                 Command::Stop => {
                     self.stopped = true;
                     return false;
@@ -900,15 +1046,20 @@ impl Worker {
         }
     }
 
-    /// Carry what the socket of `endpoint` received.
-    fn downlink(&mut self, endpoint: usize) {
-        let Some((socket, left)) = self.sockets.get(endpoint).and_then(Option::as_ref) else {
-            return;
+    /// Carry what the socket of `endpoint` received: how many datagrams it
+    /// read.
+    fn downlink(&mut self, endpoint: usize) -> usize {
+        let Some((socket, left, _)) = self.sockets.get(endpoint).and_then(Option::as_ref) else {
+            return 0;
         };
         let fd = socket.as_raw_fd();
         let left = left.clone();
         let (mut carried, mut leaving, mut errors) = (0, 0, 0);
-        let mut gone = false;
+        let (mut gone, mut read) = (false, 0);
+        // The End Markers that wait for the other threads, where others
+        // read the socket.
+        let mut markers = Vec::new();
+        let drain = self.peers.get().is_some_and(|peers| peers.len() > 1);
         // The queues of TUNs that went while the thread had them.
         let mut went: Vec<RawFd> = Vec::new();
         // The queues that refused packets, each once, and how many.
@@ -940,6 +1091,7 @@ impl Worker {
                     break;
                 }
             };
+            read += count;
             // The TUN of each datagram, under the lock for no longer: the
             // writes to the TUNs run Linux's receive path.
             self.found.clear();
@@ -976,6 +1128,11 @@ impl Worker {
                         // that an End Marker comes after the G-PDUs of its
                         // tunnel.
                         self.coalescer.flush(&mut write);
+                        // An End Marker waits for the other threads.
+                        if drain && datagram.get(1) == Some(&0xfe) {
+                            markers.push((datagram.to_vec(), from, outer));
+                            continue;
+                        }
                         match left.try_send((datagram.to_vec(), from, outer)) {
                             Ok(()) => leaving += 1,
                             Err(channel::error::TrySendError::Full(_)) => {
@@ -1026,6 +1183,9 @@ impl Worker {
             self.unwatch(fd);
             self.sockets[endpoint] = None;
         }
+        for marker in markers {
+            self.hold(endpoint, marker);
+        }
         add(&self.counters.downlink_packets, carried);
         add(&self.counters.downlink_left, leaving);
         add(
@@ -1033,6 +1193,7 @@ impl Worker {
             std::mem::take(&mut self.coalescer.joined),
         );
         add(&self.counters.downlink_drops, errors);
+        read
     }
 
     /// Carry what queue `tun` has.
@@ -1070,7 +1231,7 @@ impl Worker {
             .get(&tun)
             .cloned();
         let socket = carried.and_then(|carried| {
-            let (socket, _) = self.sockets.get(carried.endpoint)?.as_ref()?;
+            let (socket, _, _) = self.sockets.get(carried.endpoint)?.as_ref()?;
             Some((carried, socket.as_raw_fd()))
         });
         let at = HEADER + offload::VNET;
@@ -1579,6 +1740,77 @@ mod tests {
         }
     }
 
+    /// A G-PDU that comes after its tunnel's End Marker, and that a thread
+    /// reads only once the TUN short-cuts another tunnel, goes to the
+    /// endpoint, as a G-PDU of no short-cut does: it can come before the
+    /// next tunnel's End Marker.
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN"]
+    fn a_g_pdu_after_its_end_marker_goes_to_the_endpoint_once_the_short_cut_moved() {
+        crate::bounded(|| {
+            namespace("link set lo up");
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let (gnb, mut received) = crate::Endpoint::bind("127.0.0.1:0".parse().unwrap())
+                    .await
+                    .unwrap();
+                let local = gnb.local_addr().unwrap();
+                let data_path = DataPath::new().unwrap();
+                data_path.add_endpoint(&gnb).unwrap();
+                let peer = std::net::UdpSocket::bind("127.0.0.9:0").unwrap();
+                let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x3001);
+                let ue = std::net::Ipv4Addr::new(198, 19, 1, 9);
+                let routing = crate::tun::Routing::UePolicy {
+                    addresses: crate::tun::Addresses::ipv4(ue),
+                    table: 29109,
+                    priority: 15109,
+                };
+                let tun = data_path
+                    .create_tun(TunConfig::new("oxg9", routing))
+                    .unwrap();
+                let g_pdu = |teid: u32| {
+                    let inner = ip::udp(
+                        SocketAddrV4::new([203, 0, 113, 1].into(), 9000),
+                        SocketAddrV4::new(ue, 9),
+                        &[1; 100],
+                    );
+                    Packet::g_pdu(teid, inner.unwrap()).encode().unwrap()
+                };
+                let first = gnb.install(1, 1, remote, None, crate::Payload::Ip).unwrap();
+                data_path
+                    .shortcut(tun.index(), &Shortcut::one(local, first, remote, None))
+                    .unwrap();
+                peer.send_to(&Packet::end_marker(first).encode().unwrap(), local)
+                    .unwrap();
+                let message = tokio::time::timeout(Duration::from_secs(3), received.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(message.packet.message_type, crate::MessageType::END_MARKER);
+                // A G-PDU after the End Marker, which the threads read late.
+                for thread in &data_path.threads {
+                    thread.send(Command::Pause(Duration::from_millis(100)));
+                }
+                peer.send_to(&g_pdu(first), local).unwrap();
+                let second = gnb.install(1, 2, remote, None, crate::Payload::Ip).unwrap();
+                data_path
+                    .shortcut(tun.index(), &Shortcut::one(local, second, remote, None))
+                    .unwrap();
+                peer.send_to(&Packet::end_marker(second).encode().unwrap(), local)
+                    .unwrap();
+                let message = tokio::time::timeout(Duration::from_secs(3), received.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(message.packet.message_type, crate::MessageType::G_PDU);
+                assert_eq!(message.packet.teid, first);
+            });
+        });
+    }
+
     /// A thread joins the datagrams of a flow that come in different reads
     /// of one round, of 32 flows that come interleaved.
     #[test]
@@ -1599,7 +1831,7 @@ mod tests {
                 data_path.add_endpoint(&gnb).unwrap();
                 let peer = std::net::UdpSocket::bind("127.0.0.9:0").unwrap();
                 let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x3001);
-                let teid = gnb.install(1, 1, remote, None).unwrap();
+                let teid = gnb.install(1, 1, remote, None, crate::Payload::Ip).unwrap();
                 let ue = std::net::Ipv4Addr::new(198, 19, 1, 3);
                 let routing = crate::tun::Routing::UePolicy {
                     addresses: crate::tun::Addresses::ipv4(ue),
@@ -1611,7 +1843,7 @@ mod tests {
                     .unwrap();
                 assert!(tun.takes_joined_udp(), "Linux 6.2 at least");
                 data_path
-                    .shortcut(tun.index(), local, teid, remote, None)
+                    .shortcut(tun.index(), &Shortcut::one(local, teid, remote, None))
                     .unwrap();
                 // The G-PDUs wait, and a thread reads them in one round.
                 for thread in &data_path.threads {
@@ -1627,6 +1859,258 @@ mod tests {
                 let stats = data_path.stats();
                 assert_eq!(stats.downlink_packets, 64, "{stats:?}");
                 assert_eq!(stats.downlink_joined, 32, "{stats:?}");
+            });
+        });
+    }
+
+    /// An IPv4 packet of TCP from 203.0.113.1:`port` to `ue`:9, with
+    /// `index` as its payload.
+    fn tcp(port: u16, ue: std::net::Ipv4Addr, index: u16) -> Vec<u8> {
+        let mut packet = ip::header([203, 0, 113, 1].into(), ue, 6, 42);
+        packet.extend_from_slice(&port.to_be_bytes());
+        packet.extend_from_slice(&9u16.to_be_bytes());
+        packet.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 1, 0x50, 0x10, 0xff, 0xff, 0, 0, 0, 0]);
+        packet.extend_from_slice(&index.to_be_bytes());
+        packet
+    }
+
+    /// The G-PDUs of the 64 TCP connections of a tunnel, which the threads
+    /// read each by its flow, then its End Marker, which waits for the
+    /// threads: the endpoint gets it after every G-PDU that came before it,
+    /// those of each connection in their order.
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN"]
+    fn an_end_marker_comes_after_what_every_thread_read_before_it() {
+        crate::bounded(|| {
+            namespace("link set lo up");
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let (gnb, mut received) = crate::Endpoint::bind("127.0.0.1:0".parse().unwrap())
+                    .await
+                    .unwrap();
+                let local = gnb.local_addr().unwrap();
+                let data_path = DataPath::new().unwrap();
+                assert!(data_path.threads() > 1);
+                data_path.add_endpoint(&gnb).unwrap();
+                let peer = std::net::UdpSocket::bind("127.0.0.9:0").unwrap();
+                let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x3001);
+                let ue = std::net::Ipv4Addr::new(198, 19, 1, 4);
+                for round in 0..10u8 {
+                    let teid = gnb
+                        .install(1, round + 1, remote, None, crate::Payload::Ip)
+                        .unwrap();
+                    // The datagrams wait, and every thread reads its share at once.
+                    for thread in &data_path.threads {
+                        thread.send(Command::Pause(Duration::from_millis(100)));
+                    }
+                    for index in 0..192u16 {
+                        let inner = tcp(1000 + index % 64, ue, index);
+                        let g_pdu = Packet::g_pdu(teid, inner).encode().unwrap();
+                        peer.send_to(&g_pdu, local).unwrap();
+                    }
+                    peer.send_to(&Packet::end_marker(teid).encode().unwrap(), local)
+                        .unwrap();
+                    let mut last = HashMap::new();
+                    for count in 0..=192 {
+                        let message = tokio::time::timeout(Duration::from_secs(3), received.recv())
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        if count == 192 {
+                            assert_eq!(message.packet.message_type, crate::MessageType::END_MARKER);
+                            break;
+                        }
+                        let payload = &message.packet.payload;
+                        assert_eq!(
+                            message.packet.message_type,
+                            crate::MessageType::G_PDU,
+                            "round {round}, {count}"
+                        );
+                        let port = u16::from_be_bytes([payload[20], payload[21]]);
+                        let index = u16::from_be_bytes([payload[40], payload[41]]);
+                        if let Some(before) = last.insert(port, index) {
+                            assert!(index > before, "round {round}: {index} after {before}");
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    /// The G-PDUs of a tunnel that does not carry IP keep to one thread
+    /// whatever their payload looks like, in their order: those of a tunnel
+    /// installed before the data path read the endpoint, and those of one
+    /// installed after.
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN"]
+    fn the_g_pdus_of_a_tunnel_not_of_ip_keep_their_order() {
+        crate::bounded(|| {
+            namespace("link set lo up");
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let (gnb, mut received) = crate::Endpoint::bind("127.0.0.1:0".parse().unwrap())
+                    .await
+                    .unwrap();
+                let local = gnb.local_addr().unwrap();
+                let peer = std::net::UdpSocket::bind("127.0.0.9:0").unwrap();
+                let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x3001);
+                let before =
+                    (gnb.install(1, 1, remote, None, crate::Payload::Unstructured)).unwrap();
+                let data_path = DataPath::new().unwrap();
+                data_path.add_endpoint(&gnb).unwrap();
+                let after = gnb
+                    .install(1, 2, remote, None, crate::Payload::Ethernet)
+                    .unwrap();
+                let ue = std::net::Ipv4Addr::new(198, 19, 1, 6);
+                for teid in [before, after] {
+                    for thread in &data_path.threads {
+                        thread.send(Command::Pause(Duration::from_millis(100)));
+                    }
+                    // Payloads that a tunnel of IP would spread.
+                    for index in 0..192u16 {
+                        let inner = tcp(1000 + index % 64, ue, index);
+                        let g_pdu = Packet::g_pdu(teid, inner).encode().unwrap();
+                        peer.send_to(&g_pdu, local).unwrap();
+                    }
+                    for index in 0..192u16 {
+                        let message = tokio::time::timeout(Duration::from_secs(3), received.recv())
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        let payload = &message.packet.payload;
+                        assert_eq!(u16::from_be_bytes([payload[40], payload[41]]), index);
+                    }
+                }
+            });
+        });
+    }
+
+    /// The datagrams of UDP flows that are each whole or fragments keep the
+    /// order of each flow: the threads read UDP by its addresses alone, as
+    /// they read fragments, which have no ports.
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN"]
+    fn a_udp_flow_of_whole_and_fragmented_datagrams_keeps_its_order() {
+        crate::bounded(|| {
+            namespace("link set lo up");
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let (gnb, mut received) = crate::Endpoint::bind("127.0.0.1:0".parse().unwrap())
+                    .await
+                    .unwrap();
+                let local = gnb.local_addr().unwrap();
+                let data_path = DataPath::new().unwrap();
+                data_path.add_endpoint(&gnb).unwrap();
+                let peer = std::net::UdpSocket::bind("127.0.0.9:0").unwrap();
+                let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x3001);
+                let teid = gnb.install(1, 1, remote, None, crate::Payload::Ip).unwrap();
+                let ue = SocketAddrV4::new([198, 19, 1, 7].into(), 9);
+                for thread in &data_path.threads {
+                    thread.send(Command::Pause(Duration::from_millis(100)));
+                }
+                // Flow `flow` sends from port 1000 + `flow`; the fragment
+                // after the first of a datagram has no UDP header.
+                for index in 0..192u16 {
+                    let flow = (index % 64) as u8;
+                    let data = [flow, (index >> 8) as u8, index as u8];
+                    let inner = if index / 64 % 2 == 0 {
+                        let server =
+                            SocketAddrV4::new([203, 0, 113, 1].into(), 1000 + u16::from(flow));
+                        ip::udp(server, ue, &data).unwrap()
+                    } else {
+                        let mut fragment = ip::header([203, 0, 113, 1].into(), *ue.ip(), 17, 23);
+                        fragment[4..8].copy_from_slice(&[0, flow, 0, 1]);
+                        fragment[10..12].fill(0);
+                        let checksum = ip::checksum(&[&fragment]);
+                        fragment[10..12].copy_from_slice(&checksum.to_be_bytes());
+                        fragment.extend_from_slice(&data);
+                        fragment
+                    };
+                    let g_pdu = Packet::g_pdu(teid, inner).encode().unwrap();
+                    peer.send_to(&g_pdu, local).unwrap();
+                }
+                let mut last = HashMap::new();
+                for _ in 0..192 {
+                    let message = tokio::time::timeout(Duration::from_secs(3), received.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let payload = &message.packet.payload;
+                    let data = &payload[payload.len() - 3..];
+                    let index = u16::from_be_bytes([data[1], data[2]]);
+                    if let Some(before) = last.insert(data[0], index) {
+                        assert!(index > before, "flow {}: {index} after {before}", data[0]);
+                    }
+                }
+            });
+        });
+    }
+
+    /// The End Marker of a short-cut tunnel whose connections the threads
+    /// read each by its flow comes after every G-PDU before it is written.
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN"]
+    fn the_end_marker_of_a_short_cut_tunnel_comes_after_what_every_thread_wrote() {
+        crate::bounded(|| {
+            namespace("link set lo up");
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let (gnb, mut received) = crate::Endpoint::bind("127.0.0.1:0".parse().unwrap())
+                    .await
+                    .unwrap();
+                let local = gnb.local_addr().unwrap();
+                let data_path = DataPath::new().unwrap();
+                data_path.add_endpoint(&gnb).unwrap();
+                let peer = std::net::UdpSocket::bind("127.0.0.9:0").unwrap();
+                let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x3001);
+                let ue = std::net::Ipv4Addr::new(198, 19, 1, 5);
+                let routing = crate::tun::Routing::UePolicy {
+                    addresses: crate::tun::Addresses::ipv4(ue),
+                    table: 29105,
+                    priority: 15105,
+                };
+                let tun = data_path
+                    .create_tun(TunConfig::new("oxg5", routing))
+                    .unwrap();
+                let mut carried = 0;
+                for round in 0..10u8 {
+                    let teid = gnb
+                        .install(1, round + 1, remote, None, crate::Payload::Ip)
+                        .unwrap();
+                    data_path
+                        .shortcut(tun.index(), &Shortcut::one(local, teid, remote, None))
+                        .unwrap();
+                    for thread in &data_path.threads {
+                        thread.send(Command::Pause(Duration::from_millis(100)));
+                    }
+                    for index in 0..192u16 {
+                        let inner = tcp(1000 + index % 64, ue, index);
+                        let g_pdu = Packet::g_pdu(teid, inner).encode().unwrap();
+                        peer.send_to(&g_pdu, local).unwrap();
+                    }
+                    peer.send_to(&Packet::end_marker(teid).encode().unwrap(), local)
+                        .unwrap();
+                    let message = tokio::time::timeout(Duration::from_secs(3), received.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(message.packet.message_type, crate::MessageType::END_MARKER);
+                    carried += 192;
+                    let stats = data_path.stats();
+                    assert_eq!(stats.downlink_packets, carried, "round {round}: {stats:?}");
+                }
             });
         });
     }

@@ -166,6 +166,13 @@ impl Bucket {
     }
 }
 
+#[cfg(all(target_os = "linux", feature = "tun"))]
+impl std::os::fd::AsRawFd for DatagramSocket {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.socket.as_raw_fd()
+    }
+}
+
 impl DatagramSocket {
     pub(crate) async fn bind(address: SocketAddr) -> io::Result<Self> {
         if address.ip().to_canonical().is_unspecified() {
