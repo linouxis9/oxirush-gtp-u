@@ -454,6 +454,23 @@ impl<'a> ExtensionHeaders<'a> {
         Self(Chain::Listed(Vec::new()))
     }
 
+    /// A PDU Session Container of PDU type `pdu_type`, [`DOWNLINK`] or
+    /// [`UPLINK`], with QoS flow `qfi` and no other field, as its octets: a
+    /// message built with it holds them as a decoded one does, without
+    /// allocating, and its encoding copies them. `None` for a QFI above 63,
+    /// which the encoder refuses.
+    #[inline]
+    pub(crate) fn container(pdu_type: u8, qfi: u8) -> Option<Self> {
+        let octets = CONTAINERS
+            .get(usize::from(pdu_type))?
+            .get(usize::from(qfi))?;
+        Some(Self(Chain::Read {
+            first: PDU_SESSION_CONTAINER,
+            count: 1,
+            octets: Octets::borrowed(octets),
+        }))
+    }
+
     /// Read the chain of extension headers whose first header has type
     /// `first` and starts `octets`, checking each header. Return the
     /// headers and the octets after them.
@@ -653,6 +670,27 @@ fn encode_listed(
     }
     Ok(())
 }
+
+/// The PDU type of DL PDU SESSION INFORMATION (TS 38.415 §5.5.2.1).
+pub(crate) const DOWNLINK: u8 = 0;
+/// The PDU type of UL PDU SESSION INFORMATION (TS 38.415 §5.5.2.2).
+pub(crate) const UPLINK: u8 = 1;
+
+/// For each PDU type and QFI, the PDU Session Container of that QFI alone:
+/// its length of one unit, the PDU type, the QFI, and no next header.
+static CONTAINERS: [[[u8; 4]; 64]; 2] = {
+    let mut containers = [[[0; 4]; 64]; 2];
+    let mut pdu_type = 0;
+    while pdu_type < 2 {
+        let mut qfi = 0;
+        while qfi < 64 {
+            containers[pdu_type][qfi] = [1, (pdu_type as u8) << 4, qfi as u8, 0];
+            qfi += 1;
+        }
+        pdu_type += 1;
+    }
+    containers
+};
 
 /// The content of the first PDU Session Container of a chain that the
 /// decoder checked, whose first header has type `first`.

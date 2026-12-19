@@ -4,7 +4,7 @@ use std::fmt;
 use std::net::IpAddr;
 
 use crate::error::truncated;
-use crate::extension::EncodeBuffer;
+use crate::extension::{DOWNLINK, EncodeBuffer, UPLINK};
 use crate::octets::Octets;
 use crate::types::Teid;
 use crate::{
@@ -178,7 +178,14 @@ impl<'a> Packet<'a> {
     /// ```
     #[inline]
     pub fn uplink(teid: u32, qfi: u8, payload: impl Into<Octets<'a>>) -> Self {
-        Self::g_pdu(teid, payload).with_pdu_session_container(PduSessionContainer::uplink(qfi))
+        match ExtensionHeaders::container(UPLINK, qfi) {
+            Some(extension_headers) => Self {
+                extension_headers,
+                ..Self::g_pdu(teid, payload)
+            },
+            None => Self::g_pdu(teid, payload)
+                .with_pdu_session_container(PduSessionContainer::uplink(qfi)),
+        }
     }
 
     /// A downlink G-PDU on N3 or N9: its PDU Session Container holds DL PDU
@@ -196,7 +203,14 @@ impl<'a> Packet<'a> {
     /// ```
     #[inline]
     pub fn downlink(teid: u32, qfi: u8, payload: impl Into<Octets<'a>>) -> Self {
-        Self::g_pdu(teid, payload).with_pdu_session_container(PduSessionContainer::downlink(qfi))
+        match ExtensionHeaders::container(DOWNLINK, qfi) {
+            Some(extension_headers) => Self {
+                extension_headers,
+                ..Self::g_pdu(teid, payload)
+            },
+            None => Self::g_pdu(teid, payload)
+                .with_pdu_session_container(PduSessionContainer::downlink(qfi)),
+        }
     }
 
     /// This message with `container` after its extension headers: a G-PDU
@@ -687,6 +701,42 @@ mod tests {
         DownlinkPduSessionInformation, InformationElementType, UnknownNewIes,
         UplinkPduSessionInformation, UplinkTimeStamps,
     };
+
+    /// An uplink or a downlink G-PDU of each QFI holds the container that
+    /// a program writes, and encodes it as the encoder writes it; one of a
+    /// QFI above 63 is refused, as such a container is.
+    #[test]
+    fn a_g_pdu_of_a_qfi_holds_and_encodes_the_container_of_that_qfi() {
+        for qfi in 0..=64 {
+            let built = [
+                Packet::uplink(0x1001, qfi, b"ip"),
+                Packet::downlink(0x1001, qfi, b"ip"),
+            ];
+            let written = [
+                PduSessionContainer::uplink(qfi),
+                PduSessionContainer::downlink(qfi),
+            ]
+            .map(|container| Packet::g_pdu(0x1001, b"ip").with_pdu_session_container(container));
+            for (built, written) in built.iter().zip(&written) {
+                assert_eq!(built, written, "QFI {qfi}");
+                assert_eq!(built.encode(), written.encode(), "QFI {qfi}");
+                assert_eq!(built.header_len(), written.header_len(), "QFI {qfi}");
+                assert_eq!(built.qfi(), written.qfi(), "QFI {qfi}");
+                assert_eq!(
+                    built.pdu_session_container(),
+                    written.pdu_session_container()
+                );
+                let mut headroom = [0; 16];
+                let header = built.encode_header(2, &mut headroom);
+                assert_eq!(header, written.encode_header(2, &mut [0; 16]), "QFI {qfi}");
+                if qfi < 64 {
+                    let octets = built.encode().unwrap();
+                    assert_eq!(&Packet::decode(&octets).unwrap(), built);
+                }
+            }
+            assert_eq!(built[0].encode().is_err(), qfi > 63);
+        }
+    }
 
     fn hex(text: &str) -> Vec<u8> {
         let digits: Vec<u8> = text
