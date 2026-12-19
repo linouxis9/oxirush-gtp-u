@@ -130,7 +130,8 @@ pub struct DataPathStats {
     pub uplink_drops: u64,
     /// Downlink packets that the threads dropped: a TUN did not take them,
     /// or the endpoint that they were left to was that far behind. A packet
-    /// of a TUN that went meanwhile is none.
+    /// of a TUN that went meanwhile is none, and nor is one of a TUN that
+    /// `remove_tun` or `end_shortcut` took off the data path meanwhile.
     pub downlink_drops: u64,
     /// Threads that ended before the data path, by a fault that the log
     /// names. The endpoints then get every datagram, but the queues of the
@@ -824,7 +825,7 @@ impl Worker {
         let mut gone = false;
         // The queues of TUNs that went while the thread had them.
         let mut went: Vec<RawFd> = Vec::new();
-        // The queues that refused packets, and how many.
+        // The queues that refused packets, each once, and how many.
         let mut refused: Vec<(RawFd, u64)> = Vec::new();
         // A write of `count` packets, joined or alone.
         let mut write = |queue: RawFd, packet: &[u8], count: u64| {
@@ -838,7 +839,10 @@ impl Worker {
                 // drop, as those of a TUN that the thread no longer has.
                 Some(libc::EBADFD) if !went.contains(&queue) => went.push(queue),
                 Some(libc::EBADFD) => {}
-                _ => refused.push((queue, count)),
+                _ => match refused.iter_mut().find(|(known, _)| *known == queue) {
+                    Some((_, refusals)) => *refusals += count,
+                    None => refused.push((queue, count)),
+                },
             }
         };
         for _ in 0..4 {
@@ -906,11 +910,17 @@ impl Worker {
             // A TUN that the program took off the data path meanwhile, as
             // it does before it deletes it: Linux refuses its packets (EIO
             // once it sets it down), which are no drop.
+            // The TUN of each queue, before the lock.
+            let refused: Vec<(u32, u64)> = (refused.into_iter())
+                .filter_map(|(queue, count)| {
+                    let tun = (self.tuns.iter())
+                        .find_map(|(tun, known)| (known.fd == queue).then_some(*tun))?;
+                    Some((tun, count))
+                })
+                .collect();
             let tables = self.tables.read().unwrap_or_else(|e| e.into_inner());
-            for (queue, count) in refused {
-                let tun =
-                    (self.tuns.iter()).find_map(|(tun, known)| (known.fd == queue).then_some(*tun));
-                if tun.is_some_and(|tun| tables.shortcuts.contains_key(&tun)) {
+            for (tun, count) in refused {
+                if tables.shortcuts.contains_key(&tun) {
                     errors += count;
                 }
             }
@@ -1548,6 +1558,9 @@ mod tests {
                 let stats = data_path.stats();
                 assert_eq!(stats.downlink_packets, 0, "{stats:?}");
                 assert_eq!(stats.downlink_drops, 0, "{stats:?}");
+                // Nothing went to the endpoint: the thread found the TUN
+                // before it was taken off, which is the case under test.
+                assert_eq!(stats.downlink_left, 0, "{stats:?}");
             });
         });
     }
