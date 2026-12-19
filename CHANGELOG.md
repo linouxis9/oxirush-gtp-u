@@ -192,6 +192,8 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   before the TUN, whose first packets it then classes. A TUN whose
   short-cut had one of the tunnels keeps it without that tunnel, whose
   packets it discards, and the short-cut goes with the tunnel.
+  `attach_tun` refuses a tunnel that the short-cut of another tunnel's TUN
+  carries (`AlreadyExists`).
 - `Payload`: what the G-PDUs of a tunnel carry, by the type of its PDU
   session or PDN connection: `Ip`, `Ethernet` or `Unstructured`.
   `Endpoint::install` and `install_with_teid` take it. Only IP packets

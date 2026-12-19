@@ -841,6 +841,33 @@ async fn a_tun_needs_its_tunnel_and_a_running_endpoint() {
     assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
 }
 
+/// A tunnel that a short-cut carries gets no TUN of its own: its downlink
+/// goes into the TUN of the short-cut.
+#[cfg(all(target_os = "linux", feature = "tun"))]
+#[tokio::test]
+async fn a_tunnel_of_a_short_cut_gets_no_tun_of_its_own() {
+    use oxirush_gtp_u::shortcut::{Shortcut, Target, Tunnel};
+    use oxirush_gtp_u::tun::{Routing, TunConfig};
+
+    let (endpoint, _received, _peer, _) = setup().await;
+    let remote = RemoteTunnel::new("127.0.0.1:2152".parse().unwrap(), 1);
+    let first = endpoint.install(8, 5, remote, None, Payload::Ip).unwrap();
+    let second = endpoint.install(8, 6, remote, None, Payload::Ip).unwrap();
+    let tunnels = vec![Tunnel::new(first, remote), Tunnel::new(second, remote)];
+    let all = Target::Tunnel {
+        index: 0,
+        qfi: None,
+    };
+    let uplink = oxirush_gtp_u::filter::FilterList::new().otherwise(all);
+    let local = endpoint.local_addr().unwrap();
+    (endpoint.shortcut(8, 5, &Shortcut::new(local, tunnels, uplink))).unwrap();
+    let ue_address = Ipv4Addr::new(198, 18, 0, 2);
+    let tun = TunConfig::new("lo", Routing::Upf { ue_address });
+    let error = endpoint.attach_tun(8, 6, tun).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+    assert!(error.to_string().contains("RAN UE 8 session 5"), "{error}");
+}
+
 /// The MTU of a TAP leaves room in its G-PDUs for the header of its
 /// frames, which Linux does not count in a link's MTU.
 #[cfg(all(target_os = "linux", feature = "tun"))]

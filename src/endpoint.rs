@@ -739,7 +739,8 @@ impl Endpoint {
     /// - [`NotFound`](io::ErrorKind::NotFound): the endpoint has no such
     ///   tunnel.
     /// - [`AlreadyExists`](io::ErrorKind::AlreadyExists): the tunnel has a
-    ///   TUN, or an interface has the TUN's name.
+    ///   TUN, the short-cut of another tunnel's TUN carries it
+    ///   ([`shortcut`](Self::shortcut)), or an interface has the TUN's name.
     /// - [`InvalidInput`](io::ErrorKind::InvalidInput): the tunnel's
     ///   [`Payload`] is not what the device carries: IP packets for a TUN,
     ///   Ethernet frames for a TAP ([`Routing::UeEthernet`]).

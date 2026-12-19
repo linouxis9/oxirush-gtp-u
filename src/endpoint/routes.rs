@@ -175,7 +175,8 @@ impl Routes {
     }
 
     /// Whether tunnel `key` can get a TUN, or a TAP for `frames`: it
-    /// carries IP packets, or frames for a TAP, and has no TUN.
+    /// carries IP packets, or frames for a TAP, has no TUN, and no short-cut
+    /// of another tunnel's TUN carries it.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     fn tun_slot(&self, key: SessionKey, frames: bool) -> io::Result<()> {
         let Some(route) = self.by_session.get(&key) else {
@@ -196,11 +197,22 @@ impl Routes {
                 ),
             ));
         }
+        let (ran_id, session_id) = key;
         if self.tuns.contains_key(&key) {
-            let (ran_id, session_id) = key;
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!("RAN UE {ran_id} session {session_id} has a TUN"),
+            ));
+        }
+        if let Some(&(owner_ran, owner_session)) =
+            (self.carried.get(&route.local_teid)).filter(|owner| **owner != key)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "the short-cut of RAN UE {owner_ran} session {owner_session} carries RAN UE \
+                     {ran_id} session {session_id}"
+                ),
             ));
         }
         Ok(())
