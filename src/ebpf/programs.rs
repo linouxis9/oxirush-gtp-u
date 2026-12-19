@@ -538,6 +538,17 @@ fn send(ctx: &TcContext, state: &TunState, target: Target, mark: u32, frames: bo
         (1 << 24 | 0x10 << 16 | u32::from(target.qfi) << 8).to_be(),
     ];
 
+    // The helper gives a frame the inner headers of an IP packet, at the
+    // frame's own header: Linux takes `BPF_F_ADJ_ROOM_ENCAP_L2_ETH` only for
+    // an inner Ethernet header in the room that the helper adds, and a
+    // frame's is in the packet already. Only the segmentation of a GSO
+    // packet reads them, and it would cut a frame as an IP packet: a GSO
+    // frame goes to the TAP's reader. The stage segments what it carries,
+    // so that none comes here.
+    // SAFETY: the context's packet.
+    if frames && unsafe { (*skb).gso_size } != 0 {
+        return to_reader(ctx, mark, frames);
+    }
     let flags = u64::from(BPF_F_ADJ_ROOM_ENCAP_L3_IPV4 | BPF_F_ADJ_ROOM_ENCAP_L4_UDP);
     // A packet that the helper leaves as it was goes to the TUN's reader:
     // one that Linux does not let a program make longer, or that it marks
