@@ -658,12 +658,21 @@ pub fn decap(ctx: TcContext) -> i32 {
     let Some(inner) = at::<IP>(&ctx, ETH + size) else {
         return pass;
     };
-    // Congestion Experienced in the G-PDU's ECN field, which goes down to an
-    // inner packet that is ECN-capable (RFC 6040 §4.2). An inner packet that
-    // is not, Not-ECT, goes to userspace, which drops it, counts it and says
-    // so once for its tunnel.
-    let congested = h[ip + 1] & 0b11 == 0b11;
-    // The first two octets of an inner packet that takes the mark.
+    // The G-PDU's ECN field, which goes down to the inner packet as RFC 6040
+    // §4.2 has it: Congestion Experienced to one that is ECN-capable, and
+    // ECT(1) to one that is ECT(0). An inner packet that is not
+    // ECN-capable, Not-ECT, under CE goes to userspace, which drops it,
+    // counts it and says so once for its tunnel.
+    let outer = h[ip + 1] & 0b11;
+    let congested = outer == 0b11;
+    // The ECN field that an inner packet of field `ecn` takes.
+    let down = |ecn: u8| match (outer, ecn) {
+        (0b11, _) => 0b11,
+        (0b01, 0b10) => 0b01,
+        _ => ecn,
+    };
+    // The first two octets of an inner packet whose ECN field changes, and
+    // its second octet with the new field.
     let (flags, tcp, marked) = match inner[0] >> 4 {
         4 => {
             let header = usize::from(inner[0] & 0x0f) * 4;
@@ -685,8 +694,8 @@ pub fn decap(ctx: TcContext) -> i32 {
             if congested && ecn == 0 {
                 return pass;
             }
-            let capable = matches!(ecn, 0b01 | 0b10);
-            let marked = (congested && capable).then_some([inner[0], inner[1]]);
+            let left = down(ecn);
+            let marked = (left != ecn).then_some(([inner[0], inner[1]], inner[1] & !0b11 | left));
             (BPF_F_ADJ_ROOM_DECAP_L3_IPV4, tcp, marked)
         }
         6 => {
@@ -722,8 +731,9 @@ pub fn decap(ctx: TcContext) -> i32 {
             if congested && ecn == 0 {
                 return pass;
             }
-            let capable = matches!(ecn, 0b01 | 0b10);
-            let marked = (congested && capable).then_some([inner[0], inner[1]]);
+            let left = down(ecn);
+            let second = inner[1] & !(0b11 << 4) | left << 4;
+            let marked = (left != ecn).then_some(([inner[0], inner[1]], second));
             (BPF_F_ADJ_ROOM_DECAP_L3_IPV6, tcp, marked)
         }
         _ => return pass,
@@ -735,14 +745,13 @@ pub fn decap(ctx: TcContext) -> i32 {
         return pass;
     };
     let ipv4 = flags == BPF_F_ADJ_ROOM_DECAP_L3_IPV4;
-    if let Some([first, second]) = marked {
+    if let Some(([first, second], changed)) = marked {
         // An IPv4 header's checksum follows its TOS octet, and the sum of
         // the header, which a network card's sum of the packet counts, is
         // the same. An IPv6 header has no checksum: the card's sum follows
         // the traffic class.
         let at = ETH + size;
-        let mark = if ipv4 { 0b11 } else { 0b11 << 4 };
-        let new = [first, second | mark];
+        let new = [first, changed];
         let (old, word) = (u16::from_ne_bytes([first, second]), u16::from_ne_bytes(new));
         let changed = if ipv4 {
             ctx.store(at + 1, &new[1], 0).is_ok()

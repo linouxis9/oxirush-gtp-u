@@ -70,8 +70,8 @@
 //! and Advertisements, and an IPv6 packet with an extension header, or a
 //! fragment of one that begins with an extension header. A G-PDU marked
 //! Congestion Experienced passes the mark down to an inner packet that is
-//! ECN-capable (RFC 6040 §4.2) and leaves to the endpoint one that is not,
-//! which the endpoint drops. To the TUN's reader
+//! ECN-capable, and one of ECT(1) makes an ECT(0) packet ECT(1) (RFC 6040
+//! §4.2); a Not-ECT packet under CE goes to the endpoint, which drops it. To the TUN's reader
 //! ([`TunPort::recv`]): every packet of a TUN that short-cuts no tunnel.
 //! Unlike the programs, it carries a packet of any length, and classes
 //! every uplink packet itself, with [`Shortcut::target`], however many
@@ -1497,11 +1497,11 @@ pub(crate) fn carried_downlink(datagram: &[u8], outer: u8) -> Option<(u32, usize
     Some((teid, start))
 }
 
-/// Pass Congestion Experienced of the G-PDU of `datagram` down to its inner
-/// packet (RFC 6040 §4.2): whether the packet goes on.
+/// Pass the outer ECN field `outer` of the G-PDU of `datagram` down to its
+/// inner packet (RFC 6040 §4.2): whether the packet goes on.
 fn mark(datagram: &mut [u8], outer: u8) -> bool {
     // The data path refuses a TAP: its tunnels carry IP packets.
-    outer != crate::datagram::CE || !crate::datagram::congested(datagram, |_| true)
+    !crate::datagram::decapsulate(datagram, outer, |_| true)
 }
 
 #[cfg(test)]
@@ -2129,6 +2129,30 @@ mod tests {
             // The endpoint's socket took them, and no thread left them.
             assert_eq!(stats.downlink_left, 0, "{stats:?}");
         });
+    }
+
+    /// The data path passes the outer ECN field down as the endpoint does
+    /// (RFC 6040 §4.2): ECT(1) to an ECT(0) packet, CE to an ECN-capable
+    /// one; it leaves a Not-ECT packet under CE to the endpoint, which
+    /// drops it.
+    #[test]
+    fn the_data_path_passes_the_outer_ecn_field_down() {
+        let inner = |ecn: u8| {
+            let mut packet = ipv4(17, 0);
+            packet[1] = ecn;
+            Packet::downlink(0x1001, 9, packet).encode().unwrap()
+        };
+        for (outer, ecn, left) in [(0b01, 0b10, 0b01), (0b01, 0b01, 0b01), (0b10, 0b01, 0b01)] {
+            let mut datagram = inner(ecn);
+            assert!(mark(&mut datagram, outer));
+            assert_eq!(datagram[16 + 1], left, "outer {outer:02b}, inner {ecn:02b}");
+        }
+        for ecn in [0b01, 0b10] {
+            let mut datagram = inner(ecn);
+            assert!(mark(&mut datagram, crate::datagram::CE));
+            assert_eq!(datagram[16 + 1], crate::datagram::CE);
+        }
+        assert!(!mark(&mut inner(0), crate::datagram::CE));
     }
 
     /// The data path carries what `decap` carries and leaves the rest.

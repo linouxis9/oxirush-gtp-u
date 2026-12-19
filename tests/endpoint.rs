@@ -1085,9 +1085,20 @@ async fn the_ecn_field_crosses_the_tunnel_both_ways() {
         assert_eq!(tos, ecn, "the uplink G-PDU of a packet of ECN field {ecn}");
     }
 
+    // The peer marks what it sends ECT(1), which goes down to an ECT(0)
+    // packet alone, then ECT(0), which changes nothing (RFC 6040 §4.2).
+    let downlink = |ecn| Packet::downlink(local_teid, 9, packet(ecn));
+    for (outer, ect_0) in [(0b01, 0b01), (0b10, 0b10)] {
+        option(libc::IP_TOS, outer);
+        for (inner, left) in [(0, 0), (0b01, 0b01), (0b10, ect_0), (0b11, 0b11)] {
+            send(&peer, &endpoint, &downlink(inner)).await;
+            let came = delivered(&mut received).await.packet.payload;
+            assert_eq!(came, packet(left), "outer {outer:02b}, inner {inner:02b}");
+        }
+    }
+
     // The peer marks what it sends Congestion Experienced.
     option(libc::IP_TOS, 0b11);
-    let downlink = |ecn| Packet::downlink(local_teid, 9, packet(ecn));
     send(&peer, &endpoint, &downlink(0b10)).await;
     assert_eq!(delivered(&mut received).await.packet.payload, packet(0b11));
     send(&peer, &endpoint, &downlink(0)).await;

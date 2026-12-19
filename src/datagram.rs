@@ -25,7 +25,7 @@ pub(crate) use batch::Batch;
 #[cfg(all(target_os = "linux", feature = "tun"))]
 pub(crate) use batch::DATAGRAMS;
 #[cfg(all(target_os = "linux", feature = "tun"))]
-pub(crate) use ecn::{CE, congested, of as ecn_of};
+pub(crate) use ecn::{CE, decapsulate, of as ecn_of};
 
 /// A datagram that a socket received, and what the socket did with it.
 pub(crate) struct Taken<'a> {
@@ -35,11 +35,11 @@ pub(crate) struct Taken<'a> {
 
 /// A datagram that a socket received, whole.
 pub(crate) struct Whole<'a> {
-    /// The datagram, whose inner packet took the Congestion Experienced
-    /// mark where its G-PDU had it (RFC 6040 §4.2).
+    /// The datagram, whose inner packet took the outer ECN field as RFC
+    /// 6040 §4.2 has it: Congestion Experienced, and ECT(1) over ECT(0).
     pub(crate) datagram: &'a [u8],
-    /// The datagram as it was received, where the mark changed it and a
-    /// tap is open.
+    /// The datagram as it was received, where its outer ECN field may have
+    /// changed it and a tap is open.
     pub(crate) received: Option<Vec<u8>>,
     /// Where it came from, IPv4 rather than IPv4-mapped.
     pub(crate) from: SocketAddr,
@@ -212,8 +212,9 @@ impl DatagramSocket {
     /// The payload borrows the caller's buffer until it is forwarded or observed.
     ///
     /// The inner packet of a G-PDU that the network marked Congestion
-    /// Experienced takes the mark where it is ECN-capable, as RFC 6040 §4.2
-    /// has a tunnel endpoint do.
+    /// Experienced takes the mark where it is ECN-capable, and an ECT(0)
+    /// packet of a G-PDU of ECT(1) becomes ECT(1), as RFC 6040 §4.2 has a
+    /// tunnel endpoint do.
     pub(crate) async fn receive<'a>(
         &self,
         buffer: &'a mut [u8],
@@ -246,8 +247,8 @@ impl DatagramSocket {
     /// [`receive`](Self::receive) does after its read. Where `tapping`, the
     /// datagram as it was received is kept for the tap. `ip` says whether
     /// the tunnel of a local TEID carries IP packets, which alone have an
-    /// ECN field: it is asked of a G-PDU marked Congestion Experienced
-    /// alone.
+    /// ECN field: it is asked of a G-PDU marked Congestion Experienced or
+    /// ECT(1) alone.
     pub(crate) async fn take<'a>(
         &self,
         datagram: &'a mut [u8],
@@ -259,9 +260,10 @@ impl DatagramSocket {
         self.counters
             .received_datagrams
             .fetch_add(1, Ordering::Relaxed);
-        let marked = outer == ecn::CE;
-        let received = (tapping && marked).then(|| datagram.to_vec());
-        let congested_not_ect = marked && ecn::congested(datagram, ip);
+        // The fields under which the endpoint changes an inner packet.
+        let changes = outer == ecn::CE || outer == ecn::ECT_1;
+        let received = (tapping && changes).then(|| datagram.to_vec());
+        let congested_not_ect = ecn::decapsulate(datagram, outer, ip);
         let datagram: &'a [u8] = datagram;
         let taken = |outcome| Taken {
             whole: Whole {

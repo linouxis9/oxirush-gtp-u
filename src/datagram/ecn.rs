@@ -2,14 +2,31 @@
 //! tunnel endpoint carry it in its normal mode: the endpoint that
 //! encapsulates copies the inner packet's field into the outer header
 //! (§4.1), and the endpoint that decapsulates passes Congestion Experienced
-//! down to an inner packet that is ECN-capable and drops one that is not
-//! (§4.2). The ECN field is the last two bits of the IPv4 TOS octet and of
-//! the IPv6 traffic class (RFC 3168 §5).
+//! down to an inner packet that is ECN-capable and drops one that is not,
+//! and passes ECT(1) down to an ECT(0) packet (§4.2). The ECN field is the
+//! last two bits of the IPv4 TOS octet and of the IPv6 traffic class
+//! (RFC 3168 §5).
 
 use crate::{MessageType, Packet};
 
 /// Congestion Experienced.
 pub(crate) const CE: u8 = 0b11;
+/// ECT(1).
+pub(crate) const ECT_1: u8 = 0b01;
+/// ECT(0).
+const ECT_0: u8 = 0b10;
+
+/// The ECN field of an inner packet of field `inner` that leaves a tunnel
+/// in an outer header of field `outer` (RFC 6040 §4.2, Figure 4), or
+/// `None` where the endpoint drops it: a Not-ECT packet under CE.
+fn decapsulated(outer: u8, inner: u8) -> Option<u8> {
+    match (outer, inner) {
+        (CE, 0) => None,
+        (CE, _) => Some(CE),
+        (ECT_1, ECT_0) => Some(ECT_1),
+        _ => Some(inner),
+    }
+}
 
 /// The ECN field of IP packet `packet`, or 0 (Not-ECT) for a packet that
 /// is neither IPv4 nor IPv6.
@@ -22,12 +39,18 @@ pub(crate) fn of(packet: &[u8]) -> u8 {
 }
 
 /// Apply RFC 6040 §4.2 to the G-PDU of `datagram`, whose outer ECN field is
-/// Congestion Experienced: an inner packet that is ECT(0) or ECT(1) takes the
-/// mark, IPv4 with its header checksum brought up to date (RFC 1624). Whether
-/// the inner packet is IP and not ECN-capable, which the endpoint drops. A
-/// G-PDU of a tunnel whose local TEID `ip` says carries no IP packets is
-/// left as it is: a frame or an unstructured payload has no ECN field.
-pub(crate) fn congested(datagram: &mut [u8], ip: impl Fn(u32) -> bool) -> bool {
+/// `outer`: under Congestion Experienced an inner packet that is ECT(0) or
+/// ECT(1) takes the mark, and under ECT(1) an ECT(0) packet becomes ECT(1),
+/// IPv4 with its header checksum brought up to date (RFC 1624). Whether the
+/// inner packet is IP and not ECN-capable under CE, which the endpoint
+/// drops. A G-PDU of a tunnel whose local TEID `ip` says carries no IP
+/// packets is left as it is: a frame or an unstructured payload has no ECN
+/// field.
+pub(crate) fn decapsulate(datagram: &mut [u8], outer: u8, ip: impl Fn(u32) -> bool) -> bool {
+    // No other outer field changes an inner packet.
+    if outer != CE && outer != ECT_1 {
+        return false;
+    }
     let Ok(packet) = Packet::decode_borrowed(datagram) else {
         return false;
     };
@@ -44,27 +67,28 @@ pub(crate) fn congested(datagram: &mut [u8], ip: impl Fn(u32) -> bool) -> bool {
     if !ipv4 && !ipv6 {
         return false;
     }
-    match of(inner) {
-        0 => true,
-        CE => false,
-        _ => {
-            let inner = &mut datagram[start..start + end];
-            if ipv6 {
-                inner[1] |= CE << 4;
-                return false;
-            }
-            let old = u16::from_be_bytes([inner[0], inner[1]]);
-            inner[1] |= CE;
-            let new = u16::from_be_bytes([inner[0], inner[1]]);
-            // HC' = ~(~HC + ~m + m'), RFC 1624 eqn. 3.
-            let checksum = u16::from_be_bytes([inner[10], inner[11]]);
-            let mut sum = u32::from(!checksum) + u32::from(!old) + u32::from(new);
-            sum = (sum & 0xffff) + (sum >> 16);
-            sum = (sum & 0xffff) + (sum >> 16);
-            inner[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
-            false
-        }
+    let field = of(inner);
+    let Some(left) = decapsulated(outer, field) else {
+        return true;
+    };
+    if left == field {
+        return false;
     }
+    let inner = &mut datagram[start..start + end];
+    if ipv6 {
+        inner[1] = inner[1] & !(0b11 << 4) | left << 4;
+        return false;
+    }
+    let old = u16::from_be_bytes([inner[0], inner[1]]);
+    inner[1] = inner[1] & !0b11 | left;
+    let new = u16::from_be_bytes([inner[0], inner[1]]);
+    // HC' = ~(~HC + ~m + m'), RFC 1624 eqn. 3.
+    let checksum = u16::from_be_bytes([inner[10], inner[11]]);
+    let mut sum = u32::from(!checksum) + u32::from(!old) + u32::from(new);
+    sum = (sum & 0xffff) + (sum >> 16);
+    sum = (sum & 0xffff) + (sum >> 16);
+    inner[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+    false
 }
 
 #[cfg(target_os = "linux")]
@@ -298,38 +322,69 @@ mod tests {
         packet
     }
 
+    fn ipv6(ecn: u8) -> Vec<u8> {
+        let mut packet = vec![0x60, 0x0b | ecn << 4, 0x80, 0, 0, 0, 59, 64];
+        packet.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
+        packet.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
+        packet
+    }
+
+    /// RFC 6040 §4.2, Figure 4: the ECN field of the inner packet that
+    /// leaves a tunnel, by the outer field and its own, or its drop, in
+    /// IPv4, whose checksum still adds up, and in IPv6, whose traffic class
+    /// keeps its other bits.
+    #[test]
+    fn the_inner_ecn_field_leaves_the_tunnel_as_rfc_6040_has_it() {
+        // By outer field, then inner field: the inner field that leaves,
+        // or `None` for a drop.
+        let figure_4: [[Option<u8>; 4]; 4] = [
+            [Some(0), Some(0b01), Some(0b10), Some(CE)],
+            [Some(0), Some(0b01), Some(0b01), Some(CE)],
+            [Some(0), Some(0b01), Some(0b10), Some(CE)],
+            [None, Some(CE), Some(CE), Some(CE)],
+        ];
+        for (outer, row) in (0..).zip(figure_4) {
+            for (inner, expected) in (0..).zip(row) {
+                for packet in [ipv4, ipv6] {
+                    let mut datagram = g_pdu(packet(inner));
+                    let dropped = decapsulate(&mut datagram, outer, |_| true);
+                    let what = format!("outer {outer:02b}, inner {inner:02b}");
+                    assert_eq!(dropped, expected.is_none(), "{what}");
+                    if let Some(ecn) = expected {
+                        let left = Packet::decode(&datagram).unwrap().payload;
+                        assert_eq!(left, packet(ecn), "{what}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn congestion_goes_down_to_an_ecn_capable_packet_and_drops_another() {
         // ECT(1) and ECT(0) take the mark, with a checksum that adds up.
         for ecn in [0b01, 0b10] {
             let mut datagram = g_pdu(ipv4(ecn));
-            assert!(!congested(&mut datagram, |_| true));
+            assert!(!decapsulate(&mut datagram, CE, |_| true));
             let inner = Packet::decode(&datagram).unwrap().payload;
             assert_eq!(inner, ipv4(CE));
         }
         let mut marked = g_pdu(ipv4(CE));
-        assert!(!congested(&mut marked, |_| true));
+        assert!(!decapsulate(&mut marked, CE, |_| true));
         assert_eq!(Packet::decode(&marked).unwrap().payload, ipv4(CE));
-        assert!(congested(&mut g_pdu(ipv4(0)), |_| true));
+        assert!(decapsulate(&mut g_pdu(ipv4(0)), CE, |_| true));
 
-        let ipv6 = |ecn: u8| {
-            let mut packet = vec![0x60, ecn << 4, 0, 0, 0, 0, 59, 64];
-            packet.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
-            packet.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
-            packet
-        };
         let mut datagram = g_pdu(ipv6(0b10));
-        assert!(!congested(&mut datagram, |_| true));
+        assert!(!decapsulate(&mut datagram, CE, |_| true));
         assert_eq!(Packet::decode(&datagram).unwrap().payload, ipv6(CE));
-        assert!(congested(&mut g_pdu(ipv6(0)), |_| true));
+        assert!(decapsulate(&mut g_pdu(ipv6(0)), CE, |_| true));
 
         // Not an IP packet, and not a G-PDU: neither marked nor dropped.
         let mut other = g_pdu(vec![0x12; 30]);
         let before = other.clone();
-        assert!(!congested(&mut other, |_| true));
+        assert!(!decapsulate(&mut other, CE, |_| true));
         assert_eq!(other, before);
         let mut echo = Packet::echo_request(1).encode().unwrap();
-        assert!(!congested(&mut echo, |_| true));
+        assert!(!decapsulate(&mut echo, CE, |_| true));
     }
 
     /// A G-PDU of a tunnel that carries no IP packets is left as it is,
@@ -342,7 +397,9 @@ mod tests {
             for payload in [ipv4(ecn), ipv6] {
                 let mut datagram = g_pdu(payload);
                 let before = datagram.clone();
-                assert!(!congested(&mut datagram, |_| false));
+                for outer in [CE, 0b01] {
+                    assert!(!decapsulate(&mut datagram, outer, |_| false));
+                }
                 assert_eq!(datagram, before);
             }
         }

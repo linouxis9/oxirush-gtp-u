@@ -304,6 +304,9 @@ All notable changes to `oxirush-gtp-u` are recorded here.
 
 ### Fixed
 
+- A G-PDU of ECT(1) makes an inner packet of ECT(0) ECT(1), as RFC 6040
+  §4.2 has a tunnel endpoint do, in the endpoint, the data path and
+  `decap`: the inner packet kept ECT(0).
 - `decap` leaves to userspace every fragment of an ICMP message in IPv4,
   as it leaves those of an ICMPv6 message, so that a caller that pings
   through the endpoint gets all the fragments of a reply. It carried a

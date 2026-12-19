@@ -82,8 +82,9 @@
 //!   for another host's address, which a promiscuous interface receives,
 //!   and a frame of a VLAN, which Linux gives the VLAN's interface. A
 //!   G-PDU marked Congestion Experienced passes the mark down to an inner
-//!   packet that is ECN-capable, ECT(0) or ECT(1), as RFC 6040 §4.2 has a
-//!   tunnel do, and the endpoint in userspace does too. It leaves to
+//!   packet that is ECN-capable, ECT(0) or ECT(1), and a G-PDU of ECT(1)
+//!   makes an ECT(0) packet ECT(1), as RFC 6040 §4.2 has a tunnel do, and
+//!   the endpoint in userspace does too. It leaves to
 //!   userspace an inner packet that is not ECN-capable, which the endpoint
 //!   drops. It does not check the UDP
 //!   checksum, which a TCX program cannot: it is not told whether Linux or

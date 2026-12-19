@@ -257,13 +257,16 @@ pub struct ReceivedPacket {
 /// peer can use up the replies owed to the others. What a peer causes is
 /// logged at the `debug` level.
 ///
-/// The tunnels carry the ECN field of their packets as RFC 6040 has a
-/// tunnel endpoint carry it, on Linux: a G-PDU that the endpoint sends has
-/// its packet's ECN field (§4.1), and the Congestion Experienced mark of a
-/// G-PDU that it receives goes down to an ECN-capable packet (§4.2). A
-/// marked G-PDU around an IP packet that is not ECN-capable is dropped,
-/// counted in [`ce_on_not_ect`](ReceiveStats::ce_on_not_ect), and logged as
-/// a warning once for its tunnel.
+/// The tunnels of [`Payload::Ip`] carry the ECN field of their packets as
+/// RFC 6040 has a tunnel endpoint carry it, on Linux: a G-PDU that the
+/// endpoint sends has its packet's ECN field (§4.1); the Congestion
+/// Experienced mark of a G-PDU that it receives goes down to an
+/// ECN-capable packet, and ECT(1) to an ECT(0) packet (§4.2). A marked
+/// G-PDU around an IP packet that is not ECN-capable is dropped, counted
+/// in [`ce_on_not_ect`](ReceiveStats::ce_on_not_ect), and logged as a
+/// warning once for its tunnel. The G-PDUs of the other tunnels are
+/// Not-ECT, and the ECN field of one that comes leaves its payload as it
+/// is.
 #[derive(Clone)]
 pub struct Endpoint {
     shared: Arc<Shared>,

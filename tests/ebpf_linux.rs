@@ -1803,11 +1803,11 @@ async fn the_ecn_field_crosses_the_tunnel_both_ways() {
             _ => None,
         })
         .collect();
-    // CE goes down to ECT(1) and ECT(0); a Not-ECT packet under CE is
-    // dropped.
+    // ECT(1) goes down to ECT(0), CE to ECT(1) and ECT(0); a Not-ECT packet
+    // under CE is dropped (RFC 6040 §4.2).
     let expected: [&[u8]; 5] = [
         &[0, 1, 2, 3],
-        &[0, 1, 2, 3],
+        &[0, 1, 1, 3],
         &[0, 1, 2, 3],
         &[3, 3, 3],
         &[3, 3, 3],
