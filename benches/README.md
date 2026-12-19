@@ -29,31 +29,35 @@ PERF="sudo -n perf" benches/compare.sh 3    # on core 3
 ## Figures
 
 On core 2 of an Intel Xeon E5-2680 v4 (Broadwell, 2.4 GHz; a KVM guest bound
-to NUMA node 0; Linux 7.0), with Rust 1.100.0 and glibc 2.43, at 04de366 on
-2026-11-15, the median of ten runs, each the median of criterion's samples.
-The ten runs of a row were within 11 % of each other, but for the round trip
-(up to 33 %) and for the copied decodes and the encodes of 1,400 octets (15
-to 28 %). The G-PDU that is encoded is an uplink one with its
-PDU Session Container, built in the timed call; those that are decoded have
-no extension header, as on S1-U, that container, as on N3, or three
-extension headers, of which one is kept as octets:
+to NUMA node 0; Linux 7.0), with Rust 1.100.0 and glibc 2.43, with the code
+of 0.4.0 on 2026-12-19: the median of five runs, each the median of
+criterion's samples. The five runs of a row were within 12 % of each
+other, but for the round trip (up to 41 %), the copied decodes without an
+extension header (21 %) and with three at 1,400 octets (14 %), and the
+encode of 1,400 octets into a buffer that is used again (17 %). Before each
+run, the rest of the machine was less than 0.3 CPU busy. The G-PDU that is
+encoded is an uplink one with its PDU Session Container, built in the
+timed call; those that are decoded have no extension header, as on S1-U,
+that container, as on N3, or three extension headers, of which one is of a
+type that the crate keeps as octets:
 
 | | 64 octets of payload | 1,400 octets |
 |---|---|---|
-| Build and encode into a buffer that is used again | 82 ns | 101 ns |
-| Build and encode into a new buffer | 111 ns | 211 ns |
-| Decode, the payload left in the datagram: no extension header | 14 ns | 14 ns |
+| Build and encode into a buffer that is used again | 34 ns | 59 ns |
+| Build and encode into a new buffer | 57 ns | 147 ns |
+| Write the header in front of the payload, where it lies | 16 ns | 16 ns |
+| Decode: no extension header | 14 ns | 14 ns |
 | The same, with the PDU Session Container | 61 ns | 61 ns |
-| The same, with three extension headers | 119 ns | 118 ns |
-| Decode, the payload copied: no extension header | 26 ns | 90 ns |
-| The same, with the PDU Session Container | 73 ns | 136 ns |
-| The same, with three extension headers | 130 ns | 219 ns |
-| From an endpoint to the test peer and its echo back, over the loopback interface | 18.5 µs | 19.8 µs |
+| The same, with three extension headers | 87 ns | 87 ns |
+| Decode, then copy the message out of the datagram (`into_owned`): no extension header | 45 ns | 127 ns |
+| The same, with the PDU Session Container | 97 ns | 175 ns |
+| The same, with three extension headers | 122 ns | 221 ns |
+| From an endpoint to the test peer and its echo back, over the loopback interface | 21.1 µs | 23.2 µs |
 
-Four fifths of the round trip are its four system calls, and the codec is
-under 2% of it. A message whose payload stays in the datagram allocates the list of its
-extension headers when it has any, and the octets of a header that is kept
-as received.
+A decoded message allocates nothing: its payload and its extension headers
+are octets of the datagram. `into_owned` copies the payload, and the
+octets of the extension headers where it has any, each into an allocation
+of its own. The codec is under 2 % of the round trip.
 
 An endpoint finds the tunnel that an Error Indication names, and the tunnels
 of a UE that `remove_ran` removes, by walking through its tunnels: the
@@ -63,31 +67,72 @@ benchmarks `tunnels/unmatched-error-indication` and
 ## Against go-gtp
 
 [go-gtp](https://github.com/wmnsk/go-gtp) v0.8.12 on the same G-PDUs of
-1,400 octets, built before they are timed, each program on core 3 of the
-machine above (Go 1.27.4), at 04de366. Each side ran once a round, in turns,
-ten rounds (ten runs of `compare.sh` with `ROUNDS=1`): a time is the median
-of the ten, beside the lowest and the highest. Cycles and instructions are
-per operation, the median of those of `perf stat`, user and kernel. Peak
-memory is that of the whole program. The last column says how much slower
-or faster go-gtp is than this crate: "about the same" when the medians are
-within 10 %, which two builds of the same code can differ by, or the ten
-times overlap; they overlap for none here.
+1,400 octets, each program on core 3 of the machine above (Rust 1.100.0,
+Go 1.27.4), with the code of 0.4.0, on 2026-12-19. `src/bin/compare.rs`
+says what each case does. A round runs every case once on each side, and a
+time is the median of ten rounds, beside the lowest and the highest;
+before each round, the rest of the machine was less than one CPU busy.
+Cycles and instructions are per operation, the median of those of `perf
+stat`, user and kernel. Peak memory is that of the whole program. The last
+column says how much slower or faster go-gtp is than this crate: "about
+the same" when the medians are within 10 %, which two builds of the same
+code can differ by, or the ten times overlap.
 
 | Operation | | ns | Lowest and highest | Cycles | Instructions | Allocations | Octets allocated | Peak memory | go-gtp against this crate |
 |---|---|---|---|---|---|---|---|---|---|
-| Encode, no extension header | oxirush-gtp-u | 47.3 | 46.4 to 50.6 | 136 | 297 | 0 | 0 | 2.7 MiB | |
-| | go-gtp | 35.8 | 35.7 to 35.9 | 103 | 338 | 0 | 0 | 5.6 MiB | 1.3× faster |
-| Encode, PDU Session Container | oxirush-gtp-u | 69.1 | 68.6 to 70.1 | 204 | 688 | 0 | 0 | 2.7 MiB | |
-| | go-gtp | 58.3 | 57.9 to 58.5 | 168 | 526 | 0 | 0 | 5.6 MiB | 1.2× faster |
-| Decode, no extension header | oxirush-gtp-u | 18.1 | 17.7 to 19.0 | 50 | 106 | 0 | 0 | 2.7 MiB | |
-| | go-gtp | 8.2 | 8.2 to 8.5 | 23 | 88 | 0 | 0 | 5.5 MiB | 2.2× faster |
-| Decode, PDU Session Container | oxirush-gtp-u | 76.2 | 75.6 to 89.1 | 218 | 535 | 1 | 416 | 2.7 MiB | |
-| | go-gtp | 103.5 | 100.1 to 106.4 | 299 | 846 | 2 | 56 | 10.1 MiB | 1.4× slower |
-| Endpoint to endpoint and back, no extension header, loopback | oxirush-gtp-u | 18,038 | 16,990 to 22,994 | 50,858 | 46,690 | 4 | 5,623 | 2.9 MiB | |
-| | go-gtp | 38,141 | 37,478 to 48,417 | 110,172 | 91,379 | 82 | 8,736 | 10.2 MiB | 2.1× slower |
+| Encode, no extension header | oxirush-gtp-u | 47.2 | 46.4 to 52.1 | 136 | 322 | 0 | 0 | 3.4 MiB | |
+| | go-gtp | 45.2 | 42.7 to 46.2 | 130 | 338 | 0 | 0 | 5.5 MiB | about the same |
+| The same, the payload landing on a cache line | oxirush-gtp-u | 36.4 | 35.8 to 37.5 | 103 | 324 | 0 | 0 | 3.4 MiB | |
+| | go-gtp | 34.6 | 34.3 to 35.1 | 99 | 338 | 0 | 0 | 5.6 MiB | about the same |
+| Encode, PDU Session Container | oxirush-gtp-u | 53.4 | 51.3 to 56.2 | 148 | 352 | 0 | 0 | 3.4 MiB | |
+| | go-gtp | 60.3 | 59.7 to 62.4 | 172 | 526 | 0 | 0 | 5.5 MiB | 1.13× slower |
+| The same, the payload landing on a cache line | oxirush-gtp-u | 42.8 | 40.4 to 56.1 | 116 | 354 | 0 | 0 | 3.3 MiB | |
+| | go-gtp | 51.4 | 51.3 to 53.4 | 148 | 525 | 0 | 0 | 5.6 MiB | about the same |
+| The header in place, in front of the payload | oxirush-gtp-u | 12.1 | 11.9 to 12.5 | 34 | 135 | 0 | 0 | 3.4 MiB | no counterpart in go-gtp |
+| Decode, no extension header | oxirush-gtp-u | 3.2 | 3.1 to 3.3 | 9 | 40 | 0 | 0 | 3.3 MiB | |
+| | go-gtp | 8.6 | 8.5 to 9.0 | 24 | 88 | 0 | 0 | 5.5 MiB | 2.7× slower |
+| Decode, PDU Session Container | oxirush-gtp-u | 51.9 | 50.3 to 79.4 | 144 | 337 | 0 | 0 | 3.4 MiB | |
+| | go-gtp | 103.0 | 100.6 to 114.5 | 302 | 842 | 2 | 56 | 10.0 MiB | 2.0× slower |
+| The same, then read the QFI | oxirush-gtp-u | 57.7 | 56.6 to 85.4 | 158 | 418 | 0 | 0 | 3.4 MiB | no counterpart in go-gtp |
+| Endpoint to endpoint and back, no extension header, loopback | oxirush-gtp-u | 23,708 | 22,287 to 24,782 | 67,240 | 59,149 | 4 | 5,826 | 7.2 MiB | |
+| | go-gtp | 39,398 | 38,154 to 40,086 | 112,164 | 92,254 | 82 | 8,736 | 10.1 MiB | 1.66× slower |
+
+The decode without an extension header changes with whether the compiler
+inlines the drop of the message into the loop of the case, which changes
+with the code around it: 3.2 ns here, 8.7 ns in a build where it does not.
+Before 0.4.0, a decode's time was that of the whole `Result` passed to
+`black_box`, which go-gtp's side does not do: the two sides now read the
+TEID and the length of the payload alone.
 
 `benches/compare.sh 3` runs every row on core 3, and fetches go-gtp at the
 version that it pins; perf may need `PERF="sudo -n perf"`.
+
+### Why `Octets` borrows or owns a `Vec`
+
+A payload and the octets of the extension headers are an `Octets`, which
+borrows the datagram or owns a `Vec<u8>`, as a `Cow<[u8]>` does. A form
+that keeps up to 22 owned octets in the message itself, of the same 24
+octets, saves an allocation where a decoded message is made owned
+(`into_owned`), and its third case costs every read of the octets a
+branch. Ten rounds of `compare.sh` on core 3 of the machine above, on
+2026-12-19 with Rust 1.100.0, each form once a round, in turns:
+
+| Operation | `Vec` (ns) | Inline (ns) | Inline against `Vec` |
+|---|---|---|---|
+| Decode, no extension header | 3.5 | 11.9 | 3.4× slower |
+| Decode, PDU Session Container | 47.6 | 61.0 | 1.28× slower |
+| Decode, then read the QFI | 56.1 | 64.2 | about the same |
+| Decode, PDU Session Container, then `into_owned` | 160.1, 2 allocations | 151.1, 1 allocation | about the same |
+| Encode, PDU Session Container | 81.5 | 84.1 | about the same |
+| Endpoint to endpoint and back, loopback | 22,933 | 22,996 | about the same |
+
+The decode without an extension header depends on whether the compiler
+inlines the drop of the message into the loop, which changes with the
+code around it: its 3.4× is the most that the form costs, not what it
+costs everywhere. The decode with a PDU Session Container, the one of N3,
+is 1.28× slower inline on every G-PDU, and what the form saves, one
+allocation of a few octets, is paid only by a message that is kept. The
+crate keeps the `Vec`.
 
 ## The fast path
 
@@ -297,31 +342,81 @@ sudo target/release/fast_path --backend ebpf --tuns 10000 --setup-only > scale-1
 ### Figures of the fast path
 
 On a KVM guest of two Intel Xeon E5-2680 v4 (Broadwell, 2.4 GHz, 28 vCPUs a
-NUMA node), on the defaults' CPUs and node 0's memory, with Linux 7.0 and
-Rust 1.100.0, on 2026-12-06: the medians of ten runs of each backend with 1
-and 1,000 TUNs, with the programs and the endpoint of a0a7f62, of IPv4
-packets. A rate is the highest at which no more than 0.1 % is lost, in
-packets a second:
+NUMA node), on node 0's CPUs and memory, with Linux 7.0 and Rust 1.100.0,
+with the code of 0.4.0 on 2026-12-19, through one host's veth: the median
+of three rounds of IPv4 packets, beside the lowest and the highest. A round
+ran each backend with 1 TUN and with 1,000, in turns, in the reverse order
+every other round; before each run, the machine's other NUMA node was less
+than 0.3 CPU busy. The CPUs are the defaults, but for the generators of the
+downlink, on CPUs 13 to 17, and what `n3peer` receives, on CPU 1
+(`--far-gen-cpus 13-17 --far-cpu 1`). go-gtp is v0.8.12 with Go 1.27.4. A
+rate is the highest at which no more than 0.1 % is lost, in millions of
+packets a second; a * marks one at which the UEs' programs could send no
+faster (`generator_bound`), which the path carries at least:
 
-| | eBPF, 1 TUN | eBPF, 1,000 TUNs | userspace, 1 TUN | userspace, 1,000 TUNs |
+| 1 tunnel | eBPF | `DataPath` | `Endpoint` | go-gtp |
 |---|---|---|---|---|
-| Uplink, 64 octets | 1.91 M | 2.16 M | 0.15 M | 0.85 M |
-| Uplink, 512 octets | 1.82 M | 2.05 M | 0.15 M | 0.82 M |
-| Uplink, 1,400 octets | 1.65 M | 1.91 M | 0.14 M | 0.79 M |
-| Downlink, 64 octets | 1.33 M | 1.04 M | 0.13 M | 0.09 M |
-| Downlink, 512 octets | 1.30 M | 0.81 M | 0.14 M | 0.10 M |
-| Downlink, 1,400 octets | 1.21 M | 0.74 M | 0.10 M | 0.08 M |
-| Round trip of 64 octets, median | 55 µs | 62 µs | 84 µs | 81 µs |
-| Setup of the tunnels and TUNs | 0.03 s | 10.3 s | 0.002 s | 1.2 s |
+| Uplink, 64 octets | 1.83 (1.80 to 2.00)* | 0.70 (0.60 to 0.94) | 0.15 (0.09 to 0.17) | 0.07 (0.07 to 0.08) |
+| Uplink, 512 octets | 1.79 (1.71 to 1.96)* | 0.59 (0.54 to 0.63) | 0.16 (0.09 to 0.17) | 0.06 (0.06 to 0.07) |
+| Uplink, 1,400 octets | 1.61 (1.48 to 1.66)* | 0.67 (0.53 to 0.72) | 0.12 (0.12 to 0.15) | 0.06 (0.05 to 0.06) |
+| Downlink, 64 octets | 1.09 (0.63 to 1.28) | 0.37 (0.28 to 0.38) | 0.18 (0.16 to 0.20) | 0.14 (0.13 to 0.14) |
+| Downlink, 512 octets | 1.07 (1.05 to 1.37) | 0.31 (0.29 to 0.34) | 0.17 (0.16 to 0.18) | 0.13 (0.13 to 0.13) |
+| Downlink, 1,400 octets | 1.14 (0.71 to 1.31) | 0.29 (0.28 to 0.29) | 0.16 (0.15 to 0.16) | 0.00 (0.00 to 0.00) |
+| Round trip of 64 octets, median (µs) | 55 (50 to 74) | 87 (82 to 88) | 89 (85 to 94) | 117 (108 to 133) |
+| Round trip of 512 octets, median (µs) | 60 (55 to 68) | 87 (86 to 88) | 97 (86 to 98) | 118 (106 to 128) |
+| Round trip of 1,400 octets, median (µs) | 52 (47 to 74) | 84 (83 to 87) | 92 (83 to 95) | 124 (119 to 126) |
+| Setup of the tunnels (s) | 0.021 (0.017 to 0.024) | 0.003 (0.003 to 0.003) | 0.002 (0.002 to 0.002) | 0.007 (0.007 to 0.027) |
+
+| 1,000 tunnels | eBPF | `DataPath` | `Endpoint` | go-gtp |
+|---|---|---|---|---|
+| Uplink, 64 octets | 2.22 (1.46 to 2.26)* | 1.55 (1.52 to 1.63) | 0.84 (0.84 to 0.88) | 0.09 (0.08 to 0.09) |
+| Uplink, 512 octets | 2.11 (2.06 to 2.21)* | 1.42 (1.31 to 1.49) | 0.81 (0.80 to 0.85) | 0.09 (0.09 to 0.09) |
+| Uplink, 1,400 octets | 1.90 (1.83 to 2.03)* | 1.31 (1.23 to 1.37) | 0.80 (0.79 to 0.82) | 0.08 (0.08 to 0.09) |
+| Downlink, 64 octets | 0.74 (0.57 to 1.03) | 0.49 (0.44 to 0.85) | 0.13 (0.10 to 0.13) | 0.09 (0.08 to 0.11) |
+| Downlink, 512 octets | 0.74 (0.70 to 1.05) | 0.42 (0.41 to 0.81) | 0.11 (0.11 to 0.12) | 0.11 (0.08 to 0.11) |
+| Downlink, 1,400 octets | 0.63 (0.57 to 1.10) | 0.47 (0.43 to 0.49) | 0.11 (0.11 to 0.12) | 0.07 (0.06 to 0.09) |
+| Round trip of 64 octets, median (µs) | 56 (53 to 60) | 81 (80 to 84) | 85 (83 to 96) | 114 (111 to 124) |
+| Round trip of 512 octets, median (µs) | 57 (57 to 65) | 112 (80 to 116) | 89 (84 to 97) | 111 (111 to 120) |
+| Round trip of 1,400 octets, median (µs) | 58 (57 to 61) | 99 (84 to 120) | 92 (85 to 95) | 115 (113 to 126) |
+| Setup of the tunnels (s) | 7.8 (7.7 to 8.2) | 2.1 (2.1 to 2.3) | 1.2 (1.2 to 1.2) | 1.3 (1.3 to 1.4) |
 
 The uplink runs in the UEs' programs, on the four application CPUs, from
-their sockets through `uplink` and `encap` to `n3`: in most trials they
-could send no faster, and its rates are what four CPUs carry. The downlink
-of one UPF is received by one CPU, as one queue of a network card has it:
+their sockets through `uplink` and `encap` to `n3`: with the backend `ebpf`,
+its rates are what those four CPUs send and carry together. The downlink of
+one UPF is received by one CPU, as one queue of a network card has it:
 `decap` and the redirect to the TUN run there, and the rest on the path
-CPUs. With 1,000 TUNs that CPU also walks longer chains: Linux finds the TUN
-of a redirect by its index in a hash table of the namespace's devices, which
-has a VRF for each TUN as well, and the program finds the tunnel in a map of
-1,000. The uplink's redirects find the stage and N3 in the same table, on
-chains that the TUNs and VRFs keep off. The userspace backend carries each
-packet through the endpoint's tasks.
+CPUs. A veth runs no `steer`, which spreads that downlink over two CPUs on
+virtio_net or a network card: the eBPF downlink here is that of one CPU
+without it. With 1,000 TUNs that CPU also walks longer chains: Linux finds
+the TUN of a redirect by its index in a hash table of the namespace's
+devices, which has a VRF for each TUN as well, and the program finds the
+tunnel in a map of 1,000. The uplink's redirects find the stage and N3 in
+the same table, on chains that the TUNs and VRFs keep off. `Endpoint`
+carries each packet through the endpoint's tasks, and `DataPath` through the
+threads of a data path. go-gtp's relay lost more than 0.1 % of the downlink
+of 1,400 octets with one TUN at every rate that the search tried: its rate
+is 0.
+
+With a TAP instead of each TUN (`--tap`), for the frames of Ethernet
+sessions, in rounds of their own of the same kind, without go-gtp, which
+has no TAP, and without the round trips:
+
+| 1 tunnel | eBPF | `DataPath` | `Endpoint` |
+|---|---|---|---|
+| Uplink, 64 octets | 1.67 (1.66 to 1.67)* | 0.86 (0.71 to 0.89) | 0.16 (0.12 to 0.17) |
+| Uplink, 512 octets | 1.52 (1.43 to 1.72)* | 0.75 (0.67 to 0.78) | 0.13 (0.12 to 0.16) |
+| Uplink, 1,400 octets | 1.25 (1.22 to 1.27)* | 0.84 (0.65 to 0.85) | 0.15 (0.13 to 0.16) |
+| Downlink, 64 octets | 1.19 (1.12 to 1.31) | 0.21 (0.20 to 0.22) | 0.19 (0.16 to 0.19) |
+| Downlink, 512 octets | 1.12 (1.00 to 1.47) | 0.21 (0.20 to 0.22) | 0.17 (0.16 to 0.18) |
+| Downlink, 1,400 octets | 1.05 (0.92 to 1.46) | 0.19 (0.17 to 0.19) | 0.17 (0.13 to 0.17) |
+| Setup of the tunnels (s) | 0.032 (0.028 to 0.033) | 0.007 (0.006 to 0.007) | 0.005 (0.005 to 0.005) |
+
+| 1,000 tunnels | eBPF | `DataPath` | `Endpoint` |
+|---|---|---|---|
+| Uplink, 64 octets | 1.91 (1.88 to 2.15)* | 1.60 (1.44 to 1.67) | 0.86 (0.81 to 0.86) |
+| Uplink, 512 octets | 1.71 (1.65 to 1.73)* | 1.54 (1.46 to 1.57) | 0.84 (0.80 to 0.84) |
+| Uplink, 1,400 octets | 1.33 (1.33 to 1.36)* | 1.39 (1.37 to 1.46) | 0.82 (0.78 to 0.86) |
+| Downlink, 64 octets | 0.94 (0.82 to 0.94) | 0.47 (0.42 to 0.49) | 0.05 (0.04 to 0.11) |
+| Downlink, 512 octets | 0.70 (0.59 to 0.81) | 0.41 (0.41 to 0.70) | 0.13 (0.09 to 0.14) |
+| Downlink, 1,400 octets | 0.70 (0.50 to 0.72) | 0.45 (0.41 to 0.74) | 0.11 (0.11 to 0.13) |
+| Setup of the tunnels (s) | 9.4 (9.1 to 9.4) | 2.5 (2.4 to 2.9) | 1.8 (1.8 to 1.8) |

@@ -965,6 +965,9 @@ fn main() -> std::io::Result<()> {
 - The test peer is not a UPF or an SGW: it has no PFCP, no QoS, no
   charging and no routing beyond its echo service and its TUNs.
 - It has no GTP' and no versions 0 and 2 of GTP.
+- A decoded message borrows its datagram. One that outlives the datagram
+  is copied by `into_owned`: its payload, and the octets of its extension
+  headers where it has any, each in an allocation of its own.
 - `filter` reads no "(S)RTP multiplexed media identification information"
   component, and evaluates no filter of the direction "pre Rel-7 TFT
   filter" for the uplink.
@@ -1027,15 +1030,42 @@ fn main() -> std::io::Result<()> {
 
 | Operation, a G-PDU of 1,400 octets | This crate | go-gtp v0.8.12 |
 |---|---|---|
-| Encode, with a PDU Session Container | 69.1 ns | 1.2× faster |
-| Decode, with a PDU Session Container | 76.2 ns | 1.4× slower |
-| Decode, no extension header | 18.1 ns | 2.2× faster |
-| From an endpoint to another and back, over the loopback interface | 18.0 µs | 2.1× slower |
+| Write the header in front of the payload, where it lies | 12.1 ns | no counterpart |
+| Encode, with a PDU Session Container | 53.4 ns | 1.13× slower |
+| Decode, with a PDU Session Container | 51.9 ns | 2.0× slower |
+| The same, then read the QFI | 57.7 ns | no counterpart |
+| Decode, no extension header | 3.2 ns, 8.7 ns where the compiler does not inline the drop | 2.7× slower, or about the same |
+| From an endpoint to another and back, over the loopback interface | 23.7 µs | 1.66× slower |
 
 Medians of ten rounds in turns on one core of an Intel Xeon E5-2680 v4 (a
-KVM guest, Linux 7.0, Rust 1.100.0, Go 1.27.4), at 04de366 on 2026-11-15.
-The go-gtp cell says how much slower or faster go-gtp is than this crate:
-"about the same" when the medians are within 10 % or the ten times overlap.
+KVM guest, Linux 7.0, Rust 1.100.0, Go 1.27.4), with the code of 0.4.0 on
+2026-12-19. The go-gtp cell says how much slower or faster go-gtp is than
+this crate: "about the same" when the medians are within 10 % or the ten
+times overlap. With the code of 0.3.0 the round trip took 18.0 µs: the rise
+is a regression, which is being fixed.
+
+| Packets of 64 octets, millions a second | eBPF | `DataPath` | `Endpoint` | go-gtp |
+|---|---|---|---|---|
+| Uplink, 1 TUN | 1.83* | 0.70 | 0.15 | 0.07 |
+| Downlink, 1 TUN | 1.09 | 0.37 | 0.18 | 0.14 |
+| Uplink, 1,000 TUNs | 2.22* | 1.55 | 0.84 | 0.09 |
+| Downlink, 1,000 TUNs | 0.74 | 0.49 | 0.13 | 0.09 |
+| Uplink, 1 TAP | 1.67* | 0.86 | 0.16 | no TAP |
+| Downlink, 1 TAP | 1.19 | 0.21 | 0.19 | no TAP |
+| Uplink, 1,000 TAPs | 1.91* | 1.60 | 0.86 | no TAP |
+| Downlink, 1,000 TAPs | 0.94 | 0.47 | 0.05 | no TAP |
+
+The highest rate that loses no more than 0.1 %, between the TUNs or TAPs
+of a gNB and a UPF on the same machine, joined by a veth, the median of
+three rounds in turns, with the code of 0.4.0 on 2026-12-19. eBPF is the
+fast path of the feature `ebpf`; `DataPath` carries the packets in its
+threads, `Endpoint` in its tasks, and go-gtp in its `UPlaneConn`, which has
+no TAP. A * marks a rate at which the UEs' programs could send no faster:
+the path carries at least that. The uplink runs on four CPUs. The downlink
+of one UPF is received by one CPU, as on one queue of a network card, and a
+veth runs no `steer`: these eBPF rows are the downlink of one CPU. Over
+virtio_net, `steer` spreads it over two CPUs while one does not keep up
+([Carry the tunnel in the kernel](#carry-the-tunnel-in-the-kernel)).
 [`benches/README.md`](benches/README.md) has every figure, the method and
 the commands.
 
