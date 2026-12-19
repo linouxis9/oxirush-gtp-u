@@ -27,7 +27,9 @@ use tokio::process::Command;
 use tokio::time::timeout;
 
 mod downlink;
+mod packet_socket;
 use downlink::{N6, SERVER6, UE, UE6, checksummed, fragments, ipv6, udp6};
+use packet_socket::{capture, captured, inject_as};
 
 const SECOND: Duration = Duration::from_secs(3);
 const UPF: &str = "127.0.0.8:2152";
@@ -1307,70 +1309,6 @@ async fn a_tcp_stream_crosses_a_jumbo_n3(fast: bool) {
     assert_eq!(largest, 9000);
 }
 
-/// A packet socket that keeps what interface `name` sends and receives.
-fn capture(name: &str) -> std::os::fd::OwnedFd {
-    use std::os::fd::FromRawFd;
-    let all = (libc::ETH_P_ALL as u16).to_be();
-    // SAFETY: a new descriptor, owned from here on.
-    let socket = unsafe {
-        let socket = libc::socket(libc::AF_PACKET, libc::SOCK_RAW, i32::from(all));
-        assert!(socket >= 0, "packet socket: {}", io::Error::last_os_error());
-        std::os::fd::OwnedFd::from_raw_fd(socket)
-    };
-    let raw = std::os::fd::AsRawFd::as_raw_fd(&socket);
-    let size: libc::c_int = 64 << 20;
-    // SAFETY: an int and its length.
-    let status = unsafe {
-        libc::setsockopt(
-            raw,
-            libc::SOL_SOCKET,
-            libc::SO_RCVBUFFORCE,
-            (&raw const size).cast(),
-            size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    };
-    assert_eq!(status, 0, "{}", io::Error::last_os_error());
-    // SAFETY: plain data, for which all zeros is valid.
-    let mut address: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
-    address.sll_family = libc::AF_PACKET as u16;
-    address.sll_protocol = all;
-    let name = CString::new(name).unwrap();
-    // SAFETY: a C string.
-    address.sll_ifindex = unsafe { libc::if_nametoindex(name.as_ptr()) } as i32;
-    // SAFETY: the address outlives the call.
-    let status = unsafe {
-        libc::bind(
-            raw,
-            (&raw const address).cast(),
-            size_of::<libc::sockaddr_ll>() as libc::socklen_t,
-        )
-    };
-    assert_eq!(status, 0, "{}", io::Error::last_os_error());
-    socket
-}
-
-/// The frames that `capture` kept, in their order.
-fn captured(capture: &std::os::fd::OwnedFd) -> Vec<Vec<u8>> {
-    let mut frames = Vec::new();
-    let mut frame = vec![0; 1 << 16];
-    loop {
-        // SAFETY: the buffer outlives the call.
-        let size = unsafe {
-            libc::recv(
-                std::os::fd::AsRawFd::as_raw_fd(capture),
-                frame.as_mut_ptr().cast(),
-                frame.len(),
-                libc::MSG_DONTWAIT | libc::MSG_TRUNC,
-            )
-        };
-        if size < 0 {
-            return frames;
-        }
-        assert!(size as usize <= frame.len(), "a frame of {size} octets");
-        frames.push(frame[..size as usize].to_vec());
-    }
-}
-
 #[tokio::test]
 #[ignore = "needs root"]
 async fn a_tcp_stream_crosses_a_jumbo_n3_on_the_fast_path() {
@@ -1535,35 +1473,6 @@ fn send_out_of(name: &CStr, packet: &[u8]) {
         libc::ETH_P_IP
     };
     inject_as(name, protocol, packet);
-}
-
-/// Send `frame` of `protocol` out of interface `name`.
-fn inject_as(name: &CStr, protocol: libc::c_int, frame: &[u8]) {
-    // SAFETY: a new descriptor, closed below.
-    let socket = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW, 0) };
-    assert!(socket >= 0, "packet socket: {}", io::Error::last_os_error());
-    // SAFETY: plain data, for which all zeros is valid.
-    let mut address: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
-    address.sll_family = libc::AF_PACKET as u16;
-    address.sll_protocol = (protocol as u16).to_be();
-    // SAFETY: a C string.
-    address.sll_ifindex = unsafe { libc::if_nametoindex(name.as_ptr()) } as i32;
-    address.sll_halen = 6;
-    // SAFETY: the frame and the address outlive the call.
-    let sent = unsafe {
-        libc::sendto(
-            socket,
-            frame.as_ptr().cast(),
-            frame.len(),
-            0,
-            (&raw const address).cast(),
-            size_of::<libc::sockaddr_ll>() as libc::socklen_t,
-        )
-    };
-    let error = io::Error::last_os_error();
-    // SAFETY: the descriptor is this function's.
-    unsafe { libc::close(socket) };
-    assert_eq!(sent, frame.len() as isize, "send a frame: {error}");
 }
 
 /// An IPv6 packet with the flow label that Linux gives a flow zeroed.

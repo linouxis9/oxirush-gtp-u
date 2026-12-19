@@ -70,6 +70,13 @@
 //! flow's uplink to the queue that its downlink came to, so both ways of a
 //! flow keep to one thread.
 //!
+//! A TAP of an Ethernet session
+//! ([`Routing::UeEthernet`](crate::tun::Routing::UeEthernet)) has a queue
+//! for each thread too, but no offloads: Linux cuts what it sends into
+//! frames before a thread reads them, and a thread writes each frame of the
+//! downlink alone, where it joins the TCP segments and UDP datagrams of a
+//! TUN's flow. It still reads and sends 32 at a time.
+//!
 //! # What it leaves
 //!
 //! It leaves what the eBPF programs leave, the same way. To the endpoint,
@@ -85,8 +92,14 @@
 //! §4.2); a Not-ECT packet under CE goes to the endpoint, which drops it. To the TUN's reader
 //! ([`TunPort::recv`]): every packet of a TUN that short-cuts no tunnel.
 //! Unlike the programs, it carries a packet of any length, and classes
-//! every uplink packet itself, with [`Shortcut::target`], however many
-//! tunnels and filters its short-cut has.
+//! every uplink packet itself, with [`Shortcut::target`], or
+//! [`Shortcut::target_frame`] for a TAP's frame, however many tunnels and
+//! filters its short-cut has.
+//!
+//! Into a TAP it carries the frame of a G-PDU of 34 octets or more, an
+//! Ethernet and an IPv4 header, as `decap` does, and leaves a shorter one
+//! to the endpoint. A frame has no ECN field: it goes into the TAP as it
+//! came under any outer field, and its uplink G-PDU is Not-ECT.
 
 use std::collections::HashMap;
 use std::io;
@@ -202,6 +215,8 @@ struct Uplink {
 struct Carried {
     endpoint: usize,
     shortcut: Shortcut,
+    /// Whether the TUN is a TAP, whose packets are Ethernet frames.
+    frames: bool,
     /// The G-PDU of each target of the short-cut that is a tunnel.
     targets: Vec<(Target, Uplink)>,
 }
@@ -209,8 +224,8 @@ struct Carried {
 impl Carried {
     /// What the threads read of `shortcut`, which
     /// [`Shortcut::check`] accepted, of the endpoint `endpoint`, which is
-    /// IPv6 for `ipv6`.
-    fn new(endpoint: usize, ipv6: bool, shortcut: &Shortcut) -> io::Result<Self> {
+    /// IPv6 for `ipv6`, through a TAP for `frames`.
+    fn new(endpoint: usize, ipv6: bool, shortcut: &Shortcut, frames: bool) -> io::Result<Self> {
         let mut targets: Vec<(Target, Uplink)> = Vec::new();
         let listed = (shortcut.uplink.entries().iter())
             .map(|(_, target)| target)
@@ -240,13 +255,18 @@ impl Carried {
         Ok(Self {
             endpoint,
             shortcut: shortcut.clone(),
+            frames,
             targets,
         })
     }
 
-    /// Where uplink IP packet `packet` goes: `None` to be discarded.
+    /// Where uplink IP packet `packet`, or the TAP's frame, goes: `None` to
+    /// be discarded.
     fn uplink(&self, packet: &[u8]) -> Option<&Uplink> {
-        let target = self.shortcut.target(packet);
+        let target = match self.frames {
+            true => self.shortcut.target_frame(packet),
+            false => self.shortcut.target(packet),
+        };
         (self.targets.iter())
             .find(|(known, _)| *known == target)
             .map(|(_, uplink)| uplink)
@@ -426,26 +446,21 @@ impl DataPath {
     }
 
     /// Make a TUN as [`TunPort::create`] does, which the threads read: a
-    /// queue each. Its reader gets what they leave.
+    /// queue each. Its reader gets what they leave. A TAP
+    /// ([`Routing::UeEthernet`](crate::tun::Routing::UeEthernet)) has no
+    /// offloads: Linux cuts what it sends into frames before the threads
+    /// read them, and the threads write each frame alone.
     ///
     /// # Errors
     ///
-    /// - [`Unsupported`](io::ErrorKind::Unsupported): a TAP
-    ///   ([`Routing::UeEthernet`](crate::tun::Routing::UeEthernet)), whose
-    ///   frames the threads do not carry: [`TunPort::create`] makes it.
-    /// - Another error: as [`TunPort::create`].
+    /// As [`TunPort::create`].
     ///
     /// # Panics
     ///
     /// Outside a Tokio runtime.
     pub fn create_tun(&self, config: TunConfig) -> io::Result<TunPort> {
-        if let crate::tun::Routing::UeEthernet { .. } = config.routing {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "the data path carries a TUN's IP packets, not a TAP's frames",
-            ));
-        }
-        match self.create_tun_with(config.clone(), true) {
+        let tap = matches!(config.routing, crate::tun::Routing::UeEthernet { .. });
+        match self.create_tun_with(config.clone(), self.threads.len(), !tap) {
             // A Linux without IFF_MULTI_QUEUE, IFF_VNET_HDR or
             // TUNSETOFFLOAD: a TUN of one queue, plain.
             Err(error) if crate::tun::refused(&error) => {
@@ -455,17 +470,21 @@ impl DataPath {
                          which one thread reads"
                     );
                 }
-                self.create_tun_with(config, false)
+                self.create_tun_with(config, 1, false)
             }
             result => result,
         }
     }
 
-    /// Make a TUN with a queue for each thread and offloads, or with one
-    /// queue, which the first thread reads, and none.
-    fn create_tun_with(&self, config: TunConfig, offloads: bool) -> io::Result<TunPort> {
+    /// Make a TUN of `queues` queues, which the first threads read, with
+    /// offloads or none.
+    fn create_tun_with(
+        &self,
+        config: TunConfig,
+        queues: usize,
+        offloads: bool,
+    ) -> io::Result<TunPort> {
         let (left, left_rx) = channel::channel(LEFT);
-        let queues = if offloads { self.threads.len() } else { 1 };
         let port = TunPort::create_with(config, queues, Some(left_rx), offloads)?;
         let index = port.index();
         let queues = port.queues();
@@ -500,7 +519,8 @@ impl DataPath {
     /// Carry what [`Shortcut`] `shortcut` says through TUN `tun`, which
     /// the data path made: the downlink of each of its tunnels into the
     /// TUN, and each uplink packet of the TUN as [`Shortcut::target`]
-    /// classes it. A packet discarded so is counted in
+    /// classes it, or each frame of a TAP as [`Shortcut::target_frame`]
+    /// does. A packet discarded so is counted in
     /// [`DataPathStats::uplink_discards`].
     ///
     /// It replaces at once all that the TUN carried: a packet goes as the
@@ -541,12 +561,12 @@ impl DataPath {
     /// What the threads are to read of `shortcut` through TUN `tun`.
     fn carried(&self, tun: u32, shortcut: &Shortcut) -> io::Result<Carried> {
         shortcut.check()?;
-        if !lock(&self.tuns).contains_key(&tun) {
+        let Some(frames) = lock(&self.tuns).get(&tun).map(TunPort::frames) else {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("the data path has no TUN {tun}"),
             ));
-        }
+        };
         let (endpoint, ipv6) = lock(&self.addresses)
             .iter()
             .enumerate()
@@ -558,7 +578,7 @@ impl DataPath {
                     format!("the data path does not read {}", shortcut.local),
                 )
             })?;
-        Carried::new(endpoint, ipv6, shortcut)
+        Carried::new(endpoint, ipv6, shortcut, frames)
     }
 
     /// Leave the packets of TUN `tun` to its reader, until a short-cut.
@@ -777,6 +797,9 @@ struct Message {
 const SEGMENTS: usize = 64;
 /// The longest UDP payload.
 const DATAGRAM: usize = 65507;
+/// The shortest frame of a TAP's downlink that the threads carry, as
+/// `decap` does: an Ethernet and an IPv4 header.
+const SHORTEST_FRAME: usize = 14 + 20;
 
 struct Queue {
     fd: RawFd,
@@ -784,6 +807,8 @@ struct Queue {
     vnet: bool,
     /// Whether the TUN takes UDP datagrams joined.
     uso: bool,
+    /// Whether the TUN is a TAP, whose packets are Ethernet frames.
+    frames: bool,
     /// Holds the queue's descriptor open.
     _port: TunPort,
     left: channel::Sender<Vec<u8>>,
@@ -1030,6 +1055,7 @@ impl Worker {
                                     fd: queue,
                                     vnet: port.offloads().is_some(),
                                     uso: port.offloads().unwrap_or(false),
+                                    frames: port.frames(),
                                     _port: port,
                                     left,
                                 },
@@ -1125,10 +1151,11 @@ impl Worker {
             {
                 let tables = self.tables.read().unwrap_or_else(|e| e.into_inner());
                 for (datagram, _, outer) in self.batch.datagrams() {
-                    self.found
-                        .push(carried_downlink(datagram, outer).and_then(|(teid, start)| {
-                            Some((*tables.downlinks.get(&(endpoint, teid))?, start))
-                        }));
+                    self.found.push(g_pdu(datagram).and_then(|(teid, start)| {
+                        let tun = *tables.downlinks.get(&(endpoint, teid))?;
+                        let frames = self.tuns.get(&tun).is_some_and(|queue| queue.frames);
+                        carried_inner(&datagram[start..], outer, frames).then_some((tun, start))
+                    }));
                 }
             }
             #[cfg(test)]
@@ -1140,14 +1167,15 @@ impl Worker {
             for ((datagram, from, outer), found) in self.batch.datagrams().zip(&self.found) {
                 let queue = found.and_then(|(tun, start)| {
                     let queue = self.tuns.get(&tun)?;
-                    Some((queue.fd, queue.vnet, queue.uso, start))
+                    Some((queue.fd, queue.vnet, queue.uso, queue.frames, start))
                 });
                 match queue {
-                    Some((queue, true, uso, start)) if mark(datagram, outer) => {
+                    Some((queue, true, uso, false, start)) if mark(datagram, outer) => {
                         self.coalescer
                             .push(queue, &datagram[start..], uso, &mut write);
                     }
-                    Some((queue, false, _, start)) if mark(datagram, outer) => {
+                    // A frame has no ECN field, and is not joined.
+                    Some((queue, _, _, frames, start)) if frames || mark(datagram, outer) => {
                         write(queue, &datagram[start..], 1);
                     }
                     _ => {
@@ -1292,7 +1320,11 @@ impl Worker {
                 continue;
             };
             let gtp = uplink.length;
-            let ecn = crate::datagram::ecn_of(&room[at..at + length]);
+            // A frame has no ECN field: its G-PDU is Not-ECT.
+            let ecn = match carried.frames {
+                true => 0,
+                false => crate::datagram::ecn_of(&room[at..at + length]),
+            };
             if !vnet.gso() {
                 // In its room, behind the tunnel's header.
                 offload::finish(&mut room[at..at + length], vnet);
@@ -1611,18 +1643,27 @@ pub mod fuzzing {
     }
 
     /// The TEID of `datagram`, with outer ECN field `outer`, and where its
-    /// inner packet starts, where the threads carry it.
-    pub fn carried_downlink(datagram: &[u8], outer: u8) -> Option<(u32, usize)> {
-        super::carried_downlink(datagram, outer)
+    /// inner packet starts, where the threads carry it into a TUN or, for
+    /// `frames`, into a TAP.
+    pub fn carried_downlink(datagram: &[u8], outer: u8, frames: bool) -> Option<(u32, usize)> {
+        super::carried_downlink(datagram, outer, frames)
     }
 }
 
 /// The TEID of `datagram` and where its inner packet starts, where the data
-/// path carries it, as the eBPF program `decap` does: a G-PDU whose length
-/// is its datagram's, with no extension header or one PDU Session
-/// Container, around an IPv4 or IPv6 packet that is not one of those that
-/// the programs leave to userspace (the module's list).
-pub(crate) fn carried_downlink(datagram: &[u8], outer: u8) -> Option<(u32, usize)> {
+/// path carries it, as the eBPF program `decap` does, into a TUN or, for
+/// `frames`, into a TAP: a G-PDU that [`g_pdu`] takes, whose inner packet
+/// [`carried_inner`] takes.
+#[cfg(any(test, fuzzing))]
+fn carried_downlink(datagram: &[u8], outer: u8, frames: bool) -> Option<(u32, usize)> {
+    let (teid, start) = g_pdu(datagram)?;
+    carried_inner(&datagram[start..], outer, frames).then_some((teid, start))
+}
+
+/// The TEID of `datagram` and where its inner packet starts, for a G-PDU
+/// whose length is its datagram's, with no extension header or one PDU
+/// Session Container.
+fn g_pdu(datagram: &[u8]) -> Option<(u32, usize)> {
     let header = datagram.get(..8)?;
     if header[0] & 0xf0 != 0x30 || header[1] != 0xff {
         return None;
@@ -1643,7 +1684,24 @@ pub(crate) fn carried_downlink(datagram: &[u8], outer: u8) -> Option<(u32, usize
         }
         16
     };
-    let inner = datagram.get(start..)?;
+    // The optional fields that the flags announce are there.
+    (start <= datagram.len()).then_some((teid, start))
+}
+
+/// Whether the data path carries `inner`, the inner packet of a G-PDU of
+/// outer ECN field `outer`, into its TUN, or, for `frames`, its TAP: an
+/// IPv4 or IPv6 packet that is not one of those that the programs leave to
+/// userspace (the module's list), or a frame as long as an Ethernet and an
+/// IPv4 header at least, whatever its ECN field, as `decap` takes it.
+fn carried_inner(inner: &[u8], outer: u8, frames: bool) -> bool {
+    match frames {
+        true => inner.len() >= SHORTEST_FRAME,
+        false => carried_ip(inner, outer).is_some(),
+    }
+}
+
+/// [`carried_inner`] for an IP packet.
+fn carried_ip(inner: &[u8], outer: u8) -> Option<()> {
     let congested = outer == crate::datagram::CE;
     let first = *inner.first()?;
     match first >> 4 {
@@ -1684,13 +1742,12 @@ pub(crate) fn carried_downlink(datagram: &[u8], outer: u8) -> Option<(u32, usize
         }
         _ => return None,
     }
-    Some((teid, start))
+    Some(())
 }
 
 /// Pass the outer ECN field `outer` of the G-PDU of `datagram` down to its
 /// inner packet (RFC 6040 §4.2): whether the packet goes on.
 fn mark(datagram: &mut [u8], outer: u8) -> bool {
-    // The data path refuses a TAP: its tunnels carry IP packets.
     !crate::datagram::decapsulate(datagram, outer, |_| true)
 }
 
@@ -2467,7 +2524,7 @@ mod tests {
     fn each_uplink_packet_goes_in_the_g_pdu_of_its_target() {
         use crate::shortcut::corpus::{TEIDS, corpus};
         for (list, (shortcut, packets)) in corpus(32).iter().enumerate() {
-            let carried = Carried::new(0, false, shortcut).unwrap();
+            let carried = Carried::new(0, false, shortcut, false).unwrap();
             for packet in packets {
                 let found = carried.uplink(packet).map(|uplink| {
                     let g_pdu = Packet::decode(&uplink.header[..uplink.length]).unwrap();
@@ -2482,6 +2539,50 @@ mod tests {
                 assert_eq!(found, expected, "list {list}, packet {packet:02x?}");
             }
         }
+    }
+
+    /// On the corpus of frames of the eBPF programs' classes, each frame of
+    /// a TAP goes in the G-PDU of the target that
+    /// [`Shortcut::target_frame`] gives it, or is discarded.
+    #[test]
+    fn each_uplink_frame_goes_in_the_g_pdu_of_its_target() {
+        use crate::shortcut::corpus::{TEIDS, frame_corpus};
+        for (list, (shortcut, frames)) in frame_corpus().iter().enumerate() {
+            let carried = Carried::new(0, false, shortcut, true).unwrap();
+            for frame in frames {
+                let found = carried.uplink(frame).map(|uplink| {
+                    let g_pdu = Packet::decode(&uplink.header[..uplink.length]).unwrap();
+                    (g_pdu.teid, g_pdu.qfi(), uplink.to)
+                });
+                let expected = match shortcut.target_frame(frame) {
+                    Target::Tunnel { index, qfi } => {
+                        Some((TEIDS[index], qfi, shortcut.tunnels[index].remote.address))
+                    }
+                    Target::Discard => None,
+                };
+                assert_eq!(found, expected, "list {list}, frame {frame:02x?}");
+            }
+        }
+    }
+
+    /// Into a TAP the data path carries the frame of a G-PDU as `decap`
+    /// does: one of 34 octets at least, whatever its first octets read as
+    /// and whatever the outer ECN field, which a frame does not have.
+    #[test]
+    fn the_data_path_carries_a_frame_as_decap_does() {
+        let carried = |frame: Vec<u8>, outer: u8| {
+            let datagram = Packet::downlink(0x1001, 9, frame).encode().unwrap();
+            carried_downlink(&datagram, outer, true)
+        };
+        // An Echo Reply, which a TUN's tunnel leaves, after a header of
+        // Ethernet, and a frame that reads as Not-ECT IPv4 under CE.
+        let mut frame = [&[2, 0, 0, 0, 0, 1][..], &[2, 0, 0, 0, 0, 2], &[0x08, 0x00]].concat();
+        frame.extend(ipv4(1, 0));
+        assert_eq!(carried(frame.clone(), 0), Some((0x1001, 16)));
+        let ce = [&[0x45, 0][..], &frame[2..]].concat();
+        assert_eq!(carried(ce, crate::datagram::CE), Some((0x1001, 16)));
+        assert_eq!(carried(frame[..34].to_vec(), 0), Some((0x1001, 16)));
+        assert_eq!(carried(frame[..33].to_vec(), 0), None);
     }
 
     fn ipv4(protocol: u8, kind: u8) -> Vec<u8> {
@@ -2674,7 +2775,7 @@ mod tests {
                 priority: 15100,
             };
             let tun = data_path
-                .create_tun_with(TunConfig::new("oxp1", routing), false)
+                .create_tun_with(TunConfig::new("oxp1", routing), 1, false)
                 .unwrap();
             assert_eq!(tun.queues().len(), 1);
             assert!(!tun.takes_joined_udp());
@@ -2786,8 +2887,9 @@ mod tests {
     /// The data path carries what `decap` carries and leaves the rest.
     #[test]
     fn the_data_path_leaves_what_the_programs_leave() {
-        let carried =
-            |packet: Packet<Vec<u8>>, outer: u8| carried_downlink(&packet.encode().unwrap(), outer);
+        let carried = |packet: Packet<Vec<u8>>, outer: u8| {
+            carried_downlink(&packet.encode().unwrap(), outer, false)
+        };
         let g_pdu = |inner: Vec<u8>| Packet::g_pdu(0x1001, inner);
         let n3 = |inner: Vec<u8>| Packet::downlink(0x1001, 9, inner);
         // Carried: UDP, TCP, an ICMP Echo Request, ICMPv6 that is not an
@@ -2825,6 +2927,14 @@ mod tests {
         assert_eq!(carried(Packet::echo_request(1), 0), None);
         let mut long = n3(ipv4(17, 0)).encode().unwrap();
         long.push(0);
-        assert_eq!(carried_downlink(&long, 0), None);
+        assert_eq!(carried_downlink(&long, 0, false), None);
+        // A G-PDU of its header alone, whose flags say that optional
+        // fields follow.
+        for frames in [false, true] {
+            assert_eq!(
+                carried_downlink(&[0x32, 0xff, 0, 0, 0, 0, 0, 1], 0, frames),
+                None
+            );
+        }
     }
 }

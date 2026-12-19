@@ -368,6 +368,11 @@ impl TunPort {
         self.inner.device.offloads()
     }
 
+    /// Whether the device is a TAP, whose packets are Ethernet frames.
+    pub(crate) fn frames(&self) -> bool {
+        self.inner.device.tap()
+    }
+
     /// Whether Linux gives the TUN the UDP datagrams of a flow joined, as
     /// one packet (`TUN_F_USO4`), as it does a TUN of a
     /// [`DataPath`](crate::data_path::DataPath) from Linux 6.2. Linux then

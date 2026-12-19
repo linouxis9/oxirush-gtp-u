@@ -633,8 +633,8 @@ It has no address, route or rule, and Linux sends nothing through it by
 itself: an address or a bridge that a user gives it decides what goes into
 the session. A frame has no ECN field: the G-PDUs of a tunnel of frames
 are Not-ECT, and a Congestion Experienced mark on one goes no further. The fast path carries a TAP as it
-carries a TUN ([below](#carry-the-tunnel-in-the-kernel)); the data path
-leaves it to the endpoint.
+carries a TUN ([below](#carry-the-tunnel-in-the-kernel)), and so does the
+data path, whose `create_tun` makes it.
 
 ```rust,no_run
 # #[cfg(target_os = "linux")]
@@ -912,9 +912,11 @@ fn main() -> std::io::Result<()> {
 - `filter` reads no "(S)RTP multiplexed media identification information"
   component, and evaluates no filter of the direction "pre Rel-7 TFT
   filter" for the uplink.
-- The data path refuses a TAP, whose frames go through the endpoint. The
-  fast path merges no TCP of a TAP's downlink (GRO): the frames of two
-  TAPs may share their header, by which GRO merges.
+- A TAP of the data path has no offloads: Linux cuts what it sends into
+  frames before the threads read them, and the threads write each frame of
+  the downlink alone. The fast path merges no TCP of a TAP's downlink
+  (GRO): the frames of two TAPs may share their header, by which GRO
+  merges.
 - The UDP helpers of `ip` and the test peer's TUN are IPv4 only; a UE's TUN
   has IPv4, IPv6 or both. The fast path carries both in its G-PDUs, whose
   own IP is IPv4. `icmp` has ICMPv6, of the echo

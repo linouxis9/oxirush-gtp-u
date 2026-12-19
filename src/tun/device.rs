@@ -14,6 +14,8 @@ pub(super) struct TunDevice {
     /// Whether each packet has a `virtio_net_hdr` (`IFF_VNET_HDR`), and
     /// whether the TUN takes UDP datagrams joined (`TUN_F_USO4`).
     offloads: Option<bool>,
+    /// Whether the device is a TAP.
+    tap: bool,
 }
 
 /// The size of a `virtio_net_hdr`.
@@ -83,6 +85,7 @@ impl TunDevice {
             io,
             queues,
             offloads,
+            tap,
         })
     }
 
@@ -90,6 +93,11 @@ impl TunDevice {
     /// takes UDP datagrams joined.
     pub(super) fn offloads(&self) -> Option<bool> {
         self.offloads
+    }
+
+    /// Whether the device is a TAP, whose packets are Ethernet frames.
+    pub(super) fn tap(&self) -> bool {
+        self.tap
     }
 
     /// The TUN's descriptor.

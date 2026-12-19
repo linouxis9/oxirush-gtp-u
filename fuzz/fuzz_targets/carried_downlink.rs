@@ -1,16 +1,18 @@
 //! Whatever the datagram, the threads carry it only as a G-PDU whose length
-//! is the datagram's, with its own TEID, whose inner IP packet starts after
-//! its header, its optional fields and at most one PDU Session Container.
+//! is the datagram's, with its own TEID, whose inner IP packet, or frame
+//! into a TAP, starts after its header, its optional fields and at most one
+//! PDU Session Container.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
 use oxirush_gtp_u::data_path::fuzzing::carried_downlink;
 
 fuzz_target!(|bytes: &[u8]| {
-    let Some((outer, datagram)) = bytes.split_first() else {
+    let Some((first, datagram)) = bytes.split_first() else {
         return;
     };
-    let Some((teid, start)) = carried_downlink(datagram, outer & 0b11) else {
+    let frames = first & 0b100 != 0;
+    let Some((teid, start)) = carried_downlink(datagram, first & 0b11, frames) else {
         return;
     };
     assert_eq!(datagram[0] >> 4, 3);
@@ -21,8 +23,12 @@ fuzz_target!(|bytes: &[u8]| {
     );
     assert_eq!(teid.to_be_bytes(), datagram[4..8]);
     assert!([8, 12, 16].contains(&start));
-    assert!(matches!(
-        datagram.get(start).map(|first| first >> 4),
-        Some(4 | 6)
-    ));
+    if frames {
+        assert!(datagram.len() >= start + 34);
+    } else {
+        assert!(matches!(
+            datagram.get(start).map(|first| first >> 4),
+            Some(4 | 6)
+        ));
+    }
 });

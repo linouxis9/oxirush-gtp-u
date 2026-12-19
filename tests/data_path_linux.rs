@@ -20,6 +20,8 @@ use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
 mod downlink;
+mod outer_ecn;
+mod packet_socket;
 
 fn isolate() {
     // SAFETY: unshare only changes this thread's namespaces.
@@ -620,6 +622,108 @@ async fn endpoint_and_peer() -> (
     data_path.add_endpoint(&gnb).unwrap();
     let peer = UdpSocket::bind("127.0.0.9:0").await.unwrap();
     (gnb, received, data_path, peer)
+}
+
+/// A TAP of an Ethernet session on the data path: the threads carry its
+/// frames whole both ways, as the eBPF programs do. The G-PDU of a frame is
+/// Not-ECT whatever its first octets read as, and a frame under Congestion
+/// Experienced goes into the TAP as it came. A frame shorter than 34
+/// octets goes to the endpoint, and a filter of a VLAN's tag discards the
+/// VLAN's frames, counted.
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN"]
+async fn the_data_path_carries_a_tap_s_frames_both_ways() {
+    isolate();
+    let (gnb, mut received, data_path, peer) = endpoint_and_peer().await;
+    let local = gnb.local_addr().unwrap();
+    let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x3001);
+    let teid = gnb
+        .install(1, 1, remote, Some(9), Payload::Ethernet)
+        .unwrap();
+    let routing = Routing::UeEthernet { vrf: None };
+    let tap = data_path
+        .create_tun(TunConfig::new("oxe1", routing))
+        .unwrap();
+    data_path
+        .shortcut(tap.index(), &Shortcut::one(local, teid, remote, Some(9)))
+        .unwrap();
+    let kept = packet_socket::capture("oxe1");
+    let name = std::ffi::CString::new("oxe1").unwrap();
+    // A frame to 46:xx:00:00:00:01, whose first two octets read as an IPv4
+    // header of ECN field `ecn`.
+    let frame = |ecn: u8| {
+        let addresses = [0x46, ecn, 0, 0, 0, 1, 0x02, 0, 0, 0, 0, 2];
+        [&addresses[..], &[0x08, 0x00], &[7; 46]].concat()
+    };
+    let wait = |done: &dyn Fn(oxirush_gtp_u::data_path::DataPathStats) -> bool| {
+        for _ in 0..300 {
+            if done(data_path.stats()) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("{:?}", data_path.stats());
+    };
+
+    // Up: a frame that Linux sends out of the TAP.
+    outer_ecn::option(&peer, libc::IP_RECVTOS, 1);
+    packet_socket::inject_as(&name, libc::ETH_P_IP, &frame(0b10));
+    let (datagram, ecn) = timeout(Duration::from_secs(3), outer_ecn::receive(&peer))
+        .await
+        .unwrap();
+    let g_pdu = Packet::decode(&datagram).unwrap();
+    assert_eq!((g_pdu.teid, g_pdu.qfi(), ecn), (0x3001, Some(9), 0));
+    assert_eq!(g_pdu.payload, frame(0b10));
+
+    // Down, under Congestion Experienced: the frame goes in as it came.
+    outer_ecn::option(&peer, libc::IP_TOS, 0b11);
+    let downlink = |frame: Vec<u8>| Packet::downlink(teid, 9, frame).encode().unwrap();
+    peer.send_to(&downlink(frame(0)), local).await.unwrap();
+    wait(&|stats| stats.downlink_packets == 1);
+    assert!(packet_socket::captured(&kept).contains(&frame(0)));
+    // A frame shorter than 34 octets goes to the endpoint.
+    let short = frame(0)[..33].to_vec();
+    peer.send_to(&downlink(short.clone()), local).await.unwrap();
+    let left = timeout(Duration::from_secs(3), received.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((left.packet.teid, left.packet.payload), (teid, short));
+
+    // A filter of the VLAN's tag discards its frames; the rest goes on.
+    let uplink = FilterList::new()
+        .with(
+            PacketFilter::new(Direction::Uplink).c_tag_vid(100),
+            Target::Discard,
+        )
+        .otherwise(Target::Tunnel {
+            index: 0,
+            qfi: Some(9),
+        });
+    let tunnels = vec![Tunnel::new(teid, remote)];
+    let shortcut = Shortcut::new(local, tunnels, uplink);
+    data_path.shortcut(tap.index(), &shortcut).unwrap();
+    let tagged = [&frame(0)[..12], &[0x81, 0, 0, 100], &frame(0)[12..]].concat();
+    packet_socket::inject_as(&name, libc::ETH_P_8021Q, &tagged);
+    wait(&|stats| stats.uplink_discards == 1);
+    packet_socket::inject_as(&name, libc::ETH_P_IP, &frame(0));
+    let (datagram, _) = timeout(Duration::from_secs(3), outer_ecn::receive(&peer))
+        .await
+        .unwrap();
+    assert_eq!(Packet::decode(&datagram).unwrap().payload, frame(0));
+    let stats = data_path.stats();
+    assert_eq!(
+        (
+            stats.uplink_packets,
+            stats.downlink_packets,
+            stats.downlink_left
+        ),
+        (2, 1, 1),
+        "{stats:?}"
+    );
+    assert_eq!((stats.uplink_drops, stats.downlink_drops), (0, 0));
+    assert!(received.try_recv().is_err());
+    assert_eq!(stats.uplink_left, 0);
 }
 
 /// An uplink packet of a short-cut TUN that its filters give no tunnel, or

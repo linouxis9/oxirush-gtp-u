@@ -41,7 +41,10 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   reads, and the log says so once. A TUN takes a descriptor for each
   thread. `DataPathStats::threads_ended` counts a thread that ends before
   its data path, by a fault that the log names; the endpoints then get
-  every datagram.
+  every datagram. `create_tun` makes a TAP of an Ethernet session too, of
+  a queue for each thread without offloads: the threads carry its frames
+  whole as the eBPF programs do, class them with `Shortcut::target_frame`,
+  and send them in Not-ECT G-PDUs.
 - With the feature `tree`, `Packet` has a tree (`tree::Tree`):
   `{"message": NAME, "header": {...}, "ies": {...}}`, or `"t-pdu"` for a
   G-PDU, with the names of TS 29.281 and TS 38.415. A message comes back
