@@ -563,7 +563,9 @@ impl<'a> ExtensionHeaders<'a> {
     }
 
     /// The headers with their octets copied, so that they outlive the
-    /// datagram that they were decoded from.
+    /// datagram that they were decoded from. A PDU Session Container of a
+    /// QFI alone, as `Packet::uplink` and `Packet::downlink` write it, is
+    /// not copied: the headers borrow it from a static table.
     pub fn into_owned(self) -> OwnedExtensionHeaders {
         ExtensionHeaders(match self.0 {
             Chain::Read {
@@ -573,7 +575,10 @@ impl<'a> ExtensionHeaders<'a> {
             } => Chain::Read {
                 first,
                 count,
-                octets: octets.into_owned(),
+                octets: match table_container(first, count, &octets) {
+                    Some(container) => Octets::borrowed(container),
+                    None => octets.into_owned(),
+                },
             },
             Chain::Listed(headers) => Chain::Listed(
                 headers
@@ -691,6 +696,18 @@ static CONTAINERS: [[[u8; 4]; 64]; 2] = {
     }
     containers
 };
+
+/// The container of the table that a chain of one header, `octets`, is,
+/// which an owned message borrows instead of a copy.
+fn table_container(first: u8, count: u8, octets: &[u8]) -> Option<&'static [u8]> {
+    if first != PDU_SESSION_CONTAINER || count != 1 || octets.len() != 4 {
+        return None;
+    }
+    let container = CONTAINERS
+        .get(usize::from(octets[1] >> 4))?
+        .get(usize::from(octets[2]))?;
+    (container[..] == *octets).then_some(&container[..])
+}
 
 /// The content of the first PDU Session Container of a chain that the
 /// decoder checked, whose first header has type `first`.
@@ -1480,5 +1497,37 @@ impl Reader<'_> {
             return Ok(None);
         }
         self.u64().map(Some)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Chain, DownlinkPduSessionInformation, PduSessionContainer};
+    use crate::Packet;
+
+    /// A message made owned keeps a container of the table borrowed from
+    /// it: a G-PDU built for a QFI, and a decoded one whose container is the
+    /// table's, copy none of its octets. Another container is copied.
+    #[test]
+    fn an_owned_message_borrows_the_container_of_its_qfi_from_the_table() {
+        let datagram = Packet::uplink(0x1001, 9, b"ip").encode().unwrap();
+        let mut information = DownlinkPduSessionInformation::new(9);
+        information.rqi = true;
+        let other = Packet::g_pdu(0x1001, b"ip")
+            .with_pdu_session_container(PduSessionContainer::Downlink(information))
+            .encode()
+            .unwrap();
+        for (packet, borrowed) in [
+            (Packet::uplink(0x1001, 9, b"ip"), true),
+            (Packet::downlink(0x1001, 63, b"ip"), true),
+            (Packet::decode(&datagram).unwrap(), true),
+            (Packet::decode(&other).unwrap(), false),
+        ] {
+            let owned = packet.into_owned();
+            let Chain::Read { octets, .. } = &owned.extension_headers.0 else {
+                panic!("the headers became a list");
+            };
+            assert_eq!(octets.is_borrowed(), borrowed, "{owned:?}");
+        }
     }
 }
