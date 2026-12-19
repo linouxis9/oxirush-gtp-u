@@ -129,6 +129,29 @@ impl Shortcut {
             .unwrap_or(Target::Discard)
     }
 
+    /// This short-cut without the tunnels whose local TEIDs `taken` says
+    /// another short-cut took: the packets that it would send in one of
+    /// them are discarded.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    pub(crate) fn without(&self, taken: impl Fn(u32) -> bool) -> Self {
+        let kept = |target: &Target| match *target {
+            Target::Tunnel { index, .. }
+                if (self.tunnels.get(index)).is_some_and(|tunnel| taken(tunnel.local_teid)) =>
+            {
+                Target::Discard
+            }
+            target => target,
+        };
+        let mut uplink = FilterList::new();
+        for (filter, target) in self.uplink.entries() {
+            uplink.push(*filter, kept(target));
+        }
+        if let Some(target) = self.uplink.unmatched() {
+            uplink = uplink.otherwise(kept(target));
+        }
+        Self::new(self.local, self.tunnels.clone(), uplink)
+    }
+
     /// What both backends refuse, with
     /// [`InvalidInput`](io::ErrorKind::InvalidInput): no tunnel, a target of
     /// no tunnel, a QFI above 63.

@@ -503,8 +503,8 @@ impl RouteTable {
     /// Give the TUN of tunnel `key`, or the TUN that it is to have,
     /// short-cut `shortcut`, which [`Shortcut::check`] accepted: the
     /// downlink of each of its tunnels goes into the TUN, and its reader
-    /// classes the uplink. A TUN that had one of the tunnels loses its
-    /// whole short-cut.
+    /// classes the uplink. A TUN whose short-cut had one of the tunnels
+    /// keeps it without the tunnel, whose packets its reader discards.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     pub(super) fn shortcut(&self, key: SessionKey, shortcut: Shortcut) -> io::Result<()> {
         let mut routes = lock(&self.routes);
@@ -533,9 +533,19 @@ impl RouteTable {
             }
         }
         routes.end_shortcut(key);
-        for tunnel in &shortcut.tunnels {
-            if let Some(&other) = routes.carried.get(&tunnel.local_teid) {
-                routes.end_shortcut(other);
+        let taken = |teid| {
+            shortcut
+                .tunnels
+                .iter()
+                .any(|tunnel| tunnel.local_teid == teid)
+        };
+        let others: BTreeSet<SessionKey> = (shortcut.tunnels.iter())
+            .filter_map(|tunnel| routes.carried.get(&tunnel.local_teid).copied())
+            .collect();
+        for other in others {
+            if let Some(kept) = routes.shortcuts.get(&other) {
+                let kept = Arc::new(kept.without(taken));
+                routes.shortcuts.insert(other, kept);
             }
         }
         for tunnel in &shortcut.tunnels {

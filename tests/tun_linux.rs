@@ -1402,9 +1402,10 @@ async fn a_short_cut_that_the_endpoint_cannot_carry_is_refused() {
 }
 
 /// One TUN takes the downlink of a tunnel: a TUN given a tunnel of another's
-/// short-cut leaves that one its own tunnel alone, as a TUN without a
-/// short-cut. The claim stays while the tunnel is installed again with its
-/// TEID, and goes with the short-cut, with the tunnel, and with the TUN.
+/// short-cut leaves that one its short-cut without the tunnel, whose
+/// packets it discards. The claim stays while the tunnel is installed again
+/// with its TEID, and goes with the short-cut, with the tunnel, and with the
+/// TUN.
 #[tokio::test]
 #[ignore = "needs CAP_NET_ADMIN"]
 async fn a_tunnel_s_downlink_goes_to_the_tun_of_its_last_short_cut() {
@@ -1451,9 +1452,12 @@ async fn a_tunnel_s_downlink_goes_to_the_tun_of_its_last_short_cut() {
     reaches(Some("oxe1")).await;
     gnb.shortcut(2, 5, &of(b, remotes[2])).unwrap();
     reaches(Some("oxe2")).await;
-    // The first TUN lost its whole short-cut: its SIP goes in its own
-    // tunnel, with the tunnel's QFI.
+    // The first TUN keeps its short-cut without the shared tunnel: its SIP
+    // is discarded, and the rest of its UDP goes as before.
     application.send_to(b"INVITE", SIP).await.unwrap();
+    assert!(nothing_at(&peer).await);
+    assert_eq!(gnb.stats().tun_uplink_discards, 1);
+    application.send_to(b"data", SERVER).await.unwrap();
     let (teid, qfi, _) = uplink_at(&peer).await;
     assert_eq!((teid, qfi), (0x6001, Some(9)));
     // Installed again with its TEID, here with another QFI.

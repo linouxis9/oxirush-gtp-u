@@ -800,8 +800,11 @@ impl Endpoint {
     /// sends once the TUN routes. Until the TUN comes, the downlink of its
     /// tunnels goes where it went.
     ///
-    /// It replaces the TUN's short-cut at once. A TUN that had one of the
-    /// tunnels loses its whole short-cut. The short-cut lasts as long as the
+    /// It replaces the TUN's short-cut at once. A TUN whose short-cut had
+    /// one of the tunnels keeps it without that tunnel: its reader discards
+    /// what it would send in it, and counts it in
+    /// [`tun_uplink_discards`](crate::ReceiveStats::tun_uplink_discards),
+    /// until that TUN's next short-cut. The short-cut lasts as long as the
     /// tunnel: the endpoint has no `end_shortcut`, since the TUN's reader
     /// carries the TUN whether a backend short-cuts it or not, and
     /// [`Shortcut::one`] of the TUN's own tunnel gives the TUN that tunnel
