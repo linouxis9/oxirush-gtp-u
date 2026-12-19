@@ -96,55 +96,22 @@ fn main() {
     let mut buffer = Vec::<u8>::with_capacity(4096);
     let mut sum = 0_usize;
 
-    // The message written into `buffer` from where the octet `before` octets
-    // ahead of that start is on a cache line.
-    let mut encode = |packet: &Packet<'_>, before: usize| {
-        let start = buffer.as_ptr().wrapping_add(before).align_offset(LINE);
-        buffer.resize(start, 0);
-        let meter = Meter::start();
-        for _ in 0..iterations {
-            buffer.truncate(start);
-            black_box(packet).encode_into(&mut buffer).unwrap();
-            sum += black_box(&buffer).len();
-        }
-        meter.stop()
-    };
-    let decode = |octets: &[u8], sum: &mut usize| {
-        let meter = Meter::start();
-        for _ in 0..iterations {
-            let packet = Packet::decode(black_box(octets)).unwrap();
-            *sum += packet.teid as usize + packet.payload.len();
-        }
-        meter.stop()
-    };
+    // Each case is a function of its own, compiled apart from the others.
     let measured = match case.as_str() {
-        "encode-plain" => encode(&plain, 0),
-        "encode-container" => encode(&container, 0),
-        "encode-plain-aligned" => encode(&plain, plain_octets.len() - OCTETS_OF_PAYLOAD),
+        "encode-plain" => encode(&plain, 0, &mut buffer, iterations, &mut sum),
+        "encode-container" => encode(&container, 0, &mut buffer, iterations, &mut sum),
+        "encode-plain-aligned" => {
+            let before = plain_octets.len() - OCTETS_OF_PAYLOAD;
+            encode(&plain, before, &mut buffer, iterations, &mut sum)
+        }
         "encode-container-aligned" => {
-            encode(&container, container_octets.len() - OCTETS_OF_PAYLOAD)
+            let before = container_octets.len() - OCTETS_OF_PAYLOAD;
+            encode(&container, before, &mut buffer, iterations, &mut sum)
         }
-        "encode-container-in-place" => {
-            let header = Packet::uplink(TEID, QFI, &[][..]);
-            let mut in_place = room.clone();
-            let at = in_place.as_ptr().align_offset(LINE) + LINE;
-            let meter = Meter::start();
-            for _ in 0..iterations {
-                let headroom = &mut black_box(&mut in_place)[..at];
-                sum += header.encode_header(OCTETS_OF_PAYLOAD, headroom).unwrap();
-            }
-            meter.stop()
-        }
-        "decode-plain" => decode(&plain_octets, &mut sum),
-        "decode-container" => decode(&container_octets, &mut sum),
-        "decode-qfi" => {
-            let meter = Meter::start();
-            for _ in 0..iterations {
-                let packet = Packet::decode(black_box(&container_octets)).unwrap();
-                sum += usize::from(packet.qfi().unwrap());
-            }
-            meter.stop()
-        }
+        "encode-container-in-place" => encode_in_place(&mut room, iterations, &mut sum),
+        "decode-plain" => decode(&plain_octets, iterations, &mut sum),
+        "decode-container" => decode(&container_octets, iterations, &mut sum),
+        "decode-qfi" => decode_qfi(&container_octets, iterations, &mut sum),
         "round-trip" => round_trip(iterations, payload),
         _ => panic!("no case {case}"),
     };
@@ -157,6 +124,64 @@ fn main() {
         max_rss(),
     );
     black_box(sum);
+}
+
+/// `packet` written `iterations` times into `buffer`, from where the octet
+/// `before` octets ahead of that start is on a cache line.
+#[inline(never)]
+fn encode(
+    packet: &Packet<'_>,
+    before: usize,
+    buffer: &mut Vec<u8>,
+    iterations: u64,
+    sum: &mut usize,
+) -> Measured {
+    let start = buffer.as_ptr().wrapping_add(before).align_offset(LINE);
+    buffer.resize(start, 0);
+    let meter = Meter::start();
+    for _ in 0..iterations {
+        buffer.truncate(start);
+        black_box(packet).encode_into(buffer).unwrap();
+        *sum += black_box(&*buffer).len();
+    }
+    meter.stop()
+}
+
+/// The header of the uplink G-PDU written `iterations` times in front of
+/// the payload in `room`, which starts a line into it.
+#[inline(never)]
+fn encode_in_place(room: &mut [u8], iterations: u64, sum: &mut usize) -> Measured {
+    let header = Packet::uplink(TEID, QFI, &[][..]);
+    let at = room.as_ptr().align_offset(LINE) + LINE;
+    let meter = Meter::start();
+    for _ in 0..iterations {
+        let headroom = &mut black_box(&mut *room)[..at];
+        *sum += header.encode_header(OCTETS_OF_PAYLOAD, headroom).unwrap();
+    }
+    meter.stop()
+}
+
+/// `octets` decoded `iterations` times, and the TEID and the length of the
+/// payload read.
+#[inline(never)]
+fn decode(octets: &[u8], iterations: u64, sum: &mut usize) -> Measured {
+    let meter = Meter::start();
+    for _ in 0..iterations {
+        let packet = Packet::decode(black_box(octets)).unwrap();
+        *sum += packet.teid as usize + packet.payload.len();
+    }
+    meter.stop()
+}
+
+/// `octets` decoded `iterations` times, and the QFI read.
+#[inline(never)]
+fn decode_qfi(octets: &[u8], iterations: u64, sum: &mut usize) -> Measured {
+    let meter = Meter::start();
+    for _ in 0..iterations {
+        let packet = Packet::decode(black_box(octets)).unwrap();
+        *sum += usize::from(packet.qfi().unwrap());
+    }
+    meter.stop()
 }
 
 /// The time, the allocations and their octets from its start.
