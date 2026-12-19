@@ -130,11 +130,16 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   Supported Extension Headers Notification an Echo Request or a G-PDU.
 - `ebpf::Options` and `FastPath::load_with`: `steer_downlink`, on by
   default, attaches the program `steer` (XDP in driver mode) to an N3
-  interface whose driver runs it, never to a veth or loopback. While the
-  CPU that runs `decap` cannot keep up, `steer` hands each G-PDU of a
-  short-cut tunnel to one of two CPUs by the flow that it carries, and
-  `decap` runs there: the downlink of one UPF is no longer bounded by the
-  CPU of the queue that it arrives on. A thread of the loader turns it on
+  interface whose driver runs it, never to a veth or loopback. It
+  decapsulates there the G-PDUs of the short-cut tunnels to the
+  interface's own Ethernet address, and names their TUN in their metadata
+  for `decap`: Linux merges the TCP segments of a flow (GRO) before the
+  TUN. A driver without room for metadata (ENA, gve, netvsc, vmxnet3), and
+  a TAP's tunnel, keep the G-PDU whole, for `decap`. While the CPU that
+  runs `decap` cannot keep up, `steer` hands each G-PDU of a short-cut
+  tunnel to one of two CPUs by the flow that it carries: the downlink of
+  one UPF is no longer bounded by the CPU of the queue that it arrives
+  on. A thread of the loader turns that on
   from the second second in a row in which that CPU runs out of its time
   or budget for the card (`time_squeeze`) or is 80 % busy in interrupts and
   softirqs, and off from the fifth second in a row in which the downlink is

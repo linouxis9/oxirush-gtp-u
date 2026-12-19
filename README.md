@@ -857,15 +857,22 @@ The G-PDUs of one UPF share their addresses and ports, so N3 takes them on
 one queue, and the CPU of that queue decapsulates all of them: without
 help, one CPU bounds the downlink of one UPF. Where N3's driver runs XDP in
 driver mode (virtio_net or a network card, never a veth or loopback),
-`load` attaches the program `steer` to it. While the CPU that receives N3
-cannot keep up, `steer` hands each G-PDU to one of two CPUs by the flow
-that it carries, and `decap` runs there. A thread of the loader turns it on
+`load` attaches the program `steer` to it. `steer` decapsulates there the
+G-PDUs of the short-cut tunnels to N3's own Ethernet address, by the rules
+of `decap`, and names their TUN in their metadata, which `decap` reads:
+Linux then merges the TCP segments of a flow (GRO) before the TUN, as it
+merges those that a network card receives, and the UE's TCP stack takes
+one large segment where it took many. A driver that gives XDP no room for
+metadata (ENA, gve, netvsc, vmxnet3) keeps the G-PDU whole, for `decap`,
+and so does a TAP's tunnel. While the CPU that receives N3 cannot keep up,
+`steer` also hands each G-PDU to one of two CPUs by the flow that it
+carries, where Linux makes its sk_buff. A thread of the loader turns that on
 from the second second in a row in which that CPU runs out of its time or
 budget for the card (`time_squeeze` of `/proc/net/softnet_stat`), as it
 does near its limit, or spends 80 % of the second in interrupts and
 softirqs, as it does far past it. It turns it off from the fifth second in
 a row in which the downlink is under 0.85 of the highest rate that one CPU
-carried before. Below that load `steer` passes every frame, since steering
+carried before. Below that load `steer` steers nothing, since steering
 would cost two to four times the CPU per packet there.
 `FastPathStats::steered_seconds` and `steering_turns` say what it did, and
 `FastPath::load_with` with `Options::steer_downlink` off attaches no
@@ -1429,11 +1436,12 @@ What `-P` spreads on the fast path:
 - Uplink: each stream's thread sends through the TUN and runs `uplink` on
   its own CPU; the stage spreads the streams' `encap` over the process's
   CPUs by RPS.
-- Downlink: the G-PDUs of one UPF arrive on one queue of N3, so `decap`
-  runs on that queue's CPU for every stream; after it, the TUN spreads the
-  streams by RPS. Without `steer`, one CPU bounds the downlink of one UPF,
-  whatever `-P`. Where N3's driver runs XDP, `steer` spreads it over two
-  CPUs while that CPU cannot keep up
+- Downlink: the G-PDUs of one UPF arrive on one queue of N3, so they are
+  decapsulated on that queue's CPU for every stream; after it, the TUN
+  spreads the streams by RPS. Without `steer`, one CPU bounds the downlink
+  of one UPF, whatever `-P`. Where N3's driver runs XDP, `steer`
+  decapsulates there, so that Linux merges each stream's segments (GRO),
+  and spreads the G-PDUs over two CPUs while that CPU cannot keep up
   ([Carry the tunnel in the kernel](#carry-the-tunnel-in-the-kernel)).
 
 `ebpf::BoundSockets::spread` runs iperf3 through several UEs at once: its

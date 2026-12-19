@@ -641,6 +641,53 @@ fn decap_hands_a_tap_the_frame_of_its_tunnel() {
     });
 }
 
+/// `steer` leaves the G-PDU of a TAP's tunnel whole, for `decap`, and
+/// steers it while the steering is on.
+#[test]
+#[ignore = "needs root"]
+fn steer_leaves_a_tap_s_g_pdu_whole() {
+    crate::bounded(|| {
+        let (fast_path, port, _runtime) = tap_fast_path();
+        let all = FilterList::new().otherwise(To::Tunnel {
+            index: 0,
+            qfi: None,
+        });
+        fast_path.shortcut(port.index(), &shortcut(all)).unwrap();
+        let fd = {
+            let mut ebpf = lock(&fast_path.inner.programs);
+            let cpus = ebpf.map_mut("CPUS").unwrap();
+            let mut cpus: CpuMap<&mut MapData> = CpuMap::try_from(cpus).unwrap();
+            cpus.set(0, CPU_QUEUE, None, 0).unwrap();
+            let list = ebpf.map_mut("TARGETS").unwrap();
+            let mut list: Array<&mut MapData, u32> = Array::try_from(list).unwrap();
+            list.set(1, 0, 0).unwrap();
+            list.set(0, 1, 0).unwrap();
+            // A test run receives its frame on loopback, of index 1, and
+            // `g_pdu_of` sends it to all zeros.
+            decapsulate_to(&mut ebpf, 1, [0; 6]).unwrap();
+            let steer = xdp(&mut ebpf, "steer").unwrap();
+            steer.fd().unwrap().as_fd().as_raw_fd()
+        };
+        let packet = ipv4(
+            [192, 0, 2, 1],
+            [10, 45, 0, 2],
+            17,
+            0,
+            0,
+            &transport(17, [53, 4000], 0),
+        );
+        let frame = [&MACS[0][..], &MACS[1], &[0x08, 0x00], &packet].concat();
+        let g_pdu = g_pdu_of(1, &frame);
+        const XDP_PASS: u32 = 2;
+        const XDP_REDIRECT: u32 = 4;
+        for (on, verdict) in [(false, XDP_PASS), (true, XDP_REDIRECT)] {
+            set_steering(&fast_path.inner, on).unwrap();
+            assert_eq!(test_run(fd, &g_pdu), (verdict, g_pdu.clone()));
+        }
+        assert_eq!(fast_path.stats().downlink_packets, 0);
+    });
+}
+
 /// More than 11 tunnels, or more than 32 filters of the uplink, are left
 /// to userspace; filters of the downlink alone do not count.
 #[test]

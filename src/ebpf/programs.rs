@@ -20,7 +20,7 @@ use aya_ebpf::bindings::{
 };
 use aya_ebpf::helpers::{
     bpf_redirect, bpf_redirect_neigh, bpf_set_hash, bpf_skb_change_head, bpf_skb_change_type,
-    bpf_skb_vlan_pop,
+    bpf_skb_vlan_pop, bpf_xdp_adjust_head, bpf_xdp_adjust_meta,
 };
 use aya_ebpf::bindings::xdp_action::XDP_PASS;
 use aya_ebpf::macros::{classifier, map, xdp};
@@ -148,9 +148,18 @@ static CPUS: CpuMap = CpuMap::with_max_entries(1, 0);
 #[map]
 static TARGETS: Array<u32> = Array::with_max_entries(1, 0);
 
-/// 1 while `steer` steers; with 0 it passes every frame. The loader turns
-/// it on when the CPU that runs `decap` is busy, and off when the downlink
-/// is back to half of the rate at which it turned it on.
+/// The Ethernet address of each N3 interface that `steer` is on, by its
+/// index, in the first six of eight octets: `steer` decapsulates only a
+/// frame to that address. A frame for another host's address, which a
+/// promiscuous interface receives, goes on to `decap`, which leaves it to
+/// Linux.
+#[map]
+static N3_ADDRESSES: HashMap<u32, [u8; 8]> = HashMap::with_max_entries(64, 0);
+
+/// 1 while `steer` steers; with 0, what it decapsulates goes on on the CPU
+/// that received it, and what it does not passes. The loader turns it on
+/// when the CPU that runs `decap` is busy, and off when the downlink is
+/// back to half of the rate at which it turned it on.
 #[map]
 static STEERING: Array<u32> = Array::with_max_entries(1, 0);
 
@@ -170,6 +179,15 @@ static FAR: Global<u32> = Global::new(0);
 /// The first two octets of the source address that `decap` gives a packet
 /// that it sends through the stage, before the TUN's index.
 const MERGED: [u8; 2] = [0x02, 0x00];
+
+/// What `steer` writes before a packet that it decapsulated (XDP metadata):
+/// [`DECAPSULATED`], the TUN's index and the hash of the inner packet's
+/// flow, three words in the host's order. GRO merges only packets whose
+/// metadata are the same, so the flows of two TUNs stay apart; `decap`
+/// then hands the packet to its TUN.
+const META: usize = 12;
+/// The first word of the metadata of a packet that `steer` decapsulated.
+const DECAPSULATED: u32 = 0x4f58_4755;
 
 /// State `number`.
 #[inline(always)]
@@ -589,6 +607,19 @@ fn send(ctx: &TcContext, state: &TunState, target: Target, mark: u32, frames: bo
 pub fn decap(ctx: TcContext) -> i32 {
     let skb = ctx.skb.skb;
     let pass = NEXT;
+    // A packet that `steer` decapsulated, merged or not, goes to its TUN.
+    // SAFETY: the context is this program's packet.
+    let meta = unsafe { (*skb).data_meta } as usize;
+    if meta + META <= ctx.data() {
+        // SAFETY: within the packet's metadata, as the verifier checks by the
+        // comparison above.
+        let [mark, tun, hash] = unsafe { *(meta as *const [u32; 3]) };
+        if mark == DECAPSULATED {
+            // SAFETY: helpers.
+            unsafe { bpf_set_hash(skb, hash) };
+            return unsafe { bpf_redirect(tun, u64::from(BPF_F_INGRESS)) as i32 };
+        }
+    }
     // SAFETY: the context is this program's packet.
     let (protocol, segments, kind, vlan) =
         unsafe { ((*skb).protocol, (*skb).gso_segs, (*skb).pkt_type, (*skb).vlan_present) };
@@ -612,131 +643,15 @@ pub fn decap(ctx: TcContext) -> i32 {
     let Some((gtp, tun)) = short_cut(&ctx, ETH) else {
         return pass;
     };
-    let Some(h) = at::<{ ETH + IP + UDP + 8 + IP }>(&ctx, 0) else {
+    let Some((total, outer)) = outer_rules(&ctx, ctx.len()) else {
         return pass;
     };
-    let (ip, udp, g) = (ETH, ETH + IP, ETH + IP + UDP);
-    // A message that is not as long as its header says goes to userspace,
-    // whose decoder reports it.
-    let datagram = u32::from(h[udp + 4]) << 8 | u32::from(h[udp + 5]);
-    let message = u32::from(h[g + GTP_LENGTH]) << 8 | u32::from(h[g + GTP_LENGTH + 1]);
-    if message + 8 + UDP as u32 != datagram {
-        return pass;
-    }
-    // Linux checks the IPv4 header before it delivers a datagram (ip_rcv),
-    // and a G-PDU that fails these checks goes to Linux, which drops it: the
-    // header's checksum, and a total length that the frame holds and that is
-    // the UDP datagram's. The UDP checksum cannot be checked here: a TCX
-    // program is not told whether Linux checked it, and a G-PDU from a
-    // socket of this host may still have its checksum to complete.
-    let mut sum = 0u32;
-    let mut word = ip;
-    while word < ip + IP {
-        sum += (u32::from(h[word]) << 8) | u32::from(h[word + 1]);
-        word += 2;
-    }
-    sum = (sum & 0xffff) + (sum >> 16);
-    sum = (sum & 0xffff) + (sum >> 16);
-    let total = u32::from(h[ip + 2]) << 8 | u32::from(h[ip + 3]);
-    if sum != 0xffff || total != IP as u32 + datagram || ETH as u32 + total > ctx.len() {
-        return pass;
-    }
     if tun & FRAMES != 0 {
         return decap_frame(&ctx, IP + UDP + gtp, total, tun & !FRAMES);
     }
-
-    // These inner packets stay in userspace, which hands them to the TUN and
-    // to the callers of the endpoint that wait for them:
-    // - an ICMP or ICMPv6 Echo Reply, for a caller that pings through the
-    //   endpoint, and every fragment of an ICMP or ICMPv6 message, which
-    //   userspace reassembles to read;
-    // - an IPv6 Router Solicitation or Advertisement, for a caller that asks
-    //   for a prefix;
-    // - an IPv6 packet with an extension header, behind which one of these
-    //   may be, and a fragment of a packet that begins with one.
     let size = IP + UDP + gtp;
-    let Some(inner) = at::<IP>(&ctx, ETH + size) else {
+    let Some((ipv4, tcp, marked)) = inner_rules(&ctx, ETH + size, outer) else {
         return pass;
-    };
-    // The G-PDU's ECN field, which goes down to the inner packet as RFC 6040
-    // §4.2 has it: Congestion Experienced to one that is ECN-capable, and
-    // ECT(1) to one that is ECT(0). An inner packet that is not
-    // ECN-capable, Not-ECT, under CE goes to userspace, which drops it,
-    // counts it and says so once for its tunnel.
-    let outer = h[ip + 1] & 0b11;
-    let congested = outer == 0b11;
-    // The ECN field that an inner packet of field `ecn` takes.
-    let down = |ecn: u8| match (outer, ecn) {
-        (0b11, _) => 0b11,
-        (0b01, 0b10) => 0b01,
-        _ => ecn,
-    };
-    // The first two octets of an inner packet whose ECN field changes, and
-    // its second octet with the new field.
-    let (flags, tcp, marked) = match inner[0] >> 4 {
-        4 => {
-            let header = usize::from(inner[0] & 0x0f) * 4;
-            let protocol = inner[9];
-            let fragment = (u16::from(inner[6]) << 8 | u16::from(inner[7])) & 0x3fff;
-            if protocol == IPPROTO_ICMP
-                && (fragment != 0
-                    || at::<1>(&ctx, ETH + size + header).is_none_or(|kind| kind[0] == 0))
-            {
-                return pass;
-            }
-            let total = u32::from(inner[2]) << 8 | u32::from(inner[3]);
-            let segment = total.saturating_sub(header as u32);
-            let tcp = protocol == IPPROTO_TCP
-                && fragment == 0
-                && has_payload(&ctx, ETH + size + header, segment);
-            // The ECN field, the last two bits of the TOS octet.
-            let ecn = inner[1] & 0b11;
-            if congested && ecn == 0 {
-                return pass;
-            }
-            let left = down(ecn);
-            let marked = (left != ecn).then_some(([inner[0], inner[1]], inner[1] & !0b11 | left));
-            (BPF_F_ADJ_ROOM_DECAP_L3_IPV4, tcp, marked)
-        }
-        6 => {
-            let protocol = inner[6];
-            // Hop-by-Hop Options, Routing, Fragment, Destination Options
-            // (RFC 8200 §4).
-            let extension = |next: u8| matches!(next, 0 | 43 | 44 | 60);
-            match protocol {
-                // Every fragment names in its Fragment header the first
-                // header of the packet that it is a part of (RFC 8200 §4.5).
-                44 => {
-                    let next = at::<1>(&ctx, ETH + size + IPV6);
-                    if next.is_none_or(|next| next[0] == IPPROTO_ICMPV6 || extension(next[0])) {
-                        return pass;
-                    }
-                }
-                next if extension(next) => return pass,
-                IPPROTO_ICMPV6 => {
-                    // Echo Reply, Router Solicitation and Advertisement
-                    // (RFC 4443 §4.2, RFC 4861 §4.1 and §4.2).
-                    let kind = at::<1>(&ctx, ETH + size + IPV6);
-                    if kind.is_none_or(|kind| matches!(kind[0], 129 | 133 | 134)) {
-                        return pass;
-                    }
-                }
-                _ => {}
-            }
-            let segment = u32::from(inner[4]) << 8 | u32::from(inner[5]);
-            let tcp = protocol == IPPROTO_TCP && has_payload(&ctx, ETH + size + IPV6, segment);
-            // The ECN field, the last two bits of the traffic class: the
-            // fifth and sixth bits of the second octet.
-            let ecn = inner[1] >> 4 & 0b11;
-            if congested && ecn == 0 {
-                return pass;
-            }
-            let left = down(ecn);
-            let second = inner[1] & !(0b11 << 4) | left << 4;
-            let marked = (left != ecn).then_some(([inner[0], inner[1]], second));
-            (BPF_F_ADJ_ROOM_DECAP_L3_IPV6, tcp, marked)
-        }
-        _ => return pass,
     };
     // The hash of the inner packet's flow, for the RPS of the TUN: Linux
     // would otherwise run its flow dissector for it on this CPU, which
@@ -744,7 +659,6 @@ pub fn decap(ctx: TcContext) -> i32 {
     let Some(hash) = flow_hash(&ctx, ETH + size) else {
         return pass;
     };
-    let ipv4 = flags == BPF_F_ADJ_ROOM_DECAP_L3_IPV4;
     if let Some(([first, second], changed)) = marked {
         // An IPv4 header's checksum follows its TOS octet, and the sum of
         // the header, which a network card's sum of the packet counts, is
@@ -763,7 +677,11 @@ pub fn decap(ctx: TcContext) -> i32 {
             return pass;
         }
     }
-    let flags = u64::from(flags);
+    let flags = u64::from(if ipv4 {
+        BPF_F_ADJ_ROOM_DECAP_L3_IPV4
+    } else {
+        BPF_F_ADJ_ROOM_DECAP_L3_IPV6
+    });
     if ctx
         .adjust_room(-(size as i32), BPF_ADJ_ROOM_MAC, flags)
         .is_err()
@@ -856,14 +774,149 @@ pub fn deliver(ctx: TcContext) -> i32 {
     unsafe { bpf_redirect(tun, u64::from(BPF_F_INGRESS)) as i32 }
 }
 
+/// The rules of `decap` and `steer` for the IPv4, UDP and GTP-U headers of
+/// the G-PDU at `ETH`, in a frame of `length` octets: the IPv4 total length,
+/// and the G-PDU's ECN field. `None` for a
+/// G-PDU that goes on to Linux: a message that is not as long as its header
+/// says, whose decoder in userspace reports it, and a G-PDU that fails the
+/// checks that Linux makes of an IPv4 header before it delivers a datagram
+/// (ip_rcv), which Linux then drops: the header's checksum, and a total
+/// length that the frame holds and that is the UDP datagram's. The UDP
+/// checksum is not checked: a TCX program is not told whether Linux
+/// checked it, and a G-PDU from a socket of this host may still have its
+/// checksum to complete.
+#[inline(always)]
+fn outer_rules(ctx: &impl Linear, length: u32) -> Option<(u32, u8)> {
+    let h = at::<{ ETH + IP + UDP + 8 }>(ctx, 0)?;
+    let (ip, udp, g) = (ETH, ETH + IP, ETH + IP + UDP);
+    let datagram = u32::from(h[udp + 4]) << 8 | u32::from(h[udp + 5]);
+    let message = u32::from(h[g + GTP_LENGTH]) << 8 | u32::from(h[g + GTP_LENGTH + 1]);
+    if message + 8 + UDP as u32 != datagram {
+        return None;
+    }
+    let mut sum = 0u32;
+    let mut word = ip;
+    while word < ip + IP {
+        sum += (u32::from(h[word]) << 8) | u32::from(h[word + 1]);
+        word += 2;
+    }
+    sum = (sum & 0xffff) + (sum >> 16);
+    sum = (sum & 0xffff) + (sum >> 16);
+    let total = u32::from(h[ip + 2]) << 8 | u32::from(h[ip + 3]);
+    if sum != 0xffff || total != IP as u32 + datagram || ETH as u32 + total > length {
+        return None;
+    }
+    Some((total, h[ip + 1] & 0b11))
+}
+
+/// The rules of `decap` and `steer` for the inner packet at `offset` of a
+/// G-PDU of ECN field `outer`: whether it is IPv4, whether it is a TCP
+/// segment with a payload, and, where its ECN field changes, the first two
+/// octets of its header and its new second octet. The G-PDU's ECN field
+/// goes down to the inner packet as RFC 6040 §4.2 has it: Congestion
+/// Experienced to one that is ECN-capable, and ECT(1) to one that is
+/// ECT(0). `None` for a packet that stays in
+/// userspace, which hands it to the TUN and to the callers of the endpoint
+/// that wait for it:
+/// - an ICMP or ICMPv6 Echo Reply, for a caller that pings through the
+///   endpoint, and every fragment of an ICMP or ICMPv6 message, which
+///   userspace reassembles to read;
+/// - an IPv6 Router Solicitation or Advertisement, for a caller that asks
+///   for a prefix;
+/// - an IPv6 packet with an extension header, behind which one of these
+///   may be, and a fragment of a packet that begins with one;
+/// - under Congestion Experienced, an inner packet that is not
+///   ECN-capable, Not-ECT, which userspace drops, counts and reports once
+///   for its tunnel (RFC 6040 §4.2).
+#[inline(always)]
+fn inner_rules(
+    ctx: &impl Linear,
+    offset: usize,
+    outer: u8,
+) -> Option<(bool, bool, Option<([u8; 2], u8)>)> {
+    let inner = at::<IP>(ctx, offset)?;
+    let congested = outer == 0b11;
+    // The ECN field that an inner packet of field `ecn` takes.
+    let down = |ecn: u8| match (outer, ecn) {
+        (0b11, _) => 0b11,
+        (0b01, 0b10) => 0b01,
+        _ => ecn,
+    };
+    match inner[0] >> 4 {
+        4 => {
+            let header = usize::from(inner[0] & 0x0f) * 4;
+            let protocol = inner[9];
+            let fragment = (u16::from(inner[6]) << 8 | u16::from(inner[7])) & 0x3fff;
+            if protocol == IPPROTO_ICMP
+                && (fragment != 0
+                    || at::<1>(ctx, offset + header).is_none_or(|kind| kind[0] == 0))
+            {
+                return None;
+            }
+            let total = u32::from(inner[2]) << 8 | u32::from(inner[3]);
+            let segment = total.saturating_sub(header as u32);
+            let tcp = protocol == IPPROTO_TCP
+                && fragment == 0
+                && has_payload(ctx, offset + header, segment);
+            // The ECN field, the last two bits of the TOS octet.
+            let ecn = inner[1] & 0b11;
+            if congested && ecn == 0 {
+                return None;
+            }
+            let left = down(ecn);
+            let marked = (left != ecn).then_some(([inner[0], inner[1]], inner[1] & !0b11 | left));
+            Some((true, tcp, marked))
+        }
+        6 => {
+            let protocol = inner[6];
+            // Hop-by-Hop Options, Routing, Fragment, Destination Options
+            // (RFC 8200 §4).
+            let extension = |next: u8| matches!(next, 0 | 43 | 44 | 60);
+            match protocol {
+                // Every fragment names in its Fragment header the first
+                // header of the packet that it is a part of (RFC 8200 §4.5).
+                44 => {
+                    let next = at::<1>(ctx, offset + IPV6);
+                    if next.is_none_or(|next| next[0] == IPPROTO_ICMPV6 || extension(next[0])) {
+                        return None;
+                    }
+                }
+                next if extension(next) => return None,
+                IPPROTO_ICMPV6 => {
+                    // Echo Reply, Router Solicitation and Advertisement
+                    // (RFC 4443 §4.2, RFC 4861 §4.1 and §4.2).
+                    let kind = at::<1>(ctx, offset + IPV6);
+                    if kind.is_none_or(|kind| matches!(kind[0], 129 | 133 | 134)) {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+            let segment = u32::from(inner[4]) << 8 | u32::from(inner[5]);
+            let tcp = protocol == IPPROTO_TCP && has_payload(ctx, offset + IPV6, segment);
+            // The ECN field, the last two bits of the traffic class: the
+            // fifth and sixth bits of the second octet.
+            let ecn = inner[1] >> 4 & 0b11;
+            if congested && ecn == 0 {
+                return None;
+            }
+            let left = down(ecn);
+            let second = inner[1] & !(0b11 << 4) | left << 4;
+            let marked = (left != ecn).then_some(([inner[0], inner[1]], second));
+            Some((false, tcp, marked))
+        }
+        _ => None,
+    }
+}
+
 /// The G-PDU whose IPv4 header starts at `ip`: the length of its GTP-U
 /// header, and the key of its tunnel in `DOWNLINKS`. These are the rules of
 /// `decap` and `steer`: an IPv4 header without options, of a UDP
 /// datagram that is not a fragment, to the GTP-U port; version 1, GTP, a
 /// G-PDU. With any of the E, S and PN flags the three optional fields are
 /// present; the only extension header taken is one PDU Session Container
-/// of one word, which no other follows. `decap` checks the lengths and the
-/// checksum besides.
+/// of one word, which no other follows. [`outer_rules`] checks the lengths
+/// and the checksum besides.
 #[inline(always)]
 fn g_pdu(ctx: &impl Linear, ip: usize) -> Option<(usize, DownlinkKey)> {
     let h = at::<{ IP + UDP + GTP_EXTENSION + 4 }>(ctx, ip)?;
@@ -1265,40 +1318,26 @@ fn frame_hash(ctx: &impl Linear, frame: usize) -> Option<u32> {
     Some((hash ^ hash >> 16) | 1)
 }
 
-/// XDP on an N3 interface: the G-PDUs of the short-cut tunnels go to the
-/// CPU of the flow that they carry, of those in `TARGETS`, where Linux
-/// makes their sk_buff and `decap` runs. What it does not take passes. It
-/// reads the headers alone, in the first buffer of a frame: an interface
-/// whose MTU takes several buffers a frame runs it too.
+/// XDP on an N3 interface: the G-PDUs of the short-cut tunnels to the
+/// interface's own address lose their IPv4, UDP and GTP-U headers here, by
+/// the rules of `decap`, and their metadata name their TUN
+/// (`DECAPSULATED`). Linux then makes the sk_buff of the inner packet and
+/// merges the TCP segments of a flow (GRO) on the CPU that received them,
+/// or, while `STEERING` is on, on the CPU of the flow that they carry, of
+/// those in `TARGETS` (a cpumap): the G-PDUs of a UPF share their
+/// addresses and ports, so a network card puts them on one queue. `decap`
+/// hands each to its TUN. A TAP's frame keeps its G-PDU, for `decap`, and
+/// is steered alike. What it does not take passes. It reads the headers
+/// alone, in the first buffer of a frame: a G-PDU that does not fit there
+/// passes, for `decap`.
 #[xdp(frags)]
 pub fn steer(ctx: XdpContext) -> u32 {
+    let Some(hash) = decapsulate(&ctx) else {
+        return XDP_PASS;
+    };
     if STEERING.get(0) != Some(&1) {
         return XDP_PASS;
     }
-    let Some(ethernet) = at::<ETH>(&ctx, 0) else {
-        return XDP_PASS;
-    };
-    if ethernet[12..14] != ETH_P_IP.to_be_bytes() {
-        return XDP_PASS;
-    }
-    // Whether it is the TUN's is for `decap` to say: a G-PDU steered
-    // amiss goes to another CPU, and no further.
-    let Some((gtp, key)) = g_pdu(&ctx, ETH) else {
-        return XDP_PASS;
-    };
-    let Some(number) = DOWNLINKS.get_ptr(&key) else {
-        return XDP_PASS;
-    };
-    let inner = ETH + IP + UDP + gtp;
-    // SAFETY: a map value, valid for this run of the program.
-    let hash = if unsafe { *number } & FRAMES == 0 {
-        flow_hash(&ctx, inner)
-    } else {
-        frame_hash(&ctx, inner)
-    };
-    let Some(hash) = hash else {
-        return XDP_PASS;
-    };
     let Some(&count) = TARGETS.get(0) else {
         return XDP_PASS;
     };
@@ -1309,6 +1348,90 @@ pub fn steer(ctx: XdpContext) -> u32 {
         Some(&cpu) if count > 0 => CPUS.redirect(cpu, u64::from(XDP_PASS)).unwrap_or(XDP_PASS),
         _ => XDP_PASS,
     }
+}
+
+/// Decapsulate the frame of `ctx` where it is a G-PDU of IP that `decap`
+/// would deliver: its inner packet with an Ethernet header whose
+/// destination address is all zeros, which Linux drops where `decap` does
+/// not take it, and the metadata that name its TUN. A driver that gives XDP
+/// no room for metadata, as ENA, gve, netvsc and vmxnet3, keeps the G-PDU
+/// whole, for `decap`, and so does a TAP's tunnel. The hash of the flow
+/// that the G-PDU carries, or `None` for a frame that is not such a G-PDU.
+#[inline(always)]
+fn decapsulate(ctx: &XdpContext) -> Option<u32> {
+    let ethernet = at::<ETH>(ctx, 0)?;
+    // A frame of a VLAN has another type, and one to a group or to another
+    // host's address goes on as it came.
+    if ethernet[12..14] != ETH_P_IP.to_be_bytes() {
+        return None;
+    }
+    let address = N3_ADDRESSES.get_ptr(&(ctx.ingress_ifindex() as u32))?;
+    // SAFETY: a map value, valid for this run of the program.
+    let address = unsafe { &*address };
+    if ethernet[..6] != address[..6] {
+        return None;
+    }
+    let (gtp, tun) = short_cut(ctx, ETH)?;
+    let length = (ctx.data_end() - ctx.data()) as u32;
+    let (_, outer) = outer_rules(ctx, length)?;
+    let size = IP + UDP + gtp;
+    if tun & FRAMES != 0 {
+        return frame_hash(ctx, ETH + size);
+    }
+    let (ipv4, _, marked) = inner_rules(ctx, ETH + size, outer)?;
+    let hash = flow_hash(ctx, ETH + size)?;
+    // SAFETY: a helper on this program's frame.
+    if unsafe { bpf_xdp_adjust_meta(ctx.ctx, -(META as i32)) } != 0 {
+        return Some(hash);
+    }
+    let meta = ctx.metadata();
+    if meta + META > ctx.data() {
+        // SAFETY: a helper on this program's frame, which takes back the
+        // metadata that it gave.
+        unsafe { bpf_xdp_adjust_meta(ctx.ctx, META as i32) };
+        return Some(hash);
+    }
+    // SAFETY: within the frame's metadata, as the verifier checks above.
+    unsafe { *(meta as *mut [u32; 3]) = [DECAPSULATED, tun, hash] };
+    // SAFETY: a helper on this program's frame, which moves the metadata
+    // with its start.
+    if unsafe { bpf_xdp_adjust_head(ctx.ctx, size as i32) } != 0 {
+        // SAFETY: as above.
+        unsafe { bpf_xdp_adjust_meta(ctx.ctx, META as i32) };
+        return Some(hash);
+    }
+    let start = ctx.data();
+    // Never: `inner_rules` read the inner header within the frame. The
+    // verifier asks for the check.
+    if start + ETH + IP > ctx.data_end() {
+        return None;
+    }
+    let [a, b, c, d] = tun.to_be_bytes();
+    let [e, f] = if ipv4 {
+        ETH_P_IP.to_be_bytes()
+    } else {
+        ETH_P_IPV6.to_be_bytes()
+    };
+    let header = [0, 0, 0, 0, 0, 0, MERGED[0], MERGED[1], a, b, c, d, e, f];
+    // SAFETY: within the frame, as the verifier checks above.
+    unsafe { *(start as *mut [u8; ETH]) = header };
+    if let Some(([first, second], changed)) = marked {
+        // SAFETY: as above.
+        let inner = unsafe { &mut *((start + ETH) as *mut [u8; IP]) };
+        inner[1] = changed;
+        if ipv4 {
+            // The header's checksum, as RFC 1624 updates it for one word.
+            let old = u32::from(u16::from_be_bytes([first, second]));
+            let new = u32::from(u16::from_be_bytes([first, inner[1]]));
+            let checksum = u32::from(u16::from_be_bytes([inner[10], inner[11]]));
+            let mut sum = (!checksum & 0xffff) + (!old & 0xffff) + new;
+            sum = (sum & 0xffff) + (sum >> 16);
+            sum = (sum & 0xffff) + (sum >> 16);
+            [inner[10], inner[11]] = (!(sum as u16)).to_be_bytes();
+        }
+    }
+    count(DOWNLINK_PACKETS);
+    Some(hash)
 }
 
 #[panic_handler]

@@ -79,7 +79,8 @@
 //!   where the socket's has one: IPv4 allows it, and TS 29.281 §4.4.2.0
 //!   asks for a checksum over IPv6 only.
 //! - `decap`, at the ingress of the N3 interface, delivers the G-PDUs of
-//!   short-cut tunnels to their TUN. It checks their IPv4 header as Linux
+//!   short-cut tunnels to their TUN, and the packets that `steer`
+//!   decapsulated, by their metadata. It checks their IPv4 header as Linux
 //!   does before it delivers a datagram, its checksum and its total length,
 //!   and leaves to Linux one that Linux drops. It leaves to Linux a frame
 //!   for another host's address, which a promiscuous interface receives,
@@ -110,17 +111,25 @@
 //!   `…:02` and no ARP, so that no frame of their own is taken for one of
 //!   `decap`.
 //! - `steer`, XDP in driver mode on an N3 interface whose driver runs it,
-//!   hands each G-PDU of a short-cut tunnel to a CPU by the flow that it
-//!   carries (a cpumap) while the CPU that runs `decap` does not keep up:
-//!   Linux makes its sk_buff there, and `decap` runs there. The G-PDUs of a
-//!   UPF share their addresses and ports, so a network card puts them on one
-//!   queue, whose CPU would otherwise run `decap` for all of them. It takes
-//!   them by the rules of `decap`, and picks the CPU by the hash that `decap`
+//!   decapsulates each G-PDU of a short-cut tunnel to the interface's own
+//!   address by the rules of `decap`, marks its inner packet as `decap`
+//!   does, and leaves that packet behind an Ethernet header whose
+//!   destination address is all zeros, after metadata that name its TUN.
+//!   Linux makes the packet's sk_buff, and merges the TCP segments of a
+//!   flow (GRO) where a network card receives them: the UE's TCP stack then
+//!   takes one large segment where it took many, without the stage. A
+//!   driver that gives XDP no room for metadata, as ENA, gve, netvsc and
+//!   vmxnet3, keeps the G-PDU whole, for `decap`. While the CPU that runs
+//!   `decap` does not keep up, `steer` hands each G-PDU to a CPU by the
+//!   flow that it carries (a cpumap), where Linux makes its sk_buff and
+//!   `decap` runs. The G-PDUs of a UPF share their addresses and ports, so
+//!   a network card puts them on one queue, whose CPU would otherwise run
+//!   `decap` for all of them. `steer` picks the CPU by the hash that `decap`
 //!   gives the packet, among two CPUs after the first of N3's receive
-//!   interrupts, as RPS picks one. A thread of the loader turns it on and off
-//!   once a second ([`Options::steer_downlink`]). A veth, whose XDP in driver
-//!   mode would lose the partial checksums of the packets of this host, and an
-//!   interface without a driver, as loopback, have no `steer`.
+//!   interrupts, as RPS picks one. A thread of the loader turns that on and
+//!   off once a second ([`Options::steer_downlink`]). A veth, whose XDP in
+//!   driver mode would lose the partial checksums of the packets of this
+//!   host, and an interface without a driver, as loopback, have no `steer`.
 //!
 //! The N3 interface of a tunnel is the one Linux routes it through, from the
 //! endpoint's address to the peer's: the loopback interface for a peer on the
@@ -311,8 +320,12 @@ pub struct Options {
     /// that the G-PDUs of a UPF arrive on, runs `decap` for all of that
     /// UPF's downlink. On by default.
     ///
-    /// `steer` stays attached, and passes every frame until the CPU that
-    /// runs `decap` cannot keep up in two seconds in a row: it runs out of
+    /// `steer` stays attached, and decapsulates there the G-PDUs of the
+    /// short-cut tunnels to the interface's own address, for `decap`, where
+    /// the driver gives XDP room for metadata: Linux then merges the TCP
+    /// segments of a flow (GRO) where it receives them. It steers nothing
+    /// until the CPU that runs `decap` cannot keep up in two seconds in a
+    /// row: it runs out of
     /// its time or budget for the network card (`time_squeeze` of
     /// `/proc/net/softnet_stat`), or is 80 % busy in interrupts and
     /// softirqs. It steers from then on, until the downlink is under 0.85 of
@@ -1617,6 +1630,8 @@ fn steer_downlink(inner: &Arc<Inner>, name: &str, ours: bool) -> io::Result<()> 
         list.set(0, targets.len() as u32, 0)
             .map_err(io::Error::other)?;
     }
+    let (index, address) = address_of(name)?;
+    decapsulate_to(&mut ebpf, index, address)?;
     xdp(&mut ebpf, "steer")?
         .attach(name, XdpMode::Driver)
         .map_err(|error| other(&format!("attach steer to {name}"), error))?;
@@ -2169,6 +2184,39 @@ fn has_frames(name: &str) -> io::Result<bool> {
     // SAFETY: the call wrote the hardware address.
     let family = unsafe { request.ifr_ifru.ifru_hwaddr.sa_family };
     Ok(family == libc::ARPHRD_ETHER)
+}
+
+/// Have `steer` decapsulate the G-PDUs that N3 interface `index` receives
+/// for Ethernet address `address`, its own.
+fn decapsulate_to(ebpf: &mut Ebpf, index: u32, address: [u8; 6]) -> io::Result<()> {
+    let map = (ebpf.map_mut("N3_ADDRESSES"))
+        .ok_or_else(|| io::Error::other("no eBPF map N3_ADDRESSES"))?;
+    let mut addresses: Map<&mut MapData, u32, [u8; 8]> =
+        Map::try_from(map).map_err(io::Error::other)?;
+    let mut value = [0; 8];
+    value[..6].copy_from_slice(&address);
+    addresses.insert(index, value, 0).map_err(io::Error::other)
+}
+
+/// The index and the Ethernet address of device `name`.
+fn address_of(name: &str) -> io::Result<(u32, [u8; 6])> {
+    let read = |code| {
+        // SAFETY: ifreq is plain data, for which all zeros is valid.
+        let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+        // SAFETY: each code writes the union of the request.
+        unsafe { interface_ioctl(name, code, &mut request) }
+            .map_err(|error| context(error, "read the device's address"))?;
+        Ok::<_, io::Error>(request)
+    };
+    // SAFETY: the member of the union that each code writes.
+    let index = unsafe { read(libc::SIOCGIFINDEX)?.ifr_ifru.ifru_ifindex } as u32;
+    // SAFETY: as above.
+    let data = unsafe { read(libc::SIOCGIFHWADDR)?.ifr_ifru.ifru_hwaddr.sa_data };
+    let mut address = [0; 6];
+    for (target, &octet) in address.iter_mut().zip(&data) {
+        *target = octet as u8;
+    }
+    Ok((index, address))
 }
 
 /// Whether device `name` has feature `feature` on, by the name that
@@ -3041,8 +3089,11 @@ mod tests {
         assert!(!steers(&on, None));
     }
 
-    /// Run XDP program `fd` once on `frame` (BPF_PROG_TEST_RUN): its verdict.
-    fn test_run(fd: i32, frame: &[u8]) -> u32 {
+    /// Run XDP program `fd` once on `frame` (BPF_PROG_TEST_RUN), received
+    /// on loopback: its verdict, and the frame as it left it, from its
+    /// metadata on.
+    fn test_run(fd: i32, frame: &[u8]) -> (u32, Vec<u8>) {
+        let mut out = vec![0; 4096];
         // The fields of `test` in union bpf_attr, up to `batch_size`.
         #[repr(C, align(8))]
         struct TestRun {
@@ -3070,9 +3121,9 @@ mod tests {
             prog_fd: fd as u32,
             retval: 0,
             data_size_in: frame.len() as u32,
-            data_size_out: 0,
+            data_size_out: out.len() as u32,
             data_in: frame.as_ptr() as u64,
-            data_out: 0,
+            data_out: out.as_mut_ptr() as u64,
             repeat: 1,
             duration: 0,
             ctx_size_in: 0,
@@ -3095,7 +3146,19 @@ mod tests {
             )
         };
         assert_eq!(done, 0, "{}", io::Error::last_os_error());
-        attr.retval
+        out.truncate(attr.data_size_out as usize);
+        (attr.retval, out)
+    }
+
+    /// Write the checksum of IPv4 header `header`, of 20 octets.
+    fn set_checksum(header: &mut [u8]) {
+        header[10..12].fill(0);
+        let sum = header.chunks(2).fold(0u32, |sum, word| {
+            sum + u32::from(u16::from_be_bytes([word[0], word[1]]))
+        });
+        let sum = (sum & 0xffff) + (sum >> 16);
+        let sum = (sum & 0xffff) + (sum >> 16);
+        header[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
     }
 
     /// A G-PDU from 192.0.2.2 to 192.0.2.1 for TEID `teid`, around an IPv4
@@ -3120,18 +3183,24 @@ mod tests {
             0x45, 0, 0, 0, 0, 0, flags, 0, 64, 17, 0, 0, 192, 0, 2, 2, 192, 0, 2, 1,
         ];
         ip[2..4].copy_from_slice(&(20 + udp.len() as u16).to_be_bytes());
+        set_checksum(&mut ip);
         ip.extend(udp);
         let mut frame = vec![2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 2, 0x08, 0x00];
         frame.extend(ip);
         frame
     }
 
-    /// `steer` hands a G-PDU of a short-cut tunnel to a CPU of `TARGETS`,
-    /// and passes any other frame: a G-PDU of another TEID or in a fragment,
-    /// a frame of a VLAN, a datagram to another port.
+    /// `steer` decapsulates a G-PDU of a short-cut tunnel to the address of
+    /// its N3 interface: the inner packet goes on behind an Ethernet header
+    /// that names its TUN, after metadata that `decap` reads, and, while the
+    /// steering is on, to a CPU of `TARGETS`. Under Congestion Experienced,
+    /// an ECN-capable inner packet takes the mark, and under ECT(1) an
+    /// ECT(0) packet becomes ECT(1) (RFC 6040 §4.2). Any other frame passes as
+    /// it came: a G-PDU of another TEID, in a fragment, of a VLAN, to
+    /// another port or to another host's address.
     #[test]
     #[ignore = "needs root"]
-    fn steer_hands_the_g_pdus_of_the_short_cut_tunnels_to_a_cpu() {
+    fn steer_decapsulates_the_g_pdus_of_the_short_cut_tunnels() {
         crate::bounded(|| {
             isolate();
             let fast_path = FastPath::load().unwrap();
@@ -3152,32 +3221,208 @@ mod tests {
                 list.set(1, 0, 0).unwrap();
                 list.set(0, 1, 0).unwrap();
             }
+            // A test run receives its frame on loopback, of index 1.
+            decapsulate_to(&mut ebpf, 1, [2, 0, 0, 0, 0, 1]).unwrap();
             let fd = {
                 use std::os::fd::AsFd as _;
                 let steer = xdp(&mut ebpf, "steer").unwrap();
                 steer.fd().unwrap().as_fd().as_raw_fd()
             };
+            drop(ebpf);
             const XDP_PASS: u32 = 2;
             const XDP_REDIRECT: u32 = 4;
-            // Until the loader turns it on, everything passes.
-            assert_eq!(test_run(fd, &g_pdu(0x1001, 53, false)), XDP_PASS);
-            drop(ebpf);
-            set_steering(&fast_path.inner, true).unwrap();
-            let ebpf = lock(&fast_path.inner.programs);
-            for port in [53, 5001, 40000] {
-                assert_eq!(test_run(fd, &g_pdu(0x1001, port, false)), XDP_REDIRECT);
+            // The frame of TUN 9 that `steer` leaves of the inner packet
+            // `inner`, with its verdict.
+            let decapsulated = |frame: &[u8], inner: &[u8], verdict: u32| {
+                let (got, out) = test_run(fd, frame);
+                assert_eq!(got, verdict);
+                let word = |at: usize| u32::from_ne_bytes(out[at..at + 4].try_into().unwrap());
+                assert_eq!((word(0), word(4)), (0x4f58_4755, 9), "the metadata");
+                assert_ne!(word(8), 0, "the hash of the flow");
+                let mut header = vec![0; 6];
+                header.extend([2, 0, 0, 0, 0, 9, 0x08, 0x00]);
+                assert_eq!(out[12..26], header);
+                assert_eq!(out[26..], *inner);
+            };
+            // The inner packet of the G-PDUs that `g_pdu` writes.
+            const INNER: usize = 14 + 20 + 8 + 8;
+            let passes = |frame: &[u8]| assert_eq!(test_run(fd, frame), (XDP_PASS, frame.to_vec()));
+            for on in [false, true] {
+                set_steering(&fast_path.inner, on).unwrap();
+                let verdict = if on { XDP_REDIRECT } else { XDP_PASS };
+                for port in [53, 5001, 40000] {
+                    let frame = g_pdu(0x1001, port, false);
+                    decapsulated(&frame, &frame[INNER..], verdict);
+                }
+                let mut congested = g_pdu(0x1001, 53, false);
+                congested[14 + 1] = 0b11;
+                set_checksum(&mut congested[14..34]);
+                // ECT(0), which becomes CE.
+                congested[INNER + 1] = 0b10;
+                set_checksum(&mut congested[INNER..INNER + 20]);
+                let mut marked = congested[INNER..].to_vec();
+                marked[1] = 0b11;
+                set_checksum(&mut marked[..20]);
+                decapsulated(&congested, &marked, verdict);
+                // ECT(0) under ECT(1), which becomes ECT(1).
+                let mut ect_1 = g_pdu(0x1001, 53, false);
+                ect_1[14 + 1] = 0b01;
+                set_checksum(&mut ect_1[14..34]);
+                ect_1[INNER + 1] = 0b10;
+                set_checksum(&mut ect_1[INNER..INNER + 20]);
+                let mut left = ect_1[INNER..].to_vec();
+                left[1] = 0b01;
+                set_checksum(&mut left[..20]);
+                decapsulated(&ect_1, &left, verdict);
+
+                passes(&g_pdu(0x1002, 53, false));
+                passes(&g_pdu(0x1001, 53, true));
+                let mut tagged = g_pdu(0x1001, 53, false);
+                tagged.splice(12..12, [0x81, 0x00, 0x00, 0x07]);
+                passes(&tagged);
+                let mut other = g_pdu(0x1001, 53, false);
+                other[14 + 20 + 2..14 + 20 + 4].copy_from_slice(&2153_u16.to_be_bytes());
+                passes(&other);
+                let mut elsewhere = g_pdu(0x1001, 53, false);
+                elsewhere[5] = 2;
+                passes(&elsewhere);
             }
-            assert_eq!(test_run(fd, &g_pdu(0x1002, 53, false)), XDP_PASS);
-            assert_eq!(test_run(fd, &g_pdu(0x1001, 53, true)), XDP_PASS);
-            let mut tagged = g_pdu(0x1001, 53, false);
-            tagged.splice(12..12, [0x81, 0x00, 0x00, 0x07]);
-            assert_eq!(test_run(fd, &tagged), XDP_PASS);
-            let mut other = g_pdu(0x1001, 53, false);
-            other[14 + 20 + 2..14 + 20 + 4].copy_from_slice(&2153_u16.to_be_bytes());
-            assert_eq!(test_run(fd, &other), XDP_PASS);
-            drop(ebpf);
-            set_steering(&fast_path.inner, false).unwrap();
-            assert_eq!(test_run(fd, &g_pdu(0x1001, 53, false)), XDP_PASS);
+        });
+    }
+
+    /// Send `frame` out of interface `name`, whose peer receives it.
+    fn inject_on(name: &str, frame: &[u8]) {
+        let index = Netlink::new().unwrap().index_of(name).unwrap();
+        // SAFETY: no pointer.
+        let socket =
+            unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW | libc::SOCK_CLOEXEC, 0) };
+        assert!(socket >= 0, "packet socket: {}", io::Error::last_os_error());
+        // SAFETY: a new descriptor, owned from here on.
+        let socket = unsafe { OwnedFd::from_raw_fd(socket) };
+        // SAFETY: plain data, for which all zeros is valid.
+        let mut address: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
+        address.sll_family = libc::AF_PACKET as u16;
+        address.sll_protocol = (libc::ETH_P_IP as u16).to_be();
+        address.sll_ifindex = index as i32;
+        address.sll_halen = 6;
+        // SAFETY: the frame and the address outlive the call.
+        let sent = unsafe {
+            libc::sendto(
+                socket.as_raw_fd(),
+                frame.as_ptr().cast(),
+                frame.len(),
+                0,
+                (&raw const address).cast(),
+                size_of::<libc::sockaddr_ll>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(
+            sent,
+            frame.len() as isize,
+            "send a frame: {}",
+            io::Error::last_os_error()
+        );
+    }
+
+    /// A G-PDU of a short-cut tunnel to the address of an N3 interface that
+    /// runs `steer` reaches its UE. `decap` hands the packet that `steer`
+    /// decapsulated to its TUN by its metadata, also where Linux would drop
+    /// it as a frame to another host's address. A G-PDU to another host's
+    /// address, which a promiscuous interface receives, stays as it came,
+    /// and Linux drops it. A veth runs `steer` in driver mode here, which
+    /// the loader does not give it.
+    #[test]
+    #[ignore = "needs root"]
+    fn decap_hands_what_steer_decapsulated_to_its_tun() {
+        crate::bounded(|| {
+            isolate();
+            for args in [
+                "link set lo up",
+                "link add n3x type veth peer name n3x-peer",
+                "address add 192.0.2.1/24 dev n3x",
+                "link set n3x up",
+                "link set n3x-peer up",
+            ] {
+                let status = std::process::Command::new("ip")
+                    .args(args.split(' '))
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "ip {args}");
+            }
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let fast_path = FastPath::load().unwrap();
+            let ue = Ipv4Addr::new(198, 18, 0, 2);
+            let routing = crate::tun::Routing::UeVrf {
+                vrf: crate::tun::Vrf::create("oxr5", 29105).unwrap(),
+                addresses: crate::tun::Addresses::ipv4(ue),
+                metric: 1,
+            };
+            let port = {
+                let _runtime = runtime.enter();
+                crate::tun::TunPort::create(crate::tun::TunConfig::new("oxu5", routing)).unwrap()
+            };
+            fast_path.add_tun(port.index()).unwrap();
+            let teid = 0x1001;
+            let remote = RemoteTunnel::new("192.0.2.8:2152".parse().unwrap(), 0x2001);
+            let local = "192.0.2.1:2152".parse().unwrap();
+            fast_path
+                .shortcut(port.index(), &Shortcut::one(local, teid, remote, Some(9)))
+                .unwrap();
+            until("decap is not on n3x", || decap_on("n3x") == 1);
+            let (index, own) = address_of("n3x").unwrap();
+            {
+                let mut ebpf = lock(&fast_path.inner.programs);
+                decapsulate_to(&mut ebpf, index, own).unwrap();
+                xdp(&mut ebpf, "steer")
+                    .unwrap()
+                    .attach("n3x", XdpMode::Driver)
+                    .unwrap();
+            }
+            let server = std::net::SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 9);
+            let frame = |destination: [u8; 6], payload: &[u8]| {
+                let inner =
+                    crate::ip::udp(server, std::net::SocketAddrV4::new(ue, 9), payload).unwrap();
+                let g_pdu = crate::Packet::downlink(teid, 9, inner).encode().unwrap();
+                let outer = crate::ip::udp(
+                    "192.0.2.8:2152".parse().unwrap(),
+                    "192.0.2.1:2152".parse().unwrap(),
+                    &g_pdu,
+                )
+                .unwrap();
+                let mut frame = destination.to_vec();
+                frame.extend([2, 0, 0, 0, 0, 8, 0x08, 0x00]);
+                frame.extend(outer);
+                frame
+            };
+            runtime.block_on(async {
+                let socket = tokio::net::UdpSocket::bind("0.0.0.0:9").await.unwrap();
+                socket.bind_device(Some(b"oxr5")).unwrap();
+                let second = std::time::Duration::from_secs(1);
+                let mut payload = [0; 16];
+                let mut received = async |what: &str| {
+                    let length = tokio::time::timeout(second, socket.recv(&mut payload))
+                        .await
+                        .unwrap_or_else(|_| panic!("the G-PDU {what} did not reach the UE"))
+                        .unwrap();
+                    assert_eq!(&payload[..length], what.as_bytes());
+                };
+                inject_on("n3x-peer", &frame(own, b"to n3x"));
+                received("to n3x").await;
+                let elsewhere = [2, 0, 0, 0, 0, 9];
+                inject_on("n3x-peer", &frame(elsewhere, b"elsewhere"));
+                // The address of another host, given to `steer` as N3's:
+                // only the metadata take the packet to its TUN.
+                {
+                    let mut ebpf = lock(&fast_path.inner.programs);
+                    decapsulate_to(&mut ebpf, index, elsewhere).unwrap();
+                }
+                inject_on("n3x-peer", &frame(elsewhere, b"by its metadata"));
+                received("by its metadata").await;
+            });
+            assert_eq!(fast_path.stats().downlink_packets, 2);
         });
     }
 
