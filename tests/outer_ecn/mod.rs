@@ -25,6 +25,19 @@ pub fn option(socket: &UdpSocket, name: libc::c_int, value: libc::c_int) {
     assert_eq!(status, 0, "{}", io::Error::last_os_error());
 }
 
+/// An IPv4 packet of ECN field `ecn`, with its header checksum.
+pub fn ipv4(ecn: u8) -> Vec<u8> {
+    let mut packet = vec![0x45, 0xb8 | ecn, 0, 20, 0, 0, 0, 0, 64, 59, 0, 0];
+    packet.extend_from_slice(&[203, 0, 113, 9, 198, 18, 0, 2]);
+    let sum = (packet.chunks(2))
+        .map(|word| u32::from(u16::from_be_bytes([word[0], word[1]])))
+        .sum::<u32>();
+    let sum = (sum & 0xffff) + (sum >> 16);
+    let sum = !((sum & 0xffff) + (sum >> 16)) as u16;
+    packet[10..12].copy_from_slice(&sum.to_be_bytes());
+    packet
+}
+
 /// The next datagram of `socket`, which has `IP_RECVTOS`, with the ECN
 /// field of its TOS octet.
 pub async fn receive(socket: &UdpSocket) -> (Vec<u8>, u8) {

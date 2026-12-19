@@ -102,6 +102,9 @@ struct Routes {
     /// short-cut, once it has a TUN.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     carried: HashMap<u32, SessionKey>,
+    /// The tunnels that a unit test gave a device that is only this mark.
+    #[cfg(test)]
+    marked: HashSet<SessionKey>,
 }
 
 /// Where local TEIDs come from. The TEID alone identifies a tunnel, so one
@@ -198,7 +201,7 @@ impl Routes {
             ));
         }
         let (ran_id, session_id) = key;
-        if self.tuns.contains_key(&key) {
+        if self.has_device(key) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!("RAN UE {ran_id} session {session_id} has a TUN"),
@@ -224,8 +227,26 @@ impl Routes {
     #[cfg(all(target_os = "linux", feature = "tun"))]
     fn downlink_owner(&self, local_teid: u32, key: SessionKey) -> SessionKey {
         (self.carried.get(&local_teid).copied())
-            .filter(|owner| self.tuns.contains_key(owner))
+            .filter(|owner| self.has_device(*owner))
             .unwrap_or(key)
+    }
+
+    /// Whether tunnel `key` has a TUN or a TAP, or the mark of one that a
+    /// unit test gave it.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    fn has_device(&self, key: SessionKey) -> bool {
+        #[cfg(test)]
+        if self.marked.contains(&key) {
+            return true;
+        }
+        self.tuns.contains_key(&key)
+    }
+
+    /// Take tunnel `key`'s device, or its mark.
+    fn take_device(&mut self, key: SessionKey) -> Option<TunAttachment> {
+        #[cfg(test)]
+        self.marked.remove(&key);
+        self.tuns.remove(&key)
     }
 
     /// Take the short-cut of the TUN of tunnel `key`, if it has one, and
@@ -243,7 +264,7 @@ impl Routes {
     fn keeps_its_device(&self, key: SessionKey, payload: Payload) -> io::Result<()> {
         #[cfg(all(target_os = "linux", feature = "tun"))]
         if let Some(route) = self.by_session.get(&key)
-            && (self.tuns.contains_key(&key) || self.carried.contains_key(&route.local_teid))
+            && (self.has_device(key) || self.carried.contains_key(&route.local_teid))
             && route.payload != payload
         {
             let (ran_id, session_id) = key;
@@ -423,7 +444,7 @@ impl RouteTable {
             routes.tapped.remove(&key);
             #[cfg(all(target_os = "linux", feature = "tun"))]
             routes.end_shortcut(key);
-            (routes.remove(key), routes.tuns.remove(&key))
+            (routes.remove(key), routes.take_device(key))
         };
         route.map(|route| route.local_teid)
     }
@@ -437,9 +458,8 @@ impl RouteTable {
             .filter(|(ran, _)| *ran == ran_id)
             .copied()
             .collect();
-        let _tuns: Vec<_> = keys
-            .iter()
-            .filter_map(|key| routes.tuns.remove(key))
+        let _tuns: Vec<_> = (keys.iter())
+            .filter_map(|key| routes.take_device(*key))
             .collect();
         for key in &keys {
             routes.congested_not_ect.remove(key);
@@ -465,6 +485,8 @@ impl RouteTable {
             routes.shortcuts.clear();
             routes.carried.clear();
         }
+        #[cfg(test)]
+        routes.marked.clear();
         let _tuns = std::mem::take(&mut routes.tuns);
         // As above: the TUNs close after the lock is released.
         drop(routes);
@@ -836,6 +858,153 @@ mod tests {
             }
             assert_eq!(indicated(&table, 0, "192.0.2.1"), None);
             assert_indexed(&table, 0);
+        });
+    }
+
+    /// A table of tunnels (1, 5), (1, 6), (2, 5) and (2, 6) of IP packets,
+    /// and their local TEIDs in that order.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    fn four_tunnels() -> (RouteTable, [u32; 4]) {
+        let table = RouteTable::default();
+        let teids = [(1, 5), (1, 6), (2, 5), (2, 6)].map(|key| {
+            let far = remote("192.0.2.1:2152", 0x100 + u32::from(key.1));
+            table.install(key, far, Some(9), Payload::Ip).unwrap()
+        });
+        (table, teids)
+    }
+
+    /// A short-cut of the tunnels of local TEIDs `teids`: every packet in
+    /// the last.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    fn last_of(teids: &[u32]) -> Shortcut {
+        let tunnels = (teids.iter())
+            .map(|teid| crate::shortcut::Tunnel::new(*teid, remote("192.0.2.1:2152", 7)))
+            .collect();
+        let last = crate::shortcut::Target::Tunnel {
+            index: teids.len() - 1,
+            qfi: None,
+        };
+        let uplink = crate::filter::FilterList::new().otherwise(last);
+        Shortcut::new("192.0.2.9:2152".parse().unwrap(), tunnels, uplink)
+    }
+
+    /// The tunnel whose device takes the downlink of tunnel `key`.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    fn owner(table: &RouteTable, key: SessionKey) -> SessionKey {
+        let routes = lock(&table.routes);
+        routes.downlink_owner(routes.by_session[&key].local_teid, key)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    fn mark_device(table: &RouteTable, key: SessionKey) {
+        lock(&table.routes).marked.insert(key);
+    }
+
+    /// The downlink of a short-cut's tunnels goes to its TUN once the TUN
+    /// is there, and to their own before; a short-cut that takes a tunnel
+    /// of another leaves that one its short-cut without the tunnel; the
+    /// tunnel keeps its short-cut when it is installed again with its TEID,
+    /// and not with another TEID.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    #[test]
+    fn the_downlink_of_a_short_cut_s_tunnel_goes_to_its_tun() {
+        crate::bounded(|| {
+            let (table, teids) = four_tunnels();
+            mark_device(&table, (1, 6));
+            table.shortcut((1, 5), last_of(&teids[..2])).unwrap();
+            assert_eq!(owner(&table, (1, 6)), (1, 6));
+            mark_device(&table, (1, 5));
+            assert_eq!(owner(&table, (1, 6)), (1, 5));
+            // A tunnel of the short-cut gets no device of its own.
+            assert_eq!(
+                lock(&table.routes)
+                    .tun_slot((1, 6), false)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::AlreadyExists
+            );
+            // Taken by the short-cut of (2, 5), whose device is there.
+            mark_device(&table, (2, 5));
+            table
+                .shortcut((2, 5), last_of(&[teids[2], teids[1]]))
+                .unwrap();
+            assert_eq!(owner(&table, (1, 6)), (2, 5));
+            assert_eq!(owner(&table, (1, 5)), (1, 5));
+            let kept = lock(&table.routes).shortcuts[&(1, 5)].clone();
+            assert_eq!(kept.target(&[0x45]), crate::shortcut::Target::Discard);
+            // Installed again: with its TEID, and with another.
+            let far = remote("192.0.2.1:2152", 0x106);
+            table.install((1, 6), far, Some(5), Payload::Ip).unwrap();
+            assert_eq!(owner(&table, (1, 6)), (2, 5));
+            (table.install_with_teid((1, 6), 0x77, far, Some(5), Payload::Ip)).unwrap();
+            assert_eq!(owner(&table, (1, 6)), (1, 6));
+        });
+    }
+
+    /// Removing a tunnel, its UE and every device ends the short-cuts that
+    /// they had: the downlink of their tunnels goes to the tunnels' own
+    /// devices again.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    #[test]
+    fn a_short_cut_ends_with_its_tunnel_its_ue_and_the_devices() {
+        crate::bounded(|| {
+            let (table, teids) = four_tunnels();
+            let short_cuts = |table: &RouteTable| {
+                let routes = lock(&table.routes);
+                (routes.shortcuts.len(), routes.carried.len())
+            };
+            for key in [(1, 5), (2, 5), (2, 6)] {
+                mark_device(&table, key);
+            }
+            // (1, 5) carries (2, 6), of another UE.
+            table
+                .shortcut((1, 5), last_of(&[teids[0], teids[3]]))
+                .unwrap();
+            assert_eq!(owner(&table, (2, 6)), (1, 5));
+            table.remove_ran(1);
+            assert_eq!(owner(&table, (2, 6)), (2, 6));
+            assert_eq!(short_cuts(&table), (0, 0));
+
+            table
+                .shortcut((2, 5), last_of(&[teids[2], teids[3]]))
+                .unwrap();
+            assert_eq!(owner(&table, (2, 6)), (2, 5));
+            table.remove((2, 5));
+            assert_eq!(owner(&table, (2, 6)), (2, 6));
+            assert_eq!(short_cuts(&table), (0, 0));
+
+            let far = remote("192.0.2.1:2152", 0x105);
+            table.install((2, 5), far, Some(9), Payload::Ip).unwrap();
+            mark_device(&table, (2, 5));
+            let teid = table.route((2, 5)).unwrap().local_teid;
+            table.shortcut((2, 5), last_of(&[teid, teids[3]])).unwrap();
+            assert_eq!(owner(&table, (2, 6)), (2, 5));
+            table.close_tuns();
+            assert_eq!(short_cuts(&table), (0, 0));
+            assert_eq!(owner(&table, (2, 6)), (2, 6));
+            assert!(!lock(&table.routes).has_device((2, 6)));
+        });
+    }
+
+    /// A tunnel of a short-cut keeps the payload of the short-cut's
+    /// device, of which Congestion Experienced reads the ECN field of IP
+    /// packets alone.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    #[test]
+    fn a_tunnel_of_a_short_cut_keeps_its_payload() {
+        crate::bounded(|| {
+            let table = RouteTable::default();
+            let far = remote("192.0.2.1:2152", 7);
+            let teids = [(1, 5), (1, 6)]
+                .map(|key| table.install(key, far, None, Payload::Ethernet).unwrap());
+            table.shortcut((1, 5), last_of(&teids)).unwrap();
+            let error = table.install((1, 6), far, None, Payload::Ip).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(!table.carries_ip(teids[1]));
+            let mismatched = table.install((1, 7), far, None, Payload::Ip).unwrap();
+            let error = table.shortcut((1, 5), last_of(&[teids[0], mismatched]));
+            assert_eq!(error.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+            assert!(table.carries_ip(mismatched));
         });
     }
 

@@ -868,6 +868,41 @@ async fn a_tunnel_of_a_short_cut_gets_no_tun_of_its_own() {
     assert!(error.to_string().contains("RAN UE 8 session 5"), "{error}");
 }
 
+/// Congestion Experienced on a G-PDU of a tunnel that a short-cut carries
+/// is taken as on the tunnel's own: an ECN-capable packet takes the mark,
+/// and one that is not is dropped and counted.
+#[cfg(all(target_os = "linux", feature = "tun"))]
+#[tokio::test]
+async fn congestion_on_a_tunnel_of_a_short_cut_is_taken_as_on_its_own() {
+    use oxirush_gtp_u::shortcut::{Shortcut, Target, Tunnel};
+
+    let (endpoint, mut received, peer, first) = setup().await;
+    let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 45);
+    let second = endpoint
+        .install(7, 2, remote, Some(9), Payload::Ip)
+        .unwrap();
+    let tunnels = vec![
+        Tunnel::new(first, RemoteTunnel::new(peer.local_addr().unwrap(), 44)),
+        Tunnel::new(second, remote),
+    ];
+    let all = Target::Tunnel {
+        index: 0,
+        qfi: Some(9),
+    };
+    let uplink = oxirush_gtp_u::filter::FilterList::new().otherwise(all);
+    let local = endpoint.local_addr().unwrap();
+    (endpoint.shortcut(7, 1, &Shortcut::new(local, tunnels, uplink))).unwrap();
+
+    outer_ecn::option(&peer, libc::IP_TOS, 0b11);
+    let downlink = |ecn| Packet::downlink(second, 9, outer_ecn::ipv4(ecn));
+    send(&peer, &endpoint, &downlink(0)).await;
+    send(&peer, &endpoint, &downlink(0b10)).await;
+    let came = delivered(&mut received).await;
+    assert_eq!(came.packet.teid, second);
+    assert_eq!(came.packet.payload, outer_ecn::ipv4(0b11));
+    assert_eq!(endpoint.stats().ce_on_not_ect, 1);
+}
+
 /// The MTU of a TAP leaves room in its G-PDUs for the header of its
 /// frames, which Linux does not count in a link's MTU.
 #[cfg(all(target_os = "linux", feature = "tun"))]
