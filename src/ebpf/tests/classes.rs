@@ -6,7 +6,10 @@ use std::net::SocketAddr;
 
 use super::*;
 use crate::filter::{Direction, FilterList, PacketFilter};
-use crate::shortcut::corpus::{MACS, TEIDS, corpus, frame_corpus, ipv4, ipv6, shortcut, transport};
+use crate::shortcut::corpus::{
+    MACS, TEIDS, corpus, frame_corpus, frame_read_by_the_programs, ipv4, ipv6,
+    read_by_the_programs, shortcut, transport,
+};
 use crate::shortcut::{Target as To, Tunnel};
 
 /// What `encap` did with a packet.
@@ -24,10 +27,18 @@ enum Done {
 
 const TC_ACT_SHOT: u32 = 2;
 const TC_ACT_REDIRECT: u32 = 7;
+/// The shortest frame that `uplink_frame` hands to the stage.
+const SHORTEST_FRAME: usize = 34;
 
 /// Run program `fd` on `frame`, with the mark `mark`: its verdict, the
 /// frame that it left, and the mark.
 fn run(fd: i32, frame: &[u8], mark: u32) -> (u32, Vec<u8>, u32) {
+    run_on(fd, frame, mark, 0).unwrap_or_else(|error| panic!("test run: {error}"))
+}
+
+/// [`run`] on a packet of device `ifindex`, or of none for 0; the error of
+/// a test run that Linux refuses.
+fn run_on(fd: i32, frame: &[u8], mark: u32, ifindex: u32) -> io::Result<(u32, Vec<u8>, u32)> {
     // The fields of `test` in union bpf_attr, up to `batch_size`.
     #[repr(C, align(8))]
     struct TestRun {
@@ -49,8 +60,9 @@ fn run(fd: i32, frame: &[u8], mark: u32) -> (u32, Vec<u8>, u32) {
         padding: u32,
     }
     const BPF_PROG_TEST_RUN: libc::c_long = 10;
-    // `struct __sk_buff` up to `mark`, the one field that is given.
-    let context = [0u32, 0, mark];
+    // `struct __sk_buff` up to `ifindex`: `mark` and `ifindex` are given,
+    // and Linux refuses a value of the fields between them.
+    let context = [0u32, 0, mark, 0, 0, 0, 0, 0, 0, 0, ifindex];
     let mut context_out = [0u32; 64];
     let mut out = vec![0; frame.len() + 256];
     let mut attr = TestRun {
@@ -81,9 +93,11 @@ fn run(fd: i32, frame: &[u8], mark: u32) -> (u32, Vec<u8>, u32) {
             size_of::<TestRun>(),
         )
     };
-    assert_eq!(result, 0, "test run: {}", io::Error::last_os_error());
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
     out.truncate(attr.data_size_out as usize);
-    (attr.retval, out, context_out[2])
+    Ok((attr.retval, out, context_out[2]))
 }
 
 /// What `encap` does with IP packet `packet` of TUN `tun`.
@@ -149,6 +163,30 @@ fn encap_frame(fast_path: &FastPath, tap: u32, frame: &[u8]) -> Done {
             Done::Sent { teid, qfi }
         }
         (verdict, ..) => panic!("encap returned {verdict}"),
+    }
+}
+
+/// Whether `uplink_frame` leaves frame `frame` of TAP `tap` to the TAP's
+/// reader, rather than hand it to the stage. `None` for a frame of an
+/// EtherType of IP shorter than its IP header, which a test run refuses:
+/// the live tests of a TAP send such frames.
+fn left_by_uplink_frame(fast_path: &FastPath, tap: u32, frame: &[u8]) -> Option<bool> {
+    let fd = {
+        let mut ebpf = lock(&fast_path.inner.programs);
+        let uplink_frame = program(&mut ebpf, "uplink_frame").unwrap();
+        uplink_frame.fd().unwrap().as_fd().as_raw_fd()
+    };
+    const TC_ACT_UNSPEC: u32 = -1i32 as u32;
+    match run_on(fd, frame, 0, tap) {
+        Ok((TC_ACT_UNSPEC, ..)) => Some(true),
+        Ok((TC_ACT_REDIRECT, ..)) => Some(false),
+        Ok((verdict, ..)) => panic!("uplink_frame returned {verdict}"),
+        Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+            let ip = [[0x08, 0x00], [0x86, 0xdd]].contains(&[frame[12], frame[13]]);
+            assert!(ip, "test run: {error}");
+            None
+        }
+        Err(error) => panic!("test run: {error}"),
     }
 }
 
@@ -360,7 +398,9 @@ fn encap_classes_each_packet_by_the_first_filter_that_it_matches() {
 
 /// On lists and packets of every component, both families and every
 /// direction, `encap` gives each packet the target that userspace gives
-/// it, up to 32 filters of the uplink.
+/// it, up to 32 filters of the uplink, and leaves to the TUN's reader,
+/// which classes as userspace does, just the packets whose headers it does
+/// not read. A list without a filter of the uplink reads no header.
 #[test]
 #[ignore = "needs root"]
 fn encap_classes_as_userspace_does() {
@@ -369,10 +409,17 @@ fn encap_classes_as_userspace_does() {
         let tun = port.index();
         for (list, (shortcut, packets)) in corpus(FILTERS).iter().enumerate() {
             fast_path.shortcut(tun, shortcut).unwrap();
+            let reads = (shortcut.uplink.entries().iter())
+                .any(|(filter, _)| filter.direction().is_uplink());
             for packet in packets {
+                let expected = if !reads || read_by_the_programs(packet) {
+                    expected(shortcut, packet)
+                } else {
+                    Done::Reader
+                };
                 assert_eq!(
                     encap(&fast_path, tun, packet),
-                    expected(shortcut, packet),
+                    expected,
                     "list {list}: {:?}, packet {packet:02x?}",
                     shortcut.uplink
                 );
@@ -383,7 +430,9 @@ fn encap_classes_as_userspace_does() {
 
 /// On lists of every component of IP and of Ethernet and frames of every
 /// form, `encap` gives each frame of a TAP the target that userspace gives
-/// it, and its G-PDU carries the frame whole.
+/// it, and its G-PDU carries the frame whole; it leaves to the TAP's reader
+/// just the frames whose headers it does not read, and `uplink_frame` the
+/// frames shorter than 34 octets.
 #[test]
 #[ignore = "needs root"]
 fn encap_classes_frames_as_userspace_does() {
@@ -392,10 +441,23 @@ fn encap_classes_frames_as_userspace_does() {
         let tap = port.index();
         for (list, (shortcut, frames)) in frame_corpus().iter().enumerate() {
             fast_path.shortcut(tap, shortcut).unwrap();
+            let reads = (shortcut.uplink.entries().iter())
+                .any(|(filter, _)| filter.direction().is_uplink());
             for frame in frames {
+                // `uplink_frame` leaves a short frame before the stage.
+                if frame.len() < SHORTEST_FRAME {
+                    let left = left_by_uplink_frame(&fast_path, tap, frame);
+                    assert_ne!(left, Some(false), "{frame:02x?}");
+                    continue;
+                }
+                let expected = if !reads || frame_read_by_the_programs(frame) {
+                    expected_frame(shortcut, frame)
+                } else {
+                    Done::Reader
+                };
                 assert_eq!(
                     encap_frame(&fast_path, tap, frame),
-                    expected_frame(shortcut, frame),
+                    expected,
                     "list {list}: {:?}, frame {frame:02x?}",
                     shortcut.uplink
                 );
