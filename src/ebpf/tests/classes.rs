@@ -33,12 +33,19 @@ const SHORTEST_FRAME: usize = 34;
 /// Run program `fd` on `frame`, with the mark `mark`: its verdict, the
 /// frame that it left, and the mark.
 fn run(fd: i32, frame: &[u8], mark: u32) -> (u32, Vec<u8>, u32) {
-    run_on(fd, frame, mark, 0).unwrap_or_else(|error| panic!("test run: {error}"))
+    run_on(fd, frame, mark, 0, 0).unwrap_or_else(|error| panic!("test run: {error}"))
 }
 
-/// [`run`] on a packet of device `ifindex`, or of none for 0; the error of
-/// a test run that Linux refuses.
-fn run_on(fd: i32, frame: &[u8], mark: u32, ifindex: u32) -> io::Result<(u32, Vec<u8>, u32)> {
+/// [`run`] on a packet of device `ifindex`, or of none for 0, which Linux
+/// joined of segments of `gso_size` octets, or did not for 0; the error of
+/// a test run that Linux refuses. Linux gives such a packet no GSO type.
+fn run_on(
+    fd: i32,
+    frame: &[u8],
+    mark: u32,
+    ifindex: u32,
+    gso_size: u32,
+) -> io::Result<(u32, Vec<u8>, u32)> {
     // The fields of `test` in union bpf_attr, up to `batch_size`.
     #[repr(C, align(8))]
     struct TestRun {
@@ -60,9 +67,11 @@ fn run_on(fd: i32, frame: &[u8], mark: u32, ifindex: u32) -> io::Result<(u32, Ve
         padding: u32,
     }
     const BPF_PROG_TEST_RUN: libc::c_long = 10;
-    // `struct __sk_buff` up to `ifindex`: `mark` and `ifindex` are given,
-    // and Linux refuses a value of the fields between them.
-    let context = [0u32, 0, mark, 0, 0, 0, 0, 0, 0, 0, ifindex];
+    // `struct __sk_buff` up to `gso_size`: `mark`, `ifindex` and
+    // `gso_size` are given, and Linux refuses a value of most fields
+    // between them.
+    let mut context = [0u32; 45];
+    (context[2], context[10], context[44]) = (mark, ifindex, gso_size);
     let mut context_out = [0u32; 64];
     let mut out = vec![0; frame.len() + 256];
     let mut attr = TestRun {
@@ -177,7 +186,7 @@ fn left_by_uplink_frame(fast_path: &FastPath, tap: u32, frame: &[u8]) -> Option<
         uplink_frame.fd().unwrap().as_fd().as_raw_fd()
     };
     const TC_ACT_UNSPEC: u32 = -1i32 as u32;
-    match run_on(fd, frame, 0, tap) {
+    match run_on(fd, frame, 0, tap, 0) {
         Ok((TC_ACT_UNSPEC, ..)) => Some(true),
         Ok((TC_ACT_REDIRECT, ..)) => Some(false),
         Ok((verdict, ..)) => panic!("uplink_frame returned {verdict}"),
@@ -489,6 +498,55 @@ fn a_frame_without_its_short_cut_goes_to_the_reader_as_it_left_the_tap() {
         assert_eq!(encap_frame(&fast_path, tap, &arp), sent);
         fast_path.end_shortcut(tap);
         assert_eq!(encap_frame(&fast_path, tap, &arp), Done::Reader);
+    });
+}
+
+/// A frame that Linux joined of segments (GSO) goes to the TAP's reader
+/// before its length is checked against N3's MTU, so that it is not
+/// counted oversized, and it is not segmented as an IP packet. A test run
+/// gives it no GSO type, of which Linux lets a program take no header off:
+/// such a frame is dropped and counted. One of TCP or UDP, which
+/// `BPF_F_ADJ_ROOM_FIXED_GSO` lets the program take the stage's header off
+/// with its segments' length kept, goes to the reader; no test run makes
+/// one. `uplink_frame` leaves a GSO frame that is not TCP to the reader
+/// before the stage.
+#[test]
+#[ignore = "needs root"]
+fn a_gso_frame_goes_to_the_reader_before_its_length_is_checked() {
+    crate::bounded(|| {
+        let (fast_path, port, _runtime) = tap_fast_path();
+        let tap = port.index();
+        Netlink::new().unwrap().set_mtu(1, 1500).unwrap();
+        let all = FilterList::new().otherwise(To::Tunnel {
+            index: 1,
+            qfi: None,
+        });
+        fast_path.shortcut(tap, &shortcut(all)).unwrap();
+        let udp = ipv4([10, 45, 0, 2], [192, 0, 2, 1], 17, 0, 0, &[0; 1600]);
+        let frame = [&MACS[2][..], &MACS[0], &[0x08, 0x00], &udp].concat();
+        // Without GSO: oversized, and left to the reader.
+        assert_eq!(encap_frame(&fast_path, tap, &frame), Done::Reader);
+        assert_eq!(fast_path.stats().uplink_oversized, 1);
+
+        let fd = {
+            let mut ebpf = lock(&fast_path.inner.programs);
+            let encap = program(&mut ebpf, "encap").unwrap();
+            encap.fd().unwrap().as_fd().as_raw_fd()
+        };
+        let staged = [&[0; 12][..], &[0x08, 0x00], &frame].concat();
+        let (verdict, ..) = run_on(fd, &staged, tap | FRAMES, 0, 1400).unwrap();
+        assert_eq!(verdict, TC_ACT_SHOT);
+        let stats = fast_path.stats();
+        assert_eq!((stats.uplink_oversized, stats.uplink_drops), (1, 1));
+
+        let fd = {
+            let mut ebpf = lock(&fast_path.inner.programs);
+            let uplink_frame = program(&mut ebpf, "uplink_frame").unwrap();
+            uplink_frame.fd().unwrap().as_fd().as_raw_fd()
+        };
+        const TC_ACT_UNSPEC: u32 = -1i32 as u32;
+        let (verdict, ..) = run_on(fd, &frame, 0, tap, 1400).unwrap();
+        assert_eq!(verdict, TC_ACT_UNSPEC);
     });
 }
 
