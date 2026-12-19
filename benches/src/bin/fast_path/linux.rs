@@ -2653,8 +2653,8 @@ fn checksum(data: &[u8]) -> u16 {
     !(sum as u16)
 }
 
-/// A UDP packet of `size` octets: in IPv4 without UDP checksum, in IPv6
-/// with the checksum that it requires (RFC 8200 §8.1).
+/// A UDP packet of `size` octets, with its UDP checksum, as a host's
+/// socket sends it: what the data path joins has one, as for Linux's GRO.
 fn udp_packet(from: SocketAddr, to: SocketAddr, size: usize) -> Vec<u8> {
     let mut packet = vec![0u8; size];
     let udp = match (from.ip(), to.ip()) {
@@ -2684,17 +2684,16 @@ fn udp_packet(from: SocketAddr, to: SocketAddr, size: usize) -> Vec<u8> {
     packet[udp..udp + 2].copy_from_slice(&from.port().to_be_bytes());
     packet[udp + 2..udp + 4].copy_from_slice(&to.port().to_be_bytes());
     packet[udp + 4..udp + 6].copy_from_slice(&((size - udp) as u16).to_be_bytes());
-    if udp == 40 {
-        let mut pseudo = packet[8..40].to_vec();
-        pseudo.extend_from_slice(&((size - 40) as u32).to_be_bytes());
-        pseudo.extend_from_slice(&[0, 0, 0, 17]);
-        pseudo.extend_from_slice(&packet[40..]);
-        let sum = match checksum(&pseudo) {
-            0 => 0xffff,
-            sum => sum,
-        };
-        packet[46..48].copy_from_slice(&sum.to_be_bytes());
-    }
+    let addresses = if udp == 40 { 8..40 } else { 12..20 };
+    let mut pseudo = packet[addresses].to_vec();
+    pseudo.extend_from_slice(&((size - udp) as u32).to_be_bytes());
+    pseudo.extend_from_slice(&[0, 0, 0, 17]);
+    pseudo.extend_from_slice(&packet[udp..]);
+    let sum = match checksum(&pseudo) {
+        0 => 0xffff,
+        sum => sum,
+    };
+    packet[udp + 6..udp + 8].copy_from_slice(&sum.to_be_bytes());
     packet
 }
 
@@ -2888,13 +2887,11 @@ fn round_trips(args: &Args, gnb: &Gnb, far: &Far, size: usize) -> String {
                 }
                 let inner = &mut buffer[at..length];
                 // The addresses and ports swapped, which keeps the
-                // checksums. An IPv4 packet goes without UDP checksum, as
-                // the downlink's do.
+                // checksums.
                 let udp = match inner.first() {
                     Some(0x45) if inner.len() >= 28 => {
                         let (source, destination) = inner[12..20].split_at_mut(4);
                         source.swap_with_slice(destination);
-                        inner[26..28].copy_from_slice(&[0, 0]);
                         20
                     }
                     Some(&first) if first >> 4 == 6 && inner.len() >= 48 => {
@@ -3565,4 +3562,35 @@ fn stream(args: &Args, gnb: &Gnb, far: &Far, direction: Direction) -> String {
         trial.fast_up,
         trial.fast_down
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The datagrams of the downlink carry a UDP checksum that verifies, in
+    /// both families, so that the data path may join them.
+    #[test]
+    fn a_udp_packet_has_its_checksum() {
+        for (from, to) in [
+            ("203.0.113.1:9000", "198.18.0.2:7000"),
+            ("[2001:db8::1]:9000", "[2001:db8:18::2]:7000"),
+        ] {
+            let (from, to): (SocketAddr, SocketAddr) = (from.parse().unwrap(), to.parse().unwrap());
+            for size in [64, 1400] {
+                let packet = udp_packet(from, to, size);
+                let (addresses, udp) = if from.is_ipv4() {
+                    (12..20, 20)
+                } else {
+                    (8..40, 40)
+                };
+                assert_ne!(packet[udp + 6..udp + 8], [0, 0]);
+                let mut pseudo = packet[addresses].to_vec();
+                pseudo.extend_from_slice(&((size - udp) as u32).to_be_bytes());
+                pseudo.extend_from_slice(&[0, 0, 0, 17]);
+                pseudo.extend_from_slice(&packet[udp..]);
+                assert_eq!(checksum(&pseudo), 0, "{from} {size}");
+            }
+        }
+    }
 }
