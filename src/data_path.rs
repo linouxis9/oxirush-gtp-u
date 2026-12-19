@@ -1929,11 +1929,20 @@ mod tests {
                     .unwrap();
                 assert_eq!(&buffer[..size], index.to_be_bytes());
             }
-            let stats = data_path.stats();
-            assert!(
-                stats.uplink_packets >= 100 && stats.downlink_packets >= 100,
-                "{stats:?}"
-            );
+            // A thread counts what it wrote after its writes, which the UE
+            // may have read before.
+            let counted = |stats: &DataPathStats| {
+                stats.uplink_packets >= 100 && stats.downlink_packets >= 100
+            };
+            let mut stats = data_path.stats();
+            for _ in 0..100 {
+                if counted(&stats) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                stats = data_path.stats();
+            }
+            assert!(counted(&stats), "{stats:?}");
             data_path.remove_tun(tun.index());
             tun.close().unwrap();
         });
