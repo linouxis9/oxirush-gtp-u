@@ -634,9 +634,18 @@ const RECLAIM_EVERY: Duration = Duration::from_millis(10);
 /// before it was retired may still read its state: `reclaim` waits for
 /// each such program to end, by an update of an array of maps of its own,
 /// from which Linux returns once every program that was running then has
-/// ended (`maybe_wait_bpf_programs`). One wait serves the states retired
-/// before it, at most one each [`RECLAIM_EVERY`]. Where a wait fails, the
-/// states stay, and their numbers with them.
+/// ended. One wait serves the states retired before it, at most one each
+/// [`RECLAIM_EVERY`]. Where a wait fails, the states stay, and their
+/// numbers with them.
+///
+/// Nothing else orders the deletion after the programs: it relies on
+/// `maybe_wait_bpf_programs` (kernel/bpf/syscall.c), which waits for a
+/// grace period of RCU after the update of an array or a hash of maps
+/// (`synchronize_rcu`, or `synchronize_rcu_expedited` in Linux 7.0), and on
+/// the programs of TC and XDP running in a read-side section of RCU. A
+/// Linux that no longer waited there would let `reclaim` delete a state
+/// that a program reads. No test tells that wait from none by its time: an
+/// expedited grace period takes about 15 µs on an idle host of Linux 7.0.
 fn reclaim(shortcuts: &Mutex<Shortcuts>, retiring: &std::sync::Condvar, stop: &AtomicBool) {
     let mut grace = match Grace::new() {
         Ok(grace) => grace,
