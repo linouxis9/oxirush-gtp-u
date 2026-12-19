@@ -43,7 +43,7 @@ their trees; `tree`, the trees of GTP-U messages; and, for the data path's
 threads, `split`, the cutting of a packet that a TUN with offloads gives,
 `read` and `coalescer`, the joining of the packets that it takes, and
 `carried_downlink`, the G-PDUs that the threads carry. CI runs each for a minute at a
-push, an hour each day but Friday and Sunday, and four hours on Friday.
+push, an hour each day but Friday and Sunday, and two hours on Friday.
 
 ## Benchmarks
 
