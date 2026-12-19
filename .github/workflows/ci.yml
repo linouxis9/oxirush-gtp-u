@@ -192,7 +192,7 @@ jobs:
       - run: cargo test --locked --test wireshark -- --ignored
 
   fuzz:
-    name: Fuzz the decoders, the trees, the answers of a node and the data path's packets (8 minutes)
+    name: Fuzz the decoders, the trees, the answers of a node, the data path's packets and the filters (9 minutes)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -223,6 +223,7 @@ jobs:
       - run: |
           mkdir -p fuzz/corpus/carried_downlink
           cargo fuzz run carried_downlink fuzz/corpus/carried_downlink fuzz/seeds/carried_downlink -- -max_total_time=60 -max_len=8192
+      - run: cargo fuzz run filters -- -max_total_time=60 -max_len=512
 
   clippy:
     name: Clippy
