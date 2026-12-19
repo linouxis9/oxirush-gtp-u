@@ -242,6 +242,8 @@ pub(super) fn finish(packet: &mut [u8], vnet: Vnet) {
 /// What a packet of a flow that the coalescer may join others to has.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Flow {
+    /// The key's octets folded, which tells most flows apart at once.
+    tag: u32,
     queue: RawFd,
     /// The addresses, the protocol and the ports.
     key: [u8; 37],
@@ -327,7 +329,15 @@ fn read(queue: RawFd, packet: &[u8], udp: bool) -> Option<Read> {
         _ => 0,
     };
     Some(Read {
-        flow: Flow { queue, key },
+        flow: Flow {
+            tag: (key.chunks(4)).fold(0, |tag, chunk| {
+                let mut word = [0; 4];
+                word[..chunk.len()].copy_from_slice(chunk);
+                tag.rotate_left(5) ^ u32::from_ne_bytes(word)
+            }),
+            queue,
+            key,
+        },
         protocol,
         start,
         headers,
@@ -354,7 +364,7 @@ struct Open {
 /// The longest packet that the coalescer makes.
 const LONGEST: usize = 65535;
 /// The flows that the coalescer joins packets of at once.
-const OPEN: usize = 16;
+const OPEN: usize = 64;
 
 /// Joins the packets of a flow that come together into one, for a TUN
 /// with offloads, as Linux's GRO does: the TCP segments that follow each

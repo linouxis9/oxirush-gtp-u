@@ -987,11 +987,13 @@ impl Worker {
                     }
                 }
             }
-            self.coalescer.flush(&mut write);
             if count < crate::datagram::DATAGRAMS {
                 break;
             }
         }
+        // What the thread joined of the round's reads: a packet waits for
+        // the round's end at most.
+        self.coalescer.flush(&mut write);
         if !refused.is_empty() {
             // A TUN that the program took off the data path meanwhile, as
             // it does before it deletes it: Linux refuses its packets (EIO
@@ -1575,6 +1577,58 @@ mod tests {
                 .unwrap();
             assert!(output.status.success(), "ip {line}: {output:?}");
         }
+    }
+
+    /// A thread joins the datagrams of a flow that come in different reads
+    /// of one round, of 32 flows that come interleaved.
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN"]
+    fn the_datagrams_of_a_flow_in_the_reads_of_a_round_are_joined() {
+        crate::bounded(|| {
+            namespace("link set lo up");
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let (gnb, _received) = crate::Endpoint::bind("127.0.0.1:0".parse().unwrap())
+                    .await
+                    .unwrap();
+                let local = gnb.local_addr().unwrap();
+                let data_path = DataPath::new().unwrap();
+                data_path.add_endpoint(&gnb).unwrap();
+                let peer = std::net::UdpSocket::bind("127.0.0.9:0").unwrap();
+                let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x3001);
+                let teid = gnb.install(1, 1, remote, None).unwrap();
+                let ue = std::net::Ipv4Addr::new(198, 19, 1, 3);
+                let routing = crate::tun::Routing::UePolicy {
+                    addresses: crate::tun::Addresses::ipv4(ue),
+                    table: 29103,
+                    priority: 15103,
+                };
+                let tun = data_path
+                    .create_tun(TunConfig::new("oxg3", routing))
+                    .unwrap();
+                assert!(tun.takes_joined_udp(), "Linux 6.2 at least");
+                data_path
+                    .shortcut(tun.index(), local, teid, remote, None)
+                    .unwrap();
+                // The G-PDUs wait, and a thread reads them in one round.
+                for thread in &data_path.threads {
+                    thread.send(Command::Pause(Duration::from_millis(300)));
+                }
+                for index in 0..64u16 {
+                    let server = SocketAddrV4::new([203, 0, 113, 1].into(), 9000 + index % 32);
+                    let inner = ip::udp(server, SocketAddrV4::new(ue, 9), &[index as u8; 1200]);
+                    let g_pdu = Packet::g_pdu(teid, inner.unwrap()).encode().unwrap();
+                    peer.send_to(&g_pdu, local).unwrap();
+                }
+                std::thread::sleep(Duration::from_millis(600));
+                let stats = data_path.stats();
+                assert_eq!(stats.downlink_packets, 64, "{stats:?}");
+                assert_eq!(stats.downlink_joined, 32, "{stats:?}");
+            });
+        });
     }
 
     /// The G-PDUs of a TUN that went while a thread still had it, as when a
