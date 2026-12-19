@@ -14,18 +14,20 @@ pub(super) fn context(error: io::Error, what: impl fmt::Display) -> io::Error {
     )
 }
 
-/// `error` of the creation of the TUN device itself, which [`refused`]
-/// tells from an error of its routing.
+/// `error` of the creation of the TUN device itself: an EINVAL is marked,
+/// so that [`refused`] tells it from an EINVAL of its routing; any other
+/// error stays as it is, with its code.
 pub(super) fn device(error: io::Error) -> io::Error {
+    if os_error(&error) != Some(libc::EINVAL) {
+        return error;
+    }
     io::Error::new(error.kind(), DeviceError(error))
 }
 
 /// Whether Linux refused the TUN device itself with EINVAL, as it refuses
 /// a TUN of several queues or its offloads.
 pub(super) fn refused(error: &io::Error) -> bool {
-    (error.get_ref())
-        .and_then(|inner| inner.downcast_ref::<DeviceError>())
-        .is_some_and(|device| os_error(&device.0) == Some(libc::EINVAL))
+    (error.get_ref()).is_some_and(|inner| inner.is::<DeviceError>())
 }
 
 /// The code of the system call that failed with `error`, which
@@ -60,7 +62,7 @@ impl std::error::Error for OperationError {
     }
 }
 
-/// An error of the TUN device's creation, written as it is.
+/// An EINVAL of the TUN device's creation, written as it is.
 #[derive(Debug)]
 struct DeviceError(io::Error);
 
@@ -72,6 +74,46 @@ impl fmt::Display for DeviceError {
 
 impl std::error::Error for DeviceError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.0.get_ref().map(|inner| inner as _)
+        // What the error that it marks reads from, not that error again.
+        std::error::Error::source(&self.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error;
+
+    /// The messages of `error` and of its sources, in order.
+    fn chain(error: &io::Error) -> Vec<String> {
+        let mut lines = vec![error.to_string()];
+        let mut source = error.source();
+        while let Some(error) = source {
+            lines.push(error.to_string());
+            source = error.source();
+        }
+        lines
+    }
+
+    /// An error of the TUN device's creation reads as the error that it
+    /// marks, once in a chain, and an error other than EINVAL keeps its
+    /// code.
+    #[test]
+    fn a_device_error_reads_once_and_keeps_its_code() {
+        let einval = || io::Error::from_raw_os_error(libc::EINVAL);
+        let marked = device(context(einval(), "create TUN oxu1"));
+        assert!(refused(&marked));
+        assert_eq!(
+            chain(&marked),
+            [
+                format!("create TUN oxu1: {}", einval()),
+                einval().to_string()
+            ]
+        );
+        // TUNSETOFFLOAD's refusal comes as it is.
+        assert!(refused(&device(einval())));
+        let eperm = device(io::Error::from_raw_os_error(libc::EPERM));
+        assert_eq!(eperm.raw_os_error(), Some(libc::EPERM));
+        assert!(!refused(&eperm));
     }
 }
