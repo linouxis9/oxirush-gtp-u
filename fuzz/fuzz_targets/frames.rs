@@ -7,7 +7,8 @@
 //! - a Neighbor Solicitation gets a Neighbor Advertisement of valid checksum from
 //!   `ETHERNET_ADDRESS`, to the frame's source, from the target asked for to the
 //!   solicitation's source, which gives that address for the target; one of duplicate
-//!   address detection, from the unspecified address, gets none;
+//!   address detection, from the unspecified address, gets none, and so does one that
+//!   a host does not take (`Icmpv6::validate`);
 //! - neither answer gets an answer;
 //! - the echo service's reply to an IPv4 or IPv6 packet goes back to the frame's source,
 //!   from its destination or from `ETHERNET_ADDRESS` where that is a group address: a

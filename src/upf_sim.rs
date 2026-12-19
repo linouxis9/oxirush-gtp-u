@@ -1109,7 +1109,7 @@ fn neighbor_discovery(packet: &[u8], prefix: Ipv6Addr) -> Option<Option<Vec<u8>>
 /// UE's own address (RFC 5227 §2.1, §2.3) and a solicitation of duplicate
 /// address detection (RFC 4862 §5.4) have none, so that the UE never finds
 /// its address in use, and nor has a message that RFC 4861 §7.1 has a node
-/// discard.
+/// discard, or one from a multicast address (RFC 4291 §2.7).
 pub(crate) fn neighbors(frame: &[u8]) -> Option<Option<Vec<u8>>> {
     let frame = Frame::parse(frame)?;
     match frame.ethertype? {

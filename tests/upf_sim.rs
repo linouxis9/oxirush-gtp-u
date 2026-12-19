@@ -731,21 +731,22 @@ async fn an_ethernet_session_answers_arp_and_neighbor_solicitations_of_any_addre
         advertisement.message,
         Icmpv6Message::NeighborAdvertisement(expected)
     );
-    // The duplicate address detection of the UE's address
+    // The duplicate address detection of the UE's address, and a
+    // solicitation from a multicast address, which no packet comes from
     let duplicate = Icmpv6::new(
         Ipv6Addr::UNSPECIFIED,
         solicited_node,
         NeighborSolicitation::new(ue6),
     );
-    uplink(
-        &upf,
-        &gnb,
-        frame(group, 0x86dd, &duplicate.encode().unwrap()),
-    )
-    .await;
+    let multicast = Ipv6Addr::new(0xff80, 0, 0, 0, 0, 0, 0, 1);
+    let from_group = Icmpv6::new(multicast, solicited_node, NeighborSolicitation::new(other6));
+    for solicitation in [duplicate, from_group] {
+        let solicitation = solicitation.encode().unwrap();
+        uplink(&upf, &gnb, frame(group, 0x86dd, &solicitation)).await;
+    }
     assert!(quiet(&gnb).await);
     // Each goes to no N6, and is observed
-    for _ in 0..5 {
+    for _ in 0..6 {
         next(&mut observed).await;
     }
     assert_eq!(upf.stats().other_family_drops, 0);

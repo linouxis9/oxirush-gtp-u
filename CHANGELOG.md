@@ -133,7 +133,8 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   (RFC 6275 §7.2, RFC 9762), and keeps its Reserved fields: it reads back
   octet for octet. Any other message is kept as its type, code and octets,
   and any other option as its type and octets. `Icmpv6::validate` checks a
-  message as RFC 4861 has a host take it.
+  message as RFC 4861 has a host take it, and refuses a message of Neighbor
+  Discovery from a multicast address (RFC 4291 §2.7).
 - The feature `tree`: an `Icmpv6` converts to a tree whose members are named
   as the RFCs name the fields, and back, on the engine of oxirush-utils,
   which `oxirush_gtp_u::tree` re-exports.

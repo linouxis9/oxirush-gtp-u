@@ -564,8 +564,9 @@ impl Icmpv6 {
 
     /// Whether a host takes the message, by the checks of RFC 4861 §6.1.1,
     /// §6.1.2, §7.1.1 and §7.1.2 that [`decode`](Self::decode) does not
-    /// make: a message of Neighbor Discovery has a Hop Limit of 255; a
-    /// Router Advertisement comes from a link-local address; the Target
+    /// make, and of RFC 4291 §2.7: a message of Neighbor Discovery has a
+    /// Hop Limit of 255 and comes from no multicast address; a Router
+    /// Advertisement comes from a link-local address; the Target
     /// Address of a Neighbor Solicitation or Advertisement is no multicast
     /// address; an advertisement to a multicast address is not solicited; a
     /// solicitation from the unspecified address has no Source Link-Layer
@@ -592,6 +593,9 @@ impl Icmpv6 {
         }
         if self.hop_limit != ND_HOP_LIMIT {
             return refuse(Expected::HopLimit255);
+        }
+        if self.source.is_multicast() {
+            return refuse(Expected::UnicastSource);
         }
         let unspecified = self.source.is_unspecified();
         match &self.message {
@@ -1604,7 +1608,17 @@ mod tests {
                 check(unspecified, UE, neighbor.clone().into()),
                 refused(Expected::UnspecifiedSource)
             );
-            assert_eq!(check(ROUTER, UE, neighbor.into()), Ok(()));
+            assert_eq!(check(ROUTER, UE, neighbor.clone().into()), Ok(()));
+            // No packet comes from a multicast address (RFC 4291 §2.7).
+            let group = "ff80::1".parse().unwrap();
+            assert_eq!(
+                check(group, solicited_node, neighbor.into()),
+                refused(Expected::UnicastSource)
+            );
+            assert_eq!(
+                check(group, ALL_ROUTERS, RouterSolicitation::default().into()),
+                refused(Expected::UnicastSource)
+            );
             assert_eq!(
                 check(ROUTER, UE, NeighborSolicitation::new(ALL_NODES).into()),
                 refused(Expected::UnicastTarget)

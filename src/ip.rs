@@ -44,6 +44,9 @@ pub enum Expected {
     HopLimit255,
     /// A Router Advertisement from a link-local address (RFC 4861 §6.1.2).
     LinkLocalSource,
+    /// A Neighbor Discovery message from no multicast address, which no
+    /// packet comes from (RFC 4291 §2.7).
+    UnicastSource,
     /// A Neighbor Solicitation or Advertisement whose Target Address is no
     /// multicast address (RFC 4861 §7.1).
     UnicastTarget,
@@ -69,6 +72,7 @@ impl fmt::Display for Expected {
             Expected::Icmpv6 => "not ICMPv6",
             Expected::HopLimit255 => "a Neighbor Discovery message whose Hop Limit is not 255",
             Expected::LinkLocalSource => "a Router Advertisement from no link-local address",
+            Expected::UnicastSource => "a Neighbor Discovery message from a multicast address",
             Expected::UnicastTarget => "a Target Address that is multicast",
             Expected::UnsolicitedToMulticast => {
                 "a solicited Neighbor Advertisement to a multicast address"
