@@ -210,7 +210,14 @@ mod tests {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let to = socket.local_addr().unwrap();
-        let sizes = [1, 1400, 0, 9000, 65507, 3];
+        // macOS takes a datagram of 9,216 octets at most on the loopback
+        // interface (net.inet.udp.maxdgram); Linux takes the largest, which
+        // a G-PDU may be.
+        let sizes: &[usize] = if cfg!(target_os = "linux") {
+            &[1, 1400, 0, 9000, 65507, 3]
+        } else {
+            &[1, 1400, 0, 9000, 3]
+        };
         for (index, size) in sizes.iter().enumerate() {
             peer.send_to(&vec![index as u8; *size], to).await.unwrap();
         }
@@ -225,7 +232,7 @@ mod tests {
             }
         }
         for (index, (datagram, size)) in got.iter().zip(sizes).enumerate() {
-            assert_eq!(datagram, &vec![index as u8; size]);
+            assert_eq!(datagram, &vec![index as u8; *size]);
         }
         #[cfg(target_os = "linux")]
         {
