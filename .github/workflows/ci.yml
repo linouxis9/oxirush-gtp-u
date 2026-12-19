@@ -224,6 +224,9 @@ jobs:
           mkdir -p fuzz/corpus/carried_downlink
           cargo fuzz run carried_downlink fuzz/corpus/carried_downlink fuzz/seeds/carried_downlink -- -max_total_time=60 -max_len=8192
       - run: cargo fuzz run filters -- -max_total_time=60 -max_len=512
+      - run: |
+          mkdir -p fuzz/corpus/frames
+          cargo fuzz run frames fuzz/corpus/frames fuzz/seeds/frames -- -max_total_time=60 -max_len=512
 
   clippy:
     name: Clippy

@@ -12,7 +12,8 @@ libfuzzer-sys = "0.4"
 # The endpoint, whose answers the target `answers` holds to the specification, the
 # trees, which the targets `icmpv6` and `tree` read back, and the data path's threads,
 # whose packets the targets `split`, `read`, `coalescer` and `carried_downlink` read;
-# `filters` classes packets and frames
+# `filters` classes packets and frames, and `frames` reads the test peer's answers to
+# frames
 oxirush-gtp-u = { path = "..", default-features = false, features = ["endpoint", "tree", "tun"] }
 
 # Not part of any parent workspace.
@@ -78,6 +79,13 @@ bench = false
 [[bin]]
 name = "filters"
 path = "fuzz_targets/filters.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "frames"
+path = "fuzz_targets/frames.rs"
 test = false
 doc = false
 bench = false

@@ -4,7 +4,7 @@ name: Fuzz
 # crate-fuzz.yml of oxirush-aper, which every crate of the family calls. An hour for
 # each target every day but Friday and Sunday, from 21:13 UTC, one target at a time, and
 # two hours for each on Friday, two targets at a time: crate-fuzz.yml ends the fuzzing of
-# a run within eight hours, which the nine targets share in rounds; the crates of the
+# a run within eight hours, which the ten targets share in rounds; the crates of the
 # family fuzz each at an hour of its own, with few jobs at once, and each has a day of
 # its own for its long run, so that what they run at once leaves runners to the other CI
 # (GitHub starts a scheduled run hours after its time, in their order). The corpus of
@@ -44,7 +44,7 @@ jobs:
     uses: linouxis9/oxirush-aper/.github/workflows/crate-fuzz.yml@7ff6f4df878d24cb90b62059144e728ca30beac2
     with:
       weekly: "13 21 * * 5"
-      # Nine targets, two at a time on Friday: five rounds, which share the eight hours.
+      # Ten targets, two at a time on Friday: five rounds, which share the eight hours.
       weekly-parallel: 2
       minutes: ${{ fromJSON(inputs.minutes || '0') }}
       report: ${{ fromJSON(inputs.weekly || 'false') }}
@@ -58,4 +58,5 @@ jobs:
          {"target": "read", "max_len": 8192, "seeds": "fuzz/seeds/read"},
          {"target": "coalescer", "max_len": 8192, "seeds": "fuzz/seeds/coalescer"},
          {"target": "carried_downlink", "max_len": 8192, "seeds": "fuzz/seeds/carried_downlink"},
-         {"target": "filters", "max_len": 512}]
+         {"target": "filters", "max_len": 512},
+         {"target": "frames", "max_len": 512, "seeds": "fuzz/seeds/frames"}]

@@ -220,6 +220,18 @@ pub mod fuzzing {
     pub fn echo_reply(request: &[u8]) -> Option<Vec<u8>> {
         crate::icmp::reply_to(request)
     }
+
+    /// What the test peer does with an uplink frame of an Ethernet session that asks
+    /// for the MAC address of an IP address: `None` for another frame, and else its
+    /// answer, if it has one.
+    pub fn neighbors(frame: &[u8]) -> Option<Option<Vec<u8>>> {
+        crate::upf_sim::neighbors(frame)
+    }
+
+    /// The echo service's reply to an uplink frame of an Ethernet session.
+    pub fn echo_frame(frame: &[u8]) -> Option<Vec<u8>> {
+        crate::upf_sim::echo_frame(frame)
+    }
 }
 
 /// The most extension headers that a message is decoded or encoded with: a

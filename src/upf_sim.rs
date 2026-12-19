@@ -1110,7 +1110,7 @@ fn neighbor_discovery(packet: &[u8], prefix: Ipv6Addr) -> Option<Option<Vec<u8>>
 /// address detection (RFC 4862 §5.4) have none, so that the UE never finds
 /// its address in use, and nor has a message that RFC 4861 §7.1 has a node
 /// discard.
-fn neighbors(frame: &[u8]) -> Option<Option<Vec<u8>>> {
+pub(crate) fn neighbors(frame: &[u8]) -> Option<Option<Vec<u8>>> {
     let frame = Frame::parse(frame)?;
     match frame.ethertype? {
         ethernet::ETHERTYPE_ARP => {
@@ -1164,7 +1164,7 @@ fn neighbors(frame: &[u8]) -> Option<Option<Vec<u8>>> {
 /// The echo service's reply to an uplink frame of an Ethernet session, in
 /// a frame back to its source, from its destination, or from
 /// [`ETHERNET_ADDRESS`] where that is a group address, with its tags.
-fn echo_frame(frame: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn echo_frame(frame: &[u8]) -> Option<Vec<u8>> {
     let frame = Frame::parse(frame)?;
     let ethertype = frame.ethertype?;
     if ![ethernet::ETHERTYPE_IPV4, ethernet::ETHERTYPE_IPV6].contains(&ethertype) {
