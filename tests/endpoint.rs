@@ -841,6 +841,28 @@ async fn a_tun_needs_its_tunnel_and_a_running_endpoint() {
     assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
 }
 
+/// The MTU of a TAP leaves room in its G-PDUs for the header of its
+/// frames, which Linux does not count in a link's MTU.
+#[cfg(all(target_os = "linux", feature = "tun"))]
+#[tokio::test]
+async fn a_tap_s_mtu_leaves_room_for_the_header_of_its_frames() {
+    let (endpoint, _received) = Endpoint::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    // A UPF on this host: a path of 1,500 octets.
+    let remote = RemoteTunnel::new("127.0.0.8:2152".parse().unwrap(), 1);
+    let tunnels = [
+        (Payload::Ip, Some(9), 1500 - 20 - 8 - 16),
+        (Payload::Ethernet, Some(9), 1500 - 20 - 8 - 16 - 14),
+        (Payload::Ethernet, None, 1500 - 20 - 8 - 8 - 14),
+    ];
+    for (session, (payload, qfi, mtu)) in (1..).zip(tunnels) {
+        endpoint.install(1, session, remote, qfi, payload).unwrap();
+        let what = format!("{payload:?}, QFI {qfi:?}");
+        assert_eq!(endpoint.tun_mtu(1, session).unwrap(), mtu, "{what}");
+    }
+}
+
 #[tokio::test]
 async fn works_over_ipv6() {
     let (endpoint, mut received) = Endpoint::bind("[::1]:0".parse().unwrap()).await.unwrap();

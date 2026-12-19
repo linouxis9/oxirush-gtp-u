@@ -874,6 +874,11 @@ impl Endpoint {
     /// through loopback, counts as a path of 1,500 octets, Ethernet's:
     /// loopback has no link to size the TUN by.
     ///
+    /// For the TAP of a tunnel of [`Payload::Ethernet`] it is less the
+    /// header of a frame too, 14 octets, which Linux does not count in a
+    /// link's MTU. A VLAN device on the TAP takes 4 octets less, for its
+    /// 802.1Q tag.
+    ///
     /// # Errors
     ///
     /// - [`NotFound`](io::ErrorKind::NotFound): the endpoint has no such
@@ -890,12 +895,16 @@ impl Endpoint {
             .uplink(&[][..])
             .encoded_len()
             .map_err(io::Error::other)?;
+        let frame = match route.payload {
+            Payload::Ethernet => 14,
+            Payload::Ip | Payload::Unstructured => 0,
+        };
         // An address that a socket can be bound to is this host's.
         let mtu = match std::net::UdpSocket::bind((remote.ip(), 0)) {
             Ok(_) => 1500,
             Err(_) => crate::tun::path_mtu(local, remote)?,
         };
-        Ok(mtu.saturating_sub(ip + 8 + gtp as u32))
+        Ok(mtu.saturating_sub(ip + 8 + gtp as u32 + frame))
     }
 
     /// The local TEID of a tunnel.
