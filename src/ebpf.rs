@@ -94,7 +94,8 @@
 //!   checksum, which a TCX program cannot: it is not told whether Linux or
 //!   the network card checked it, and that of a G-PDU from a socket of the
 //!   same host, on loopback or a veth, is still to be completed there. The
-//!   inner packet's own checksums are checked where it is delivered. It
+//!   inner packet's own checksums are checked where it is delivered:
+//!   removing the headers takes off a card's verdict on the outer one. It
 //!   sends a TCP segment with a payload, but for an IPv4 fragment, through
 //!   the stage the other way, from its far end to its near end, where Linux merges the
 //!   segments of a flow as it merges what a network card receives (GRO):
@@ -119,7 +120,17 @@
 //!   flow (GRO) where a network card receives them: the UE's TCP stack then
 //!   takes one large segment where it took many, without the stage. A
 //!   driver that gives XDP no room for metadata, as ENA, gve, netvsc and
-//!   vmxnet3, keeps the G-PDU whole, for `decap`. While the CPU that runs
+//!   vmxnet3, keeps the G-PDU whole, for `decap`. On the CPU that received
+//!   it, a G-PDU loses its headers only where no checksum of its inner
+//!   packet can go unchecked: a driver gives the sk_buff the card's verdict
+//!   on the G-PDU's UDP checksum (CHECKSUM_UNNECESSARY, as ixgbe, i40e,
+//!   ice, bnxt and mlx5 do after XDP, and virtio_net where the host marks
+//!   the data valid), which Linux would take for the inner TCP or UDP
+//!   checksum. So `steer` decapsulates there a TCP segment or a UDP
+//!   datagram whose own checksum holds where the G-PDU's does, which the
+//!   headers alone say (RFC 1071), and an IPv4 UDP datagram without a
+//!   checksum; it leaves any other G-PDU whole, for `decap`, which takes
+//!   the verdict off as it removes the headers. While the CPU that runs
 //!   `decap` does not keep up, `steer` hands each G-PDU to a CPU by the
 //!   flow that it carries (a cpumap), where Linux makes its sk_buff and
 //!   `decap` runs. The G-PDUs of a UPF share their addresses and ports, so
@@ -3286,6 +3297,196 @@ mod tests {
                 let mut elsewhere = g_pdu(0x1001, 53, false);
                 elsewhere[5] = 2;
                 passes(&elsewhere);
+            }
+        });
+    }
+
+    /// The one's complement sum of `octets` in 16-bit words, the last one
+    /// padded (RFC 1071), folded.
+    fn sum(octets: &[u8]) -> u32 {
+        let sum = octets.chunks(2).fold(0u32, |sum, word| {
+            sum + u32::from(u16::from_be_bytes([word[0], *word.get(1).unwrap_or(&0)]))
+        });
+        let sum = (sum & 0xffff) + (sum >> 16);
+        (sum & 0xffff) + (sum >> 16)
+    }
+
+    /// The checksum of `segment`, of protocol `protocol` between the
+    /// addresses `addresses` (source then destination, IPv4 or IPv6).
+    fn l4_checksum(addresses: &[u8], protocol: u8, segment: &[u8]) -> [u8; 2] {
+        let mut pseudo = addresses.to_vec();
+        pseudo.extend([0, protocol]);
+        pseudo.extend((segment.len() as u16).to_be_bytes());
+        let sum = sum(&pseudo) + sum(segment);
+        let sum = (sum & 0xffff) + (sum >> 16);
+        (!(sum as u16)).to_be_bytes()
+    }
+
+    /// An IPv4 or IPv6 packet from 198.51.100.7 (2001:db8::7) to the UE of
+    /// protocol `protocol` around `segment`, whose checksum, at `checksum`
+    /// in the segment, is written, wrong where `wrong`.
+    fn inner_packet(
+        ipv4: bool,
+        protocol: u8,
+        segment: &[u8],
+        checksum: usize,
+        wrong: bool,
+    ) -> Vec<u8> {
+        let mut segment = segment.to_vec();
+        let mut packet = if ipv4 {
+            let mut header = vec![
+                0x45, 0, 0, 0, 0, 0, 0, 0, 64, protocol, 0, 0, 198, 51, 100, 7, 10, 45, 0, 2,
+            ];
+            header[2..4].copy_from_slice(&((20 + segment.len()) as u16).to_be_bytes());
+            set_checksum(&mut header);
+            header
+        } else {
+            let mut header = vec![0x60, 0, 0, 0, 0, 0, protocol, 64];
+            header[4..6].copy_from_slice(&(segment.len() as u16).to_be_bytes());
+            header.extend([0x20, 0x01, 0x0d, 0xb8].iter().chain(&[0; 11]).chain(&[7]));
+            header.extend([0x20, 0x01, 0x0d, 0xb8].iter().chain(&[0; 11]).chain(&[2]));
+            header
+        };
+        let addresses = if ipv4 {
+            packet[12..20].to_vec()
+        } else {
+            packet[8..40].to_vec()
+        };
+        segment[checksum..checksum + 2].fill(0);
+        let mut written = l4_checksum(&addresses, protocol, &segment);
+        if wrong {
+            written[1] ^= 0x40;
+        }
+        segment[checksum..checksum + 2].copy_from_slice(&written);
+        packet.extend(segment);
+        packet
+    }
+
+    /// A G-PDU from 192.0.2.2 to 192.0.2.1 for TEID 0x1001 around `inner`,
+    /// with a UDP checksum where `checksum`.
+    fn g_pdu_around(inner: &[u8], checksum: bool) -> Vec<u8> {
+        let mut gtp = vec![0x30, 0xff];
+        gtp.extend((inner.len() as u16).to_be_bytes());
+        gtp.extend(0x1001_u32.to_be_bytes());
+        gtp.extend(inner);
+        let mut udp = vec![0x08, 0x68, 0x08, 0x68];
+        udp.extend((8 + gtp.len() as u16).to_be_bytes());
+        udp.extend([0, 0]);
+        udp.extend(gtp);
+        if checksum {
+            let written = l4_checksum(&[192, 0, 2, 2, 192, 0, 2, 1], 17, &udp);
+            udp[6..8].copy_from_slice(&written);
+        }
+        let mut ip = vec![
+            0x45, 0, 0, 0, 0, 0, 0, 0, 64, 17, 0, 0, 192, 0, 2, 2, 192, 0, 2, 1,
+        ];
+        ip[2..4].copy_from_slice(&(20 + udp.len() as u16).to_be_bytes());
+        set_checksum(&mut ip);
+        ip.extend(udp);
+        let mut frame = vec![2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 2, 0x08, 0x00];
+        frame.extend(ip);
+        frame
+    }
+
+    /// A G-PDU that passes on its CPU loses its headers in `steer` only
+    /// where no checksum of its inner packet can go unchecked: a driver
+    /// gives its sk_buff the card's verdict on the outer UDP checksum, which
+    /// Linux takes for the inner one. A TCP segment or a UDP datagram whose
+    /// checksum holds, in a G-PDU whose UDP checksum holds, and an IPv4 UDP
+    /// datagram without a checksum, lose them; one whose checksum is wrong,
+    /// one in a G-PDU without a UDP checksum or with a wrong one, one that
+    /// the G-PDU does not hold exactly, and another protocol keep them, for
+    /// `decap`. A G-PDU that goes through the cpumap, whose sk_buff Linux
+    /// makes without a verdict, loses them in each case.
+    #[test]
+    #[ignore = "needs root"]
+    fn steer_decapsulates_a_passing_g_pdu_only_where_its_inner_checksum_holds() {
+        crate::bounded(|| {
+            isolate();
+            let fast_path = FastPath::load().unwrap();
+            let shortcuts = lock(&fast_path.inner.state).shortcuts.clone();
+            let state = Resolved {
+                local: [192, 0, 2, 1],
+                ..resolved(vec![carried(0x1001, 1, 1500)])
+            };
+            lock(&shortcuts).write(9, state).unwrap();
+            let mut ebpf = lock(&fast_path.inner.programs);
+            {
+                let cpus = ebpf.map_mut("CPUS").unwrap();
+                let mut cpus: CpuMap<&mut MapData> = CpuMap::try_from(cpus).unwrap();
+                cpus.set(0, CPU_QUEUE, None, 0).unwrap();
+                let list = ebpf.map_mut("TARGETS").unwrap();
+                let mut list: Array<&mut MapData, u32> = Array::try_from(list).unwrap();
+                list.set(1, 0, 0).unwrap();
+                list.set(0, 1, 0).unwrap();
+            }
+            decapsulate_to(&mut ebpf, 1, [2, 0, 0, 0, 0, 1]).unwrap();
+            let fd = {
+                use std::os::fd::AsFd as _;
+                let steer = xdp(&mut ebpf, "steer").unwrap();
+                steer.fd().unwrap().as_fd().as_raw_fd()
+            };
+            drop(ebpf);
+            const XDP_PASS: u32 = 2;
+            const XDP_REDIRECT: u32 = 4;
+            const INNER: usize = 14 + 20 + 8 + 8;
+            // A TCP segment with a payload, and a UDP datagram.
+            let tcp: Vec<u8> = [
+                0x30, 0x39, 0x13, 0x89, 0, 0, 0, 1, 0, 0, 0, 0, 0x50, 0x18, 0xff, 0xff,
+            ]
+            .into_iter()
+            .chain([0; 4])
+            .chain(*b"payload of a segment")
+            .collect();
+            let udp: Vec<u8> = [0x30, 0x39, 0x13, 0x89, 0, 28, 0, 0]
+                .into_iter()
+                .chain(*b"a UDP datagram's text")
+                .collect();
+            let decapsulated = |frame: &[u8], verdict: u32| {
+                let (got, out) = test_run(fd, frame);
+                assert_eq!(got, verdict);
+                let word = |at: usize| u32::from_ne_bytes(out[at..at + 4].try_into().unwrap());
+                assert_eq!((word(0), word(4)), (0x4f58_4755, 9), "the metadata");
+                assert_eq!(out[26..], frame[INNER..]);
+            };
+            let whole = |frame: &[u8]| assert_eq!(test_run(fd, frame), (XDP_PASS, frame.to_vec()));
+            for on in [false, true] {
+                set_steering(&fast_path.inner, on).unwrap();
+                let verdict = if on { XDP_REDIRECT } else { XDP_PASS };
+                // The inner packet loses its headers where it may, and keeps
+                // them on its CPU where it may not.
+                let check = |frame: &[u8], holds: bool| {
+                    if holds || on {
+                        decapsulated(frame, verdict);
+                    } else {
+                        whole(frame);
+                    }
+                };
+                for ipv4 in [true, false] {
+                    for (protocol, segment, at) in [(6, &tcp, 16), (17, &udp, 6)] {
+                        let good = inner_packet(ipv4, protocol, segment, at, false);
+                        let bad = inner_packet(ipv4, protocol, segment, at, true);
+                        check(&g_pdu_around(&good, true), true);
+                        check(&g_pdu_around(&bad, true), false);
+                        check(&g_pdu_around(&good, false), false);
+                        let mut wrong = g_pdu_around(&good, true);
+                        wrong[14 + 20 + 7] ^= 0x01;
+                        check(&wrong, false);
+                        // Two octets past the inner packet, in the G-PDU.
+                        let mut longer = good.clone();
+                        longer.extend([0, 1]);
+                        check(&g_pdu_around(&longer, true), false);
+                    }
+                    // An ICMP or ICMPv6 Echo Request.
+                    let (protocol, kind) = if ipv4 { (1, 8) } else { (58, 128) };
+                    let echo = [kind, 0, 0, 0, 0, 1, 0, 1, 0xaa, 0xbb];
+                    let icmp = inner_packet(ipv4, protocol, &echo, 2, false);
+                    check(&g_pdu_around(&icmp, true), false);
+                }
+                // An IPv4 UDP datagram without a checksum, in a G-PDU without one.
+                let mut plain = inner_packet(true, 17, &udp, 6, false);
+                plain[20 + 6..20 + 8].fill(0);
+                check(&g_pdu_around(&plain, false), true);
             }
         });
     }

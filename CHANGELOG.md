@@ -138,7 +138,12 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   interface's own Ethernet address, and names their TUN in their metadata
   for `decap`: Linux merges the TCP segments of a flow (GRO) before the
   TUN. A driver without room for metadata (ENA, gve, netvsc, vmxnet3), and
-  a TAP's tunnel, keep the G-PDU whole, for `decap`. While the CPU that
+  a TAP's tunnel, keep the G-PDU whole, for `decap`. On the CPU that
+  received it, a G-PDU loses its headers there only where no checksum of
+  its inner packet can go unchecked behind the card's verdict on the
+  G-PDU's UDP checksum: a TCP segment or a UDP datagram whose own checksum
+  holds where the G-PDU's does, and an IPv4 UDP datagram without a
+  checksum. While the CPU that
   runs `decap` cannot keep up, `steer` hands each G-PDU of a short-cut
   tunnel to one of two CPUs by the flow that it carries: the downlink of
   one UPF is no longer bounded by the CPU of the queue that it arrives

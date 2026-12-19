@@ -22,7 +22,7 @@ use aya_ebpf::helpers::{
     bpf_redirect, bpf_redirect_neigh, bpf_set_hash, bpf_skb_change_head, bpf_skb_change_type,
     bpf_skb_vlan_pop, bpf_xdp_adjust_head, bpf_xdp_adjust_meta,
 };
-use aya_ebpf::bindings::xdp_action::XDP_PASS;
+use aya_ebpf::bindings::xdp_action::{XDP_PASS, XDP_REDIRECT};
 use aya_ebpf::macros::{classifier, map, xdp};
 use aya_ebpf::maps::{Array, CpuMap, HashMap, PerCpuArray, ProgramArray};
 use aya_ebpf::programs::{TcContext, XdpContext};
@@ -1326,42 +1326,54 @@ fn frame_hash(ctx: &impl Linear, frame: usize) -> Option<u32> {
 /// or, while `STEERING` is on, on the CPU of the flow that they carry, of
 /// those in `TARGETS` (a cpumap): the G-PDUs of a UPF share their
 /// addresses and ports, so a network card puts them on one queue. `decap`
-/// hands each to its TUN. A TAP's frame keeps its G-PDU, for `decap`, and
-/// is steered alike. What it does not take passes. It reads the headers
-/// alone, in the first buffer of a frame: a G-PDU that does not fit there
-/// passes, for `decap`.
+/// hands each to its TUN. A G-PDU that passes on its CPU loses its headers
+/// only where its inner packet's checksum cannot go unchecked
+/// (`inner_checksum_holds`); another keeps them, for `decap`. A TAP's frame
+/// keeps its G-PDU, for `decap`, and is steered alike. What it does not
+/// take passes. It reads the headers alone, in the first buffer of a
+/// frame: a G-PDU that does not fit there passes, for `decap`.
 #[xdp(frags)]
 pub fn steer(ctx: XdpContext) -> u32 {
-    let Some(hash) = decapsulate(&ctx) else {
+    let Some(found) = find(&ctx) else {
         return XDP_PASS;
     };
-    if STEERING.get(0) != Some(&1) {
-        return XDP_PASS;
+    let verdict = steered(found.hash);
+    // Linux makes the sk_buff of a frame that goes through the cpumap
+    // without a checksum verdict, and that of a frame that passes with the
+    // driver's verdict on the G-PDU's UDP checksum.
+    if found.size != 0
+        && (verdict == XDP_REDIRECT || inner_checksum_holds(&ctx, found.size, found.ipv4))
+    {
+        decapsulate(&ctx, &found);
     }
-    let Some(&count) = TARGETS.get(0) else {
-        return XDP_PASS;
-    };
-    // The CPU that RPS takes for that hash among the same CPUs
-    // (reciprocal_scale).
-    let index = (u64::from(hash) * u64::from(count) >> 32) as u32;
-    match TARGETS.get(1 + index) {
-        Some(&cpu) if count > 0 => CPUS.redirect(cpu, u64::from(XDP_PASS)).unwrap_or(XDP_PASS),
-        _ => XDP_PASS,
-    }
+    verdict
 }
 
-/// Decapsulate the frame of `ctx` where it is a G-PDU of IP that `decap`
-/// would deliver: its inner packet with an Ethernet header whose
-/// destination address is all zeros, which Linux drops where `decap` does
-/// not take it, and the metadata that name its TUN. A driver that gives XDP
-/// no room for metadata, as ENA, gve, netvsc and vmxnet3, keeps the G-PDU
-/// whole, for `decap`, and so does a TAP's tunnel. The hash of the flow
-/// that the G-PDU carries, or `None` for a frame that is not such a G-PDU.
+/// What `steer` found in a frame of a short-cut tunnel.
+#[derive(Clone, Copy)]
+struct Found {
+    /// The hash of the flow that the frame carries.
+    hash: u32,
+    /// The tunnel's TUN.
+    tun: u32,
+    /// The octets of the IPv4, UDP and GTP-U headers that `decapsulate`
+    /// takes off; 0 for a TAP's frame, which keeps them.
+    size: usize,
+    /// Whether the inner packet is IPv4.
+    ipv4: bool,
+    /// Where the inner packet's ECN field changes, the first two octets
+    /// of its header and its new second octet (`inner_rules`).
+    marked: Option<([u8; 2], u8)>,
+}
+
+/// The G-PDU of IP or the TAP's frame of a short-cut tunnel to the N3
+/// interface's own Ethernet address that `decap` would deliver, or `None`
+/// for any other frame, which passes as it came. A frame of a VLAN has
+/// another type, and one to a group or to another host's address goes on
+/// as it came.
 #[inline(always)]
-fn decapsulate(ctx: &XdpContext) -> Option<u32> {
+fn find(ctx: &XdpContext) -> Option<Found> {
     let ethernet = at::<ETH>(ctx, 0)?;
-    // A frame of a VLAN has another type, and one to a group or to another
-    // host's address goes on as it came.
     if ethernet[12..14] != ETH_P_IP.to_be_bytes() {
         return None;
     }
@@ -1376,20 +1388,166 @@ fn decapsulate(ctx: &XdpContext) -> Option<u32> {
     let (_, outer) = outer_rules(ctx, length)?;
     let size = IP + UDP + gtp;
     if tun & FRAMES != 0 {
-        return frame_hash(ctx, ETH + size);
+        let hash = frame_hash(ctx, ETH + size)?;
+        return Some(Found {
+            hash,
+            tun,
+            size: 0,
+            ipv4: false,
+            marked: None,
+        });
     }
     let (ipv4, _, marked) = inner_rules(ctx, ETH + size, outer)?;
     let hash = flow_hash(ctx, ETH + size)?;
+    Some(Found {
+        hash,
+        tun,
+        size,
+        ipv4,
+        marked,
+    })
+}
+
+/// The verdict on a frame of flow `hash`: while `STEERING` is on, a
+/// redirect to the CPU of `TARGETS` that RPS takes for that hash among
+/// the same CPUs (reciprocal_scale), else `XDP_PASS`.
+#[inline(always)]
+fn steered(hash: u32) -> u32 {
+    if STEERING.get(0) != Some(&1) {
+        return XDP_PASS;
+    }
+    let Some(&count) = TARGETS.get(0) else {
+        return XDP_PASS;
+    };
+    let index = (u64::from(hash) * u64::from(count) >> 32) as u32;
+    match TARGETS.get(1 + index) {
+        Some(&cpu) if count > 0 => CPUS.redirect(cpu, u64::from(XDP_PASS)).unwrap_or(XDP_PASS),
+        _ => XDP_PASS,
+    }
+}
+
+/// Whether the G-PDU that `find` found, whose outer headers take `size`
+/// octets, may lose them before Linux makes its sk_buff on this CPU: then
+/// no checksum of its inner packet goes unchecked. A driver gives the
+/// sk_buff of a frame that XDP passes the card's verdict on its UDP
+/// checksum, CHECKSUM_UNNECESSARY, which Linux takes for the first
+/// checksum after the headers, the inner TCP or UDP one: ixgbe, i40e, ice,
+/// bnxt and mlx5 do so, and virtio_net where the host marks the data valid.
+/// So the inner packet is a TCP segment or a UDP datagram, not a fragment,
+/// with an IPv4 header without options or an IPv6 header, which the
+/// G-PDU's UDP payload holds exactly, and either
+/// - an IPv4 UDP datagram without a checksum, which Linux checks nowhere,
+///   or
+/// - in a G-PDU with a UDP checksum, a packet whose own checksum holds
+///   where that one holds: the sum of the inner segment is then the
+///   negative of the sum of the UDP pseudo-header and of the headers before
+///   the segment, and so the headers alone say whether the inner checksum
+///   holds (RFC 1071). A card that did not check the outer checksum, or
+///   found it wrong, gives no verdict, and Linux checks the inner one.
+#[inline(always)]
+fn inner_checksum_holds(ctx: &XdpContext, size: usize, ipv4: bool) -> bool {
+    let Some(outer) = at::<{ IP + UDP }>(ctx, ETH) else {
+        return false;
+    };
+    let offset = ETH + size;
+    // The inner header's length, protocol, total length, and the sums of
+    // its pseudo-header's addresses and of the header.
+    let (header, protocol, total, mut pseudo, inner) = if ipv4 {
+        let Some(inner) = at::<IP>(ctx, offset) else {
+            return false;
+        };
+        let fragment = (u16::from(inner[6]) << 8 | u16::from(inner[7])) & 0x3fff;
+        if inner[0] != 0x45 || fragment != 0 {
+            return false;
+        }
+        let total = u32::from(inner[2]) << 8 | u32::from(inner[3]);
+        (IP, inner[9], total, words(inner, 12, IP), words(inner, 0, IP))
+    } else {
+        let Some(inner) = at::<IPV6>(ctx, offset) else {
+            return false;
+        };
+        let payload = u32::from(inner[4]) << 8 | u32::from(inner[5]);
+        let total = IPV6 as u32 + payload;
+        (IPV6, inner[6], total, words(inner, 8, IPV6), words(inner, 0, IPV6))
+    };
+    let datagram = u32::from(outer[IP + 4]) << 8 | u32::from(outer[IP + 5]);
+    if (protocol != IPPROTO_TCP && protocol != IPPROTO_UDP)
+        || total < header as u32
+        || datagram != (size - IP) as u32 + total
+    {
+        return false;
+    }
+    if ipv4 && protocol == IPPROTO_UDP {
+        match at::<UDP>(ctx, offset + header) {
+            Some(udp) if udp[6] == 0 && udp[7] == 0 => return true,
+            Some(_) => {}
+            None => return false,
+        }
+    }
+    if outer[IP + 6] == 0 && outer[IP + 7] == 0 {
+        return false;
+    }
+    // The GTP-U header, of 8, 12 or 16 octets (`g_pdu`).
+    let gtp = match size - IP - UDP {
+        8 => at::<8>(ctx, ETH + IP + UDP).map(|h| words(h, 0, 8)),
+        12 => at::<12>(ctx, ETH + IP + UDP).map(|h| words(h, 0, 12)),
+        16 => at::<16>(ctx, ETH + IP + UDP).map(|h| words(h, 0, 16)),
+        _ => None,
+    };
+    let Some(gtp) = gtp else {
+        return false;
+    };
+    pseudo += u32::from(protocol) + total - header as u32;
+    let sum = words(outer, 12, IP) + u32::from(IPPROTO_UDP) + datagram
+        + words(outer, IP, IP + UDP)
+        + gtp
+        + inner;
+    fold(sum) % 0xffff == fold(pseudo) % 0xffff
+}
+
+/// The sum of the 16-bit words of `octets` from `from` to `to`.
+#[inline(always)]
+fn words<const N: usize>(octets: &[u8; N], from: usize, to: usize) -> u32 {
+    let mut sum = 0;
+    let mut at = from;
+    while at + 1 < to && at + 1 < N {
+        sum += u32::from(octets[at]) << 8 | u32::from(octets[at + 1]);
+        at += 2;
+    }
+    sum
+}
+
+/// `sum` with its carries added back, in 16 bits (RFC 1071).
+#[inline(always)]
+fn fold(sum: u32) -> u32 {
+    let sum = (sum & 0xffff) + (sum >> 16);
+    (sum & 0xffff) + (sum >> 16)
+}
+
+/// Decapsulate the G-PDU that `find` found: its inner packet with an
+/// Ethernet header whose destination address is all zeros, which Linux
+/// drops where `decap` does not take it, and the metadata that name its
+/// TUN. A driver that gives XDP no room for metadata, as ENA, gve, netvsc
+/// and vmxnet3, keeps the G-PDU whole, for `decap`.
+#[inline(always)]
+fn decapsulate(ctx: &XdpContext, found: &Found) {
+    let Found {
+        hash,
+        tun,
+        size,
+        ipv4,
+        marked,
+    } = *found;
     // SAFETY: a helper on this program's frame.
     if unsafe { bpf_xdp_adjust_meta(ctx.ctx, -(META as i32)) } != 0 {
-        return Some(hash);
+        return;
     }
     let meta = ctx.metadata();
     if meta + META > ctx.data() {
         // SAFETY: a helper on this program's frame, which takes back the
         // metadata that it gave.
         unsafe { bpf_xdp_adjust_meta(ctx.ctx, META as i32) };
-        return Some(hash);
+        return;
     }
     // SAFETY: within the frame's metadata, as the verifier checks above.
     unsafe { *(meta as *mut [u32; 3]) = [DECAPSULATED, tun, hash] };
@@ -1398,13 +1556,13 @@ fn decapsulate(ctx: &XdpContext) -> Option<u32> {
     if unsafe { bpf_xdp_adjust_head(ctx.ctx, size as i32) } != 0 {
         // SAFETY: as above.
         unsafe { bpf_xdp_adjust_meta(ctx.ctx, META as i32) };
-        return Some(hash);
+        return;
     }
     let start = ctx.data();
     // Never: `inner_rules` read the inner header within the frame. The
     // verifier asks for the check.
     if start + ETH + IP > ctx.data_end() {
-        return None;
+        return;
     }
     let [a, b, c, d] = tun.to_be_bytes();
     let [e, f] = if ipv4 {
@@ -1431,7 +1589,6 @@ fn decapsulate(ctx: &XdpContext) -> Option<u32> {
         }
     }
     count(DOWNLINK_PACKETS);
-    Some(hash)
 }
 
 #[panic_handler]

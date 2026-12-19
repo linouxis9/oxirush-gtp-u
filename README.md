@@ -864,7 +864,14 @@ Linux then merges the TCP segments of a flow (GRO) before the TUN, as it
 merges those that a network card receives, and the UE's TCP stack takes
 one large segment where it took many. A driver that gives XDP no room for
 metadata (ENA, gve, netvsc, vmxnet3) keeps the G-PDU whole, for `decap`,
-and so does a TAP's tunnel. While the CPU that receives N3 cannot keep up,
+and so does a TAP's tunnel. On the CPU that received it, a G-PDU loses its
+headers there only where no checksum of its inner packet can go unchecked:
+a driver gives the packet the card's verdict on the G-PDU's UDP checksum,
+which Linux would take for the inner one. A TCP segment or a UDP datagram
+whose own checksum holds where the G-PDU's does, which the headers alone
+say, qualifies, and so does an IPv4 UDP datagram without a checksum. A
+G-PDU without a UDP checksum around a TCP segment keeps its headers, for
+`decap`. While the CPU that receives N3 cannot keep up,
 `steer` also hands each G-PDU to one of two CPUs by the flow that it
 carries, where Linux makes its sk_buff. A thread of the loader turns that on
 from the second second in a row in which that CPU runs out of its time or
