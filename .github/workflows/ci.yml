@@ -75,7 +75,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # Azure kernels ship the vrf module in linux-modules-extra.
+      # Azure kernels ship the vrf module in linux-modules-extra. Without it,
+      # the tests that make a VRF are skipped, by their exact names.
       - name: Load the vrf module
         id: vrf
         run: |
@@ -83,20 +84,49 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y "linux-modules-extra-$(uname -r)" || true
           if sudo modprobe vrf; then
-            echo "skip=" >> "$GITHUB_OUTPUT"
+            echo "tun=" >> "$GITHUB_OUTPUT"
+            echo "ebpf=" >> "$GITHUB_OUTPUT"
+            echo "lib=" >> "$GITHUB_OUTPUT"
           else
             echo "::warning::no vrf kernel module: the VRF tests are skipped"
-            echo "skip=--skip vrf" >> "$GITHUB_OUTPUT"
+            skip() { printf -- '--exact'; printf -- ' --skip %s' "$@"; }
+            echo "tun=$(skip ue_vrf_routes_the_vrf_s_traffic_through_the_tun \
+              every_tun_has_no_queue a_tap_joins_the_ue_s_vrf_without_a_route \
+              dropped_tuns_and_vrfs_go_in_their_namespaces_and_retired_waits_for_them \
+              a_device_made_again_waits_for_the_one_that_goes \
+              a_tun_in_a_vrf_solicits_a_router_once_it_has_its_link_local_and_takes_each_prefix_once \
+              a_vrf_refuses_a_family_that_none_of_its_ue_s_sessions_has \
+              a_ue_s_sessions_share_its_vrf_which_goes_with_the_last \
+              a_vrf_s_table_is_its_own_and_goes_with_it \
+              a_vrf_that_an_ended_process_left_is_removed_first \
+              a_tcp_stream_crosses_the_data_path_both_ways \
+              a_tcp_stream_crosses_a_tun_larger_than_n3)" >> "$GITHUB_OUTPUT"
+            echo "ebpf=$(skip the_first_short_cut_through_an_n3_interface_attaches_its_program \
+              tcp_over_a_tap_is_carried_in_the_kernel \
+              the_downlink_of_one_upf_spreads_over_the_cpus_of_its_tun_by_its_inner_flows \
+              the_fragments_of_an_ipv6_datagram_reach_the_tun_on_one_cpu \
+              a_tunnel_is_carried_in_the_kernel_once_its_tun_sent_through_userspace \
+              the_short_cut_follows_handover_modification_and_release \
+              a_tcp_stream_crosses_a_jumbo_n3_on_the_fast_path \
+              a_tcp_stream_crosses_a_jumbo_n3_in_userspace \
+              the_tcp_segments_of_a_tunnel_reach_its_tun_merged \
+              a_tunnel_to_another_port_gets_no_short_cut \
+              tuns_and_vrfs_keep_off_the_chains_of_the_stage_and_n3 \
+              a_vrf_takes_an_index_of_its_own \
+              the_sockets_of_a_bound_cgroup_go_through_its_device \
+              the_sockets_of_a_spreading_cgroup_take_its_devices_in_turn)" >> "$GITHUB_OUTPUT"
+            echo "lib=$(skip tun::vrf::tests::an_index_or_a_name_that_another_device_has)" >> "$GITHUB_OUTPUT"
           fi
-      - run: cargo test --locked --features tun --test tun_linux --test tun_cleanup --test tun_ipv6 -- --ignored ${{ steps.vrf.outputs.skip }}
+      - run: cargo test --locked --features tun --test tun_linux --test tun_cleanup --test tun_ipv6 --test data_path_linux -- --ignored ${{ steps.vrf.outputs.tun }}
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
-      # The fast path loads eBPF programs; three of its tests use a VRF.
-      - run: cargo test --locked --features ebpf --test ebpf_linux -- --ignored ${{ steps.vrf.outputs.skip && '--skip carried_in_the_kernel --skip handover --skip first_short_cut --skip another_port' }}
+      # The fast path loads eBPF programs.
+      - run: cargo test --locked --features ebpf --test ebpf_linux -- --ignored ${{ steps.vrf.outputs.ebpf }}
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
-      # What the fast path hears of the links, in a network namespace.
-      - run: cargo test --locked --features ebpf --lib -- --ignored
+      # What the fast path hears of the links, and the programs run on
+      # packets of their own, in a network namespace.
+      - run: cargo test --locked --features ebpf --lib -- --ignored ${{ steps.vrf.outputs.lib }}
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
 
