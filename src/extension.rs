@@ -1153,6 +1153,10 @@ pub struct UplinkPduSessionInformation<'a> {
     pub unknown_new_ies: Option<UnknownNewIes<'a>>,
 }
 
+/// UL PDU Session Information that borrows nothing, which a program keeps in
+/// a struct or sends to another task.
+pub type OwnedUplinkPduSessionInformation = UplinkPduSessionInformation<'static>;
+
 /// New IEs of UL PDU Session Information that this crate does not decode:
 /// those announced by New IE Flags 5 and 6 and by extension octets of the
 /// New IE Flags (TS 38.415 Annex A).
@@ -1165,6 +1169,20 @@ pub struct UnknownNewIes<'a> {
     /// The octets after the IEs this crate decodes, padding included: the
     /// length of the whole container content is a multiple of 4 minus 2.
     pub content: Octets<'a>,
+}
+
+/// New IEs of later releases that borrow nothing.
+pub type OwnedUnknownNewIes = UnknownNewIes<'static>;
+
+impl UnknownNewIes<'_> {
+    /// The new IEs with their octets copied, so that they outlive the
+    /// datagram that they were decoded from.
+    pub fn into_owned(self) -> OwnedUnknownNewIes {
+        UnknownNewIes {
+            flags: self.flags.into_owned(),
+            content: self.content.into_owned(),
+        }
+    }
 }
 
 /// The QoS monitoring time stamps of UL PDU Session Information.
@@ -1192,13 +1210,10 @@ impl UplinkPduSessionInformation<'_> {
 
     /// The information with its octets copied, so that it outlives the
     /// datagram that it was decoded from.
-    pub fn into_owned(self) -> UplinkPduSessionInformation<'static> {
+    pub fn into_owned(self) -> OwnedUplinkPduSessionInformation {
         let known = self.known();
         UplinkPduSessionInformation {
-            unknown_new_ies: self.unknown_new_ies.map(|unknown| UnknownNewIes {
-                flags: unknown.flags.into_owned(),
-                content: unknown.content.into_owned(),
-            }),
+            unknown_new_ies: self.unknown_new_ies.map(UnknownNewIes::into_owned),
             ..known
         }
     }

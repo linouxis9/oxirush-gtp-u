@@ -13,7 +13,7 @@ use std::ops::Deref;
 /// value that borrows nothing, which is kept after the datagram is gone.
 ///
 /// ```
-/// use oxirush_gtp_u::Octets;
+/// use oxirush_gtp_u::{Octets, OwnedOctets};
 ///
 /// // Borrowed, and owned
 /// let received = [0x45, 0x00, 0x1c];
@@ -27,11 +27,15 @@ use std::ops::Deref;
 /// assert_eq!(borrowed, [0x45, 0x00, 0x1c]);
 ///
 /// // Kept after `received` is gone; Debug prints the length and the octets
-/// let kept: Octets<'static> = borrowed.into_owned();
+/// let kept: OwnedOctets = borrowed.into_owned();
 /// assert_eq!(format!("{kept:?}"), "3 octets 45001c");
 /// ```
 #[derive(Clone, Default)]
 pub struct Octets<'a>(Cow<'a, [u8]>);
+
+/// Octets that borrow nothing, which a program keeps in a struct or sends to
+/// another task.
+pub type OwnedOctets = Octets<'static>;
 
 impl<'a> Octets<'a> {
     /// No octet.
@@ -45,7 +49,7 @@ impl<'a> Octets<'a> {
 
     /// Octets that are owned.
     #[inline]
-    pub const fn owned(octets: Vec<u8>) -> Octets<'static> {
+    pub const fn owned(octets: Vec<u8>) -> OwnedOctets {
         Octets(Cow::Owned(octets))
     }
 
@@ -72,11 +76,11 @@ impl<'a> Octets<'a> {
     }
 
     /// The same octets, owned and kept as long as they are needed:
-    /// `Octets<'static>` is the type to write in a struct. They are copied
+    /// [`OwnedOctets`] is the type to write in a struct. They are copied
     /// when they were borrowed.
     #[doc(alias("to_owned", "owned", "keep"))]
     #[inline]
-    pub fn into_owned(self) -> Octets<'static> {
+    pub fn into_owned(self) -> OwnedOctets {
         Octets(Cow::Owned(self.0.into_owned()))
     }
 

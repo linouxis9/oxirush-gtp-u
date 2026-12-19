@@ -11,9 +11,12 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   the payload is neither read nor copied. `Error::NoRoom` is a room in
   front of the payload shorter than the header. `Packet::header_len` gives
   the length of the header.
-- `OwnedPacket`, `OwnedExtensionHeader`, `OwnedExtensionHeaders` and
-  `OwnedPduSessionContainer`: the types of a message and of its headers
-  that borrow nothing, which a program keeps or sends to another task.
+- `OwnedPacket`, `OwnedExtensionHeader`, `OwnedExtensionHeaders`,
+  `OwnedPduSessionContainer`, `OwnedUplinkPduSessionInformation`,
+  `OwnedUnknownNewIes` and `OwnedOctets`: the types of a message, of its
+  headers and of their octets that borrow nothing, which a program keeps
+  or sends to another task. `UnknownNewIes::into_owned` copies the new IEs
+  of later releases.
 - `Octets`: the payload of a message and the octets of an extension
   header, borrowed or owned, which read as a slice and compare with
   slices, arrays and vectors.

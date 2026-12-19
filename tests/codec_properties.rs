@@ -2,9 +2,9 @@ use std::net::IpAddr;
 
 use oxirush_gtp_u::{
     Cause, DownlinkPduSessionInformation, Error, ExtensionHeader, ExtensionHeaderType,
-    InformationElement, InformationElementType, MessageType, OwnedExtensionHeader, OwnedPacket,
-    OwnedPduSessionContainer, Packet, Part, PduSessionContainer, UplinkPduSessionInformation,
-    UplinkTimeStamps, ip,
+    InformationElement, InformationElementType, MessageType, OwnedExtensionHeader, OwnedOctets,
+    OwnedPacket, OwnedPduSessionContainer, OwnedUnknownNewIes, OwnedUplinkPduSessionInformation,
+    Packet, Part, PduSessionContainer, UplinkPduSessionInformation, UplinkTimeStamps, ip,
 };
 use proptest::collection::vec;
 use proptest::option::of;
@@ -308,6 +308,33 @@ proptest! {
                 expected: 4
             })
         );
+    }
+
+    /// The information of an uplink container, its new IEs of later
+    /// releases and their octets are kept after the datagram, in their owned
+    /// types.
+    #[test]
+    fn an_uplink_container_is_kept_after_its_datagram(container in uplink(true)) {
+        let PduSessionContainer::Uplink(sent) = &container else { unreachable!() };
+        let mut packet = Packet::g_pdu(1, vec![]);
+        packet.extension_headers.push(ExtensionHeader::PduSessionContainer(container.clone()));
+        let bytes = packet.encode().unwrap();
+        let decoded = Packet::decode(&bytes).unwrap();
+        let Some(PduSessionContainer::Uplink(information)) = decoded.pdu_session_container() else {
+            panic!("no uplink container");
+        };
+        let unknown: Option<OwnedUnknownNewIes> =
+            information.unknown_new_ies.clone().map(|unknown| unknown.into_owned());
+        let flags: Option<OwnedOctets> =
+            information.unknown_new_ies.clone().map(|unknown| unknown.flags.into_owned());
+        let kept: OwnedUplinkPduSessionInformation = information.into_owned();
+        drop(bytes);
+        prop_assert_eq!(&kept, sent);
+        prop_assert_eq!(unknown.as_ref(), sent.unknown_new_ies.as_ref());
+        prop_assert_eq!(flags.as_ref(), sent.unknown_new_ies.as_ref().map(|unknown| &unknown.flags));
+        for unknown in unknown.iter().chain(&kept.unknown_new_ies) {
+            prop_assert!(!unknown.flags.is_borrowed() && !unknown.content.is_borrowed());
+        }
     }
 
     #[test]

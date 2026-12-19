@@ -180,11 +180,12 @@ pub use endpoint::{
 pub use error::{Error, Part};
 pub use extension::{
     DownlinkPduSessionInformation, ExtensionHeader, ExtensionHeaders, ExtensionHeadersIter,
-    OwnedExtensionHeader, OwnedExtensionHeaders, OwnedPduSessionContainer, PduSessionContainer,
-    UnknownNewIes, UplinkPduSessionInformation, UplinkTimeStamps,
+    OwnedExtensionHeader, OwnedExtensionHeaders, OwnedPduSessionContainer, OwnedUnknownNewIes,
+    OwnedUplinkPduSessionInformation, PduSessionContainer, UnknownNewIes,
+    UplinkPduSessionInformation, UplinkTimeStamps,
 };
 pub use ie::InformationElement;
-pub use octets::Octets;
+pub use octets::{Octets, OwnedOctets};
 pub use packet::{OwnedPacket, Packet};
 #[cfg(feature = "endpoint")]
 pub use stats::ReceiveStats;
