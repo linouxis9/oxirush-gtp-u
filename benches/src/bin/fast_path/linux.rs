@@ -1468,7 +1468,14 @@ impl Gnb {
                         .unwrap();
                     at
                 }
-                None => endpoint.attach_tun(ran, 1, config).unwrap(),
+                None => {
+                    let tun = endpoint.attach_tun(ran, 1, config).unwrap();
+                    // The TUN's reader classes what the programs leave to
+                    // it, or every packet without them, as they would.
+                    let shortcut = shortcut(args, index, local, teid, remote);
+                    endpoint.shortcut(ran, 1, &shortcut).unwrap();
+                    tun
+                }
             };
             tun_setup += at.elapsed();
             if let Some(fast_path) = &fast_path {

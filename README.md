@@ -671,7 +671,9 @@ With the `ebpf` feature, on Linux 6.6, eBPF programs carry the IPv4 and
 IPv6 packets of a tunnel between its TUN and the network, in G-PDUs over
 IPv4. The fast path is an object of its own,
 which you give what you gave the endpoint: the TUN, and the tunnel's TEIDs,
-addresses and QoS flow.
+addresses and QoS flow. What the programs leave to userspace goes through
+the endpoint: give it the same short-cut, and the TUN's reader sends what
+it gets as the programs would have.
 
 ```rust,no_run
 #[tokio::main(flavor = "current_thread")]
@@ -703,7 +705,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let tun = gnb.attach_tun(1, 5, TunConfig::new("ue0", routing))?;
     fast_path.add_tun(tun)?;
-    fast_path.shortcut(tun, &Shortcut::one(local, teid, remote, Some(9)))?;
+    let shortcut = Shortcut::one(local, teid, remote, Some(9));
+    gnb.shortcut(1, 5, &shortcut)?;
+    fast_path.shortcut(tun, &shortcut)?;
     // `add_tun` returns before the TUN has its program, and the endpoint
     // carries the TUN's packets until then.
     while fast_path.stats().uplinks_waiting > 0 {
@@ -724,7 +728,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 `shortcut` again after an `install` that changes the tunnel, and
-`end_shortcut` and `remove_tun` before the tunnel and its TUN go.
+`end_shortcut` and `remove_tun` before the tunnel and its TUN go. The
+endpoint's short-cut goes with the TUN, and `Shortcut::one` of the TUN's
+own tunnel gives the TUN that tunnel alone again.
 
 A UE with dedicated bearers, or with QoS rules of their own filters, has
 several tunnels or QoS flows behind one TUN. `Shortcut::new` gives the
@@ -755,8 +761,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ue = "10.45.0.2:5060".parse()?;
     let invite = oxirush_gtp_u::ip::udp(ue, "192.0.2.1:5060".parse()?, b"INVITE")?;
     assert_eq!(shortcut.target(&invite), Target::Tunnel { index: 0, qfi: Some(5) });
-    // Then, with the UE's TUN on the fast path or the data path:
-    // fast_path.shortcut(tun, &shortcut)? or data_path.shortcut(tun, &shortcut)?
+    // Then, with the UE's TUN on the fast path and the endpoint's reader:
+    // fast_path.shortcut(tun, &shortcut)? and gnb.shortcut(1, 5, &shortcut)?,
+    // or on the data path: data_path.shortcut(tun, &shortcut)?
     Ok(())
 }
 ```
@@ -765,17 +772,23 @@ Each `shortcut` replaces what the TUN carried at once: a packet goes as the
 former one says or as the new one does, never by a mix of the two. The
 programs carry 11 tunnels and 32 filters of the uplink at most; `shortcut`
 returns `Unsupported` past them, and the TUN's reader carries the TUN. A
-packet whose headers `encap` does not read goes to the TUN's reader too,
-which classes it with the same list: one with more than four IPv6
-extension headers, or headers past the first 94 octets of the frame.
+packet whose headers `encap` does not read goes to the TUN's reader too:
+one with more than four IPv6 extension headers, or headers past the first
+94 octets of the frame. So do a packet that does not fit N3 or that a
+helper cannot make longer, every packet before the TUN's program is on,
+and one on its way when its short-cut ends. The endpoint's reader classes
+them all with the list that `Endpoint::shortcut` gave it, and counts what
+it discards in `ReceiveStats::tun_uplink_discards`; the downlink of each
+tunnel of that short-cut that `decap` leaves to the endpoint goes into the
+TUN.
 
 A TAP of an Ethernet session goes on the fast path as a TUN does, with
 `add_tun` and `shortcut`, and its G-PDUs carry its frames whole. A VLAN
 tag that Linux holds beside a frame, as a VLAN device on the TAP sends
 it, goes into the frame. `encap` classes a frame by the components of IP
 and of Ethernet as `FilterList::uplink_frame` does, which a test checks on
-thousands of frames and lists; the TAP's reader classes what it leaves with
-`Shortcut::target_frame`. A frame shorter than 34 octets goes to the TAP's
+thousands of frames and lists; the endpoint's reader of the TAP classes
+what it leaves with `Shortcut::target_frame`. A frame shorter than 34 octets goes to the TAP's
 reader, and comes up through the endpoint, and so do the segments of a
 datagram of UDP GSO: through a TAP, which has no checksum offload, Linux
 loses their checksum when a program makes room in front of them. The

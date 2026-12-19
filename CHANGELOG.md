@@ -182,6 +182,15 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   the fragments of one in IPv4 and 60 s in IPv6, and counts the fragments
   that it drops for its bounds. `ip::fragment_protocol` tells the protocol
   of the datagram that a packet is a fragment of.
+- `Endpoint::shortcut`: the `Shortcut` of the TUN or TAP of a tunnel, as
+  `FastPath::shortcut` takes it. The TUN's reader sends each packet in the
+  tunnel that `Shortcut::target` or `target_frame` classes it to, with its
+  QFI, or discards it and counts it in the new
+  `ReceiveStats::tun_uplink_discards`; the downlink of each tunnel of the
+  short-cut goes into the TUN. What the fast path leaves to the TUN's
+  reader thus goes where the programs would send it. A TUN that had one of
+  the tunnels loses its whole short-cut, and the short-cut goes with the
+  TUN.
 - `Payload`: what the G-PDUs of a tunnel carry, by the type of its PDU
   session or PDN connection: `Ip`, `Ethernet` or `Unstructured`.
   `Endpoint::install` and `install_with_teid` take it. Only IP packets

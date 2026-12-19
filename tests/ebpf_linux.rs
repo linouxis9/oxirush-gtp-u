@@ -1523,13 +1523,29 @@ fn inject(frame: &[u8]) {
 
 /// Send `frame` out of interface `name`.
 fn inject_on(name: &CStr, frame: &[u8]) {
+    inject_as(name, libc::ETH_P_IP, frame);
+}
+
+/// Send IP packet `packet` out of TUN `name`, as Linux sends a packet that
+/// it routes there.
+fn send_out_of(name: &CStr, packet: &[u8]) {
+    let protocol = if packet[0] >> 4 == 6 {
+        libc::ETH_P_IPV6
+    } else {
+        libc::ETH_P_IP
+    };
+    inject_as(name, protocol, packet);
+}
+
+/// Send `frame` of `protocol` out of interface `name`.
+fn inject_as(name: &CStr, protocol: libc::c_int, frame: &[u8]) {
     // SAFETY: a new descriptor, closed below.
     let socket = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW, 0) };
     assert!(socket >= 0, "packet socket: {}", io::Error::last_os_error());
     // SAFETY: plain data, for which all zeros is valid.
     let mut address: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
     address.sll_family = libc::AF_PACKET as u16;
-    address.sll_protocol = (libc::ETH_P_IP as u16).to_be();
+    address.sll_protocol = (protocol as u16).to_be();
     // SAFETY: a C string.
     address.sll_ifindex = unsafe { libc::if_nametoindex(name.as_ptr()) } as i32;
     address.sll_halen = 6;
@@ -3190,4 +3206,378 @@ async fn a_packet_goes_by_the_former_filters_or_the_new_ones_never_by_both() {
     let kinds: Vec<(u32, u8)> = seen.keys().copied().collect();
     assert_eq!(kinds, [(0x6101, 1), (0x6102, 3)], "{seen:?}");
     assert_eq!(fast_path.stats().uplink_drops, 0);
+}
+
+/// The remote TEID of the G-PDU that the test UPF observed of `payload`,
+/// sent from `application` to `to`, once its echo came back to
+/// `application`.
+async fn sent_in(
+    application: &UdpSocket,
+    to: SocketAddrV4,
+    payload: &[u8],
+    observed: &mut tokio::sync::mpsc::Receiver<oxirush_gtp_u::upf_sim::UplinkPacket>,
+) -> u32 {
+    application.send_to(payload, to).await.unwrap();
+    let uplink = timeout(SECOND, observed.recv())
+        .await
+        .expect("nothing reached the UPF")
+        .unwrap();
+    let mut datagram = vec![0; 65535];
+    let size = timeout(SECOND, application.recv(&mut datagram))
+        .await
+        .expect("the echo did not reach the TUN")
+        .unwrap();
+    assert_eq!(&datagram[..size], payload);
+    uplink.packet.teid
+}
+
+/// What the programs leave to the reader of the TUN that the endpoint
+/// attached goes in the tunnel that the endpoint's short-cut classes it to,
+/// as the programs would send it: before the fast path short-cuts the TUN,
+/// a packet with more than four extension headers, one that the programs
+/// cannot make longer, one that no longer fits N3, and the packets of a TUN
+/// whose short-cut is past the programs' limits. The downlink of the
+/// short-cut's second tunnel, which the test UPF answers in, reaches the
+/// TUN through the endpoint where `decap` leaves it: before `decap` is
+/// attached, and an Echo Reply.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn what_the_programs_leave_to_the_endpoint_s_tun_goes_by_its_short_cut() {
+    isolate();
+    let fast_path = FastPath::load().unwrap();
+    let gnb = bind("127.0.0.1:2152").await;
+    let (upf, mut observed) = UpfSimulator::bind(UPF.parse().unwrap()).await.unwrap();
+    let remotes = [0x5001, 0x5002].map(|teid| RemoteTunnel::new(UPF.parse().unwrap(), teid));
+    let first = gnb.install(1, 5, remotes[0], None, Payload::Ip).unwrap();
+    let second = gnb.install(1, 6, remotes[1], None, Payload::Ip).unwrap();
+    for remote in remotes {
+        let session = Session::s1_u(remote.teid, second, gnb.local_addr().unwrap());
+        upf.set_session(session).unwrap();
+    }
+    let routing = Routing::UePolicy {
+        addresses: Addresses::ipv4(UE),
+        table: 29100,
+        priority: 15100,
+    };
+    let config = TunConfig::new("oxu1", routing).with_mtu(20000);
+    let tun = gnb.attach_tun(1, 5, config).unwrap();
+    add_tun(&fast_path, tun);
+    let local = gnb.local_addr().unwrap();
+    let tunnels = vec![
+        Tunnel::new(first, remotes[0]),
+        Tunnel::new(second, remotes[1]),
+    ];
+    // UDP to port 5060 in the second tunnel, the rest in the first, after
+    // `filler` filters that match nothing here.
+    let shortcut = |filler: u16| {
+        let mut uplink = FilterList::new();
+        for port in 0..filler {
+            let tcp = PacketFilter::new(Direction::Uplink).protocol(6);
+            uplink.push(tcp.remote_ports(port, port), Target::Discard);
+        }
+        let sip = PacketFilter::new(Direction::Uplink)
+            .protocol(17)
+            .remote_ports(5060, 5060);
+        uplink.push(
+            sip,
+            Target::Tunnel {
+                index: 1,
+                qfi: None,
+            },
+        );
+        let uplink = uplink.otherwise(Target::Tunnel {
+            index: 0,
+            qfi: None,
+        });
+        Shortcut::new(local, tunnels.clone(), uplink)
+    };
+    gnb.shortcut(1, 5, &shortcut(0)).unwrap();
+    let (sip, data) = (SocketAddrV4::new(N6, 5060), SocketAddrV4::new(N6, 9));
+    let application = UdpSocket::bind((UE, 4000)).await.unwrap();
+
+    // Before the fast path has the short-cut.
+    assert_eq!(
+        sent_in(&application, sip, b"INVITE", &mut observed).await,
+        0x5002
+    );
+    assert_eq!(
+        sent_in(&application, data, b"data", &mut observed).await,
+        0x5001
+    );
+    fast_path.shortcut(tun, &shortcut(0)).unwrap();
+    decap_on("lo", 1);
+    assert_eq!(
+        sent_in(&application, sip, b"INVITE", &mut observed).await,
+        0x5002
+    );
+    let stats = fast_path.stats();
+    assert_eq!((stats.uplink_packets, stats.downlink_packets), (1, 1));
+    ping(&["-I", &UE.to_string(), &N6.to_string()]).await;
+    while observed.try_recv().is_ok() {}
+    let carried = fast_path.stats().uplink_packets;
+
+    // Five Destination Options headers before a UDP datagram to port 5060.
+    let from = SocketAddrV6::new(UE6, 4000, 0, 0);
+    let to = SocketAddrV6::new(*SERVER6.ip(), 5060, 0, 0);
+    let mut headers = [[60, 0, 1, 4, 0, 0, 0, 0]; 5].concat();
+    headers[32] = 17;
+    let udp = &udp6(from, to, b"INVITE")[40..];
+    send_out_of(
+        c"oxu1",
+        &ipv6(UE6, *SERVER6.ip(), 60, &[&headers, udp].concat()),
+    );
+    let uplink = timeout(SECOND, observed.recv()).await.unwrap().unwrap();
+    assert_eq!(uplink.packet.teid, 0x5002);
+    // Packets that the programs cannot make longer.
+    for (length, fill) in [(16040, 1), (17000, 2)] {
+        let payload = vec![fill; length - 28];
+        assert_eq!(
+            sent_in(&application, sip, &payload, &mut observed).await,
+            0x5002
+        );
+    }
+    // A packet that no longer fits N3.
+    ip(&["link", "set", "lo", "mtu", "1500"]);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        sent_in(&application, sip, &[8; 1472], &mut observed).await,
+        0x5002
+    );
+    assert_eq!(fast_path.stats().uplink_oversized, 1);
+    ip(&["link", "set", "lo", "mtu", "65536"]);
+    // A short-cut past the programs' limits: the TUN goes back to its
+    // reader whole.
+    gnb.shortcut(1, 5, &shortcut(32)).unwrap();
+    let error = fast_path.shortcut(tun, &shortcut(32)).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    assert_eq!(
+        sent_in(&application, sip, b"INVITE", &mut observed).await,
+        0x5002
+    );
+    assert_eq!(
+        sent_in(&application, data, b"data", &mut observed).await,
+        0x5001
+    );
+    let stats = fast_path.stats();
+    assert_eq!((stats.uplink_packets, stats.uplink_drops), (carried, 0));
+}
+
+/// A packet that left the TUN for the stage while the TUN's short-cut ended
+/// goes to the reader that the endpoint attached, which sends it as the
+/// short-cut does: here every packet in the second tunnel, of QoS flow 5.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn a_packet_whose_short_cut_ends_on_its_way_goes_by_the_endpoint_s_short_cut() {
+    isolate();
+    let fast_path = Arc::new(FastPath::load().unwrap());
+    let gnb = bind("127.0.0.1:2152").await;
+    let peer = std::net::UdpSocket::bind("127.0.0.9:2152").unwrap();
+    peer.set_nonblocking(true).unwrap();
+    let remotes = [0x5101, 0x5102].map(|teid| RemoteTunnel::new(peer.local_addr().unwrap(), teid));
+    let first = gnb.install(1, 5, remotes[0], Some(9), Payload::Ip).unwrap();
+    let second = gnb.install(1, 6, remotes[1], Some(9), Payload::Ip).unwrap();
+    let routing = Routing::UePolicy {
+        addresses: Addresses::ipv4(UE),
+        table: 29100,
+        priority: 15100,
+    };
+    let tun = gnb
+        .attach_tun(1, 5, TunConfig::new("oxu1", routing))
+        .unwrap();
+    add_tun(&fast_path, tun);
+    let tunnels = vec![
+        Tunnel::new(first, remotes[0]),
+        Tunnel::new(second, remotes[1]),
+    ];
+    let uplink = FilterList::new().otherwise(Target::Tunnel {
+        index: 1,
+        qfi: Some(5),
+    });
+    let list = Shortcut::new(gnb.local_addr().unwrap(), tunnels, uplink);
+    gnb.shortcut(1, 5, &list).unwrap();
+    fast_path.shortcut(tun, &list).unwrap();
+    let toggling = {
+        let fast_path = fast_path.clone();
+        std::thread::spawn(move || {
+            for _ in 0..2000 {
+                fast_path.end_shortcut(tun);
+                fast_path.shortcut(tun, &list).unwrap();
+            }
+        })
+    };
+    let server = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 9);
+    let application = UdpSocket::bind((UE, 4000)).await.unwrap();
+    let (mut sent, mut tunnels) = (0u64, std::collections::BTreeMap::new());
+    let mut datagram = vec![0; 2048];
+    let mut read = |tunnels: &mut std::collections::BTreeMap<_, u64>| {
+        while let Ok(size) = peer.recv(&mut datagram) {
+            let packet = Packet::decode(&datagram[..size]).unwrap();
+            *tunnels.entry((packet.teid, packet.qfi())).or_default() += 1;
+        }
+    };
+    while !toggling.is_finished() {
+        for _ in 0..32 {
+            application.send_to(&[5; 64], server).await.unwrap();
+            sent += 1;
+        }
+        tokio::task::yield_now().await;
+        read(&mut tunnels);
+    }
+    toggling.join().unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    read(&mut tunnels);
+    assert_eq!(fast_path.stats().uplink_drops, 0);
+    assert_eq!(
+        tunnels.into_iter().collect::<Vec<_>>(),
+        [((0x5102, Some(5)), sent)]
+    );
+}
+
+/// What the programs leave to the reader of the TAP that the endpoint
+/// attached goes by the endpoint's short-cut: frames shorter than 34
+/// octets, the segments of a datagram of UDP GSO, and a frame with a tag
+/// beside it and another in it.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn what_the_programs_leave_to_the_endpoint_s_tap_goes_by_its_short_cut() {
+    isolate();
+    let fast_path = FastPath::load().unwrap();
+    let gnb = bind("127.0.0.1:2152").await;
+    let peer = UdpSocket::bind("127.0.0.9:2152").await.unwrap();
+    let remotes = [0x5201, 0x5202].map(|teid| RemoteTunnel::new(peer.local_addr().unwrap(), teid));
+    let first = gnb
+        .install(1, 1, remotes[0], Some(9), Payload::Ethernet)
+        .unwrap();
+    let second = gnb
+        .install(1, 2, remotes[1], Some(9), Payload::Ethernet)
+        .unwrap();
+    let routing = Routing::UeEthernet { vrf: None };
+    let tap = gnb
+        .attach_tun(1, 1, TunConfig::new("oxt1", routing))
+        .unwrap();
+    add_tun(&fast_path, tap);
+    let tunnels = vec![
+        Tunnel::new(first, remotes[0]),
+        Tunnel::new(second, remotes[1]),
+    ];
+    // The VLAN 100 and UDP to port 5060 in the second tunnel, the rest in
+    // the first.
+    let to_second = Target::Tunnel {
+        index: 1,
+        qfi: Some(5),
+    };
+    let sip = PacketFilter::new(Direction::Uplink)
+        .protocol(17)
+        .remote_ports(5060, 5060);
+    let uplink = FilterList::new()
+        .with(
+            PacketFilter::new(Direction::Uplink).c_tag_vid(100),
+            to_second,
+        )
+        .with(sip, to_second)
+        .otherwise(Target::Tunnel {
+            index: 0,
+            qfi: Some(9),
+        });
+    let list = Shortcut::new(gnb.local_addr().unwrap(), tunnels, uplink);
+    gnb.shortcut(1, 1, &list).unwrap();
+    fast_path.shortcut(tap, &list).unwrap();
+    // The tunnel and the frame of the next G-PDU at the peer whose frame
+    // `wanted` takes.
+    let next = async |wanted: &dyn Fn(&[u8]) -> bool| {
+        let mut datagram = vec![0; 65535];
+        timeout(SECOND, async {
+            loop {
+                let size = peer.recv(&mut datagram).await.unwrap();
+                let packet = Packet::decode(&datagram[..size]).unwrap();
+                if wanted(&packet.payload) {
+                    return ((packet.teid, packet.qfi()), packet.payload.to_vec());
+                }
+            }
+        })
+        .await
+        .expect("no such G-PDU reached the peer")
+    };
+
+    // Frames of 20 octets, with the tag of the VLAN 100 and without.
+    let (tap_mac, peer_mac) = ([0x02, 0, 0, 0, 0, 2], [0x02, 0, 0, 0, 0, 1]);
+    let short = |tags: &[u8]| {
+        let mut frame = [peer_mac, tap_mac].concat();
+        frame.extend_from_slice(tags);
+        frame.extend_from_slice(&[0x88, 0xb6]);
+        frame.resize(20, 0x5a);
+        frame
+    };
+    for (frame, tunnel) in [
+        (short(&[0x81, 0x00, 0x00, 100]), (0x5202, Some(5))),
+        (short(&[]), (0x5201, Some(9))),
+    ] {
+        inject_as(c"oxt1", 0, &frame);
+        assert_eq!(next(&|got| got == frame).await, (tunnel, frame));
+    }
+    assert_eq!(fast_path.stats().uplink_packets, 0);
+
+    // UDP GSO to port 5060, whose segments the TAP's reader takes.
+    ip(&["addr", "add", "192.168.77.2/24", "dev", "oxt1"]);
+    let lladdr = "02:00:00:00:00:01";
+    ip(&[
+        "neigh",
+        "add",
+        "192.168.77.1",
+        "lladdr",
+        lladdr,
+        "dev",
+        "oxt1",
+    ]);
+    let socket = std::net::UdpSocket::bind("192.168.77.2:0").unwrap();
+    let segment: libc::c_int = 1000;
+    // SAFETY: the option's value outlives the call, which reads its size.
+    let status = unsafe {
+        libc::setsockopt(
+            std::os::fd::AsRawFd::as_raw_fd(&socket),
+            libc::SOL_UDP,
+            libc::UDP_SEGMENT,
+            (&raw const segment).cast(),
+            size_of_val(&segment) as libc::socklen_t,
+        )
+    };
+    assert_eq!(status, 0, "{}", io::Error::last_os_error());
+    socket.send_to(&[7; 8000], "192.168.77.1:5060").unwrap();
+    let udp = |frame: &[u8]| frame.len() > 14 && frame[12..14] == [0x08, 0x00];
+    for _ in 0..8 {
+        let (tunnel, frame) = next(&udp).await;
+        assert_eq!(tunnel, (0x5202, Some(5)));
+        let (_, server, payload) = ip::parse_udp(&frame[14..]).unwrap();
+        assert_eq!((server.port(), payload), (5060, &[7; 1000][..]));
+    }
+    assert_eq!(fast_path.stats().uplink_packets, 0);
+
+    // A tag beside the frame, as the VLAN 100 holds it, and one in it, of
+    // the VLAN 200 over the VLAN 100.
+    for (lower, name, id) in [("oxt1", "oxt1.100", "100"), ("oxt1.100", "oxt1.200", "200")] {
+        ip(&[
+            "link", "add", "link", lower, "name", name, "type", "vlan", "id", id,
+        ]);
+        std::fs::write(format!("/proc/sys/net/ipv6/conf/{name}/disable_ipv6"), "1").unwrap();
+        ip(&["link", "set", name, "up"]);
+    }
+    ip(&["addr", "add", "192.168.79.2/24", "dev", "oxt1.200"]);
+    ip(&[
+        "neigh",
+        "add",
+        "192.168.79.1",
+        "lladdr",
+        lladdr,
+        "dev",
+        "oxt1.200",
+    ]);
+    let socket = std::net::UdpSocket::bind("192.168.79.2:0").unwrap();
+    socket.send_to(b"tagged", "192.168.79.1:9").unwrap();
+    let tagged = |frame: &[u8]| frame.len() > 18 && frame[12..14] == [0x81, 0x00];
+    let (tunnel, frame) = next(&tagged).await;
+    assert_eq!(tunnel, (0x5202, Some(5)));
+    assert_eq!(
+        frame[12..20],
+        [0x81, 0x00, 0x00, 100, 0x81, 0x00, 0x00, 200]
+    );
 }

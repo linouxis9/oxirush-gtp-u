@@ -38,7 +38,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let tun = gnb.attach_tun(1, 5, TunConfig::new("ue0", routing))?;
     fast_path.add_tun(tun)?;
-    fast_path.shortcut(tun, &Shortcut::one(local, teid, remote, Some(9)))?;
+    // The endpoint sends what the programs leave to the TUN's reader as the
+    // programs would.
+    let shortcut = Shortcut::one(local, teid, remote, Some(9));
+    gnb.shortcut(1, 5, &shortcut)?;
+    fast_path.shortcut(tun, &shortcut)?;
     // `add_tun` returns before the TUN has its program, and the endpoint
     // carries the TUN's packets until then.
     while fast_path.stats().uplinks_waiting > 0 {

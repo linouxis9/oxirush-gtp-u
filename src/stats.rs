@@ -35,6 +35,9 @@ pub struct ReceiveStats {
     /// session does not have, which it drops: an IPv6 packet of an IPv4
     /// session, for one.
     pub other_family_drops: u64,
+    /// Packets of a TUN or a TAP that its reader discarded, which the TUN's
+    /// short-cut gives no tunnel ([`Endpoint::shortcut`](crate::Endpoint::shortcut)).
+    pub tun_uplink_discards: u64,
 }
 
 #[derive(Default)]
@@ -50,6 +53,7 @@ pub(crate) struct Counters {
     pub(crate) suppressed_replies: AtomicU64,
     pub(crate) ce_on_not_ect: AtomicU64,
     pub(crate) other_family_drops: AtomicU64,
+    pub(crate) tun_uplink_discards: AtomicU64,
 }
 
 impl Counters {
@@ -66,6 +70,7 @@ impl Counters {
             suppressed_replies: self.suppressed_replies.load(Ordering::Relaxed),
             ce_on_not_ect: self.ce_on_not_ect.load(Ordering::Relaxed),
             other_family_drops: self.other_family_drops.load(Ordering::Relaxed),
+            tun_uplink_discards: self.tun_uplink_discards.load(Ordering::Relaxed),
         }
     }
 }

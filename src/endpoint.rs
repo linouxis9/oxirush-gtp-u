@@ -13,6 +13,8 @@ use tracing::{debug, trace, warn};
 
 use crate::ReceiveStats;
 use crate::datagram::{Batch, DatagramSocket, Outcome, Taken};
+#[cfg(all(target_os = "linux", feature = "tun"))]
+use crate::shortcut::{Shortcut, Target};
 use crate::tap::{Class, Disposition, Reason, Tap, TapStats, TappedDatagram};
 #[cfg(all(target_os = "linux", feature = "tun"))]
 use crate::tun::{Routing, TunConfig, TunPort};
@@ -711,7 +713,8 @@ impl Endpoint {
     /// tunnel's G-PDUs go to Linux. The receiver of [`bind`](Self::bind)
     /// no longer gets these G-PDUs; it still gets the tunnel's End Markers
     /// and Error Indications, and a G-PDU that has no packet, only its
-    /// extension headers.
+    /// extension headers. [`shortcut`](Self::shortcut) gives the TUN more
+    /// tunnels, and the classes of its uplink among them.
     ///
     /// A session with an interface identifier
     /// ([`Ipv6::InterfaceIdentifier`](crate::tun::Ipv6::InterfaceIdentifier))
@@ -772,6 +775,94 @@ impl Endpoint {
         // Unless the tunnel went away or got a TUN meanwhile.
         self.shared.routes.attach_tun(key, tun, frames)?;
         Ok(index)
+    }
+
+    /// Carry what [`Shortcut`] `shortcut` says through the TUN or TAP of the
+    /// tunnel of RAN UE `ran_id`, session `session_id`
+    /// ([`attach_tun`](Self::attach_tun)), as a backend that short-cuts the
+    /// TUN carries it: the TUN's reader sends each packet in the tunnel of
+    /// its [`Shortcut::target`], or [`Shortcut::target_frame`] for a TAP,
+    /// with its QFI, or discards it and counts it in
+    /// [`tun_uplink_discards`](crate::ReceiveStats::tun_uplink_discards);
+    /// and the downlink of each of its tunnels goes into the TUN.
+    ///
+    /// Give the endpoint the short-cut that the TUN's backend has
+    /// ([`FastPath::shortcut`](crate::ebpf::FastPath::shortcut)): what the
+    /// backend leaves to the TUN's reader then goes where the backend would
+    /// send it. That is every packet before the backend's program is on the
+    /// TUN, a TUN whose short-cut the backend cannot carry, a packet whose
+    /// headers it does not read far enough, and a packet on its way when
+    /// the backend's short-cut ends.
+    ///
+    /// It replaces the TUN's short-cut at once. A TUN that had one of the
+    /// tunnels loses its whole short-cut. The short-cut lasts as long as the
+    /// TUN: the endpoint has no `end_shortcut`, since the TUN's reader
+    /// carries the TUN whether a backend short-cuts it or not, and
+    /// [`Shortcut::one`] of the TUN's own tunnel gives the TUN that tunnel
+    /// alone again. Call it again after an [`install`](Self::install) that
+    /// changes a remote end, and at each change of the UE's QoS rules or
+    /// TFTs.
+    ///
+    /// ```no_run
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> std::io::Result<()> {
+    /// use oxirush_gtp_u::filter::{Direction, FilterList, PacketFilter};
+    /// use oxirush_gtp_u::shortcut::{Shortcut, Target, Tunnel};
+    /// use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig};
+    /// use oxirush_gtp_u::{Endpoint, Payload, RemoteTunnel};
+    ///
+    /// let local = "192.0.2.1:2152".parse().unwrap();
+    /// let (enb, _received) = Endpoint::bind(local).await?;
+    /// // The default bearer, E-RAB 5, and a dedicated bearer, E-RAB 6, for the
+    /// // UE's UDP to port 5060
+    /// let sgw = "192.0.2.4:2152".parse().unwrap();
+    /// let default = enb.install(1, 5, RemoteTunnel::new(sgw, 0x2001), None, Payload::Ip)?;
+    /// let dedicated = enb.install(1, 6, RemoteTunnel::new(sgw, 0x2002), None, Payload::Ip)?;
+    /// let routing = Routing::UePolicy {
+    ///     addresses: Addresses::ipv4("10.45.0.2".parse().unwrap()),
+    ///     table: 100,
+    ///     priority: 100,
+    /// };
+    /// enb.attach_tun(1, 5, TunConfig::new("ue0", routing))?;
+    ///
+    /// let tunnels = vec![
+    ///     Tunnel::new(default, RemoteTunnel::new(sgw, 0x2001)),
+    ///     Tunnel::new(dedicated, RemoteTunnel::new(sgw, 0x2002)),
+    /// ];
+    /// let sip = PacketFilter::new(Direction::Uplink).protocol(17).remote_ports(5060, 5060);
+    /// let uplink = FilterList::new()
+    ///     .with(sip, Target::Tunnel { index: 1, qfi: None })
+    ///     .otherwise(Target::Tunnel { index: 0, qfi: None });
+    /// enb.shortcut(1, 5, &Shortcut::new(local, tunnels, uplink))?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// On an error the TUN keeps the short-cut that it had.
+    ///
+    /// - [`InvalidInput`](io::ErrorKind::InvalidInput): `shortcut` has no
+    ///   tunnel, a target of no tunnel, or a QFI above 63; its address is
+    ///   not the endpoint's; or one of its tunnels carries another
+    ///   [`Payload`] than the TUN's tunnel.
+    /// - [`NotFound`](io::ErrorKind::NotFound): the endpoint has no such
+    ///   tunnel, the tunnel has no TUN, or no tunnel of the endpoint has one
+    ///   of the local TEIDs of `shortcut`.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    pub fn shortcut(&self, ran_id: u32, session_id: u8, shortcut: &Shortcut) -> io::Result<()> {
+        shortcut.check()?;
+        let local = self.local_addr()?;
+        if shortcut.local != local {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "a short-cut of the endpoint at {}, not {local}",
+                    shortcut.local
+                ),
+            ));
+        }
+        (self.shared.routes).shortcut((ran_id, session_id), shortcut.clone())
     }
 
     /// The MTU to give a TUN of a tunnel, so that each of its packets fits
@@ -1052,12 +1143,13 @@ async fn take(receiving: &Receiving, datagram: &mut [u8], from: SocketAddr, oute
         }
         return;
     }
-    // A tunnel's IP packets go to its TUN, if it has one. A G-PDU
+    // A tunnel's packets go to its TUN or TAP, or to that of the short-cut
+    // that has the tunnel. A G-PDU
     // without a T-PDU has only its extension headers to give, such as
     // a frame of a RAN protocol: it goes to the receiver.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     let tun = match packet.message_type {
-        MessageType::G_PDU if !packet.payload.is_empty() => routes.tun(key),
+        MessageType::G_PDU if !packet.payload.is_empty() => routes.downlink_tun(packet.teid, key),
         _ => None,
     };
     #[cfg(all(target_os = "linux", feature = "tun"))]
@@ -1101,7 +1193,7 @@ fn named(routes: &RouteTable, packet: &Packet<&[u8]>) -> Option<LocalTunnel> {
 }
 
 /// Send what Linux routes into a tunnel's TUN as the tunnel's uplink
-/// G-PDUs, until the TUN closes; those of the frames of a TAP are Not-ECT.
+/// G-PDUs, or as the TUN's short-cut classes them, until the TUN closes.
 #[cfg(all(target_os = "linux", feature = "tun"))]
 async fn forward_tun(
     port: TunPort,
@@ -1114,13 +1206,28 @@ async fn forward_tun(
         let Ok(length) = port.recv(&mut packet).await else {
             return;
         };
-        let Some(route) = routes.route(key) else {
+        let Some((route, shortcut)) = routes.uplink(key) else {
             return;
         };
-        let uplink = route.uplink(&packet[..length]);
+        let packet = &packet[..length];
+        let (uplink, to) = match shortcut {
+            None => (route.uplink(packet), route.remote.address),
+            Some(shortcut) => {
+                let target = match route.payload {
+                    Payload::Ethernet => shortcut.target_frame(packet),
+                    _ => shortcut.target(packet),
+                };
+                let Target::Tunnel { index, qfi } = target else {
+                    (socket.counters().tun_uplink_discards).fetch_add(1, Ordering::Relaxed);
+                    continue;
+                };
+                // `Shortcut::check` keeps the index within the tunnels.
+                let remote = shortcut.tunnels[index].remote;
+                (routes::uplink(remote.teid, qfi, packet), remote.address)
+            }
+        };
         let ip = route.payload == Payload::Ip;
-        let sent = socket.send_in_tunnel(&uplink, route.remote.address, ip);
-        if let Err(error) = sent.await {
+        if let Err(error) = socket.send_in_tunnel(&uplink, to, ip).await {
             debug!("N3 TUN {} uplink failed: {error}", port.name());
         }
     }

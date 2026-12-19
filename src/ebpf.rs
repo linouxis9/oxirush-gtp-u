@@ -1143,9 +1143,13 @@ impl FastPath {
     /// path: the downlink of each of its tunnels into the TUN, and each
     /// uplink packet of the TUN as [`Shortcut::target`] classes it. A
     /// packet discarded so is counted in
-    /// [`FastPathStats::uplink_discards`], and one whose headers the
-    /// programs do not read far enough goes to the TUN's reader, which
-    /// classes it with the same filters.
+    /// [`FastPathStats::uplink_discards`], and one that the programs do not
+    /// carry goes to the TUN's reader: one whose headers they do not read
+    /// far enough, one that does not fit N3, and every packet of a TUN
+    /// whose short-cut they cannot carry. Give the endpoint whose TUN it is
+    /// the same short-cut ([`Endpoint::shortcut`](crate::Endpoint::shortcut)):
+    /// its reader then classes them with the same filters, and the
+    /// downlink that `decap` leaves to the endpoint goes into the TUN.
     ///
     /// It replaces at once all that the TUN carried: a packet goes as the
     /// former short-cut says or as this one does, never by a mix of the
@@ -1258,7 +1262,10 @@ impl FastPath {
 
     /// Leave the tunnel of TUN interface `tun` to userspace again, until its
     /// next short-cut: before the endpoint removes the tunnel, or when its UE
-    /// leaves for another endpoint.
+    /// leaves for another endpoint. The TUN's reader then carries every
+    /// packet of the TUN, the endpoint's as the short-cut that
+    /// [`Endpoint::shortcut`](crate::Endpoint::shortcut) gave it, which
+    /// this leaves as it is.
     pub fn end_shortcut(&self, tun: u32) {
         lock(&self.inner.state).end_shortcut(tun);
     }

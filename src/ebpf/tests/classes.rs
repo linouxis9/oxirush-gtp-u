@@ -573,3 +573,76 @@ fn a_short_cut_beyond_the_programs_limits_is_unsupported() {
         );
     });
 }
+
+/// A short-cut that finds no number of a state left, as when retired
+/// states wait for their grace at 65,536 TUNs, is refused with
+/// `OutOfMemory`, and its TUN goes back to its reader whole: the reader
+/// that the endpoint attached classes the TUN's packets by the endpoint's
+/// short-cut.
+#[test]
+#[ignore = "needs root"]
+fn a_tun_whose_short_cut_finds_no_state_left_goes_to_its_reader_which_classes() {
+    crate::bounded(|| {
+        isolate();
+        Netlink::new().unwrap().set_up(1).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let fast_path = FastPath::load().unwrap();
+            let (gnb, _received) = crate::Endpoint::bind("127.0.0.1:2152".parse().unwrap())
+                .await
+                .unwrap();
+            let peer = tokio::net::UdpSocket::bind("127.0.0.9:2152").await.unwrap();
+            let remotes =
+                [0x5301, 0x5302].map(|teid| RemoteTunnel::new(peer.local_addr().unwrap(), teid));
+            let first = gnb.install(1, 5, remotes[0], None, Payload::Ip).unwrap();
+            let second = gnb.install(1, 6, remotes[1], None, Payload::Ip).unwrap();
+            let ue = Ipv4Addr::new(10, 45, 0, 2);
+            let routing = crate::tun::Routing::UePolicy {
+                addresses: crate::tun::Addresses::ipv4(ue),
+                table: 29100,
+                priority: 15100,
+            };
+            let config = crate::tun::TunConfig::new("oxc1", routing);
+            let tun = gnb.attach_tun(1, 5, config).unwrap();
+            fast_path.add_tun(tun).unwrap();
+            while fast_path.stats().uplinks_waiting > 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let tunnels = vec![
+                Tunnel::new(first, remotes[0]),
+                Tunnel::new(second, remotes[1]),
+            ];
+            let uplink = FilterList::new().otherwise(To::Tunnel {
+                index: 1,
+                qfi: None,
+            });
+            let list = Shortcut::new(gnb.local_addr().unwrap(), tunnels, uplink);
+            gnb.shortcut(1, 5, &list).unwrap();
+            fast_path.shortcut(tun, &list).unwrap();
+            {
+                let state = lock(&fast_path.inner.state);
+                let mut shortcuts = lock(&state.shortcuts);
+                shortcuts.free.clear();
+                shortcuts.next = STATE_NUMBERS;
+            }
+            let error = fast_path.shortcut(tun, &list).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+            let shortcuts = lock(&fast_path.inner.state).shortcuts.clone();
+            assert!(!lock(&shortcuts).tuns.contains_key(&tun));
+
+            let application = tokio::net::UdpSocket::bind((ue, 4000)).await.unwrap();
+            application.send_to(b"data", "203.0.113.9:9").await.unwrap();
+            let mut datagram = vec![0; 2048];
+            let size = tokio::time::timeout(Duration::from_secs(3), peer.recv(&mut datagram))
+                .await
+                .expect("the G-PDU did not reach the peer")
+                .unwrap();
+            let packet = crate::Packet::decode(&datagram[..size]).unwrap();
+            assert_eq!(packet.teid, 0x5302);
+            assert_eq!(fast_path.stats().uplink_packets, 0);
+        });
+    });
+}

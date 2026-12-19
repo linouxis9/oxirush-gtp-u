@@ -10,14 +10,18 @@
 use std::ffi::CString;
 use std::fs;
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::process::Stdio;
 use std::time::Duration;
 
+use oxirush_gtp_u::filter::{Direction, FilterList, PacketFilter};
+use oxirush_gtp_u::shortcut::{Shortcut, Target, Tunnel};
 use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig, TunPort, Vrf};
 use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
-use oxirush_gtp_u::{Endpoint, ExtensionHeader, Packet, Payload, RemoteTunnel};
+use oxirush_gtp_u::{Endpoint, ExtensionHeader, Packet, Payload, RemoteTunnel, ip};
+use tokio::net::UdpSocket;
 use tokio::process::Command;
+use tokio::time::timeout;
 
 mod outer_ecn;
 
@@ -1144,4 +1148,424 @@ async fn a_tapped_g_pdu_goes_to_its_tun() {
         );
     }
     assert!(observed.try_recv().is_err());
+}
+
+const SECOND: Duration = Duration::from_secs(3);
+
+/// The SIP server of the short-cut tests, whose UDP goes in a tunnel of its
+/// own, and a server of the rest.
+const SIP: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 1), 5060);
+const SERVER: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 1), 9);
+
+/// A short-cut of `tunnels` from `local`: the UDP to port 5060 in the
+/// second tunnel, of QoS flow 5, the rest of UDP in the first, of QoS flow
+/// 9, and what matches neither discarded, as in 5GS.
+fn sip_shortcut(local: SocketAddr, tunnels: Vec<Tunnel>) -> Shortcut {
+    let sip = PacketFilter::new(Direction::Uplink)
+        .protocol(17)
+        .remote_ports(5060, 5060);
+    let uplink = FilterList::new()
+        .with(
+            sip,
+            Target::Tunnel {
+                index: 1,
+                qfi: Some(5),
+            },
+        )
+        .with(
+            PacketFilter::new(Direction::Uplink).protocol(17),
+            Target::Tunnel {
+                index: 0,
+                qfi: Some(9),
+            },
+        );
+    Shortcut::new(local, tunnels, uplink)
+}
+
+/// The remote TEID, the QFI and the payload of the next G-PDU that `peer`
+/// receives.
+async fn uplink_at(peer: &UdpSocket) -> (u32, Option<u8>, Vec<u8>) {
+    let mut datagram = vec![0; 65535];
+    let size = timeout(SECOND, peer.recv(&mut datagram))
+        .await
+        .expect("no G-PDU reached the peer")
+        .unwrap();
+    let packet = Packet::decode(&datagram[..size]).unwrap();
+    (packet.teid, packet.qfi(), packet.payload.to_vec())
+}
+
+/// Whether `peer` receives nothing for 200 ms.
+async fn nothing_at(peer: &UdpSocket) -> bool {
+    let mut datagram = vec![0; 65535];
+    timeout(Duration::from_millis(200), peer.recv(&mut datagram))
+        .await
+        .is_err()
+}
+
+/// Send a downlink G-PDU of `packet` from `peer` to local TEID `teid` of
+/// `gnb`.
+async fn downlink(peer: &UdpSocket, gnb: &Endpoint, teid: u32, packet: Vec<u8>) {
+    let g_pdu = Packet::downlink(teid, 9, packet).encode().unwrap();
+    peer.send_to(&g_pdu, gnb.local_addr().unwrap())
+        .await
+        .unwrap();
+}
+
+/// The TUN's reader sends each packet in the tunnel that the TUN's
+/// short-cut classes it to, with its QFI, discards and counts what the
+/// short-cut discards, and the downlink of each of its tunnels reaches the
+/// TUN: the dedicated bearer or the second tunnel of a UE, which has no TUN
+/// of its own.
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN"]
+async fn an_endpoint_s_tun_carries_the_tunnels_of_its_short_cut_by_its_filters() {
+    isolate();
+    let peer = UdpSocket::bind("127.0.0.9:0").await.unwrap();
+    let (gnb, mut received) = Endpoint::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let remotes = [0x6001, 0x6002].map(|teid| RemoteTunnel::new(peer.local_addr().unwrap(), teid));
+    let first = gnb.install(1, 5, remotes[0], Some(9), Payload::Ip).unwrap();
+    let second = gnb.install(1, 6, remotes[1], Some(9), Payload::Ip).unwrap();
+    gnb.attach_tun(1, 5, ue_tun("oxe1", 1)).unwrap();
+    let tunnels = vec![
+        Tunnel::new(first, remotes[0]),
+        Tunnel::new(second, remotes[1]),
+    ];
+    let local = gnb.local_addr().unwrap();
+    gnb.shortcut(1, 5, &sip_shortcut(local, tunnels)).unwrap();
+    let ue = SocketAddrV4::new(Ipv4Addr::new(198, 19, 1, 1), 4000);
+    let application = UdpSocket::bind(ue).await.unwrap();
+
+    application.send_to(b"INVITE", SIP).await.unwrap();
+    let (teid, qfi, packet) = uplink_at(&peer).await;
+    assert_eq!((teid, qfi), (0x6002, Some(5)));
+    assert_eq!(ip::parse_udp(&packet).unwrap(), (ue, SIP, &b"INVITE"[..]));
+    application.send_to(b"data", SERVER).await.unwrap();
+    let (teid, qfi, _) = uplink_at(&peer).await;
+    assert_eq!((teid, qfi), (0x6001, Some(9)));
+    // An Echo Request matches no filter.
+    let echo = Command::new("ping")
+        .args([
+            "-n",
+            "-c",
+            "1",
+            "-W",
+            "1",
+            "-I",
+            "198.19.1.1",
+            "203.0.113.1",
+        ])
+        .stdout(Stdio::null())
+        .status()
+        .await
+        .unwrap();
+    assert!(!echo.success());
+    assert!(nothing_at(&peer).await);
+    assert_eq!(gnb.stats().tun_uplink_discards, 1);
+
+    // The downlink of both tunnels.
+    for (teid, payload) in [(second, b"180 Ringing"), (first, b"data reply!")] {
+        let reply = ip::udp(SIP, ue, payload).unwrap();
+        downlink(&peer, &gnb, teid, reply).await;
+        let mut datagram = vec![0; 2048];
+        let size = timeout(SECOND, application.recv(&mut datagram))
+            .await
+            .expect("the downlink did not reach the TUN")
+            .unwrap();
+        assert_eq!(&datagram[..size], payload);
+    }
+    assert!(received.try_recv().is_err(), "a G-PDU reached the receiver");
+}
+
+/// A short-cut that the endpoint cannot carry is refused, and the TUN keeps
+/// the one that it had.
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN"]
+async fn a_short_cut_that_the_endpoint_cannot_carry_is_refused() {
+    isolate();
+    let peer = UdpSocket::bind("127.0.0.9:0").await.unwrap();
+    let gnb = Endpoint::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap()
+        .0;
+    let remotes =
+        [0x6001, 0x6002, 0x6003].map(|teid| RemoteTunnel::new(peer.local_addr().unwrap(), teid));
+    let first = gnb.install(1, 5, remotes[0], Some(9), Payload::Ip).unwrap();
+    let second = gnb.install(1, 6, remotes[1], Some(9), Payload::Ip).unwrap();
+    let frames = gnb
+        .install(1, 7, remotes[2], Some(9), Payload::Ethernet)
+        .unwrap();
+    let local = gnb.local_addr().unwrap();
+    let both = vec![
+        Tunnel::new(first, remotes[0]),
+        Tunnel::new(second, remotes[1]),
+    ];
+    let kind = |result: io::Result<()>| result.unwrap_err().kind();
+
+    // A tunnel without a TUN, and no tunnel.
+    let shortcut = sip_shortcut(local, both.clone());
+    assert_eq!(kind(gnb.shortcut(1, 5, &shortcut)), io::ErrorKind::NotFound);
+    assert_eq!(kind(gnb.shortcut(9, 9, &shortcut)), io::ErrorKind::NotFound);
+    gnb.attach_tun(1, 5, ue_tun("oxe1", 1)).unwrap();
+    assert_eq!(kind(gnb.shortcut(1, 6, &shortcut)), io::ErrorKind::NotFound);
+    gnb.shortcut(1, 5, &shortcut).unwrap();
+
+    // A local TEID of no tunnel, another address, a target of no tunnel,
+    // and a tunnel of frames.
+    let refused = [
+        (
+            sip_shortcut(local, vec![both[0], Tunnel::new(0xdead, remotes[1])]),
+            io::ErrorKind::NotFound,
+        ),
+        (
+            sip_shortcut("127.0.0.2:2152".parse().unwrap(), both.clone()),
+            io::ErrorKind::InvalidInput,
+        ),
+        (
+            sip_shortcut(local, vec![both[0]]),
+            io::ErrorKind::InvalidInput,
+        ),
+        (
+            sip_shortcut(local, vec![both[0], Tunnel::new(frames, remotes[2])]),
+            io::ErrorKind::InvalidInput,
+        ),
+    ];
+    for (shortcut, expected) in refused {
+        assert_eq!(
+            kind(gnb.shortcut(1, 5, &shortcut)),
+            expected,
+            "{shortcut:?}"
+        );
+    }
+    // A tunnel that a TUN of IP carries keeps its payload.
+    let error = gnb
+        .install(1, 6, remotes[1], Some(9), Payload::Ethernet)
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+
+    let application = UdpSocket::bind("198.19.1.1:4000").await.unwrap();
+    application.send_to(b"INVITE", SIP).await.unwrap();
+    assert_eq!(uplink_at(&peer).await.0, 0x6002);
+}
+
+/// One TUN takes the downlink of a tunnel: a TUN given a tunnel of another's
+/// short-cut leaves that one its own tunnel alone, as a TUN without a
+/// short-cut. The claim stays while the tunnel is installed again with its
+/// TEID, and goes with the short-cut, with the tunnel, and with the TUN.
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN"]
+async fn a_tunnel_s_downlink_goes_to_the_tun_of_its_last_short_cut() {
+    isolate();
+    let peer = UdpSocket::bind("127.0.0.9:0").await.unwrap();
+    let (gnb, mut received) = Endpoint::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let remotes =
+        [0x6001, 0x6002, 0x6003].map(|teid| RemoteTunnel::new(peer.local_addr().unwrap(), teid));
+    let a = gnb.install(1, 5, remotes[0], Some(9), Payload::Ip).unwrap();
+    let shared = gnb.install(1, 6, remotes[1], Some(9), Payload::Ip).unwrap();
+    let b = gnb.install(2, 5, remotes[2], Some(9), Payload::Ip).unwrap();
+    gnb.attach_tun(1, 5, ue_tun("oxe1", 1)).unwrap();
+    gnb.attach_tun(2, 5, ue_tun("oxe2", 2)).unwrap();
+    let ue = SocketAddrV4::new(Ipv4Addr::new(198, 19, 1, 1), 4000);
+    let application = UdpSocket::bind(ue).await.unwrap();
+    let local = gnb.local_addr().unwrap();
+    let of = |own: u32, remote: RemoteTunnel| {
+        sip_shortcut(
+            local,
+            vec![Tunnel::new(own, remote), Tunnel::new(shared, remotes[1])],
+        )
+    };
+    // Which TUN, if any, the downlink of the shared tunnel goes into, by
+    // what the TUNs received: Linux delivers the packet to the UE's socket
+    // whichever TUN it came in by.
+    let reaches = async |tun: Option<&str>| {
+        let before = ["oxe1", "oxe2"].map(received_by);
+        let reply = ip::udp(SIP, ue, b"180 Ringing").unwrap();
+        downlink(&peer, &gnb, shared, reply).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let after = ["oxe1", "oxe2"].map(received_by);
+        let into: Vec<_> = (["oxe1", "oxe2"]
+            .into_iter()
+            .zip(before.into_iter().zip(after)))
+        .filter(|(_, (before, after))| after > before)
+        .map(|(name, _)| name)
+        .collect();
+        assert_eq!(into, Vec::from_iter(tun));
+    };
+
+    gnb.shortcut(1, 5, &of(a, remotes[0])).unwrap();
+    reaches(Some("oxe1")).await;
+    gnb.shortcut(2, 5, &of(b, remotes[2])).unwrap();
+    reaches(Some("oxe2")).await;
+    // The first TUN lost its whole short-cut: its SIP goes in its own
+    // tunnel, with the tunnel's QFI.
+    application.send_to(b"INVITE", SIP).await.unwrap();
+    let (teid, qfi, _) = uplink_at(&peer).await;
+    assert_eq!((teid, qfi), (0x6001, Some(9)));
+    // Installed again with its TEID, here with another QFI.
+    assert_eq!(
+        gnb.install(1, 6, remotes[1], Some(5), Payload::Ip).unwrap(),
+        shared
+    );
+    reaches(Some("oxe2")).await;
+    // `Shortcut::one` of the TUN's own tunnel gives back the shared one,
+    // which has no TUN: its downlink goes to the receiver.
+    gnb.shortcut(2, 5, &Shortcut::one(local, b, remotes[2], Some(9)))
+        .unwrap();
+    while received.try_recv().is_ok() {}
+    reaches(None).await;
+    assert_eq!(received.try_recv().unwrap().packet.teid, shared);
+    // Gone with the TUN.
+    gnb.shortcut(2, 5, &of(b, remotes[2])).unwrap();
+    reaches(Some("oxe2")).await;
+    gnb.remove(2, 5);
+    reaches(None).await;
+    // Gone with the tunnel.
+    gnb.shortcut(1, 5, &of(a, remotes[0])).unwrap();
+    reaches(Some("oxe1")).await;
+    gnb.remove(1, 6);
+    reaches(None).await;
+}
+
+/// A TAP's reader classes its frames by the components of Ethernet of its
+/// short-cut, whatever their length, and the downlink of each tunnel of the
+/// short-cut reaches the TAP.
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN"]
+async fn an_endpoint_s_tap_carries_the_tunnels_of_its_short_cut_by_its_filters() {
+    isolate();
+    let peer = UdpSocket::bind("127.0.0.9:0").await.unwrap();
+    let (gnb, mut received) = Endpoint::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let remotes = [0x7001, 0x7002].map(|teid| RemoteTunnel::new(peer.local_addr().unwrap(), teid));
+    let first = gnb
+        .install(1, 1, remotes[0], Some(9), Payload::Ethernet)
+        .unwrap();
+    let second = gnb
+        .install(1, 2, remotes[1], Some(9), Payload::Ethernet)
+        .unwrap();
+    let routing = Routing::UeEthernet { vrf: None };
+    gnb.attach_tun(1, 1, TunConfig::new("oxt5", routing))
+        .unwrap();
+    let tunnels = vec![
+        Tunnel::new(first, remotes[0]),
+        Tunnel::new(second, remotes[1]),
+    ];
+    let uplink = FilterList::new()
+        .with(
+            PacketFilter::new(Direction::Uplink).c_tag_vid(100),
+            Target::Tunnel {
+                index: 1,
+                qfi: Some(5),
+            },
+        )
+        .with(
+            PacketFilter::new(Direction::Uplink).ethertype(0x88b5),
+            Target::Discard,
+        )
+        .otherwise(Target::Tunnel {
+            index: 0,
+            qfi: Some(9),
+        });
+    gnb.shortcut(
+        1,
+        1,
+        &Shortcut::new(gnb.local_addr().unwrap(), tunnels, uplink),
+    )
+    .unwrap();
+    let tap = mac_of("oxt5");
+    let peer_mac = [0x02, 0, 0, 0, 0, 1];
+    let frame = |tags: &[u8], ethertype: u16, length: usize| {
+        let mut frame = [peer_mac, tap].concat();
+        frame.extend_from_slice(tags);
+        frame.extend_from_slice(&ethertype.to_be_bytes());
+        frame.resize(length, 0x5a);
+        frame
+    };
+    // Frames as Linux sends them out of the TAP, which its reader takes:
+    // of the least length of Ethernet and of 20 octets, which the fast path
+    // leaves to the reader.
+    let tagged = frame(&[0x81, 0x00, 0x00, 100], 0x0800, 60);
+    let short = frame(&[], 0x88b6, 20);
+    for (frame, teid, qfi) in [(&tagged, 0x7002, Some(5)), (&short, 0x7001, Some(9))] {
+        inject_on("oxt5", frame);
+        let (sent, got, payload) = uplink_at(&peer).await;
+        assert_eq!((sent, got), (teid, qfi), "{frame:02x?}");
+        assert_eq!(&payload, frame);
+    }
+    inject_on("oxt5", &frame(&[], 0x88b5, 20));
+    assert!(nothing_at(&peer).await);
+    assert_eq!(gnb.stats().tun_uplink_discards, 1);
+
+    // The downlink of the second tunnel: an ARP request for an address of
+    // the TAP, which Linux answers through the TAP.
+    ip(&["addr", "add", "198.19.1.1/24", "dev", "oxt5"]);
+    let peer_ip = Ipv4Addr::new(198, 19, 1, 2);
+    let address = Ipv4Addr::new(198, 19, 1, 1);
+    let request = arp(1, [0xff; 6], (peer_mac, peer_ip), ([0; 6], address));
+    let g_pdu = Packet::downlink(second, 9, request).encode().unwrap();
+    peer.send_to(&g_pdu, gnb.local_addr().unwrap())
+        .await
+        .unwrap();
+    let expected = arp(2, peer_mac, (tap, address), (peer_mac, peer_ip));
+    let answered = timeout(SECOND, async {
+        loop {
+            let (teid, _, frame) = uplink_at(&peer).await;
+            if frame.starts_with(&expected) {
+                return teid;
+            }
+        }
+    });
+    assert_eq!(answered.await.expect("no ARP reply"), 0x7001);
+    assert!(received.try_recv().is_err(), "a G-PDU reached the receiver");
+}
+
+/// The packets that device `name` received, or 0 where it is gone: `/sys`
+/// shows the devices of the namespace that mounted it, not this thread's.
+fn received_by(name: &str) -> u64 {
+    let output = std::process::Command::new("ip")
+        .args(["-j", "-s", "link", "show", name])
+        .stderr(Stdio::null())
+        .output()
+        .unwrap();
+    let json = String::from_utf8(output.stdout).unwrap();
+    let Some(at) = json.find("\"rx\":{") else {
+        return 0;
+    };
+    let rest = &json[at..];
+    let at = rest.find("\"packets\":").unwrap() + "\"packets\":".len();
+    let digits = rest[at..].split(|c: char| !c.is_ascii_digit()).next();
+    digits.unwrap().parse().unwrap()
+}
+
+/// Send `frame` out of interface `name`, as Linux sends a frame of its own.
+fn inject_on(name: &str, frame: &[u8]) {
+    let name = CString::new(name).unwrap();
+    // SAFETY: a new descriptor, closed below.
+    let socket = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW, 0) };
+    assert!(socket >= 0, "packet socket: {}", io::Error::last_os_error());
+    // SAFETY: plain data, for which all zeros is valid.
+    let mut address: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
+    address.sll_family = libc::AF_PACKET as u16;
+    // SAFETY: a C string.
+    address.sll_ifindex = unsafe { libc::if_nametoindex(name.as_ptr()) } as i32;
+    address.sll_halen = 6;
+    // SAFETY: the frame and the address outlive the call.
+    let sent = unsafe {
+        libc::sendto(
+            socket,
+            frame.as_ptr().cast(),
+            frame.len(),
+            0,
+            (&raw const address).cast(),
+            size_of::<libc::sockaddr_ll>() as libc::socklen_t,
+        )
+    };
+    let error = io::Error::last_os_error();
+    // SAFETY: the descriptor is this function's.
+    unsafe { libc::close(socket) };
+    assert_eq!(sent, frame.len() as isize, "send a frame: {error}");
 }
