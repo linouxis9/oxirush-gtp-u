@@ -14,9 +14,11 @@
 //! none, if it has one. [`FilterList::uplink`] classes a packet, and
 //! [`FilterList::uplink_frame`] a frame of an Ethernet session. A
 //! [`PacketFilter`] has the components of TS 24.501 §9.11.4.13 and TS 24.008
-//! §10.5.6.12 that read an IP packet, and those of TS 24.501 that read an
-//! Ethernet frame; a filter has each component at most once, and matches a
-//! packet that every component that it has matches.
+//! §10.5.6.12 that read an IP packet, but the (S)RTP multiplexed media
+//! identification information (type 0x91 of TS 24.501), and those of
+//! TS 24.501 that read an Ethernet frame; a filter has each component at
+//! most once, and matches a packet that every component that it has
+//! matches.
 //!
 //! ```
 //! use oxirush_gtp_u::filter::{Direction, FilterList, PacketFilter};

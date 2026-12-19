@@ -301,7 +301,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 A filter has the components of an IP packet: the addresses with their
 masks, the protocol or next header, the port ranges, the SPI, the type of
-service or traffic class and the flow label. A port component matches no
+service or traffic class and the flow label; it has no (S)RTP multiplexed
+media identification information ([Limits](#limits)). A port component matches no
 packet whose ports cannot be read, such as a fragment after the first.
 The fast path classes the uplink by the same filters
 ([below](#carry-the-tunnel-in-the-kernel)).
