@@ -23,9 +23,13 @@
 //!   interface, which sends it back, without PDU Session Container as go-gtp
 //!   has none.
 //!
-//! The case `decode-qfi`, of this crate alone, decodes a G-PDU with its PDU
-//! Session Container and reads its QFI: go-gtp keeps the container as
-//! octets.
+//! Two cases are of this crate alone:
+//!
+//! - `encode-container-in-place`: the header of the uplink G-PDU written in
+//!   front of its payload, where the payload lies, from a message built once
+//!   for the tunnel: the payload is not copied;
+//! - `decode-qfi`: a G-PDU with its PDU Session Container decoded and its
+//!   QFI read: go-gtp keeps the container as octets.
 //!
 //! It prints `case iterations ns/op allocations/op octets/op max-rss-KiB`.
 
@@ -80,8 +84,9 @@ fn main() {
         std::process::exit(2);
     };
     let iterations: u64 = iterations.parse().expect("a number of iterations");
-    let mut room = vec![0_u8; OCTETS_OF_PAYLOAD + LINE];
-    let at = room.as_ptr().align_offset(LINE);
+    // The payload, on a cache line with a line of room in front of it.
+    let mut room = vec![0_u8; OCTETS_OF_PAYLOAD + 2 * LINE];
+    let at = room.as_ptr().align_offset(LINE) + LINE;
     let payload = &mut room[at..at + OCTETS_OF_PAYLOAD];
     payload.fill(0x45);
     let payload = &*payload;
@@ -93,7 +98,7 @@ fn main() {
 
     // The message written into `buffer` from where the octet `before` octets
     // ahead of that start is on a cache line.
-    let mut encode = |packet: &Packet<&[u8]>, before: usize| {
+    let mut encode = |packet: &Packet<'_>, before: usize| {
         let start = buffer.as_ptr().wrapping_add(before).align_offset(LINE);
         buffer.resize(start, 0);
         let meter = Meter::start();
@@ -107,7 +112,7 @@ fn main() {
     let decode = |octets: &[u8], sum: &mut usize| {
         let meter = Meter::start();
         for _ in 0..iterations {
-            let packet = Packet::decode_borrowed(black_box(octets)).unwrap();
+            let packet = Packet::decode(black_box(octets)).unwrap();
             *sum += packet.teid as usize + packet.payload.len();
         }
         meter.stop()
@@ -119,12 +124,23 @@ fn main() {
         "encode-container-aligned" => {
             encode(&container, container_octets.len() - OCTETS_OF_PAYLOAD)
         }
+        "encode-container-in-place" => {
+            let header = Packet::uplink(TEID, QFI, &[][..]);
+            let mut in_place = room.clone();
+            let at = in_place.as_ptr().align_offset(LINE) + LINE;
+            let meter = Meter::start();
+            for _ in 0..iterations {
+                let headroom = &mut black_box(&mut in_place)[..at];
+                sum += header.encode_header(OCTETS_OF_PAYLOAD, headroom).unwrap();
+            }
+            meter.stop()
+        }
         "decode-plain" => decode(&plain_octets, &mut sum),
         "decode-container" => decode(&container_octets, &mut sum),
         "decode-qfi" => {
             let meter = Meter::start();
             for _ in 0..iterations {
-                let packet = Packet::decode_borrowed(black_box(&container_octets)).unwrap();
+                let packet = Packet::decode(black_box(&container_octets)).unwrap();
                 sum += usize::from(packet.qfi().unwrap());
             }
             meter.stop()

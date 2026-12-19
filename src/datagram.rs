@@ -72,7 +72,7 @@ impl Whole<'_> {
 pub(crate) enum Outcome<'a> {
     /// Nothing: its role takes the message.
     Role {
-        packet: Packet<&'a [u8]>,
+        packet: Packet<'a>,
         /// A G-PDU marked Congestion Experienced around an IP packet that
         /// is not ECN-capable, which the role drops once it has found its
         /// tunnel (RFC 6040 §4.2).
@@ -81,7 +81,7 @@ pub(crate) enum Outcome<'a> {
     /// All: it answered or discarded the datagram, which is a message
     /// where it decodes.
     Socket {
-        packet: Option<Packet<&'a [u8]>>,
+        packet: Option<Packet<'a>>,
         disposition: Disposition,
         reply: Option<Reply>,
     },
@@ -280,7 +280,7 @@ impl DatagramSocket {
             },
             outcome,
         };
-        let packet = match Packet::decode_borrowed(datagram) {
+        let packet = match Packet::decode(datagram) {
             Ok(packet) => packet,
             Err(error) => {
                 self.counters
@@ -320,36 +320,42 @@ impl DatagramSocket {
 
     /// Encode `packet` and send it to `to`. A G-PDU's outer ECN field is
     /// its inner packet's, as RFC 6040 §4.1 has a tunnel endpoint copy it.
-    pub(crate) async fn send<P: AsRef<[u8]>>(
-        &self,
-        packet: &Packet<P>,
-        to: SocketAddr,
-    ) -> io::Result<()> {
+    pub(crate) async fn send(&self, packet: &Packet<'_>, to: SocketAddr) -> io::Result<()> {
         self.send_in_tunnel(packet, to, true).await
     }
 
     /// Send `packet` to `to` as [`send`](Self::send) does, of a tunnel that
     /// carries IP packets where `ip`: a G-PDU of another payload has no ECN
     /// field to copy, and is Not-ECT.
-    pub(crate) async fn send_in_tunnel<P: AsRef<[u8]>>(
+    pub(crate) async fn send_in_tunnel(
         &self,
-        packet: &Packet<P>,
+        packet: &Packet<'_>,
         to: SocketAddr,
         ip: bool,
     ) -> io::Result<()> {
         let bytes = packet
             .encode()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        let to = self.destination(to);
         let ecn = match packet.message_type {
-            MessageType::G_PDU if ip => ecn::of(packet.payload.as_ref()),
+            MessageType::G_PDU if ip => ecn::of(&packet.payload),
             _ => 0,
         };
+        self.send_marked(&bytes, ecn, to).await
+    }
+
+    /// Send `datagram` to `to` with outer ECN field `ecn`.
+    pub(crate) async fn send_marked(
+        &self,
+        datagram: &[u8],
+        ecn: u8,
+        to: SocketAddr,
+    ) -> io::Result<()> {
+        let to = self.destination(to);
         #[cfg(target_os = "linux")]
         if ecn != 0 {
-            return ecn::send(&self.socket, &bytes, to, ecn).await;
+            return ecn::send(&self.socket, datagram, to, ecn).await;
         }
-        self.socket.send_to(&bytes, to).await?;
+        self.socket.send_to(datagram, to).await?;
         Ok(())
     }
 
@@ -394,7 +400,7 @@ impl DatagramSocket {
 
     /// Send a reply that a peer causes without a tunnel, unless it is past
     /// the socket's [`REPLIES_PER_SECOND`], where it is counted.
-    pub(crate) async fn send_reply(&self, packet: &Packet, to: SocketAddr) -> Reply {
+    pub(crate) async fn send_reply(&self, packet: &Packet<'_>, to: SocketAddr) -> Reply {
         if self.replies.bucket.take() {
             return path::send(&self.socket, packet, to).await;
         }

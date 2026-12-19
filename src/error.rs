@@ -82,6 +82,14 @@ pub enum Error {
         /// That limit.
         max: usize,
     },
+    /// The room in front of a payload is shorter than the header that
+    /// [`Packet::encode_header`](crate::Packet::encode_header) writes there.
+    NoRoom {
+        /// The length of the header.
+        needed: usize,
+        /// The octets of room.
+        available: usize,
+    },
     /// A TV information element of unknown type. Its length is not
     /// encoded, so the rest of the message cannot be parsed.
     UnknownInformationElement(InformationElementType),
@@ -292,6 +300,11 @@ impl fmt::Display for Error {
             Error::TooManyExtensionHeaders { max } => {
                 write!(f, "more than {max} extension headers")
             }
+            Error::NoRoom { needed, available } => write!(
+                f,
+                "a GTP-U header of {needed} octets does not fit in the {available} octets in \
+                 front of the payload"
+            ),
             Error::UnknownInformationElement(kind) => {
                 write!(f, "unknown TV information element type {}", kind.0)
             }
@@ -412,6 +425,13 @@ mod tests {
             (
                 Error::TooManyExtensionHeaders { max: 16 },
                 "more than 16 extension headers",
+            ),
+            (
+                Error::NoRoom {
+                    needed: 16,
+                    available: 8,
+                },
+                "a GTP-U header of 16 octets does not fit in the 8 octets in front of the payload",
             ),
             (
                 Error::UnknownInformationElement(InformationElementType(6)),

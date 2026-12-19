@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use oxirush_gtp_u::{
     Cause, Endpoint, Error, ExtensionHeader, ExtensionHeaderType, InformationElement, MessageType,
-    Packet, Part, Payload, PduSessionContainer, ReceivedPacket, RemoteTunnel,
+    OwnedPacket, Packet, Part, Payload, PduSessionContainer, ReceivedPacket, RemoteTunnel,
 };
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc::Receiver;
@@ -259,19 +259,19 @@ async fn setup() -> (Endpoint, Receiver<ReceivedPacket>, UdpSocket, u32) {
     (endpoint, received, peer, local_teid)
 }
 
-async fn send(from: &UdpSocket, endpoint: &Endpoint, packet: &Packet) {
+async fn send(from: &UdpSocket, endpoint: &Endpoint, packet: &Packet<'_>) {
     from.send_to(&packet.encode().unwrap(), endpoint.local_addr().unwrap())
         .await
         .unwrap();
 }
 
-async fn reply(socket: &UdpSocket) -> Packet {
+async fn reply(socket: &UdpSocket) -> OwnedPacket {
     let mut buffer = [0; 2048];
     let (size, _) = timeout(WAIT, socket.recv_from(&mut buffer))
         .await
         .expect("no reply")
         .unwrap();
-    Packet::decode(&buffer[..size]).unwrap()
+    Packet::decode(&buffer[..size]).unwrap().into_owned()
 }
 
 /// A socket on port 2152 of 127.0.0.`host`, where Error Indications and
@@ -323,7 +323,7 @@ async fn carries_g_pdus_both_ways() {
     );
     assert_eq!(
         uplink.pdu_session_container(),
-        Some(&PduSessionContainer::uplink(9))
+        Some(PduSessionContainer::uplink(9))
     );
     send(
         &peer,
@@ -378,7 +378,8 @@ async fn answers_out_of_sequence_echo_request_with_error_cause() {
         },
         InformationElement::Recovery(0),
     ])
-    .unwrap();
+    .unwrap()
+    .into();
     send(&peer, &endpoint, &request).await;
     let response = reply(&peer).await;
     assert_eq!(
@@ -402,7 +403,7 @@ async fn answers_echo_request_length_errors_with_error_cause() {
     let (endpoint, _, peer, _) = setup().await;
     for flags in 0u8..16 {
         let mut request = Packet::echo_request(77);
-        request.payload = vec![255, 0, 2, 0, 1]; // Private Extension.
+        request.payload = vec![255, 0, 2, 0, 1].into(); // Private Extension.
         let mut wire = request.encode().unwrap();
         wire[0] = 0x30 | flags;
         if flags & 7 == 0 {
@@ -492,7 +493,7 @@ async fn sends_error_indication_for_an_unknown_teid() {
     assert_eq!((indication.teid, indication.sequence), (0, Some(0)));
     assert_eq!(
         indication.extension_headers,
-        vec![ExtensionHeader::UdpPort(
+        [ExtensionHeader::UdpPort(
             sender.local_addr().unwrap().port()
         )]
     );
@@ -557,7 +558,7 @@ async fn discards_error_indication_with_out_of_sequence_ies() {
     let mut indication = Packet::error_indication(44, peer.local_addr().unwrap().ip());
     let mut elements = indication.information_elements().unwrap();
     elements.reverse();
-    indication.payload = InformationElement::encode_all(&elements).unwrap();
+    indication.payload = InformationElement::encode_all(&elements).unwrap().into();
     send(&peer, &endpoint, &indication).await;
     // TS 29.281 section 9.1 imports TS 29.060 section 11.1.10.
     assert!(timeout(QUIET, received.recv()).await.is_err());
@@ -569,7 +570,7 @@ async fn skips_known_unexpected_tv_ie_in_error_indication() {
     let mut indication = Packet::error_indication(44, peer.local_addr().unwrap().ip());
     // Cause (type 1, one value octet) is known in TS 29.060 section 7.7.1
     // but unexpected here. Section 11.1.11 requires skipping it.
-    indication.payload.splice(0..0, [1, 128]);
+    indication.payload.to_mut().splice(0..0, [1, 128]);
     send(&peer, &endpoint, &indication).await;
     let received = delivered(&mut received).await;
     assert_eq!((received.ran_id, received.session_id), (7, 1));
@@ -582,7 +583,7 @@ async fn rejects_an_unsupported_required_extension_header() {
     let (listener, sender) = user_plane_peer(23).await;
     let unsupported = ExtensionHeader::Other {
         kind: ExtensionHeaderType(0xc5),
-        content: vec![0, 0],
+        content: vec![0, 0].into(),
     };
     // A G-PDU or a request gets a notification at port 2152 and is dropped.
     let mut packet = Packet::downlink(local_teid, 9, vec![0x45]);
@@ -616,9 +617,9 @@ async fn rejects_an_unsupported_required_extension_header() {
     assert!(quiet(&listener).await);
     assert!(timeout(QUIET, received.recv()).await.is_err());
     // A header that needs no comprehension is ignored.
-    packet.extension_headers[1] = ExtensionHeader::Other {
+    packet.extension_headers.to_mut()[1] = ExtensionHeader::Other {
         kind: ExtensionHeaderType(0x45),
-        content: vec![0, 0],
+        content: vec![0, 0].into(),
     };
     send(&sender, &endpoint, &packet).await;
     assert_eq!(delivered(&mut received).await.packet, packet);
@@ -641,15 +642,15 @@ async fn delivers_g_pdus_with_the_headers_of_a_handover_and_of_the_ran_protocols
             legacy_type: true,
         },
         ExtensionHeader::ServiceClassIndicator(7),
-        ExtensionHeader::RanContainer(vec![0xaa, 0xbb]),
-        ExtensionHeader::XwRanContainer(vec![0xaa, 0xbb]),
-        ExtensionHeader::NrRanContainer(vec![1, 2, 3, 4, 5, 6]),
+        ExtensionHeader::RanContainer(vec![0xaa, 0xbb].into()),
+        ExtensionHeader::XwRanContainer(vec![0xaa, 0xbb].into()),
+        ExtensionHeader::NrRanContainer(vec![1, 2, 3, 4, 5, 6].into()),
         ExtensionHeader::PduSetInformationContainer {
-            content: vec![0x00, 0x24, 0, 0, 0, 0],
+            content: vec![0x00, 0x24, 0, 0, 0, 0].into(),
             legacy_type: false,
         },
         ExtensionHeader::PduSetInformationContainer {
-            content: vec![0x00, 0x24, 0, 0, 0, 0],
+            content: vec![0x00, 0x24, 0, 0, 0, 0].into(),
             legacy_type: true,
         },
     ] {
@@ -659,13 +660,18 @@ async fn delivers_g_pdus_with_the_headers_of_a_handover_and_of_the_ran_protocols
         let message = delivered(&mut received).await;
         assert_eq!((message.ran_id, message.session_id), (7, 1));
         assert_eq!(message.packet, packet);
-        assert_eq!(message.packet.extension_headers[1], header);
+        assert_eq!(
+            message.packet.extension_headers.get(1),
+            Some(header.clone())
+        );
     }
     // A frame of the NR user plane protocol comes without a T-PDU.
     let mut frame = Packet::g_pdu(local_teid, vec![]);
     frame
         .extension_headers
-        .push(ExtensionHeader::NrRanContainer(vec![1, 2, 3, 4, 5, 6]));
+        .push(ExtensionHeader::NrRanContainer(
+            vec![1, 2, 3, 4, 5, 6].into(),
+        ));
     send(&peer, &endpoint, &frame).await;
     assert_eq!(delivered(&mut received).await.packet, frame);
     // Nothing went back to the sender, and nothing was counted as handled

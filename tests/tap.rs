@@ -32,7 +32,7 @@ async fn quiet<T>(receiver: &mut Receiver<T>) -> bool {
 }
 
 /// The kind of a reply that was sent, its octets decoded, and where it went.
-fn sent(reply: &Option<Reply>) -> (MessageType, Packet, SocketAddr) {
+fn sent(reply: &Option<Reply>) -> (MessageType, Packet<'_>, SocketAddr) {
     let Some(Reply::Sent { octets, to }) = reply else {
         panic!("a reply that was sent: {reply:?}");
     };
@@ -45,7 +45,7 @@ fn sent(reply: &Option<Reply>) -> (MessageType, Packet, SocketAddr) {
 fn with_unknown_header(mut packet: Packet) -> Vec<u8> {
     packet.extension_headers.push(ExtensionHeader::Other {
         kind: ExtensionHeaderType(0xc5),
-        content: vec![0, 0],
+        content: vec![0, 0].into(),
     });
     packet.encode().unwrap()
 }

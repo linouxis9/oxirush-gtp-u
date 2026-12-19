@@ -15,7 +15,7 @@ use tokio::time::Instant;
 
 use crate::datagram::DatagramSocket;
 use crate::path::lock;
-use crate::{ExtensionHeaderType, InformationElement, Packet};
+use crate::{ExtensionHeaderType, InformationElement, OwnedPacket, Packet};
 
 /// The events that a receiver of [`Endpoint::path_events`] can lag behind
 /// by before it loses the oldest.
@@ -120,7 +120,7 @@ pub enum PathEvent {
         round_trip: Duration,
         /// The response, with its information elements: the Recovery, and a
         /// Recovery Time Stamp or a Private Extension if it has them.
-        packet: Packet,
+        packet: OwnedPacket,
     },
     /// A Supported Extension Headers Notification (TS 29.281 §7.2.3): the
     /// peer could not interpret an extension header that it had to, and
@@ -296,7 +296,7 @@ impl Paths {
 
     /// An Echo Response from `from`: false if it answers no outstanding
     /// request to `from`, a duplicate or another peer's.
-    pub(super) fn echo_response(&self, packet: &Packet<&[u8]>, from: SocketAddr) -> bool {
+    pub(super) fn echo_response(&self, packet: &Packet<'_>, from: SocketAddr) -> bool {
         let Some(sequence) = packet.sequence else {
             return false;
         };
@@ -336,7 +336,7 @@ impl Paths {
 
     /// A Supported Extension Headers Notification from `from`: false if it
     /// has no Extension Header Type List.
-    pub(super) fn notification(&self, packet: &Packet<&[u8]>, from: SocketAddr) -> bool {
+    pub(super) fn notification(&self, packet: &Packet<'_>, from: SocketAddr) -> bool {
         let types = packet.information_elements().ok().and_then(|elements| {
             elements.into_iter().find_map(|element| match element {
                 InformationElement::ExtensionHeaderTypeList(types) => Some(types),
@@ -425,7 +425,7 @@ mod tests {
         paths.sent(sequence);
         tokio::time::advance(Duration::from_millis(30)).await;
         let response = Packet::echo_response(sequence).encode().unwrap();
-        let response = Packet::decode_borrowed(&response).unwrap();
+        let response = Packet::decode(&response).unwrap();
         assert!(paths.echo_response(&response, peer));
         let answer = tokio::time::timeout(Duration::from_secs(1), answer).await;
         assert_eq!(
@@ -443,7 +443,7 @@ mod tests {
         let (sequence, mut answer) = paths.register(peer.ip()).unwrap();
         paths.sent(sequence);
         let response = Packet::echo_response(sequence).encode().unwrap();
-        let response = Packet::decode_borrowed(&response).unwrap();
+        let response = Packet::decode(&response).unwrap();
         let stranger = "192.0.2.9:2152".parse().unwrap();
         assert!(!paths.echo_response(&response, stranger));
         assert!(answer.try_recv().is_err());

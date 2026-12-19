@@ -6,6 +6,17 @@ All notable changes to `oxirush-gtp-u` are recorded here.
 
 ### Added
 
+- `Packet::encode_header`: the header of a message written in front of its
+  payload, where the payload lies, from a message built once for a tunnel:
+  the payload is neither read nor copied. `Error::NoRoom` is a room in
+  front of the payload shorter than the header. `Packet::header_len` gives
+  the length of the header.
+- `OwnedPacket`, `OwnedExtensionHeader`, `OwnedExtensionHeaders` and
+  `OwnedPduSessionContainer`: the types of a message and of its headers
+  that borrow nothing, which a program keeps or sends to another task.
+- `Octets`: the payload of a message and the octets of an extension
+  header, borrowed or owned, which read as a slice and compare with
+  slices, arrays and vectors.
 - `data_path::DataPath` (feature `tun`, Linux): threads that carry the
   tunnels that TUNs short-cut between their TUNs and N3 in userspace, both
   ways, without the program's tasks. It has the calls of `ebpf::FastPath`:
@@ -244,6 +255,26 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   the new one does. The programs read a state of each TUN, which the
   loader never changes: a change is a new state, and the loader deletes
   the former one once no program reads it.
+- A decoded message borrows the datagram, and decoding copies and allocates
+  nothing: `Packet<'a>` holds its payload as `Octets<'a>` and its extension
+  headers as `ExtensionHeaders<'a>`, which the decoder checks and leaves
+  in the datagram, and which `iter` and `get` read from there.
+  `Packet::into_owned` copies a message into an `OwnedPacket`. A decoded
+  chain of extension headers is encoded as its octets; one that a program
+  changes, through `ExtensionHeaders::to_mut` or `push`, is encoded header
+  by header. The constructors take a borrowed or an owned payload alike
+  (`&[u8]`, `&[u8; N]`, `Vec<u8>`, `[u8; N]`, `Cow<[u8]>`).
+  `ExtensionHeader`, `PduSessionContainer`, `UplinkPduSessionInformation`
+  and `UnknownNewIes` borrow their octets in the same way. The type
+  parameter of the payload and `Packet::decode_borrowed` are gone.
+- `Packet::pdu_session_container` returns the container, decoded from the
+  datagram, where it returned a reference to it.
+- `UplinkPduSessionInformation::unknown_new_ies` is an
+  `Option<UnknownNewIes>`, without a `Box`.
+- An endpoint reads the packets of a tunnel's TUN, or the frames of its
+  TAP, behind room for the header of a G-PDU and writes the header there:
+  the packet is no longer copied into a new buffer, which was allocated
+  for each packet.
 - `DataPath::add_endpoint` gives the endpoint's socket `SO_REUSEPORT`, so
   that the data path's threads can join it; an endpoint without a data
   path has none, and an address that a socket holds is still refused.
@@ -372,8 +403,19 @@ All notable changes to `oxirush-gtp-u` are recorded here.
 
 ### Migration from 0.3
 
-| 0.3 | Unreleased |
+| 0.3 | 0.4 |
 |-----|-----|
+| `Packet::decode_borrowed(&datagram)?` | `Packet::decode(&datagram)?` |
+| `Packet::decode(&datagram)?`, kept after the datagram | `Packet::decode(&datagram)?.into_owned()` |
+| `Packet` or `Packet<Vec<u8>>` in a struct, a channel or a task | `OwnedPacket` |
+| `Packet<&[u8]>`, `&Packet<P>` | `Packet<'_>`, `&Packet<'_>` |
+| `packet.payload` as a `Vec<u8>` | `packet.payload`, an `Octets`: a slice, `into_vec()`, `to_mut()` |
+| `content: vec![..]`, `PduSessionContainer::Other(vec![..])`, `UnknownNewIes { flags: vec![..], .. }` | `vec![..].into()` |
+| `packet.extension_headers = vec![..]` | `vec![..].into()` |
+| `packet.extension_headers[i]` | `packet.extension_headers.get(i)`, and `to_mut()[i]` to change it |
+| `for header in &packet.extension_headers`, each a `&ExtensionHeader` | the same loop, each an `ExtensionHeader` |
+| `packet.pdu_session_container()`, an `Option<&PduSessionContainer>` | an `Option<PduSessionContainer<'_>>` |
+| `Some(Box::new(UnknownNewIes { .. }))` | `Some(UnknownNewIes { .. })` |
 | `endpoint.install(ran_id, session_id, remote, qfi)` | `endpoint.install(ran_id, session_id, remote, qfi, Payload::Ip)`, or the session's other `Payload` |
 | `endpoint.install_with_teid(ran_id, session_id, teid, remote, qfi)` | `endpoint.install_with_teid(ran_id, session_id, teid, remote, qfi, Payload::Ip)` |
 | `fast_path.shortcut(tun, local, teid, remote, qfi)` | `fast_path.shortcut(tun, &Shortcut::one(local.into(), teid, remote, qfi))` |

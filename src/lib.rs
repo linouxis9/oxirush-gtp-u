@@ -4,15 +4,15 @@
 //! path.
 //!
 //! ```rust
-//! use oxirush_gtp_u::{DownlinkPduSessionInformation, Packet, PduSessionContainer};
+//! use oxirush_gtp_u::{OwnedPacket, Packet};
 //!
 //! fn main() -> Result<(), Box<dyn std::error::Error>> {
 //!     // An uplink G-PDU of QoS flow 9, as a gNB sends it on N3: the header,
 //!     // the PDU Session Container, then the IP packet
-//!     let uplink = Packet::uplink(0x1234_5678, 9, b"an IP packet".as_slice());
-//!     let bytes = uplink.encode()?;
+//!     let uplink = Packet::uplink(0x1234_5678, 9, b"an IP packet");
+//!     let datagram = uplink.encode()?;
 //!     assert_eq!(
-//!         bytes[..16],
+//!         datagram[..16],
 //!         [
 //!             0x34, 0xff, 0x00, 0x14, 0x12, 0x34, 0x56, 0x78, // the header, TEID 0x12345678
 //!             0x00, 0x00, 0x00, 0x85, // sequence number, N-PDU number, next: the container
@@ -20,20 +20,23 @@
 //!         ],
 //!     );
 //!
-//!     // Decode it. The payload stays in the datagram
-//!     let decoded = Packet::decode_borrowed(&bytes)?;
+//!     // Decode it: the payload and the extension headers stay in the datagram
+//!     let decoded = Packet::decode(&datagram)?;
 //!     assert_eq!((decoded.teid, decoded.qfi()), (0x1234_5678, Some(9)));
 //!     assert_eq!(decoded.payload, b"an IP packet");
 //!
-//!     // A downlink G-PDU whose container has more than a QFI
-//!     let mut information = DownlinkPduSessionInformation::new(9);
-//!     information.rqi = true;
-//!     let downlink = Packet::g_pdu(0x9abc_def0, b"an IP packet".as_slice())
-//!         .with_pdu_session_container(PduSessionContainer::Downlink(information));
-//!     let decoded = Packet::decode(&downlink.encode()?)?;
-//!     if let Some(PduSessionContainer::Downlink(information)) = decoded.pdu_session_container() {
-//!         assert_eq!((information.qfi, information.rqi), (9, true));
-//!     }
+//!     // Or write the header alone, in front of an IP packet where it lies:
+//!     // the packet is not copied
+//!     const ROOM: usize = 16;
+//!     let mut buffer = [0; 2048];
+//!     buffer[ROOM..ROOM + 12].copy_from_slice(b"an IP packet"); // as a read from a TUN puts it
+//!     let tunnel = Packet::uplink(0x1234_5678, 9, &[]);
+//!     let header = tunnel.encode_header(12, &mut buffer[..ROOM])?;
+//!     assert_eq!(buffer[ROOM - header..ROOM + 12], datagram);
+//!
+//!     // A message kept after its datagram is gone, or sent to another task
+//!     let kept: OwnedPacket = decoded.into_owned();
+//!     std::thread::spawn(move || assert_eq!(kept.qfi(), Some(9))).join().unwrap();
 //!     Ok(())
 //! }
 //! ```
@@ -45,7 +48,7 @@
 //!
 //! | Task | Items |
 //! |------|-------|
-//! | Encode and decode a G-PDU | [`Packet`], [`Packet::uplink`], [`Packet::decode_borrowed`], [`PduSessionContainer`] |
+//! | Encode and decode a G-PDU | [`Packet`], [`Packet::uplink`], [`Packet::decode`], [`Packet::encode_header`], [`PduSessionContainer`] |
 //! | Carry a PDU session to a test peer | [`Endpoint`], [`Endpoint::install`], [`Endpoint::send`], [`upf_sim::UpfSimulator`], [`upf_sim::Session`], [`ip::udp`] |
 //! | Carry an E-RAB on S1-U | [`upf_sim::Session::s1_u`], [`Endpoint::install`] with no QoS flow |
 //! | Class a UE's uplink packets by the filters of its QoS rules or TFTs | [`filter::FilterList`], [`filter::PacketFilter`] |
@@ -53,7 +56,8 @@
 //! | Solicit and advertise a router or a neighbor, in IPv6 | [`icmp::Icmpv6`], [`icmp::RouterSolicitation`], [`icmp::RouterAdvertisement`], [`icmp::NeighborSolicitation`], [`icmp::NeighborAdvertisement`] |
 //! | Answer Echo and Error Indication, and supervise a path | [`Packet::echo_request`], [`InformationElement`], [`Endpoint::echo`], [`Endpoint::supervise`], [`Endpoint::path_state`], [`Endpoint::path_events`], [`PathEvent`] |
 //! | See every datagram that a socket receives | [`Endpoint::tap`], [`Endpoint::tap_tunnel`], [`tap::TappedDatagram`], [`upf_sim::UpfSimulator::tap`] |
-//! | Read and write extension headers | [`ExtensionHeader`], [`ExtensionHeaderType`] |
+//! | Receive into one buffer, and keep some messages | [`Packet::decode`], [`Packet::into_owned`], [`OwnedPacket`], [`Octets`] |
+//! | Read and write extension headers | [`ExtensionHeader`], [`ExtensionHeaders`], [`ExtensionHeaderType`] |
 //! | The headers of a handover | [`ExtensionHeader::PdcpPduNumber`], [`Packet::end_marker`] |
 //! | Give a tunnel a TUN, on Linux | [`tun::TunConfig`], [`tun::Routing`], [`Endpoint::attach_tun`] |
 //! | Carry the tunnel in the kernel, on Linux | [`ebpf::FastPath`], [`ebpf::FastPath::shortcut`], [`shortcut::Shortcut`] |
@@ -87,8 +91,11 @@
 //! # Codec
 //!
 //! [`Packet`] has every header field of TS 29.281 §5.1, the extension headers
-//! in their order and the payload, which is any `AsRef<[u8]>`:
-//! [`Packet::decode_borrowed`] leaves it in the datagram. Every extension
+//! in their order and the payload. A decoded message borrows the datagram:
+//! its payload is [`Octets`] and its extension headers [`ExtensionHeaders`]
+//! that stay there, and [`Packet::into_owned`] copies it into an
+//! [`OwnedPacket`], which has no lifetime. [`Packet::encode_header`] writes
+//! the header in front of a payload where it lies. Every extension
 //! header of TS 29.281 V19.2.0 §5.2.2 is a variant of [`ExtensionHeader`], with
 //! the PDU Session Container of TS 38.415 V19.1.0; the containers of the
 //! other frames keep them as octets. Decoding follows the receiver rules of §5.1, keeps what
@@ -131,6 +138,7 @@ mod extension;
 pub mod filter;
 mod ie;
 pub mod ip;
+mod octets;
 mod packet;
 mod types;
 
@@ -171,11 +179,13 @@ pub use endpoint::{
 };
 pub use error::{Error, Part};
 pub use extension::{
-    DownlinkPduSessionInformation, ExtensionHeader, PduSessionContainer, UnknownNewIes,
-    UplinkPduSessionInformation, UplinkTimeStamps,
+    DownlinkPduSessionInformation, ExtensionHeader, ExtensionHeaders, ExtensionHeadersIter,
+    OwnedExtensionHeader, OwnedExtensionHeaders, OwnedPduSessionContainer, PduSessionContainer,
+    UnknownNewIes, UplinkPduSessionInformation, UplinkTimeStamps,
 };
 pub use ie::InformationElement;
-pub use packet::Packet;
+pub use octets::Octets;
+pub use packet::{OwnedPacket, Packet};
 #[cfg(feature = "endpoint")]
 pub use stats::ReceiveStats;
 pub use types::{Cause, ExtensionHeaderType, InformationElementType, MessageType};
@@ -198,21 +208,21 @@ pub const PORT: u16 = 2152;
 pub mod fuzzing {
     use std::net::SocketAddr;
 
-    use crate::Packet;
+    use crate::{OwnedPacket, Packet};
 
     /// What the endpoint sends for `packet` from `from`, and where, and whether the
     /// packet goes no further: an Echo Response, a Supported Extension Headers
     /// Notification, or none.
     pub fn answer(
-        packet: &Packet<&[u8]>,
+        packet: &Packet<'_>,
         from: SocketAddr,
-    ) -> (Option<(Packet, SocketAddr)>, bool) {
+    ) -> (Option<(OwnedPacket, SocketAddr)>, bool) {
         crate::path::reply(packet, from)
     }
 
     /// The Echo Response that answers octets which do not decode for their length: an
     /// Echo Request of a length that is not its own.
-    pub fn length_error_response(bytes: &[u8]) -> Option<Packet> {
+    pub fn length_error_response(bytes: &[u8]) -> Option<OwnedPacket> {
         crate::path::length_error_response(bytes)
     }
 

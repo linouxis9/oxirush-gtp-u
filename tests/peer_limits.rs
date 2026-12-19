@@ -39,7 +39,7 @@ async fn on_port_2152<T, F: Future<Output = std::io::Result<T>>>(mut bind: impl 
 async fn flood(
     peer: &UdpSocket,
     to: SocketAddr,
-    packet: &Packet,
+    packet: &Packet<'_>,
     count: u64,
     stats: impl Fn() -> ReceiveStats,
 ) {
@@ -135,7 +135,7 @@ async fn a_peer_without_a_tunnel_gets_replies_within_a_rate() {
         let mut unsupported = Packet::g_pdu(0x99, vec![0x45]);
         unsupported.extension_headers.push(ExtensionHeader::Other {
             kind: ExtensionHeaderType(0xc5),
-            content: vec![0, 0],
+            content: vec![0, 0].into(),
         });
         flood(&peer, to, &unsupported, 1000, stats).await;
         // A TEID without a tunnel: an Error Indication each.

@@ -2,14 +2,15 @@ use std::net::IpAddr;
 
 use oxirush_gtp_u::{
     Cause, DownlinkPduSessionInformation, Error, ExtensionHeader, ExtensionHeaderType,
-    InformationElement, InformationElementType, MessageType, Packet, Part, PduSessionContainer,
-    UplinkPduSessionInformation, UplinkTimeStamps, ip,
+    InformationElement, InformationElementType, MessageType, OwnedExtensionHeader, OwnedPacket,
+    OwnedPduSessionContainer, Packet, Part, PduSessionContainer, UplinkPduSessionInformation,
+    UplinkTimeStamps, ip,
 };
 use proptest::collection::vec;
 use proptest::option::of;
 use proptest::prelude::*;
 
-fn downlink() -> impl Strategy<Value = PduSessionContainer> {
+fn downlink() -> impl Strategy<Value = OwnedPduSessionContainer> {
     (
         0u8..64,
         any::<bool>(),
@@ -37,7 +38,7 @@ fn downlink() -> impl Strategy<Value = PduSessionContainer> {
 
 /// With `valid`, values the encoder accepts: raw content padded. Without,
 /// also unpadded, to check what the encoder lets through.
-fn uplink(valid: bool) -> impl Strategy<Value = PduSessionContainer> {
+fn uplink(valid: bool) -> impl Strategy<Value = OwnedPduSessionContainer> {
     (
         0u8..64,
         of(any::<[u64; 3]>()),
@@ -95,7 +96,10 @@ fn uplink(valid: bool) -> impl Strategy<Value = PduSessionContainer> {
                         content.push(0);
                         length += 1;
                     }
-                    Box::new(oxirush_gtp_u::UnknownNewIes { flags, content })
+                    oxirush_gtp_u::UnknownNewIes {
+                        flags: flags.into(),
+                        content: content.into(),
+                    }
                 });
                 PduSessionContainer::Uplink(information)
             },
@@ -111,7 +115,7 @@ fn content(valid: bool) -> impl Strategy<Value = Vec<u8>> {
     })
 }
 
-fn extension_header(valid: bool) -> impl Strategy<Value = ExtensionHeader> {
+fn extension_header(valid: bool) -> impl Strategy<Value = OwnedExtensionHeader> {
     prop_oneof![
         any::<u16>().prop_map(ExtensionHeader::UdpPort),
         any::<u16>().prop_map(ExtensionHeader::PdcpPduNumber),
@@ -122,12 +126,12 @@ fn extension_header(valid: bool) -> impl Strategy<Value = ExtensionHeader> {
             }
         }),
         any::<u8>().prop_map(ExtensionHeader::ServiceClassIndicator),
-        content(valid).prop_map(ExtensionHeader::RanContainer),
-        content(valid).prop_map(ExtensionHeader::XwRanContainer),
-        content(valid).prop_map(ExtensionHeader::NrRanContainer),
+        content(valid).prop_map(|content| ExtensionHeader::RanContainer(content.into())),
+        content(valid).prop_map(|content| ExtensionHeader::XwRanContainer(content.into())),
+        content(valid).prop_map(|content| ExtensionHeader::NrRanContainer(content.into())),
         (content(valid), any::<bool>()).prop_map(|(content, legacy_type)| {
             ExtensionHeader::PduSetInformationContainer {
-                content,
+                content: content.into(),
                 legacy_type,
             }
         }),
@@ -135,7 +139,7 @@ fn extension_header(valid: bool) -> impl Strategy<Value = ExtensionHeader> {
         uplink(valid).prop_map(ExtensionHeader::PduSessionContainer),
         (2u8..16, content(valid)).prop_map(|(pdu_type, mut content)| {
             content[0] = pdu_type << 4 | (content[0] & 0x0f);
-            ExtensionHeader::PduSessionContainer(PduSessionContainer::Other(content))
+            ExtensionHeader::PduSessionContainer(PduSessionContainer::Other(content.into()))
         }),
         (
             (1u8..=255).prop_filter("typed", |kind| {
@@ -145,14 +149,14 @@ fn extension_header(valid: bool) -> impl Strategy<Value = ExtensionHeader> {
         )
             .prop_map(|(kind, content)| ExtensionHeader::Other {
                 kind: ExtensionHeaderType(kind),
-                content
+                content: content.into()
             }),
     ]
 }
 
 /// A message with no extension header, one, or a chain of up to five, given
 /// to it one at a time or as a `Vec`.
-fn packet(valid: bool) -> impl Strategy<Value = Packet> {
+fn packet(valid: bool) -> impl Strategy<Value = OwnedPacket> {
     (
         any::<u8>(),
         any::<u32>(),
@@ -166,7 +170,7 @@ fn packet(valid: bool) -> impl Strategy<Value = Packet> {
                 let mut packet = Packet::new(MessageType(message_type), teid, payload);
                 packet.sequence = sequence;
                 packet.n_pdu_number = n_pdu_number;
-                packet.extension_headers = headers;
+                packet.extension_headers = headers.into();
                 packet
             },
         )
@@ -248,12 +252,26 @@ proptest! {
         packet.encode_into(&mut buffer).unwrap();
         prop_assert_eq!(&buffer[1..], &bytes);
         prop_assert_eq!(packet.encoded_len().unwrap(), bytes.len());
-        let borrowed = Packet::decode_borrowed(&bytes).unwrap();
-        prop_assert_eq!(borrowed.encode().unwrap(), bytes.clone());
-        prop_assert_eq!(borrowed.encoded_len().unwrap(), bytes.len());
-        prop_assert_eq!(borrowed.payload.as_ptr(), bytes[bytes.len() - borrowed.payload.len()..].as_ptr());
-        prop_assert_eq!(borrowed.into_owned(), packet.clone());
-        prop_assert_eq!(Packet::decode(&bytes).unwrap(), packet);
+        // The header in place, in front of the payload.
+        let header = packet.header_len().unwrap();
+        let mut room = vec![0; header];
+        room.extend_from_slice(&packet.payload);
+        prop_assert_eq!(packet.encode_header(packet.payload.len(), &mut room[..header]), Ok(header));
+        prop_assert_eq!(&room, &bytes);
+        // The decoded message borrows its payload and encodes as it came.
+        let decoded = Packet::decode(&bytes).unwrap();
+        prop_assert!(decoded.payload.is_borrowed());
+        prop_assert_eq!(decoded.payload.as_ptr(), bytes[header..].as_ptr());
+        prop_assert_eq!(decoded.encode().unwrap(), bytes.clone());
+        prop_assert_eq!(decoded.encoded_len().unwrap(), bytes.len());
+        prop_assert_eq!(&decoded, &packet);
+        // The QFI read from the container's octets is the decoded one.
+        prop_assert_eq!(decoded.qfi(), packet.qfi());
+        // Its headers decoded into a list encode the same.
+        let mut listed = decoded.clone();
+        listed.extension_headers.to_mut();
+        prop_assert_eq!(listed.encode().unwrap(), bytes.clone());
+        prop_assert_eq!(decoded.into_owned(), packet);
     }
 
     /// A chain of extension headers that is cut short, or that has a header
@@ -265,7 +283,7 @@ proptest! {
         emptied in any::<prop::sample::Index>(),
     ) {
         let mut packet = Packet::g_pdu(1, vec![]);
-        packet.extension_headers = headers.clone();
+        packet.extension_headers = headers.clone().into();
         let bytes = packet.encode().unwrap();
         // The octets of the chain, of which the message keeps a part
         let chain = 12..bytes.len();
@@ -304,13 +322,16 @@ proptest! {
         plausible_message(),
         vec(any::<u8>(), 0..64),
     ]) {
-        let owned = Packet::decode(&bytes);
-        let borrowed = Packet::decode_borrowed(&bytes).map(|packet| packet.into_owned());
-        prop_assert_eq!(&borrowed, &owned);
-        if let Ok(packet) = owned {
+        if let Ok(packet) = Packet::decode(&bytes) {
             let encoded = packet.encode().unwrap();
             prop_assert!(encoded.len() <= bytes.len());
-            prop_assert_eq!(Packet::decode(&encoded).unwrap(), packet);
+            prop_assert_eq!(Packet::decode(&encoded).unwrap(), packet.clone());
+            // Each header decoded, then written by its own encoder.
+            let mut listed = packet;
+            listed.extension_headers.to_mut();
+            let encoded = listed.encode().unwrap();
+            prop_assert!(encoded.len() <= bytes.len());
+            prop_assert_eq!(Packet::decode(&encoded).unwrap(), listed);
         }
     }
 

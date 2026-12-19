@@ -573,11 +573,15 @@ mod tests {
         for teid in [7u32, 8, 9, 10] {
             let socket = &members[(teid % 3) as usize];
             for index in 0..3u8 {
-                let g_pdu = Packet::decode(&receive(socket).unwrap()).unwrap();
-                assert_eq!((g_pdu.teid, g_pdu.payload), (teid, vec![index; 20]));
+                let g_pdu = Packet::decode(&receive(socket).unwrap())
+                    .unwrap()
+                    .into_owned();
+                assert_eq!((g_pdu.teid, &g_pdu.payload[..]), (teid, &[index; 20][..]));
             }
             // The End Marker after the G-PDUs of its tunnel, on their socket.
-            let end_marker = Packet::decode(&receive(socket).unwrap()).unwrap();
+            let end_marker = Packet::decode(&receive(socket).unwrap())
+                .unwrap()
+                .into_owned();
             assert_eq!(
                 (end_marker.message_type, end_marker.teid),
                 (crate::MessageType::END_MARKER, teid)
@@ -585,7 +589,9 @@ mod tests {
             assert_eq!(receive(socket).unwrap(), tunnel_status(teid));
         }
         assert!(members.iter().all(|socket| receive(socket).is_none()));
-        let echo = Packet::decode(&receive(&first).unwrap()).unwrap();
+        let echo = Packet::decode(&receive(&first).unwrap())
+            .unwrap()
+            .into_owned();
         assert_eq!(echo.message_type, crate::MessageType::ECHO_REQUEST);
         assert_eq!(receive(&first).unwrap(), [0x30, 0xff]);
         // Every datagram to the first socket.

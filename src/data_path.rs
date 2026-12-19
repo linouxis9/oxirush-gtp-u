@@ -1764,7 +1764,7 @@ fn mark(datagram: &mut [u8], outer: u8) -> bool {
 mod tests {
     use super::*;
     use crate::Payload;
-    use crate::{RemoteTunnel, ip};
+    use crate::{OwnedPacket, RemoteTunnel, ip};
     use std::net::{Ipv6Addr, SocketAddrV4};
     use std::time::Duration;
 
@@ -3014,7 +3014,7 @@ mod tests {
     /// The data path carries what `decap` carries and leaves the rest.
     #[test]
     fn the_data_path_leaves_what_the_programs_leave() {
-        let carried = |packet: Packet<Vec<u8>>, outer: u8| {
+        let carried = |packet: OwnedPacket, outer: u8| {
             carried_downlink(&packet.encode().unwrap(), outer, false)
         };
         let g_pdu = |inner: Vec<u8>| Packet::g_pdu(0x1001, inner);

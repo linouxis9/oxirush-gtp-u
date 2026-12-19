@@ -11,7 +11,7 @@
 //! A benchmark is `group/case/octets`, the octets being those of the inner
 //! packet: a small one (64) and one that fills an Ethernet frame (1400). The
 //! case of a decoding is the chain of extension headers of the message, as
-//! in `decode-borrowed/container/64`.
+//! in `decode/container/64`.
 //! With `--profile-time`, criterion runs the benchmark for that many
 //! seconds under pprof, which samples the program a thousand times a second
 //! and writes `profile.pb`, a profile that `go tool pprof` reads. With
@@ -51,6 +51,13 @@ fn encode(criterion: &mut Criterion) {
                 Packet::uplink(TEID, QFI, black_box(inner.as_slice())).encode_into(&mut buffer)
             })
         });
+        // The header alone, written in front of the payload where it lies
+        let header = Packet::uplink(TEID, QFI, &[][..]);
+        let mut room = vec![0; 64];
+        room.extend_from_slice(&inner);
+        group.bench_function(BenchmarkId::new("in-place", octets), |bencher| {
+            bencher.iter(|| header.encode_header(black_box(octets), &mut room[..64]))
+        });
     }
     group.finish();
 }
@@ -63,7 +70,7 @@ fn chains(octets: usize) -> [(&'static str, Vec<u8>); 3] {
     three.extension_headers.push(ExtensionHeader::UdpPort(2152));
     three.extension_headers.push(ExtensionHeader::Other {
         kind: ExtensionHeaderType(0x21),
-        content: vec![7, 0],
+        content: vec![7, 0].into(),
     });
     [
         ("no-header", Packet::g_pdu(TEID, payload(octets))),
@@ -73,28 +80,34 @@ fn chains(octets: usize) -> [(&'static str, Vec<u8>); 3] {
     .map(|(chain, packet)| (chain, packet.encode().expect("the message encodes")))
 }
 
-/// A G-PDU from its octets, the payload left in the datagram.
-fn decode_borrowed(criterion: &mut Criterion) {
-    let mut group = criterion.benchmark_group("decode-borrowed");
+/// A G-PDU from its octets, the payload and the extension headers left in
+/// the datagram: what a receiver reads of it, its TEID and the length of
+/// its payload.
+fn decode(criterion: &mut Criterion) {
+    let mut group = criterion.benchmark_group("decode");
     for octets in SIZES {
         group.throughput(Throughput::Bytes(octets as u64));
         for (chain, datagram) in chains(octets) {
             group.bench_function(BenchmarkId::new(chain, octets), |bencher| {
-                bencher.iter(|| Packet::decode_borrowed(black_box(&datagram)))
+                bencher.iter(|| {
+                    let packet = Packet::decode(black_box(&datagram)).unwrap();
+                    (packet.teid, packet.payload.len())
+                })
             });
         }
     }
     group.finish();
 }
 
-/// The same, the payload copied into the message.
+/// The same, the message then kept: its payload and extension headers
+/// copied out of the datagram.
 fn decode_owned(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("decode-owned");
     for octets in SIZES {
         group.throughput(Throughput::Bytes(octets as u64));
         for (chain, datagram) in chains(octets) {
             group.bench_function(BenchmarkId::new(chain, octets), |bencher| {
-                bencher.iter(|| Packet::decode(black_box(&datagram)))
+                bencher.iter(|| Packet::decode(black_box(&datagram)).unwrap().into_owned())
             });
         }
     }
@@ -227,6 +240,6 @@ fn configuration() -> Criterion {
 criterion_group! {
     name = benches;
     config = configuration();
-    targets = encode, decode_borrowed, decode_owned, endpoint, tunnels
+    targets = encode, decode, decode_owned, endpoint, tunnels
 }
 criterion_main!(benches);

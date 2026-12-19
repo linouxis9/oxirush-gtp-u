@@ -39,8 +39,8 @@ counted() { # program case iterations
 	done | awk -v n="$3" 'NR == 1 { c = $1; i = $2 } NR == 2 { printf "%.0f %.0f", ($1 - c) / n, ($2 - i) / n }'
 }
 
-cases="encode-plain encode-plain-aligned encode-container encode-container-aligned decode-plain decode-container decode-qfi round-trip"
-alone="decode-qfi"
+cases="encode-plain encode-plain-aligned encode-container encode-container-aligned encode-container-in-place decode-plain decode-container decode-qfi round-trip"
+alone="encode-container-in-place decode-qfi"
 rows=$scratch/rows
 echo "load before: $(cut -d' ' -f1-3 /proc/loadavg); core $core, $rounds rounds"
 round=0

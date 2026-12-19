@@ -8,7 +8,7 @@ use tracing::debug;
 
 use crate::datagram::DatagramSocket;
 use crate::tap::{Disposition, Reason, Reply};
-use crate::{Cause, ExtensionHeader, InformationElement, MessageType, Packet};
+use crate::{Cause, ExtensionHeader, InformationElement, MessageType, OwnedPacket, Packet};
 
 #[derive(Debug)]
 enum PathAction {
@@ -16,14 +16,14 @@ enum PathAction {
     Discard(Reason),
     /// An Echo Response, within the limit of replies.
     Reply {
-        packet: Packet,
+        packet: OwnedPacket,
         to: SocketAddr,
         discard_reason: Option<Reason>,
     },
     /// A Supported Extension Headers Notification, within the limit of the
     /// replies that a peer causes without a tunnel.
     Notify {
-        packet: Packet,
+        packet: OwnedPacket,
         to: SocketAddr,
         discard_reason: Reason,
     },
@@ -34,9 +34,9 @@ enum PathAction {
 /// G-PDU with a Supported Extension Headers Notification (TS 29.281
 /// §5.2.1). Returns what became of `packet` and its reply, where it needs
 /// nothing else.
-pub(crate) async fn answer<P: AsRef<[u8]>>(
+pub(crate) async fn answer(
     socket: &DatagramSocket,
-    packet: &Packet<P>,
+    packet: &Packet<'_>,
     from: SocketAddr,
 ) -> Option<(Disposition, Option<Reply>)> {
     let discarded = |reason| {
@@ -68,10 +68,10 @@ pub(crate) async fn answer<P: AsRef<[u8]>>(
 /// What [`answer`] sends for `packet` from `from`, and where, and whether the packet
 /// goes no further: for the fuzz targets, which have no socket.
 #[cfg(fuzzing)]
-pub(crate) fn reply<P: AsRef<[u8]>>(
-    packet: &Packet<P>,
+pub(crate) fn reply(
+    packet: &Packet<'_>,
     from: SocketAddr,
-) -> (Option<(Packet, SocketAddr)>, bool) {
+) -> (Option<(OwnedPacket, SocketAddr)>, bool) {
     match classify(packet, from, crate::PORT) {
         PathAction::Forward => (None, false),
         PathAction::Discard(_) => (None, true),
@@ -83,7 +83,7 @@ pub(crate) fn reply<P: AsRef<[u8]>>(
 
 /// What `packet` from `from` draws, with `port` the port that a
 /// Notification goes to.
-fn classify<P: AsRef<[u8]>>(packet: &Packet<P>, from: SocketAddr, port: u16) -> PathAction {
+fn classify(packet: &Packet<'_>, from: SocketAddr, port: u16) -> PathAction {
     let unsupported = packet.extension_headers.iter().any(|header| {
         matches!(header, ExtensionHeader::Other { .. }) && header.comprehension_required()
     });
@@ -152,7 +152,7 @@ pub(crate) async fn answer_length_error(
     Some(socket.send_reply(&response, from).await)
 }
 
-pub(crate) fn length_error_response(bytes: &[u8]) -> Option<Packet> {
+pub(crate) fn length_error_response(bytes: &[u8]) -> Option<OwnedPacket> {
     let header = bytes.first_chunk::<8>()?;
     let flags = header[0];
     if flags & 0xf0 != 0x30 || header[1] != MessageType::ECHO_REQUEST.0 {
@@ -174,13 +174,14 @@ pub(crate) fn length_error_response(bytes: &[u8]) -> Option<Packet> {
     Some(echo_error_response(sequence))
 }
 
-fn echo_error_response(sequence: u16) -> Packet {
+fn echo_error_response(sequence: u16) -> OwnedPacket {
     let mut response = Packet::echo_response(sequence);
     response.payload = InformationElement::encode_all(&[
         InformationElement::Cause(Cause::INVALID_MESSAGE_FORMAT),
         InformationElement::Recovery(0),
     ])
-    .expect("fixed-length Cause and Recovery IEs encode");
+    .expect("fixed-length Cause and Recovery IEs encode")
+    .into();
     response
 }
 
@@ -193,7 +194,7 @@ pub(crate) fn error_indication(
     teid: u32,
     from: SocketAddr,
     port: u16,
-) -> Option<(Packet, SocketAddr)> {
+) -> Option<(OwnedPacket, SocketAddr)> {
     if teid == 0 {
         return None;
     }
@@ -220,7 +221,7 @@ fn at_port(mut address: SocketAddr, port: u16) -> SocketAddr {
 }
 
 /// Send the reply `packet` to `to`: what became of it.
-pub(crate) async fn send(socket: &UdpSocket, packet: &Packet, to: SocketAddr) -> Reply {
+pub(crate) async fn send(socket: &UdpSocket, packet: &Packet<'_>, to: SocketAddr) -> Reply {
     let Ok(octets) = packet.encode() else {
         return Reply::Failed;
     };
@@ -337,7 +338,7 @@ mod tests {
         let mut packet = Packet::g_pdu(1, vec![]);
         packet.extension_headers.push(ExtensionHeader::Other {
             kind: ExtensionHeaderType(0xc5),
-            content: vec![0, 0],
+            content: vec![0, 0].into(),
         });
         match classify(&packet, from, 2153) {
             PathAction::Notify { packet, to, .. } => {
@@ -370,7 +371,9 @@ mod tests {
             identifier,
             value: vec![],
         };
-        request.payload = InformationElement::encode_all(&[extension(1), extension(2)]).unwrap();
+        request.payload = InformationElement::encode_all(&[extension(1), extension(2)])
+            .unwrap()
+            .into();
         match classify(&request, from, PORT) {
             PathAction::Reply {
                 packet,

@@ -12,8 +12,8 @@ use oxirush_gtp_u::icmp::{
 };
 use oxirush_gtp_u::upf_sim::{self, Session, UpfSimulator, UplinkPacket};
 use oxirush_gtp_u::{
-    Endpoint, Error, ExtensionHeader, ExtensionHeaderType, InformationElement, MessageType, Packet,
-    Part, Payload, PduSessionContainer, RemoteTunnel, ip,
+    Endpoint, Error, ExtensionHeader, ExtensionHeaderType, InformationElement, MessageType,
+    OwnedPacket, Packet, Part, Payload, PduSessionContainer, RemoteTunnel, ip,
 };
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
@@ -64,13 +64,13 @@ async fn next<T>(receiver: &mut tokio::sync::mpsc::Receiver<T>) -> T {
     timeout(WAIT, receiver.recv()).await.unwrap().unwrap()
 }
 
-async fn reply(socket: &UdpSocket) -> Packet {
+async fn reply(socket: &UdpSocket) -> OwnedPacket {
     let mut buffer = [0; 2048];
     let (size, _) = timeout(WAIT, socket.recv_from(&mut buffer))
         .await
         .expect("no reply")
         .unwrap();
-    Packet::decode(&buffer[..size]).unwrap()
+    Packet::decode(&buffer[..size]).unwrap().into_owned()
 }
 
 /// The echo service answers a PDU session of N3 in a G-PDU with its PDU
@@ -105,7 +105,7 @@ async fn the_downlink_of_n3_has_its_qos_flow_and_that_of_s1_u_none() {
         match qfi {
             Some(qfi) => assert_eq!(
                 downlink.packet.pdu_session_container(),
-                Some(&PduSessionContainer::downlink(qfi))
+                Some(PduSessionContainer::downlink(qfi))
             ),
             None => assert!(downlink.packet.extension_headers.is_empty()),
         }
@@ -144,7 +144,7 @@ async fn n3_packets_follow_the_target_after_a_path_switch() {
     );
     assert_eq!(
         before.packet.pdu_session_container(),
-        Some(&PduSessionContainer::downlink(9))
+        Some(PduSessionContainer::downlink(9))
     );
 
     let target_teid = target.install(2, 1, remote, Some(9), Payload::Ip).unwrap();
@@ -612,7 +612,7 @@ async fn a_session_carries_its_families_alone() {
 }
 
 async fn reply_payload(gnb: &UdpSocket) -> Vec<u8> {
-    reply(gnb).await.payload
+    reply(gnb).await.payload.into_vec()
 }
 
 /// A prefix that is no /64, and a session of no family, are refused.
@@ -907,7 +907,7 @@ async fn its_indications_and_notifications_go_to_the_port_that_it_is_given() {
     upf.set_session(Session::new(10, 20, gnb.local_addr().unwrap(), 5))
         .unwrap();
     let to = upf.local_addr().unwrap();
-    let send = |packet: Packet| {
+    let send = |packet: OwnedPacket| {
         let gnb = &gnb;
         async move { gnb.send_to(&packet.encode().unwrap(), to).await.unwrap() }
     };
@@ -919,7 +919,7 @@ async fn its_indications_and_notifications_go_to_the_port_that_it_is_given() {
     let mut unknown = Packet::g_pdu(10, udp(b"x"));
     unknown.extension_headers.push(ExtensionHeader::Other {
         kind: ExtensionHeaderType(0xc5),
-        content: vec![0, 0],
+        content: vec![0, 0].into(),
     });
     send(unknown).await;
     let notification = reply(&gnb_listener).await;

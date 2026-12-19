@@ -51,13 +51,13 @@ pub(crate) fn decapsulate(datagram: &mut [u8], outer: u8, ip: impl Fn(u32) -> bo
     if outer != CE && outer != ECT_1 {
         return false;
     }
-    let Ok(packet) = Packet::decode_borrowed(datagram) else {
+    let Ok(packet) = Packet::decode(datagram) else {
         return false;
     };
     if packet.message_type != MessageType::G_PDU || !ip(packet.teid) {
         return false;
     }
-    let inner = packet.payload;
+    let inner = &*packet.payload;
     let (start, end) = (
         inner.as_ptr() as usize - datagram.as_ptr() as usize,
         inner.len(),
@@ -68,6 +68,8 @@ pub(crate) fn decapsulate(datagram: &mut [u8], outer: u8, ip: impl Fn(u32) -> bo
         return false;
     }
     let field = of(inner);
+    // The message borrows the datagram, which changes below.
+    drop(packet);
     let Some(left) = decapsulated(outer, field) else {
         return true;
     };
@@ -453,7 +455,10 @@ mod tests {
                     else {
                         panic!("a G-PDU for the role");
                     };
-                    assert_eq!((packet.payload, congested_not_ect), (&payload[..], not_ect));
+                    assert_eq!(
+                        (&packet.payload[..], congested_not_ect),
+                        (&payload[..], not_ect)
+                    );
                     assert_eq!(whole.received.is_some(), tapping);
                     if tapping {
                         assert_eq!(whole.octets(), sent);

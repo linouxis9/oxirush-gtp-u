@@ -46,15 +46,15 @@ pub struct TappedDatagram<T> {
 
 impl<T> TappedDatagram<T> {
     /// The message, decoded when asked for, or the codec's error.
-    pub fn packet(&self) -> Result<Packet<&[u8]>, Error> {
-        Packet::decode_borrowed(&self.octets)
+    pub fn packet(&self) -> Result<Packet<'_>, Error> {
+        Packet::decode(&self.octets)
     }
 }
 
 impl<T: fmt::Debug> fmt::Debug for TappedDatagram<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TappedDatagram")
-            .field("octets", &crate::types::Octets(&self.octets))
+            .field("octets", &crate::Octets::borrowed(&self.octets))
             .field("from", &self.from)
             .field("tunnel", &self.tunnel)
             .field("disposition", &self.disposition)
@@ -151,7 +151,7 @@ impl fmt::Debug for Reply {
         match self {
             Self::Sent { octets, to } => f
                 .debug_struct("Sent")
-                .field("octets", &crate::types::Octets(octets))
+                .field("octets", &crate::Octets::borrowed(octets))
                 .field("to", to)
                 .finish(),
             Self::Suppressed => f.write_str("Suppressed"),

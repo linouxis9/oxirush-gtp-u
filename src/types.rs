@@ -219,23 +219,6 @@ impl fmt::Debug for Teid {
     }
 }
 
-/// Octets as `Debug` prints them: how many there are, then all of them in
-/// hexadecimal.
-pub(crate) struct Octets<'a>(pub(crate) &'a [u8]);
-
-impl fmt::Debug for Octets<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0.len() {
-            1 => f.write_str("1 octet")?,
-            length => write!(f, "{length} octets")?,
-        }
-        if !self.0.is_empty() {
-            f.write_str(" ")?;
-        }
-        self.0.iter().try_for_each(|octet| write!(f, "{octet:02x}"))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,15 +270,15 @@ mod tests {
             DownlinkPduSessionInformation, PduSessionContainer, UnknownNewIes,
             UplinkPduSessionInformation,
         };
-        let other = PduSessionContainer::Other(vec![0x20, 0x01]);
+        let other = PduSessionContainer::Other(vec![0x20, 0x01].into());
         assert_eq!(format!("{other:?}"), "Other(2 octets 2001)");
         let downlink = PduSessionContainer::Downlink(DownlinkPduSessionInformation::default());
         assert!(format!("{downlink:?}").starts_with("Downlink(DownlinkPduSessionInformation {"));
         let uplink = PduSessionContainer::Uplink(UplinkPduSessionInformation::default());
         assert!(format!("{uplink:?}").starts_with("Uplink(UplinkPduSessionInformation {"));
         let unknown = UnknownNewIes {
-            flags: vec![0x20],
-            content: Vec::new(),
+            flags: vec![0x20].into(),
+            content: Vec::new().into(),
         };
         assert_eq!(
             format!("{unknown:?}"),
@@ -350,10 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn octets_and_teids_are_printed_in_hexadecimal() {
+    fn teids_are_printed_in_hexadecimal() {
         assert_eq!(format!("{:?}", Teid(0x1001)), "0x00001001");
-        assert_eq!(format!("{:?}", Octets(&[])), "0 octets");
-        assert_eq!(format!("{:?}", Octets(&[7])), "1 octet 07");
-        assert_eq!(format!("{:?}", Octets(&[0x45, 0, 0xff])), "3 octets 4500ff");
     }
 }

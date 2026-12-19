@@ -44,7 +44,7 @@ use crate::tap::{Class, Disposition, Reason, Tap, TapStats, TappedDatagram};
 #[cfg(all(target_os = "linux", feature = "tun"))]
 use crate::tun::{TunConfig, TunPort};
 use crate::types::Teid;
-use crate::{InformationElement, MessageType, Packet, ReceiveStats, icmp, ip};
+use crate::{InformationElement, MessageType, OwnedPacket, Packet, ReceiveStats, icmp, ip};
 
 /// The link-local address from which the test peer answers, as the gateway
 /// of an IPv6 session, the UE's Router and Neighbor Solicitations. A core
@@ -242,7 +242,7 @@ pub struct UplinkPacket {
     /// The gNB address it came from, IPv4 rather than IPv4-mapped.
     pub from: SocketAddr,
     /// The G-PDU: its payload is the UE's IP packet.
-    pub packet: Packet,
+    pub packet: OwnedPacket,
 }
 
 impl fmt::Debug for UplinkPacket {
@@ -423,7 +423,7 @@ impl Sessions {
 
     /// The session that `packet`, which the socket discarded, names: that
     /// of its TEID, or the one whose downlink end an Error Indication names.
-    fn named(&self, packet: &Packet<&[u8]>) -> Option<Session> {
+    fn named(&self, packet: &Packet<'_>) -> Option<Session> {
         match packet.message_type {
             MessageType::G_PDU | MessageType::END_MARKER | MessageType::TUNNEL_STATUS => {
                 self.get(packet.teid).ok()
@@ -435,7 +435,7 @@ impl Sessions {
 
     /// The session whose downlink end the Error Indication `packet` names:
     /// the RAN node's TEID and address. A suspended session has none.
-    fn indicated(&self, packet: &Packet<&[u8]>) -> Option<Session> {
+    fn indicated(&self, packet: &Packet<'_>) -> Option<Session> {
         let elements = packet.information_elements().ok()?;
         let teid = elements.iter().find_map(|element| match element {
             InformationElement::TeidDataI(teid) => Some(*teid),
@@ -807,7 +807,7 @@ impl UpfSimulator {
         packet: P,
     ) -> io::Result<()> {
         let session = self.shared.sessions.downlink(uplink_teid, false)?;
-        send_downlink(&self.shared.socket, session, packet).await
+        send_downlink(&self.shared.socket, session, packet.as_ref()).await
     }
 }
 
@@ -846,11 +846,7 @@ impl fmt::Debug for UpfSimulator {
 
 /// Send `packet` on the downlink of `session`: the G-PDU of a frame is
 /// Not-ECT.
-async fn send_downlink<P: AsRef<[u8]>>(
-    socket: &DatagramSocket,
-    session: Session,
-    packet: P,
-) -> io::Result<()> {
+async fn send_downlink(socket: &DatagramSocket, session: Session, packet: &[u8]) -> io::Result<()> {
     let downlink = match session.qfi {
         Some(qfi) => Packet::downlink(session.downlink_teid, qfi, packet),
         None => Packet::g_pdu(session.downlink_teid, packet),
@@ -989,7 +985,7 @@ async fn receive(
             }
             continue;
         }
-        let gateway = match packet.payload {
+        let gateway = match &*packet.payload {
             // A G-PDU without a T-PDU has only its extension headers to give.
             [] => None,
             payload if !session.carries(payload) => {
@@ -1006,12 +1002,12 @@ async fn receive(
         };
         let mut disposition = Disposition::Tunnel;
         if let Some(answer) = gateway {
-            if !session.carries(packet.payload) {
+            if !session.carries(&packet.payload) {
                 disposition = discarded(Reason::OtherFamily);
             }
             if let Some(answer) = answer
                 && let Ok(session) = sessions.downlink(packet.teid, true)
-                && let Err(error) = send_downlink(&socket, session, answer).await
+                && let Err(error) = send_downlink(&socket, session, &answer).await
             {
                 debug!(
                     "UPF answer on uplink TEID {:#010x} failed: {error}",
@@ -1019,17 +1015,17 @@ async fn receive(
                 );
             }
         } else {
-            let written = write_to_tun(&sessions, packet.teid, packet.payload).await;
+            let written = write_to_tun(&sessions, packet.teid, &packet.payload).await;
             if let Some(Err(_)) = written {
                 disposition = discarded(Reason::TunWrite);
             } else if written.is_none()
                 && !sessions.no_echo.load(Ordering::Relaxed)
                 && let Some(reply) = match session.ethernet {
-                    true => echo_frame(packet.payload),
-                    false => echo_service(packet.payload),
+                    true => echo_frame(&packet.payload),
+                    false => echo_service(&packet.payload),
                 }
                 && let Ok(session) = sessions.downlink(packet.teid, true)
-                && let Err(error) = send_downlink(&socket, session, reply).await
+                && let Err(error) = send_downlink(&socket, session, &reply).await
             {
                 debug!(
                     "UPF echo reply on uplink TEID {:#010x} failed: {error}",

@@ -688,7 +688,10 @@ async fn the_data_path_carries_a_tap_s_frames_both_ways() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!((left.packet.teid, left.packet.payload), (teid, short));
+    assert_eq!(
+        (left.packet.teid, &left.packet.payload[..]),
+        (teid, &short[..])
+    );
 
     // A filter of the VLAN's tag discards its frames; the rest goes on.
     let uplink = FilterList::new()

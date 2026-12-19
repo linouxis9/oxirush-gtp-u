@@ -30,14 +30,14 @@ fn sum(octets: &[u8]) -> u16 {
 }
 
 /// What holds of the answer of a node to `packet` from `from`.
-fn answered(packet: &Packet<&[u8]>, from: SocketAddr) {
+fn answered(packet: &Packet<'_>, from: SocketAddr) {
     let (reply, handled) = answer(packet, from);
     let Some((reply, to)) = reply else {
         return;
     };
     assert!(handled, "a message that is answered goes on");
     let octets = reply.encode().expect("an answer encodes");
-    let read = Packet::decode_borrowed(&octets).expect("an answer decodes");
+    let read = Packet::decode(&octets).expect("an answer decodes");
     match reply.message_type {
         MessageType::ECHO_RESPONSE => {
             assert_eq!(
@@ -185,7 +185,7 @@ fuzz_target!(|bytes: &[u8]| {
         return;
     };
     let from = SocketAddr::from(([*a, *b, *c, *d], u16::from_be_bytes([*high, *low])));
-    match Packet::decode_borrowed(sent) {
+    match Packet::decode(sent) {
         Ok(packet) => answered(&packet, from),
         Err(_) => {
             if let Some(response) = length_error_response(sent) {

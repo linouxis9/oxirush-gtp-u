@@ -9,15 +9,15 @@ GTP-U codec, a tunnel endpoint for gNBs and eNBs, a user-plane test peer,
 Linux TUN devices and an eBPF fast path, in Rust (3GPP TS 29.281).
 
 ```rust
-use oxirush_gtp_u::{DownlinkPduSessionInformation, Packet, PduSessionContainer};
+use oxirush_gtp_u::{OwnedPacket, Packet};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // An uplink G-PDU of QoS flow 9, as a gNB sends it on N3: the header,
     // the PDU Session Container, then the IP packet
-    let uplink = Packet::uplink(0x1234_5678, 9, b"an IP packet".as_slice());
-    let bytes = uplink.encode()?;
+    let uplink = Packet::uplink(0x1234_5678, 9, b"an IP packet");
+    let datagram = uplink.encode()?;
     assert_eq!(
-        bytes[..16],
+        datagram[..16],
         [
             0x34, 0xff, 0x00, 0x14, 0x12, 0x34, 0x56, 0x78, // the header, TEID 0x12345678
             0x00, 0x00, 0x00, 0x85, // sequence number, N-PDU number, next: the container
@@ -25,20 +25,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ],
     );
 
-    // Decode it. The payload stays in the datagram
-    let decoded = Packet::decode_borrowed(&bytes)?;
+    // Decode it: the payload and the extension headers stay in the datagram
+    let decoded = Packet::decode(&datagram)?;
     assert_eq!((decoded.teid, decoded.qfi()), (0x1234_5678, Some(9)));
     assert_eq!(decoded.payload, b"an IP packet");
 
-    // A downlink G-PDU whose container has more than a QFI
-    let mut information = DownlinkPduSessionInformation::new(9);
-    information.rqi = true;
-    let downlink = Packet::g_pdu(0x9abc_def0, b"an IP packet".as_slice())
-        .with_pdu_session_container(PduSessionContainer::Downlink(information));
-    let decoded = Packet::decode(&downlink.encode()?)?;
-    if let Some(PduSessionContainer::Downlink(information)) = decoded.pdu_session_container() {
-        assert_eq!((information.qfi, information.rqi), (9, true));
-    }
+    // Or write the header alone, in front of an IP packet where it lies:
+    // the packet is not copied
+    const ROOM: usize = 16;
+    let mut buffer = [0; 2048];
+    buffer[ROOM..ROOM + 12].copy_from_slice(b"an IP packet"); // as a read from a TUN puts it
+    let tunnel = Packet::uplink(0x1234_5678, 9, &[]);
+    let header = tunnel.encode_header(12, &mut buffer[..ROOM])?;
+    assert_eq!(buffer[ROOM - header..ROOM + 12], datagram);
+
+    // A message kept after its datagram is gone, or sent to another task
+    let kept: OwnedPacket = decoded.into_owned();
+    std::thread::spawn(move || assert_eq!(kept.qfi(), Some(9))).join().unwrap();
     Ok(())
 }
 ```
@@ -444,6 +447,49 @@ the same tap, which names its sessions (`UpfSimulator::tap` and
 `tap_session`). The G-PDUs of a tunnel that the fast path or the data path
 carries never reach the socket, so the tap does not have them.
 
+## Receive into one buffer, and keep some messages
+
+A decoded message borrows the datagram, so one buffer serves every read.
+`into_owned` copies the messages to keep into an `OwnedPacket`, which has
+no lifetime: a program stores it, or sends it to another task.
+
+```rust
+use std::net::UdpSocket;
+
+use oxirush_gtp_u::{OwnedPacket, Packet};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let socket = UdpSocket::bind("127.0.0.1:0")?;
+    let gnb = UdpSocket::bind("127.0.0.1:0")?;
+    for (qfi, payload) in [(5, b"one"), (9, b"two"), (5, b"six")] {
+        let uplink = Packet::uplink(0x1001, qfi, payload).encode()?;
+        gnb.send_to(&uplink, socket.local_addr()?)?;
+    }
+
+    // One buffer for every datagram; the G-PDUs of QoS flow 5 are kept
+    let mut buffer = [0; 65536];
+    let mut kept: Vec<OwnedPacket> = Vec::new();
+    for _ in 0..3 {
+        let (length, _) = socket.recv_from(&mut buffer)?;
+        let packet = Packet::decode(&buffer[..length])?;
+        if packet.qfi() == Some(5) {
+            kept.push(packet.into_owned());
+        }
+    }
+    assert_eq!(kept.len(), 2);
+    assert_eq!(kept[1].payload, b"six");
+
+    // An owned message goes to another thread, or a channel or a task
+    let reader = std::thread::spawn(move || kept.len());
+    assert_eq!(reader.join().unwrap(), 2);
+    Ok(())
+}
+```
+
+The constructors take a payload that is borrowed or owned alike: `&[u8]`,
+`&[u8; N]`, `Vec<u8>`, `[u8; N]` or a `Cow<[u8]>`, held as `Octets`, which
+reads as a slice and compares with one.
+
 ## Read and write extension headers
 
 ```rust
@@ -452,20 +498,21 @@ use oxirush_gtp_u::{ExtensionHeader, ExtensionHeaderType, Packet};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The container of an uplink G-PDU, then a header of a type that the
     // crate keeps as octets
-    let mut packet = Packet::uplink(0x1234_5678, 9, b"an IP packet".to_vec());
+    let mut packet = Packet::uplink(0x1234_5678, 9, b"an IP packet");
     packet.extension_headers.push(ExtensionHeader::Other {
         kind: ExtensionHeaderType(0x21),
-        content: vec![7, 0],
+        content: vec![7, 0].into(),
     });
 
-    // A decoded message has them in their order
-    let decoded = Packet::decode(&packet.encode()?)?;
+    // A decoded message has them in their order, read from the datagram
+    let datagram = packet.encode()?;
+    let decoded = Packet::decode(&datagram)?;
     let headers: Vec<_> = (decoded.extension_headers.iter())
         .map(|header| (header.kind().to_string(), header.comprehension_required()))
         .collect();
     assert_eq!(headers, [("PDU Session Container".into(), true), ("0x21".into(), false)]);
     assert_eq!(
-        format!("{:?}", decoded.extension_headers[1]),
+        format!("{:?}", decoded.extension_headers.get(1).unwrap()),
         "Other { kind: ExtensionHeaderType(0x21), content: 2 octets 0700 }",
     );
 
@@ -482,7 +529,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 Every extension header of TS 29.281 V19.2.0 has a variant, and a header of
-another type is kept as its octets, in `Other`. An endpoint rejects a message
+another type is kept as its octets, in `Other`. The decoder checks the
+headers of a message and leaves them in the datagram: `iter` and `get` read
+each from its octets, and `to_mut` makes them a list to change. An endpoint rejects a message
 whose unknown header is marked comprehension-required, and answers with a
 Supported Extension Headers Notification. `examples/handover.rs` writes the
 headers of a handover.
@@ -925,6 +974,11 @@ fn main() -> std::io::Result<()> {
   payload.
 - Off Linux, `tun` and `ebpf` add nothing; `ebpf` also adds nothing on 32-bit
   x86 and on big-endian targets.
+- The endpoint copies each message that it hands to the program
+  (`ReceivedPacket`, `PathEvent`) out of its receive buffer: the program
+  holds the message for as long as it likes, and the buffer takes the next
+  32 datagrams meanwhile. A G-PDU of a tunnel with a TUN, and every message
+  that the endpoint answers itself, is not copied.
 - A downlink that rises past what one CPU receives loses packets for about
   2 to 3 seconds before `steer` begins to steer. Each turn of the steering
   may reorder a few packets of a flow, and attaching XDP changes what some

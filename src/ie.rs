@@ -5,7 +5,8 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::error::truncated;
-use crate::types::{Octets, Teid};
+use crate::octets::Octets;
+use crate::types::Teid;
 use crate::{Cause, Error, ExtensionHeaderType, InformationElementType, Part};
 
 /// A GTP-U information element (TS 29.281 §8).
@@ -287,12 +288,12 @@ impl fmt::Debug for InformationElement {
             InformationElement::PrivateExtension { identifier, value } => f
                 .debug_struct("PrivateExtension")
                 .field("identifier", identifier)
-                .field("value", &Octets(value))
+                .field("value", &Octets::borrowed(value))
                 .finish(),
             InformationElement::Other { kind, value } => f
                 .debug_struct("Other")
                 .field("kind", kind)
-                .field("value", &Octets(value))
+                .field("value", &Octets::borrowed(value))
                 .finish(),
         }
     }

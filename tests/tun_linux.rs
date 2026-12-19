@@ -748,7 +748,9 @@ async fn an_endpoint_carries_a_tunnel_s_tun_and_closes_it_with_the_tunnel() {
     let mut frame = Packet::g_pdu(teid, vec![]);
     frame
         .extension_headers
-        .push(ExtensionHeader::NrRanContainer(vec![1, 2, 3, 4, 5, 6]));
+        .push(ExtensionHeader::NrRanContainer(
+            vec![1, 2, 3, 4, 5, 6].into(),
+        ));
     for packet in [&frame, &Packet::end_marker(teid)] {
         peer.send_to(&packet.encode().unwrap(), gnb.local_addr().unwrap())
             .await

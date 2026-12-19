@@ -4,8 +4,8 @@
 use std::fmt;
 
 use crate::error::{header_length, truncated};
-use crate::types::Octets;
-use crate::{Error, ExtensionHeaderType, Part};
+use crate::octets::Octets;
+use crate::{Error, ExtensionHeaderType, MAX_EXTENSION_HEADERS, Part};
 
 // The same serializer counts validated bytes before writing them. This avoids
 // maintaining separate length and field-validation implementations.
@@ -32,7 +32,7 @@ impl EncodeBuffer for Vec<u8> {
 }
 
 #[derive(Default)]
-struct EncodedLength(usize);
+pub(crate) struct EncodedLength(pub(crate) usize);
 
 impl EncodeBuffer for EncodedLength {
     fn len(&self) -> usize {
@@ -59,28 +59,34 @@ impl EncodeBuffer for EncodedLength {
 /// let mut packet = Packet::uplink(0x1234_5678, 9, vec![0x45]);
 /// packet.extension_headers.push(ExtensionHeader::Other {
 ///     kind: ExtensionHeaderType(0x21),
-///     content: vec![7, 0],
+///     content: vec![7, 0].into(),
 /// });
-/// let decoded = Packet::decode(&packet.encode()?)?;
+/// let octets = packet.encode()?;
+/// let decoded = Packet::decode(&octets)?;
 /// let kinds: Vec<_> = decoded.extension_headers.iter().map(|header| header.kind()).collect();
 /// assert_eq!(kinds, [ExtensionHeaderType::PDU_SESSION_CONTAINER, ExtensionHeaderType(0x21)]);
-/// assert!(!decoded.extension_headers[1].comprehension_required());
+/// let other = decoded.extension_headers.get(1).unwrap();
+/// assert!(!other.comprehension_required());
 ///
 /// // What is kept as received prints its length and its octets
 /// assert_eq!(
-///     format!("{:?}", decoded.extension_headers[1]),
+///     format!("{other:?}"),
 ///     "Other { kind: ExtensionHeaderType(0x21), content: 2 octets 0700 }"
 /// );
 /// # Ok::<(), oxirush_gtp_u::Error>(())
 /// ```
-#[derive(Clone, PartialEq, Eq)]
+///
+/// The octets of a decoded header are those of the datagram, borrowed:
+/// [`into_owned`](Self::into_owned) copies them, into an
+/// [`OwnedExtensionHeader`].
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum ExtensionHeader {
+pub enum ExtensionHeader<'a> {
     /// UDP Port: the UDP source port of the G-PDU that triggered an Error
     /// Indication.
     UdpPort(u16),
     /// PDU Session Container: the QoS flow of a G-PDU on N3 and N9.
-    PduSessionContainer(PduSessionContainer),
+    PduSessionContainer(PduSessionContainer<'a>),
     /// PDCP PDU Number (TS 29.281 §5.2.2.2): the PDCP sequence number of a
     /// packet that is forwarded during a handover. It is 15 bits between
     /// eNBs and 12 between NG-RAN nodes, whose other bits are spare; all 16
@@ -101,19 +107,19 @@ pub enum ExtensionHeader {
     ServiceClassIndicator(u8),
     /// RAN Container (§5.2.2.4), between eNBs: the frame of TS 36.425 as
     /// octets, padding included. Its length plus 2 is a multiple of 4.
-    RanContainer(Vec<u8>),
+    RanContainer(Octets<'a>),
     /// Xw RAN Container (§5.2.2.5), between an eNB and a WLAN termination:
     /// the frame of TS 36.465 as octets, as for `RanContainer`.
-    XwRanContainer(Vec<u8>),
+    XwRanContainer(Octets<'a>),
     /// NR RAN Container (§5.2.2.6), on X2-U, Xn-U and F1-U: the frame of
     /// TS 38.425 as octets, as for `RanContainer`.
-    NrRanContainer(Vec<u8>),
+    NrRanContainer(Octets<'a>),
     /// PDU Set Information Container (§5.2.2.8), on N3 and N9, and on Xn-U
     /// and F1-U: the frame of TS 38.415 §6.5.2 as octets, as for
     /// `RanContainer`.
     PduSetInformationContainer {
         /// The frame, padding included. Its length plus 2 is a multiple of 4.
-        content: Vec<u8>,
+        content: Octets<'a>,
         /// Whether the header has the type of earlier versions, 0x86,
         /// which a receiver may still get, and not 0x04.
         legacy_type: bool,
@@ -128,9 +134,13 @@ pub enum ExtensionHeader {
         kind: ExtensionHeaderType,
         /// The octets between the length octet and the next extension
         /// header type octet. Its length plus 2 is a multiple of 4.
-        content: Vec<u8>,
+        content: Octets<'a>,
     },
 }
+
+/// An extension header that owns its octets, which a program keeps as long
+/// as it likes.
+pub type OwnedExtensionHeader = ExtensionHeader<'static>;
 
 // The types with a variant, as the octets that the decoder matches.
 const LONG_PDCP_PDU_NUMBER: u8 = ExtensionHeaderType::LONG_PDCP_PDU_NUMBER.0;
@@ -149,7 +159,7 @@ const PDCP_PDU_NUMBER: u8 = ExtensionHeaderType::PDCP_PDU_NUMBER.0;
 /// The largest PDCP PDU number of 18 bits.
 const U18: u32 = 0x3_ffff;
 
-impl ExtensionHeader {
+impl ExtensionHeader<'_> {
     /// The types that have a variant of their own: those of TS 29.281
     /// V19.2.0, in the order of their numbers. An endpoint understands
     /// them, and [`Other`](Self::Other) cannot have them. A later version
@@ -198,61 +208,90 @@ impl ExtensionHeader {
         self.kind().comprehension_required()
     }
 
-    /// Decode the content of an extension header of type `kind`.
-    pub(crate) fn decode(kind: u8, content: &[u8]) -> Result<Self, Error> {
-        match kind {
-            UDP_PORT => match *content {
-                [high, low] => Ok(ExtensionHeader::UdpPort(u16::from_be_bytes([high, low]))),
-                _ => Err(Error::InvalidLength {
-                    what: Part::UdpPort,
-                    length: content.len() + 2,
-                    expected: 4,
-                }),
-            },
-            PDU_SESSION_CONTAINER => {
-                PduSessionContainer::decode(content).map(ExtensionHeader::PduSessionContainer)
+    /// The header with its octets copied, so that it outlives the datagram
+    /// that it was decoded from.
+    pub fn into_owned(self) -> OwnedExtensionHeader {
+        match self {
+            ExtensionHeader::UdpPort(port) => ExtensionHeader::UdpPort(port),
+            ExtensionHeader::PduSessionContainer(container) => {
+                ExtensionHeader::PduSessionContainer(container.into_owned())
             }
-            PDCP_PDU_NUMBER => match *content {
-                [high, low] => Ok(ExtensionHeader::PdcpPduNumber(u16::from_be_bytes([
-                    high, low,
-                ]))),
-                _ => Err(fixed_length(Part::PdcpPduNumber, content, 4)),
+            ExtensionHeader::PdcpPduNumber(number) => ExtensionHeader::PdcpPduNumber(number),
+            ExtensionHeader::LongPdcpPduNumber {
+                number,
+                legacy_type,
+            } => ExtensionHeader::LongPdcpPduNumber {
+                number,
+                legacy_type,
             },
-            LONG_PDCP_PDU_NUMBER | LONG_PDCP_PDU_NUMBER_LEGACY => match *content {
-                // Six bits and three octets are spare.
-                [high, middle, low, _, _, _] => Ok(ExtensionHeader::LongPdcpPduNumber {
-                    number: u32::from_be_bytes([0, high, middle, low]) & U18,
-                    legacy_type: kind == LONG_PDCP_PDU_NUMBER_LEGACY,
-                }),
-                _ => Err(fixed_length(Part::LongPdcpPduNumber, content, 8)),
-            },
-            SERVICE_CLASS_INDICATOR => match *content {
-                [indicator, _spare] => Ok(ExtensionHeader::ServiceClassIndicator(indicator)),
-                _ => Err(fixed_length(Part::ServiceClassIndicator, content, 4)),
-            },
-            RAN_CONTAINER => Ok(ExtensionHeader::RanContainer(content.to_vec())),
-            XW_RAN_CONTAINER => Ok(ExtensionHeader::XwRanContainer(content.to_vec())),
-            NR_RAN_CONTAINER => Ok(ExtensionHeader::NrRanContainer(content.to_vec())),
-            PDU_SET_INFORMATION_CONTAINER | PDU_SET_INFORMATION_CONTAINER_LEGACY => {
-                Ok(ExtensionHeader::PduSetInformationContainer {
-                    content: content.to_vec(),
-                    legacy_type: kind == PDU_SET_INFORMATION_CONTAINER_LEGACY,
-                })
+            ExtensionHeader::ServiceClassIndicator(indicator) => {
+                ExtensionHeader::ServiceClassIndicator(indicator)
             }
-            _ => Ok(ExtensionHeader::Other {
-                kind: ExtensionHeaderType(kind),
-                content: content.to_vec(),
-            }),
+            ExtensionHeader::RanContainer(content) => {
+                ExtensionHeader::RanContainer(content.into_owned())
+            }
+            ExtensionHeader::XwRanContainer(content) => {
+                ExtensionHeader::XwRanContainer(content.into_owned())
+            }
+            ExtensionHeader::NrRanContainer(content) => {
+                ExtensionHeader::NrRanContainer(content.into_owned())
+            }
+            ExtensionHeader::PduSetInformationContainer {
+                content,
+                legacy_type,
+            } => ExtensionHeader::PduSetInformationContainer {
+                content: content.into_owned(),
+                legacy_type,
+            },
+            ExtensionHeader::Other { kind, content } => ExtensionHeader::Other {
+                kind,
+                content: content.into_owned(),
+            },
+        }
+    }
+
+    /// The header, its octets borrowed from this one.
+    pub(crate) fn as_borrowed(&self) -> ExtensionHeader<'_> {
+        match self {
+            ExtensionHeader::UdpPort(port) => ExtensionHeader::UdpPort(*port),
+            ExtensionHeader::PduSessionContainer(container) => {
+                ExtensionHeader::PduSessionContainer(container.as_borrowed())
+            }
+            ExtensionHeader::PdcpPduNumber(number) => ExtensionHeader::PdcpPduNumber(*number),
+            ExtensionHeader::LongPdcpPduNumber {
+                number,
+                legacy_type,
+            } => ExtensionHeader::LongPdcpPduNumber {
+                number: *number,
+                legacy_type: *legacy_type,
+            },
+            ExtensionHeader::ServiceClassIndicator(indicator) => {
+                ExtensionHeader::ServiceClassIndicator(*indicator)
+            }
+            ExtensionHeader::RanContainer(content) => {
+                ExtensionHeader::RanContainer(content.reborrow())
+            }
+            ExtensionHeader::XwRanContainer(content) => {
+                ExtensionHeader::XwRanContainer(content.reborrow())
+            }
+            ExtensionHeader::NrRanContainer(content) => {
+                ExtensionHeader::NrRanContainer(content.reborrow())
+            }
+            ExtensionHeader::PduSetInformationContainer {
+                content,
+                legacy_type,
+            } => ExtensionHeader::PduSetInformationContainer {
+                content: content.reborrow(),
+                legacy_type: *legacy_type,
+            },
+            ExtensionHeader::Other { kind, content } => ExtensionHeader::Other {
+                kind: *kind,
+                content: content.reborrow(),
+            },
         }
     }
 
     /// Append this header, followed by `next`, the type of the next one.
-    pub(crate) fn encoded_len(&self) -> Result<usize, Error> {
-        let mut length = EncodedLength::default();
-        self.encode(0, &mut length)?;
-        Ok(length.0)
-    }
-
     pub(crate) fn encode(&self, next: u8, out: &mut impl EncodeBuffer) -> Result<(), Error> {
         let start = out.len();
         out.push(0); // length, set below
@@ -307,6 +346,470 @@ impl ExtensionHeader {
     }
 }
 
+impl<'a> ExtensionHeader<'a> {
+    /// Decode the content of an extension header of type `kind`, borrowing
+    /// its octets.
+    pub(crate) fn decode(kind: u8, content: &'a [u8]) -> Result<Self, Error> {
+        match kind {
+            UDP_PORT => match *content {
+                [high, low] => Ok(ExtensionHeader::UdpPort(u16::from_be_bytes([high, low]))),
+                _ => Err(Error::InvalidLength {
+                    what: Part::UdpPort,
+                    length: content.len() + 2,
+                    expected: 4,
+                }),
+            },
+            PDU_SESSION_CONTAINER => {
+                PduSessionContainer::decode(content).map(ExtensionHeader::PduSessionContainer)
+            }
+            PDCP_PDU_NUMBER => match *content {
+                [high, low] => Ok(ExtensionHeader::PdcpPduNumber(u16::from_be_bytes([
+                    high, low,
+                ]))),
+                _ => Err(fixed_length(Part::PdcpPduNumber, content, 4)),
+            },
+            LONG_PDCP_PDU_NUMBER | LONG_PDCP_PDU_NUMBER_LEGACY => match *content {
+                // Six bits and three octets are spare.
+                [high, middle, low, _, _, _] => Ok(ExtensionHeader::LongPdcpPduNumber {
+                    number: u32::from_be_bytes([0, high, middle, low]) & U18,
+                    legacy_type: kind == LONG_PDCP_PDU_NUMBER_LEGACY,
+                }),
+                _ => Err(fixed_length(Part::LongPdcpPduNumber, content, 8)),
+            },
+            SERVICE_CLASS_INDICATOR => match *content {
+                [indicator, _spare] => Ok(ExtensionHeader::ServiceClassIndicator(indicator)),
+                _ => Err(fixed_length(Part::ServiceClassIndicator, content, 4)),
+            },
+            RAN_CONTAINER => Ok(ExtensionHeader::RanContainer(content.into())),
+            XW_RAN_CONTAINER => Ok(ExtensionHeader::XwRanContainer(content.into())),
+            NR_RAN_CONTAINER => Ok(ExtensionHeader::NrRanContainer(content.into())),
+            PDU_SET_INFORMATION_CONTAINER | PDU_SET_INFORMATION_CONTAINER_LEGACY => {
+                Ok(ExtensionHeader::PduSetInformationContainer {
+                    content: content.into(),
+                    legacy_type: kind == PDU_SET_INFORMATION_CONTAINER_LEGACY,
+                })
+            }
+            _ => Ok(ExtensionHeader::Other {
+                kind: ExtensionHeaderType(kind),
+                content: content.into(),
+            }),
+        }
+    }
+}
+
+/// The extension headers of a message, in their order (TS 29.281 §5.2).
+///
+/// Those of a decoded message stay in the datagram: the decoder checks
+/// them, and [`iter`](Self::iter) reads each header from its octets, so a
+/// decode allocates nothing. A list that a program writes holds its
+/// headers. [`to_mut`](Self::to_mut) turns read headers into such a list,
+/// as [`Octets::to_mut`] does.
+///
+/// ```
+/// use oxirush_gtp_u::{ExtensionHeader, Packet, PduSessionContainer};
+///
+/// // A G-PDU with a PDU Session Container and the UDP Port of a handover
+/// let mut packet = Packet::uplink(0x1001, 9, vec![0x45]);
+/// packet.extension_headers.push(ExtensionHeader::UdpPort(2152));
+/// let octets = packet.encode()?;
+///
+/// let decoded = Packet::decode(&octets)?;
+/// assert_eq!(decoded.extension_headers.len(), 2);
+/// assert_eq!(decoded.extension_headers.get(1), Some(ExtensionHeader::UdpPort(2152)));
+/// assert_eq!(decoded.extension_headers, packet.extension_headers);
+///
+/// // Changed: the headers are decoded into a list first
+/// let mut changed = decoded;
+/// changed.extension_headers.to_mut().pop();
+/// assert_eq!(changed.extension_headers, [ExtensionHeader::PduSessionContainer(
+///     PduSessionContainer::uplink(9),
+/// )]);
+/// # Ok::<(), oxirush_gtp_u::Error>(())
+/// ```
+#[derive(Clone)]
+pub struct ExtensionHeaders<'a>(Chain<'a>);
+
+/// Extension headers that own their octets.
+pub type OwnedExtensionHeaders = ExtensionHeaders<'static>;
+
+#[derive(Clone)]
+enum Chain<'a> {
+    /// Headers that the decoder checked, as the datagram has them: the
+    /// octets from the length octet of the first header to the next
+    /// extension header type of the last, which is 0, the type of the first
+    /// header, and their number, 1 at least.
+    Read {
+        first: u8,
+        count: u8,
+        octets: Octets<'a>,
+    },
+    /// Headers that a program writes.
+    Listed(Vec<ExtensionHeader<'a>>),
+}
+
+impl<'a> ExtensionHeaders<'a> {
+    /// No extension header.
+    #[inline]
+    pub const fn new() -> Self {
+        Self(Chain::Listed(Vec::new()))
+    }
+
+    /// Read the chain of extension headers whose first header has type
+    /// `first` and starts `octets`, checking each header. Return the
+    /// headers and the octets after them.
+    #[inline]
+    pub(crate) fn decode(first: u8, octets: &'a [u8]) -> Result<(Self, &'a [u8]), Error> {
+        if first == 0 {
+            return Ok((Self::new(), octets));
+        }
+        Self::read(first, octets)
+    }
+
+    /// [`decode`](Self::decode) of a chain of one header at least.
+    fn read(first: u8, octets: &'a [u8]) -> Result<(Self, &'a [u8]), Error> {
+        let (mut next, mut rest, mut count) = (first, octets, 0);
+        while next != 0 {
+            if usize::from(count) == MAX_EXTENSION_HEADERS {
+                return Err(TOO_MANY);
+            }
+            let (content, following, after) = split(rest)?;
+            ExtensionHeader::decode(next, content)?;
+            (next, rest, count) = (following, after, count + 1);
+        }
+        let octets = &octets[..octets.len() - rest.len()];
+        let chain = Chain::Read {
+            first,
+            count,
+            octets: octets.into(),
+        };
+        Ok((Self(chain), rest))
+    }
+
+    /// The number of headers.
+    #[inline]
+    pub fn len(&self) -> usize {
+        match &self.0 {
+            Chain::Read { count, .. } => usize::from(*count),
+            Chain::Listed(headers) => headers.len(),
+        }
+    }
+
+    /// Whether there is no header.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The headers in their order, each read from its octets or borrowed
+    /// from the list.
+    pub fn iter(&self) -> ExtensionHeadersIter<'_> {
+        match &self.0 {
+            Chain::Read { first, octets, .. } => ExtensionHeadersIter(Walk::Read {
+                next: *first,
+                rest: octets,
+            }),
+            Chain::Listed(headers) => ExtensionHeadersIter(Walk::Listed(headers.iter())),
+        }
+    }
+
+    /// The first header, if any.
+    pub fn first(&self) -> Option<ExtensionHeader<'_>> {
+        self.iter().next()
+    }
+
+    /// The header at `index`, if there are that many.
+    pub fn get(&self, index: usize) -> Option<ExtensionHeader<'_>> {
+        self.iter().nth(index)
+    }
+
+    /// Add `header` after the others.
+    pub fn push(&mut self, header: ExtensionHeader<'a>) {
+        self.to_mut().push(header);
+    }
+
+    /// The headers as a list to change. Headers read from a datagram are
+    /// decoded into it first, once.
+    pub fn to_mut(&mut self) -> &mut Vec<ExtensionHeader<'a>> {
+        if let Chain::Read { first, octets, .. } = &self.0 {
+            let listed = match octets.as_borrowed() {
+                Some(octets) => Walk::read(*first, octets).collect(),
+                None => (Walk::read(*first, octets))
+                    .map(ExtensionHeader::into_owned)
+                    .collect(),
+            };
+            self.0 = Chain::Listed(listed);
+        }
+        match &mut self.0 {
+            Chain::Listed(headers) => headers,
+            Chain::Read { .. } => unreachable!("read headers became a list above"),
+        }
+    }
+
+    /// The headers with their octets copied, so that they outlive the
+    /// datagram that they were decoded from.
+    pub fn into_owned(self) -> OwnedExtensionHeaders {
+        ExtensionHeaders(match self.0 {
+            Chain::Read {
+                first,
+                count,
+                octets,
+            } => Chain::Read {
+                first,
+                count,
+                octets: octets.into_owned(),
+            },
+            Chain::Listed(headers) => Chain::Listed(
+                headers
+                    .into_iter()
+                    .map(ExtensionHeader::into_owned)
+                    .collect(),
+            ),
+        })
+    }
+
+    /// The first PDU Session Container, decoded alone.
+    pub(crate) fn pdu_session_container(&self) -> Option<PduSessionContainer<'_>> {
+        match &self.0 {
+            Chain::Read { first, octets, .. } => {
+                let content = container_octets(*first, octets)?;
+                Some(PduSessionContainer::decode(content).expect(CHECKED))
+            }
+            Chain::Listed(headers) => headers.iter().find_map(|header| match header {
+                ExtensionHeader::PduSessionContainer(container) => Some(container.as_borrowed()),
+                _ => None,
+            }),
+        }
+    }
+
+    /// The QFI of the first PDU Session Container. That of a read chain is
+    /// read from the container's octets alone: the last six bits of its
+    /// second octet, in DL and UL PDU Session Information alike (TS 38.415
+    /// §5.5.2.1, §5.5.2.2).
+    #[inline]
+    pub(crate) fn qfi(&self) -> Option<u8> {
+        match &self.0 {
+            Chain::Read { first, octets, .. } => {
+                let content = container_octets(*first, octets)?;
+                // PDU Type 0 or 1, whose two octets the decoder read
+                (content[0] >> 4 <= 1).then(|| content[1] & 0x3f)
+            }
+            Chain::Listed(_) => self.pdu_session_container()?.qfi(),
+        }
+    }
+
+    /// The type of the first header, 0 for none: the Next Extension Header
+    /// Type of the message's header.
+    #[inline]
+    pub(crate) fn first_kind(&self) -> u8 {
+        match &self.0 {
+            Chain::Read { first, .. } => *first,
+            Chain::Listed(headers) => headers.first().map_or(0, |header| header.kind().0),
+        }
+    }
+
+    /// The octets of the headers, which [`encode`](Self::encode) then writes
+    /// without an error.
+    #[inline]
+    pub(crate) fn encoded_len(&self) -> Result<usize, Error> {
+        match &self.0 {
+            Chain::Read { octets, .. } => Ok(octets.len()),
+            Chain::Listed(headers) if headers.is_empty() => Ok(0),
+            Chain::Listed(headers) => listed_len(headers),
+        }
+    }
+
+    /// Append the headers.
+    #[inline]
+    pub(crate) fn encode(&self, out: &mut impl EncodeBuffer) -> Result<(), Error> {
+        match &self.0 {
+            Chain::Read { octets, .. } => out.extend_from_slice(octets),
+            Chain::Listed(headers) if headers.is_empty() => {}
+            Chain::Listed(headers) => encode_listed(headers, out)?,
+        }
+        Ok(())
+    }
+}
+
+/// The octets of `headers`, which [`encode_listed`] then writes without an
+/// error.
+#[inline(never)]
+fn listed_len(headers: &[ExtensionHeader<'_>]) -> Result<usize, Error> {
+    let mut length = EncodedLength::default();
+    encode_listed(headers, &mut length)?;
+    Ok(length.0)
+}
+
+/// Append `headers`, each with the type of the next.
+fn encode_listed(
+    headers: &[ExtensionHeader<'_>],
+    out: &mut impl EncodeBuffer,
+) -> Result<(), Error> {
+    if headers.len() > MAX_EXTENSION_HEADERS {
+        return Err(TOO_MANY);
+    }
+    for (index, header) in headers.iter().enumerate() {
+        let next = headers.get(index + 1).map_or(0, |next| next.kind().0);
+        header.encode(next, out)?;
+    }
+    Ok(())
+}
+
+/// The content of the first PDU Session Container of a chain that the
+/// decoder checked, whose first header has type `first`.
+fn container_octets(first: u8, octets: &[u8]) -> Option<&[u8]> {
+    let (mut next, mut rest) = (first, octets);
+    while next != 0 {
+        let (content, following, after) = split(rest).expect(CHECKED);
+        if next == PDU_SESSION_CONTAINER {
+            return Some(content);
+        }
+        (next, rest) = (following, after);
+    }
+    None
+}
+
+/// What a header read from a datagram that the decoder checked cannot be.
+const CHECKED: &str = "the decoder checked the extension headers";
+
+const TOO_MANY: Error = Error::TooManyExtensionHeaders {
+    max: MAX_EXTENSION_HEADERS,
+};
+
+/// The extension header at the start of `rest`: its content, between the
+/// length and the type of the next header, that type, and what follows.
+pub(crate) fn split(rest: &[u8]) -> Result<(&[u8], u8, &[u8]), Error> {
+    let Some(&units) = rest.first() else {
+        return Err(truncated(Part::ExtensionHeader, 4, rest));
+    };
+    let size = usize::from(units) * 4;
+    if size == 0 {
+        return Err(Error::InvalidLength {
+            what: Part::ExtensionHeader,
+            length: 0,
+            expected: 4,
+        });
+    }
+    let Some((header, after)) = rest.split_at_checked(size) else {
+        return Err(truncated(Part::ExtensionHeader, size, rest));
+    };
+    Ok((&header[1..size - 1], header[size - 1], after))
+}
+
+impl Default for ExtensionHeaders<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PartialEq for ExtensionHeaders<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.iter().eq(other.iter())
+    }
+}
+
+impl Eq for ExtensionHeaders<'_> {}
+
+impl PartialEq<[ExtensionHeader<'_>]> for ExtensionHeaders<'_> {
+    fn eq(&self, other: &[ExtensionHeader<'_>]) -> bool {
+        self.len() == other.len()
+            && self
+                .iter()
+                .zip(other)
+                .all(|(header, other)| header == *other)
+    }
+}
+
+impl<const N: usize> PartialEq<[ExtensionHeader<'_>; N]> for ExtensionHeaders<'_> {
+    fn eq(&self, other: &[ExtensionHeader<'_>; N]) -> bool {
+        *self == other[..]
+    }
+}
+
+impl PartialEq<Vec<ExtensionHeader<'_>>> for ExtensionHeaders<'_> {
+    fn eq(&self, other: &Vec<ExtensionHeader<'_>>) -> bool {
+        *self == other[..]
+    }
+}
+
+impl fmt::Debug for ExtensionHeaders<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+impl<'a> From<Vec<ExtensionHeader<'a>>> for ExtensionHeaders<'a> {
+    fn from(headers: Vec<ExtensionHeader<'a>>) -> Self {
+        Self(Chain::Listed(headers))
+    }
+}
+
+impl<'a> FromIterator<ExtensionHeader<'a>> for ExtensionHeaders<'a> {
+    fn from_iter<I: IntoIterator<Item = ExtensionHeader<'a>>>(headers: I) -> Self {
+        Self(Chain::Listed(headers.into_iter().collect()))
+    }
+}
+
+impl<'a> Extend<ExtensionHeader<'a>> for ExtensionHeaders<'a> {
+    fn extend<I: IntoIterator<Item = ExtensionHeader<'a>>>(&mut self, headers: I) {
+        self.to_mut().extend(headers);
+    }
+}
+
+impl<'s> IntoIterator for &'s ExtensionHeaders<'_> {
+    type Item = ExtensionHeader<'s>;
+    type IntoIter = ExtensionHeadersIter<'s>;
+
+    fn into_iter(self) -> ExtensionHeadersIter<'s> {
+        self.iter()
+    }
+}
+
+/// The extension headers of [`ExtensionHeaders::iter`].
+#[derive(Clone)]
+pub struct ExtensionHeadersIter<'s>(Walk<'s>);
+
+#[derive(Clone)]
+enum Walk<'s> {
+    Read { next: u8, rest: &'s [u8] },
+    Listed(std::slice::Iter<'s, ExtensionHeader<'s>>),
+}
+
+impl<'s> Walk<'s> {
+    fn read(first: u8, octets: &'s [u8]) -> Self {
+        Walk::Read {
+            next: first,
+            rest: octets,
+        }
+    }
+}
+
+impl<'s> Iterator for Walk<'s> {
+    type Item = ExtensionHeader<'s>;
+
+    fn next(&mut self) -> Option<ExtensionHeader<'s>> {
+        match self {
+            Walk::Read { next, rest } => {
+                if *next == 0 {
+                    return None;
+                }
+                let (content, following, after) = split(rest).expect(CHECKED);
+                let header = ExtensionHeader::decode(*next, content).expect(CHECKED);
+                (*next, *rest) = (following, after);
+                Some(header)
+            }
+            Walk::Listed(headers) => headers.next().map(ExtensionHeader::as_borrowed),
+        }
+    }
+}
+
+impl<'s> Iterator for ExtensionHeadersIter<'s> {
+    type Item = ExtensionHeader<'s>;
+
+    fn next(&mut self) -> Option<ExtensionHeader<'s>> {
+        self.0.next()
+    }
+}
+
 /// The length of a header of type `what` and of `content`, which is
 /// `expected` octets long on the wire, never more or less.
 fn fixed_length(what: Part, content: &[u8], expected: usize) -> Error {
@@ -327,52 +830,6 @@ fn octets(what: Part, content: &[u8], out: &mut impl EncodeBuffer) -> Result<(),
     Ok(())
 }
 
-impl fmt::Debug for ExtensionHeader {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let container = |f: &mut fmt::Formatter<'_>, name, content: &[u8]| {
-            f.debug_tuple(name).field(&Octets(content)).finish()
-        };
-        match self {
-            ExtensionHeader::UdpPort(port) => f.debug_tuple("UdpPort").field(port).finish(),
-            ExtensionHeader::PduSessionContainer(container) => f
-                .debug_tuple("PduSessionContainer")
-                .field(container)
-                .finish(),
-            ExtensionHeader::PdcpPduNumber(number) => {
-                f.debug_tuple("PdcpPduNumber").field(number).finish()
-            }
-            ExtensionHeader::LongPdcpPduNumber {
-                number,
-                legacy_type,
-            } => f
-                .debug_struct("LongPdcpPduNumber")
-                .field("number", number)
-                .field("legacy_type", legacy_type)
-                .finish(),
-            ExtensionHeader::ServiceClassIndicator(indicator) => f
-                .debug_tuple("ServiceClassIndicator")
-                .field(indicator)
-                .finish(),
-            ExtensionHeader::RanContainer(content) => container(f, "RanContainer", content),
-            ExtensionHeader::XwRanContainer(content) => container(f, "XwRanContainer", content),
-            ExtensionHeader::NrRanContainer(content) => container(f, "NrRanContainer", content),
-            ExtensionHeader::PduSetInformationContainer {
-                content,
-                legacy_type,
-            } => f
-                .debug_struct("PduSetInformationContainer")
-                .field("content", &Octets(content))
-                .field("legacy_type", legacy_type)
-                .finish(),
-            ExtensionHeader::Other { kind, content } => f
-                .debug_struct("Other")
-                .field("kind", kind)
-                .field("content", &Octets(content))
-                .finish(),
-        }
-    }
-}
-
 /// The content of a PDU Session Container (TS 38.415 §5.5.2).
 ///
 /// ```
@@ -383,26 +840,30 @@ impl fmt::Debug for ExtensionHeader {
 /// information.rqi = true;
 /// let packet = Packet::g_pdu(0x2001, vec![0x45])
 ///     .with_pdu_session_container(PduSessionContainer::Downlink(information));
-/// let decoded = Packet::decode(&packet.encode()?)?;
+/// let octets = packet.encode()?;
+/// let decoded = Packet::decode(&octets)?;
 /// let Some(PduSessionContainer::Downlink(read)) = decoded.pdu_session_container() else {
 ///     unreachable!()
 /// };
 /// assert_eq!((read.qfi, read.rqi), (9, true));
 /// # Ok::<(), oxirush_gtp_u::Error>(())
 /// ```
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum PduSessionContainer {
+pub enum PduSessionContainer<'a> {
     /// DL PDU SESSION INFORMATION (PDU type 0).
     Downlink(DownlinkPduSessionInformation),
     /// UL PDU SESSION INFORMATION (PDU type 1).
-    Uplink(UplinkPduSessionInformation),
+    Uplink(UplinkPduSessionInformation<'a>),
     /// Another PDU type, kept as received: the content, from the PDU type
     /// octet to the padding. Its length is a multiple of 4 minus 2.
-    Other(Vec<u8>),
+    Other(Octets<'a>),
 }
 
-impl PduSessionContainer {
+/// A PDU Session Container that owns its octets.
+pub type OwnedPduSessionContainer = PduSessionContainer<'static>;
+
+impl PduSessionContainer<'_> {
     /// DL PDU Session Information of QoS flow `qfi` (0..=63).
     pub fn downlink(qfi: u8) -> Self {
         PduSessionContainer::Downlink(DownlinkPduSessionInformation::new(qfi))
@@ -437,14 +898,29 @@ impl PduSessionContainer {
         }
     }
 
-    fn decode(content: &[u8]) -> Result<Self, Error> {
-        let Some(first) = content.first() else {
-            return Err(truncated(Part::PduSessionContainer, 2, content));
-        };
-        match first >> 4 {
-            0 => DownlinkPduSessionInformation::decode(content).map(PduSessionContainer::Downlink),
-            1 => UplinkPduSessionInformation::decode(content).map(PduSessionContainer::Uplink),
-            _ => Ok(PduSessionContainer::Other(content.to_vec())),
+    /// The container with its octets copied, so that it outlives the
+    /// datagram that it was decoded from.
+    pub fn into_owned(self) -> OwnedPduSessionContainer {
+        match self {
+            PduSessionContainer::Downlink(information) => {
+                PduSessionContainer::Downlink(information)
+            }
+            PduSessionContainer::Uplink(information) => {
+                PduSessionContainer::Uplink(information.into_owned())
+            }
+            PduSessionContainer::Other(content) => PduSessionContainer::Other(content.into_owned()),
+        }
+    }
+
+    fn as_borrowed(&self) -> PduSessionContainer<'_> {
+        match self {
+            PduSessionContainer::Downlink(information) => {
+                PduSessionContainer::Downlink(information.clone())
+            }
+            PduSessionContainer::Uplink(information) => {
+                PduSessionContainer::Uplink(information.as_borrowed())
+            }
+            PduSessionContainer::Other(content) => PduSessionContainer::Other(content.reborrow()),
         }
     }
 
@@ -470,18 +946,15 @@ impl PduSessionContainer {
     }
 }
 
-impl fmt::Debug for PduSessionContainer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            PduSessionContainer::Downlink(information) => {
-                f.debug_tuple("Downlink").field(information).finish()
-            }
-            PduSessionContainer::Uplink(information) => {
-                f.debug_tuple("Uplink").field(information).finish()
-            }
-            PduSessionContainer::Other(content) => {
-                f.debug_tuple("Other").field(&Octets(content)).finish()
-            }
+impl<'a> PduSessionContainer<'a> {
+    pub(crate) fn decode(content: &'a [u8]) -> Result<Self, Error> {
+        let Some(first) = content.first() else {
+            return Err(truncated(Part::PduSessionContainer, 2, content));
+        };
+        match first >> 4 {
+            0 => DownlinkPduSessionInformation::decode(content).map(PduSessionContainer::Downlink),
+            1 => UplinkPduSessionInformation::decode(content).map(PduSessionContainer::Uplink),
+            _ => Ok(PduSessionContainer::Other(content.into())),
         }
     }
 }
@@ -496,12 +969,13 @@ impl fmt::Debug for PduSessionContainer {
 /// let mut information = DownlinkPduSessionInformation::new(9);
 /// information.rqi = true;
 /// information.dl_qfi_sequence_number = Some(1);
-/// let downlink = Packet::g_pdu(0x9abc_def0, b"an IP packet".as_slice())
+/// let downlink = Packet::g_pdu(0x9abc_def0, b"an IP packet")
 ///     .with_pdu_session_container(PduSessionContainer::Downlink(information.clone()));
 ///
-/// let decoded = Packet::decode(&downlink.encode()?)?;
+/// let octets = downlink.encode()?;
+/// let decoded = Packet::decode(&octets)?;
 /// let container = decoded.pdu_session_container();
-/// assert_eq!(container, Some(&PduSessionContainer::Downlink(information)));
+/// assert_eq!(container, Some(PduSessionContainer::Downlink(information)));
 /// # Ok::<(), oxirush_gtp_u::Error>(())
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -606,7 +1080,7 @@ impl DownlinkPduSessionInformation {
 /// NTP timestamps (RFC 5905 §6).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct UplinkPduSessionInformation {
+pub struct UplinkPduSessionInformation<'a> {
     /// QoS Flow Identifier, 0..=63.
     pub qfi: u8,
     /// QoS monitoring time stamps (present when QMP is set).
@@ -637,32 +1111,22 @@ pub struct UplinkPduSessionInformation {
     /// the UL one.
     pub dl_available_bitrate: Option<u32>,
     /// New IEs of later releases than TS 38.415 V19.1.0, as received
-    /// (present when the New IE Flags announce any). They are out of the
-    /// information, which without them is shorter to move.
-    pub unknown_new_ies: Option<Box<UnknownNewIes>>,
+    /// (present when the New IE Flags announce any).
+    pub unknown_new_ies: Option<UnknownNewIes<'a>>,
 }
 
 /// New IEs of UL PDU Session Information that this crate does not decode:
 /// those announced by New IE Flags 5 and 6 and by extension octets of the
 /// New IE Flags (TS 38.415 Annex A).
-#[derive(Clone, Default, PartialEq, Eq)]
-pub struct UnknownNewIes {
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UnknownNewIes<'a> {
     /// The New IE Flags octets, extension octets included, with New IE
     /// Flags 0 to 4 clear. The first octet is not 0, and bit 7 (E) of an
     /// octet is set exactly when another octet follows.
-    pub flags: Vec<u8>,
+    pub flags: Octets<'a>,
     /// The octets after the IEs this crate decodes, padding included: the
     /// length of the whole container content is a multiple of 4 minus 2.
-    pub content: Vec<u8>,
-}
-
-impl fmt::Debug for UnknownNewIes {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("UnknownNewIes")
-            .field("flags", &Octets(&self.flags))
-            .field("content", &Octets(&self.content))
-            .finish()
-    }
+    pub content: Octets<'a>,
 }
 
 /// The QoS monitoring time stamps of UL PDU Session Information.
@@ -679,7 +1143,7 @@ pub struct UplinkTimeStamps {
 /// The New IE Flags 0 to 4, whose IEs have a field.
 const KNOWN_NEW_IES: u8 = 0x1f;
 
-impl UplinkPduSessionInformation {
+impl UplinkPduSessionInformation<'_> {
     /// Information of QoS flow `qfi` (0..=63), without optional fields.
     pub fn new(qfi: u8) -> Self {
         Self {
@@ -688,7 +1152,51 @@ impl UplinkPduSessionInformation {
         }
     }
 
-    fn decode(content: &[u8]) -> Result<Self, Error> {
+    /// The information with its octets copied, so that it outlives the
+    /// datagram that it was decoded from.
+    pub fn into_owned(self) -> UplinkPduSessionInformation<'static> {
+        let known = self.known();
+        UplinkPduSessionInformation {
+            unknown_new_ies: self.unknown_new_ies.map(|unknown| UnknownNewIes {
+                flags: unknown.flags.into_owned(),
+                content: unknown.content.into_owned(),
+            }),
+            ..known
+        }
+    }
+
+    fn as_borrowed(&self) -> UplinkPduSessionInformation<'_> {
+        UplinkPduSessionInformation {
+            unknown_new_ies: self.unknown_new_ies.as_ref().map(|unknown| UnknownNewIes {
+                flags: unknown.flags.reborrow(),
+                content: unknown.content.reborrow(),
+            }),
+            ..self.known()
+        }
+    }
+
+    /// The fields that this crate decodes, without the new IEs of later
+    /// releases.
+    fn known<'b>(&self) -> UplinkPduSessionInformation<'b> {
+        UplinkPduSessionInformation {
+            qfi: self.qfi,
+            time_stamps: self.time_stamps,
+            dl_delay_result: self.dl_delay_result,
+            ul_delay_result: self.ul_delay_result,
+            ul_qfi_sequence_number: self.ul_qfi_sequence_number,
+            n3_n9_delay_result: self.n3_n9_delay_result,
+            d1_ul_pdcp_delay_result_ind: self.d1_ul_pdcp_delay_result_ind,
+            ul_congestion_information: self.ul_congestion_information,
+            dl_congestion_information: self.dl_congestion_information,
+            ul_available_bitrate: self.ul_available_bitrate,
+            dl_available_bitrate: self.dl_available_bitrate,
+            unknown_new_ies: None,
+        }
+    }
+}
+
+impl<'a> UplinkPduSessionInformation<'a> {
+    fn decode(content: &'a [u8]) -> Result<Self, Error> {
         let mut reader = Reader(content);
         let flags = reader.u8()?;
         let octet = reader.u8()?;
@@ -709,14 +1217,14 @@ impl UplinkPduSessionInformation {
         let (mut ul_congestion_information, mut dl_congestion_information) = (None, None);
         let (mut ul_available_bitrate, mut dl_available_bitrate) = (None, None);
         if octet & 0x40 != 0 {
+            // The New IE Flags, with their extension octets, before the IEs.
+            let at_flags = reader.0;
             let first = reader.u8()?;
-            // The extension octets of the New IE Flags, before the IEs.
-            let after_first = reader.0;
             let mut last = first;
             while last & 0x80 != 0 {
                 last = reader.u8()?;
             }
-            let extension = &after_first[..after_first.len() - reader.0.len()];
+            let flags = &at_flags[..at_flags.len() - reader.0.len()];
             if first & 0x01 != 0 {
                 d1_ul_pdcp_delay_result_ind = Some(reader.u8()? & 0x01 != 0);
             }
@@ -724,17 +1232,23 @@ impl UplinkPduSessionInformation {
             dl_congestion_information = reader.u16_if(first & 0x04 != 0)?;
             ul_available_bitrate = reader.u32_if(first & 0x08 != 0)?;
             dl_available_bitrate = reader.u32_if(first & 0x10 != 0)?;
-            // Only flags of a later release are kept as octets: the flags
-            // of the five IEs above allocate nothing.
+            // Only flags of a later release are kept as octets, those of
+            // the five IEs above cleared: borrowed where none of the five
+            // is set.
             let unknown = first & !KNOWN_NEW_IES;
             if unknown != 0 {
-                let mut flags = Vec::with_capacity(1 + extension.len());
-                flags.push(unknown);
-                flags.extend_from_slice(extension);
-                unknown_new_ies = Some(Box::new(UnknownNewIes {
+                let flags = match first & KNOWN_NEW_IES {
+                    0 => Octets::borrowed(flags),
+                    _ => {
+                        let mut cleared = flags.to_vec();
+                        cleared[0] = unknown;
+                        cleared.into()
+                    }
+                };
+                unknown_new_ies = Some(UnknownNewIes {
                     flags,
-                    content: reader.0.to_vec(),
-                }));
+                    content: reader.0.into(),
+                });
             }
         }
         // Otherwise what follows the present fields is padding.

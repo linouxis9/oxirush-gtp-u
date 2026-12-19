@@ -7,7 +7,8 @@ use oxirush_utils::tree::{self, ErrorKind, Members, Read, Reading, Refused, Tree
 
 use crate::{
     Cause, DownlinkPduSessionInformation, ExtensionHeader, ExtensionHeaderType, InformationElement,
-    InformationElementType, MessageType, Packet, PduSessionContainer, UnknownNewIes,
+    InformationElementType, MessageType, OwnedExtensionHeader, OwnedPacket,
+    OwnedPduSessionContainer, Packet, PduSessionContainer, UnknownNewIes,
     UplinkPduSessionInformation, UplinkTimeStamps,
 };
 
@@ -187,7 +188,7 @@ const NUMBERS: [&str; 256] = [
 /// `message`, `header` and the `TEID`; the information elements are written
 /// in the order of their types.
 #[cfg_attr(docsrs, doc(cfg(feature = "tree")))]
-impl Tree for Packet {
+impl Tree for Packet<'_> {
     const NAME: &'static str = "GTP-U message";
 
     fn to_tree(&self) -> Value {
@@ -221,13 +222,17 @@ impl Tree for Packet {
                            is its t-pdu";
                 return Err(reading.refuse(ErrorKind::Value, why));
             }
-            packet.payload = (reading.optional(&read, "t-pdu", octets)?).unwrap_or_default();
+            packet.payload = (reading.optional(&read, "t-pdu", octets)?)
+                .unwrap_or_default()
+                .into();
         } else {
             if has(reading, "t-pdu")?.is_some() {
                 let why = "only a G-PDU has a t-pdu: another message has ies";
                 return Err(reading.refuse(ErrorKind::Value, why));
             }
-            packet.payload = (reading.optional(&read, "ies", read_elements)?).unwrap_or_default();
+            packet.payload = (reading.optional(&read, "ies", read_elements)?)
+                .unwrap_or_default()
+                .into();
         }
         if let Err(error) = packet.encoded_len() {
             return Err(reading.refuse(ErrorKind::Value, error.to_string()));
@@ -237,7 +242,7 @@ impl Tree for Packet {
 }
 
 /// The header of `packet`.
-fn header_tree(packet: &Packet) -> Value {
+fn header_tree(packet: &Packet<'_>) -> Value {
     let mut members = Members::new();
     members.put("TEID", tree::unsigned(packet.teid.into()));
     let sequence = packet
@@ -249,7 +254,10 @@ fn header_tree(packet: &Packet) -> Value {
         .map(|number| tree::unsigned(number.into()));
     members.put_optional("N-PDU Number", number);
     if !packet.extension_headers.is_empty() {
-        let headers = packet.extension_headers.iter().map(extension_tree);
+        let headers = packet
+            .extension_headers
+            .iter()
+            .map(|header| extension_tree(&header));
         members.put("Extension Headers", Value::Array(headers.collect()));
     }
     members.finish()
@@ -261,7 +269,7 @@ fn read_header(
     value: &Value,
     reading: &mut Reading,
     message_type: MessageType,
-) -> Result<Packet, Refused> {
+) -> Result<OwnedPacket, Refused> {
     let read = reading.members(value, HEADER)?;
     let mut packet = Packet::new(
         message_type,
@@ -276,19 +284,20 @@ fn read_header(
         (reading.optional(&read, "Extension Headers", |value, reading| {
             reading.list(value, read_extension)
         })?)
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .into();
     Ok(packet)
 }
 
 /// The name of the type of `header`, which has a variant.
-fn name_of(header: &ExtensionHeader) -> &'static str {
+fn name_of(header: &ExtensionHeader<'_>) -> &'static str {
     header
         .kind()
         .name()
         .expect("a type of a variant has a name")
 }
 
-fn extension_tree(header: &ExtensionHeader) -> Value {
+fn extension_tree(header: &ExtensionHeader<'_>) -> Value {
     let mut members = Members::new();
     match header {
         ExtensionHeader::UdpPort(port) => {
@@ -334,7 +343,7 @@ fn extension_tree(header: &ExtensionHeader) -> Value {
     members.finish()
 }
 
-fn read_extension(value: &Value, reading: &mut Reading) -> Result<ExtensionHeader, Refused> {
+fn read_extension(value: &Value, reading: &mut Reading) -> Result<OwnedExtensionHeader, Refused> {
     let read = reading.members(value, EXTENSION_HEADER)?;
     let mut written = Vec::new();
     for name in EXTENSION_HEADER {
@@ -357,7 +366,10 @@ fn read_extension(value: &Value, reading: &mut Reading) -> Result<ExtensionHeade
                 return Err(reading.refuse(ErrorKind::Value, why));
             }
             let content = (reading.optional(&read, "octets", octets)?).unwrap_or_default();
-            ExtensionHeader::Other { kind, content }
+            ExtensionHeader::Other {
+                kind,
+                content: content.into(),
+            }
         }
         [name] | [name, "legacy_type"] => {
             let name = *name;
@@ -392,16 +404,16 @@ fn read_extension(value: &Value, reading: &mut Reading) -> Result<ExtensionHeade
                     ExtensionHeader::ServiceClassIndicator(number(&read, reading, name, 255)? as u8)
                 }
                 "RAN Container" => {
-                    ExtensionHeader::RanContainer(reading.member(&read, name, octets)?)
+                    ExtensionHeader::RanContainer(reading.member(&read, name, octets)?.into())
                 }
                 "Xw RAN Container" => {
-                    ExtensionHeader::XwRanContainer(reading.member(&read, name, octets)?)
+                    ExtensionHeader::XwRanContainer(reading.member(&read, name, octets)?.into())
                 }
                 "NR RAN Container" => {
-                    ExtensionHeader::NrRanContainer(reading.member(&read, name, octets)?)
+                    ExtensionHeader::NrRanContainer(reading.member(&read, name, octets)?.into())
                 }
                 "PDU Set Information Container" => ExtensionHeader::PduSetInformationContainer {
-                    content: reading.member(&read, name, octets)?,
+                    content: reading.member(&read, name, octets)?.into(),
                     legacy_type,
                 },
                 _ => return Err(one_header(reading)),
@@ -421,7 +433,7 @@ fn one_header(reading: &mut Reading) -> Refused {
     reading.refuse(ErrorKind::Value, why)
 }
 
-fn container_tree(container: &PduSessionContainer) -> Value {
+fn container_tree(container: &PduSessionContainer<'_>) -> Value {
     let mut members = Members::new();
     let put = |members: &mut Members, name, value: Option<u64>| {
         members.put_optional(name, value.map(tree::unsigned));
@@ -527,7 +539,10 @@ fn container_tree(container: &PduSessionContainer) -> Value {
     members.finish()
 }
 
-fn read_container(value: &Value, reading: &mut Reading) -> Result<PduSessionContainer, Refused> {
+fn read_container(
+    value: &Value,
+    reading: &mut Reading,
+) -> Result<OwnedPduSessionContainer, Refused> {
     let pdu_type = match value
         .as_object()
         .and_then(|object| tree::member(object, "PDU Type"))
@@ -627,10 +642,10 @@ fn read_container(value: &Value, reading: &mut Reading) -> Result<PduSessionCont
             let flags = reading.optional(&read, "New IE Flags", octets)?;
             let content = reading.optional(&read, "octets", octets)?;
             information.unknown_new_ies = match (flags, content) {
-                (Some(flags), content) => Some(Box::new(UnknownNewIes {
-                    flags,
-                    content: content.unwrap_or_default(),
-                })),
+                (Some(flags), content) => Some(UnknownNewIes {
+                    flags: flags.into(),
+                    content: content.unwrap_or_default().into(),
+                }),
                 (None, None) => None,
                 (None, Some(_)) => {
                     let why = "the octets of new IEs come after their New IE Flags";
@@ -648,7 +663,7 @@ fn read_container(value: &Value, reading: &mut Reading) -> Result<PduSessionCont
                 );
                 return Err(reading.refuse(ErrorKind::Value, why));
             }
-            Ok(PduSessionContainer::Other(content))
+            Ok(PduSessionContainer::Other(content.into()))
         }
     }
 }
@@ -916,12 +931,12 @@ mod tests {
 
     use super::*;
 
-    fn read(value: &Value) -> Result<Packet, String> {
+    fn read(value: &Value) -> Result<OwnedPacket, String> {
         tree::from_value(value).map_err(|error| error.to_string())
     }
 
     /// The tree of a message, which makes the message again.
-    fn both_ways(packet: &Packet, written: &Value) {
+    fn both_ways(packet: &Packet<'_>, written: &Value) {
         assert_eq!(&packet.to_tree(), written);
         assert_eq!(read(written).as_ref(), Ok(packet));
     }
@@ -963,7 +978,7 @@ mod tests {
                 ExtensionHeader::UdpPort(2152),
                 ExtensionHeader::Other {
                     kind: ExtensionHeaderType(0x21),
-                    content: vec![1, 2],
+                    content: vec![1, 2].into(),
                 },
             ]);
             both_ways(
@@ -1118,7 +1133,7 @@ mod tests {
                 vec![133, 0, 3, 10, 0, 0],
             ] {
                 let mut packet = Packet::echo_response(1);
-                packet.payload = payload.clone();
+                packet.payload = payload.clone().into();
                 let written = packet.to_tree();
                 assert_eq!(
                     written["ies"],

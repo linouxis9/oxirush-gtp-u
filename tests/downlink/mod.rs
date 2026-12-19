@@ -6,7 +6,7 @@
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 
 use oxirush_gtp_u::{
-    DownlinkPduSessionInformation, ExtensionHeader, Packet, PduSessionContainer, ip,
+    DownlinkPduSessionInformation, ExtensionHeader, OwnedPacket, Packet, PduSessionContainer, ip,
 };
 
 /// An N6 address of the namespace: Linux answers for it.
@@ -16,7 +16,7 @@ pub const UE6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0x18, 0, 0, 0, 0, 2);
 
 /// What the fast path leaves to the endpoint, with what each is, of a
 /// short-cut tunnel of local TEID `teid` and of another, `other`.
-pub fn left(teid: u32, other: u32) -> Vec<(&'static str, Packet<Vec<u8>>)> {
+pub fn left(teid: u32, other: u32) -> Vec<(&'static str, OwnedPacket)> {
     let inner = ip::udp(SocketAddrV4::new(N6, 9), SocketAddrV4::new(UE, 9), b"x").unwrap();
     // What `decap` reads of an ICMP Echo Reply: protocol 1, and type 0 where
     // the source port of a UDP datagram is.
@@ -129,7 +129,7 @@ pub fn left(teid: u32, other: u32) -> Vec<(&'static str, Packet<Vec<u8>>)> {
 /// What the fast path carries of the short-cut tunnel of local TEID
 /// `teid`: with a sequence number, as without, and in IPv6, an ICMPv6 Echo
 /// Request too, and the fragments of a UDP datagram, in IPv4 and in IPv6.
-pub fn carried(teid: u32) -> Vec<Packet<Vec<u8>>> {
+pub fn carried(teid: u32) -> Vec<OwnedPacket> {
     let inner = ip::udp(SocketAddrV4::new(N6, 9), SocketAddrV4::new(UE, 9), b"x").unwrap();
     let mut sequenced = Packet::downlink(teid, 9, inner.clone());
     sequenced.sequence = Some(7);
@@ -161,7 +161,7 @@ pub fn carried(teid: u32) -> Vec<Packet<Vec<u8>>> {
 /// around a packet that is ECN-capable, whose mark goes down to it (RFC
 /// 6040 §4.2), and one around a packet that is not, which it leaves to the
 /// endpoint, which drops it (`ce_on_not_ect`); in IPv4 and in IPv6.
-pub fn congested(teid: u32) -> Vec<(&'static str, bool, Packet<Vec<u8>>)> {
+pub fn congested(teid: u32) -> Vec<(&'static str, bool, OwnedPacket)> {
     let inner = |ecn: u8| {
         let mut packet = ip::udp(SocketAddrV4::new(N6, 9), SocketAddrV4::new(UE, 9), b"x").unwrap();
         packet[1] = ecn;

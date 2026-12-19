@@ -20,7 +20,7 @@ use oxirush_gtp_u::{
 
 /// Dissect `packet`, sent in UDP to port 2152, and return `fields` as
 /// tshark prints them, plus its expert info.
-fn dissect(packet: &Packet, fields: &[&str]) -> (Vec<String>, String) {
+fn dissect(packet: &Packet<'_>, fields: &[&str]) -> (Vec<String>, String) {
     let gtp = packet.encode().unwrap();
     let ip = oxirush_gtp_u::ip::udp(
         SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 2152),
@@ -203,7 +203,7 @@ fn neighbor_solicitation_and_advertisement_and_echo() {
     assert_eq!(values, ["1", "128", "0x4f58", "7"]);
 }
 
-fn check(packet: &Packet, expected: &[(&str, &str)]) {
+fn check(packet: &Packet<'_>, expected: &[(&str, &str)]) {
     let fields: Vec<&str> = expected.iter().map(|(field, _)| *field).collect();
     let (values, expert) = dissect(packet, &fields);
     assert_eq!(expert, "", "Wireshark reports a problem with {packet:?}");
@@ -281,7 +281,8 @@ fn echo_error_response() {
         InformationElement::Cause(Cause::INVALID_MESSAGE_FORMAT),
         InformationElement::Recovery(0),
     ])
-    .unwrap();
+    .unwrap()
+    .into();
     check(
         &response,
         &[
@@ -505,7 +506,8 @@ fn optional_fields_and_an_extension_header_chain() {
             number: 0x01_0203,
             legacy_type: false,
         },
-    ];
+    ]
+    .into();
     check(
         &packet,
         &[
@@ -519,7 +521,7 @@ fn optional_fields_and_an_extension_header_chain() {
         ],
     );
     // tshark 4.6 decodes the content of the legacy type only.
-    packet.extension_headers[2] = ExtensionHeader::LongPdcpPduNumber {
+    packet.extension_headers.to_mut()[2] = ExtensionHeader::LongPdcpPduNumber {
         number: 0x01_0203,
         legacy_type: true,
     };
@@ -540,9 +542,9 @@ fn optional_fields_and_an_extension_header_chain() {
 #[test]
 #[ignore = "needs tshark"]
 fn handover_and_forwarding_headers() {
-    let with = |headers: Vec<ExtensionHeader>| {
+    let with = |headers: Vec<ExtensionHeader<'static>>| {
         let mut packet = Packet::g_pdu(0x2001, vec![0x45]);
-        packet.extension_headers = headers;
+        packet.extension_headers = headers.into();
         packet
     };
     check(
@@ -567,16 +569,16 @@ fn handover_and_forwarding_headers() {
     // tshark 4.6 shows a container with the octet of the next type, here
     // the 00 that ends the chain.
     check(
-        &with(vec![ExtensionHeader::RanContainer(vec![0xaa, 0xbb])]),
+        &with(vec![ExtensionHeader::RanContainer(vec![0xaa, 0xbb].into())]),
         &[
             ("gtp.ext_hdr.next", "0x81,0x00"),
             ("gtp.ext_hdr.ran_cont", "aabb00"),
         ],
     );
     check(
-        &with(vec![ExtensionHeader::XwRanContainer(vec![
-            1, 2, 3, 4, 5, 6,
-        ])]),
+        &with(vec![ExtensionHeader::XwRanContainer(
+            vec![1, 2, 3, 4, 5, 6].into(),
+        )]),
         &[
             ("gtp.ext_hdr.next", "0x83,0x00"),
             ("gtp.ext_hdr.length", "2"),
@@ -588,7 +590,7 @@ fn handover_and_forwarding_headers() {
             ExtensionHeader::PduSessionContainer(PduSessionContainer::downlink(9)),
             // DL PDU SET INFORMATION of QFI 9 with a PDU Set Size.
             ExtensionHeader::PduSetInformationContainer {
-                content: vec![0x02, 0x24, 0, 0, 0, 1, 2, 3, 0, 0],
+                content: vec![0x02, 0x24, 0, 0, 0, 1, 2, 3, 0, 0].into(),
                 legacy_type: false,
             },
             ExtensionHeader::ServiceClassIndicator(7),
@@ -617,7 +619,7 @@ fn chains_of_every_length_with_an_unknown_header() {
         },
         ExtensionHeader::Other {
             kind: ExtensionHeaderType(0x21),
-            content: vec![0xaa, 0xbb],
+            content: vec![0xaa, 0xbb].into(),
         },
     ];
     let next = ["0x85", "0x40", "0x82", "0x21"];

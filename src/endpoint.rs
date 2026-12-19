@@ -19,7 +19,7 @@ use crate::tap::{Class, Disposition, Reason, Tap, TapStats, TappedDatagram};
 #[cfg(all(target_os = "linux", feature = "tun"))]
 use crate::tun::{Routing, TunConfig, TunPort};
 use crate::types::Teid;
-use crate::{MessageType, Packet};
+use crate::{MessageType, OwnedPacket, Packet};
 
 mod paths;
 use paths::Paths;
@@ -197,7 +197,7 @@ pub struct ReceivedPacket {
     /// A G-PDU, an End Marker or a Tunnel Status on the tunnel's local
     /// TEID, or an Error Indication by which the peer reports that it no
     /// longer knows the tunnel's remote TEID.
-    pub packet: Packet,
+    pub packet: OwnedPacket,
     /// The address it came from, IPv4 rather than IPv4-mapped. It need not
     /// be the tunnel's remote address: the TEID, or for an Error
     /// Indication its information elements, identify the tunnel.
@@ -515,11 +515,7 @@ impl Endpoint {
     ///
     /// [`BrokenPipe`](io::ErrorKind::BrokenPipe) once the endpoint is shut
     /// down.
-    pub async fn send_to<P: AsRef<[u8]>>(
-        &self,
-        packet: &Packet<P>,
-        to: SocketAddr,
-    ) -> io::Result<()> {
+    pub async fn send_to(&self, packet: &Packet<'_>, to: SocketAddr) -> io::Result<()> {
         if !self.is_running() {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
@@ -1032,7 +1028,7 @@ impl Endpoint {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         let ip = route.payload == Payload::Ip;
-        let uplink = route.uplink(payload);
+        let uplink = route.uplink(payload.as_ref());
         (self.shared.socket)
             .send_in_tunnel(&uplink, route.remote.address, ip)
             .await
@@ -1226,7 +1222,7 @@ async fn take(receiving: &Receiving, datagram: &mut [u8], from: SocketAddr, oute
     };
     #[cfg(all(target_os = "linux", feature = "tun"))]
     if let Some(port) = tun {
-        let written = port.send(packet.payload).await;
+        let written = port.send(&packet.payload).await;
         if let Err(error) = &written {
             debug!("N3 TUN {} write failed: {error}", port.name());
         }
@@ -1253,7 +1249,7 @@ async fn take(receiving: &Receiving, datagram: &mut [u8], from: SocketAddr, oute
 
 /// The tunnel that a message which the socket discarded names: that of its
 /// TEID, or the far end that an Error Indication names.
-fn named(routes: &RouteTable, packet: &Packet<&[u8]>) -> Option<LocalTunnel> {
+fn named(routes: &RouteTable, packet: &Packet<'_>) -> Option<LocalTunnel> {
     let key = match packet.message_type {
         MessageType::G_PDU | MessageType::END_MARKER | MessageType::TUNNEL_STATUS => {
             routes.session(packet.teid)
@@ -1266,6 +1262,8 @@ fn named(routes: &RouteTable, packet: &Packet<&[u8]>) -> Option<LocalTunnel> {
 
 /// Send what Linux routes into a tunnel's TUN as the tunnel's uplink
 /// G-PDUs, or as the TUN's short-cut classes them, until the TUN closes.
+/// Each packet is read behind room for the header, which is written in
+/// front of it: the packet is not copied.
 #[cfg(all(target_os = "linux", feature = "tun"))]
 async fn forward_tun(
     port: TunPort,
@@ -1273,17 +1271,19 @@ async fn forward_tun(
     routes: Arc<RouteTable>,
     key: SessionKey,
 ) {
-    let mut packet = vec![0; 65535];
+    /// More than the header of a G-PDU with its PDU Session Container.
+    const ROOM: usize = 64;
+    let mut buffer = vec![0; ROOM + 65535];
     loop {
-        let Ok(length) = port.recv(&mut packet).await else {
+        let Ok(length) = port.recv(&mut buffer[ROOM..]).await else {
             return;
         };
         let Some((route, shortcut)) = routes.uplink(key) else {
             return;
         };
-        let packet = &packet[..length];
-        let (uplink, to) = match shortcut {
-            None => (route.uplink(packet), route.remote.address),
+        let packet = &buffer[ROOM..ROOM + length];
+        let (teid, qfi, to) = match shortcut {
+            None => (route.remote.teid, route.qfi, route.remote.address),
             Some(shortcut) => {
                 let Some(sent) = routes::shortcut_uplink(&shortcut, route.payload, packet) else {
                     (socket.counters().tun_uplink_discards).fetch_add(1, Ordering::Relaxed);
@@ -1292,8 +1292,21 @@ async fn forward_tun(
                 sent
             }
         };
-        let ip = route.payload == Payload::Ip;
-        if let Err(error) = socket.send_in_tunnel(&uplink, to, ip).await {
+        // A frame or an unstructured payload has no ECN field: its G-PDU is
+        // Not-ECT.
+        let ecn = match route.payload {
+            Payload::Ip => crate::datagram::ecn_of(packet),
+            _ => 0,
+        };
+        let header = routes::uplink(teid, qfi, &[]).encode_header(length, &mut buffer[..ROOM]);
+        let sent = match header {
+            Ok(header) => {
+                let datagram = &buffer[ROOM - header..ROOM + length];
+                socket.send_marked(datagram, ecn, to).await
+            }
+            Err(error) => Err(io::Error::new(io::ErrorKind::InvalidInput, error)),
+        };
+        if let Err(error) = sent {
             debug!("N3 TUN {} uplink failed: {error}", port.name());
         }
     }

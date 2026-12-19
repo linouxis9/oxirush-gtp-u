@@ -4,10 +4,12 @@ use std::fmt;
 use std::net::IpAddr;
 
 use crate::error::truncated;
-use crate::types::{Octets, Teid};
+use crate::extension::EncodeBuffer;
+use crate::octets::Octets;
+use crate::types::Teid;
 use crate::{
-    Error, ExtensionHeader, ExtensionHeaderType, InformationElement, MAX_EXTENSION_HEADERS,
-    MessageType, Part, PduSessionContainer,
+    Error, ExtensionHeader, ExtensionHeaderType, ExtensionHeaders, InformationElement, MessageType,
+    Part, PduSessionContainer,
 };
 
 #[cfg(feature = "tree")]
@@ -23,25 +25,29 @@ const OPTIONAL_LEN: usize = 4;
 
 /// A GTP-U message: the header, its extension headers and the payload.
 ///
+/// A decoded message borrows the datagram: its payload and its extension
+/// headers stay there, and decoding copies and allocates nothing.
+/// [`into_owned`](Packet::into_owned) copies them into an [`OwnedPacket`],
+/// which a program keeps, sends to another task or stores, without a
+/// lifetime. The constructors take a payload that is borrowed (`&[u8]`) or
+/// owned (`Vec<u8>`) alike.
+///
 /// Decoding what [`encode`](Packet::encode) produced gives back the same
 /// value, and so does encoding and decoding again what
 /// [`decode`](Packet::decode) produced. The bytes of a re-encoded message can
 /// differ from those received where the specs leave room: spare bits,
-/// fields whose flag is clear (not interpreted, TS 29.281 §5.1), padding,
-/// and fields of the PDU Session Information that later releases add.
-///
-/// `P` defaults to an owned `Vec<u8>`. Constructors also accept slices and
-/// other byte buffers implementing `AsRef<[u8]>`. Borrowed decoding keeps the
-/// payload in the original datagram; the extension headers are owned.
+/// fields whose flag is clear (not interpreted, TS 29.281 §5.1), and, in
+/// extension headers that a program changed, padding and fields of the PDU
+/// Session Information that later releases add.
 ///
 /// ```
 /// use oxirush_gtp_u::{MessageType, Packet};
 ///
 /// # fn main() -> Result<(), oxirush_gtp_u::Error> {
-/// let packet = Packet::uplink(0x1234_5678, 9, b"an IP packet".to_vec());
-/// let bytes = packet.encode()?;
+/// let packet = Packet::uplink(0x1234_5678, 9, b"an IP packet");
+/// let octets = packet.encode()?;
 ///
-/// let decoded = Packet::decode(&bytes)?;
+/// let decoded = Packet::decode(&octets)?;
 /// assert_eq!(decoded, packet);
 /// assert_eq!(decoded.message_type, MessageType::G_PDU);
 /// assert_eq!(decoded.teid, 0x1234_5678);
@@ -56,7 +62,7 @@ const OPTIONAL_LEN: usize = 4;
 ///
 /// ```
 /// # use oxirush_gtp_u::Packet;
-/// let packet = Packet::g_pdu(0x1001, [0x45, 0, 0, 0x1c]);
+/// let packet = Packet::g_pdu(0x1001, vec![0x45, 0, 0, 0x1c]);
 /// assert_eq!(
 ///     format!("{packet:?}"),
 ///     "Packet { message_type: G-PDU (255), teid: 0x00001001, sequence: None, \
@@ -65,7 +71,7 @@ const OPTIONAL_LEN: usize = 4;
 /// ```
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct Packet<P = Vec<u8>> {
+pub struct Packet<'a> {
     /// Message type, such as [`MessageType::G_PDU`] or
     /// [`MessageType::ECHO_REQUEST`].
     pub message_type: MessageType,
@@ -77,13 +83,31 @@ pub struct Packet<P = Vec<u8>> {
     /// N-PDU Number (PN flag).
     pub n_pdu_number: Option<u8>,
     /// Extension headers, in order (E flag).
-    pub extension_headers: Vec<ExtensionHeader>,
+    pub extension_headers: ExtensionHeaders<'a>,
     /// The T-PDU of a G-PDU, or the information elements of a signalling
     /// message (see [`information_elements`](Packet::information_elements)).
-    pub payload: P,
+    pub payload: Octets<'a>,
 }
 
-impl<P: AsRef<[u8]>> fmt::Debug for Packet<P> {
+/// A GTP-U message that owns its payload and its extension headers: what
+/// [`Packet::into_owned`] gives, and what the endpoint hands over.
+///
+/// ```
+/// use oxirush_gtp_u::{OwnedPacket, Packet};
+///
+/// // It goes to another thread or task, and into a channel
+/// fn keep<T: Send + 'static>(_: T) {}
+/// let octets = Packet::uplink(0x1001, 9, vec![0x45]).encode()?;
+/// let packet: OwnedPacket = Packet::decode(&octets)?.into_owned();
+/// keep(packet.clone());
+/// let (sender, receiver) = std::sync::mpsc::channel::<OwnedPacket>();
+/// std::thread::spawn(move || sender.send(packet).unwrap());
+/// assert_eq!(receiver.recv().unwrap().qfi(), Some(9));
+/// # Ok::<(), oxirush_gtp_u::Error>(())
+/// ```
+pub type OwnedPacket = Packet<'static>;
+
+impl fmt::Debug for Packet<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Packet")
             .field("message_type", &self.message_type)
@@ -91,12 +115,12 @@ impl<P: AsRef<[u8]>> fmt::Debug for Packet<P> {
             .field("sequence", &self.sequence)
             .field("n_pdu_number", &self.n_pdu_number)
             .field("extension_headers", &self.extension_headers)
-            .field("payload", &Octets(self.payload.as_ref()))
+            .field("payload", &self.payload)
             .finish()
     }
 }
 
-impl<P: AsRef<[u8]>> Packet<P> {
+impl<'a> Packet<'a> {
     /// A message without optional header fields.
     ///
     /// ```
@@ -104,20 +128,21 @@ impl<P: AsRef<[u8]>> Packet<P> {
     ///
     /// // A G-PDU of the tunnel 0x1001: the flags of version 1, its type, the
     /// // length of what follows the TEID, the TEID, then the IP packet
-    /// let packet = Packet::new(MessageType::G_PDU, 0x1001, b"an IP packet".as_slice());
+    /// let packet = Packet::new(MessageType::G_PDU, 0x1001, b"an IP packet");
     /// let octets = packet.encode()?;
     /// assert_eq!(octets[..8], [0x30, 0xff, 0x00, 0x0c, 0x00, 0x00, 0x10, 0x01]);
     /// assert_eq!(&octets[8..], b"an IP packet");
     /// # Ok::<(), oxirush_gtp_u::Error>(())
     /// ```
-    pub fn new(message_type: MessageType, teid: u32, payload: P) -> Self {
+    #[inline]
+    pub fn new(message_type: MessageType, teid: u32, payload: impl Into<Octets<'a>>) -> Self {
         Self {
             message_type,
             teid,
             sequence: None,
             n_pdu_number: None,
-            extension_headers: Vec::new(),
-            payload,
+            extension_headers: ExtensionHeaders::new(),
+            payload: payload.into(),
         }
     }
 
@@ -127,11 +152,12 @@ impl<P: AsRef<[u8]>> Packet<P> {
     /// use oxirush_gtp_u::Packet;
     ///
     /// // The header of eight octets, with the TEID, then the IP packet
-    /// let bytes = Packet::g_pdu(0x1234_5678, b"an IP packet".as_slice()).encode()?;
-    /// assert_eq!(bytes[..8], [0x30, 0xff, 0x00, 0x0c, 0x12, 0x34, 0x56, 0x78]);
+    /// let octets = Packet::g_pdu(0x1234_5678, b"an IP packet").encode()?;
+    /// assert_eq!(octets[..8], [0x30, 0xff, 0x00, 0x0c, 0x12, 0x34, 0x56, 0x78]);
     /// # Ok::<(), oxirush_gtp_u::Error>(())
     /// ```
-    pub fn g_pdu(teid: u32, payload: P) -> Self {
+    #[inline]
+    pub fn g_pdu(teid: u32, payload: impl Into<Octets<'a>>) -> Self {
         Self::new(MessageType::G_PDU, teid, payload)
     }
 
@@ -143,14 +169,15 @@ impl<P: AsRef<[u8]>> Packet<P> {
     ///
     /// // The header, the sequence number and the next extension header type, then
     /// // the PDU Session Container of QFI 9 and the IP packet
-    /// let uplink = Packet::uplink(0x1234_5678, 9, b"an IP packet".as_slice());
-    /// let bytes = uplink.encode()?;
-    /// assert_eq!(bytes[..8], [0x34, 0xff, 0x00, 0x14, 0x12, 0x34, 0x56, 0x78]);
-    /// assert_eq!(bytes[8..16], [0x00, 0x00, 0x00, 0x85, 0x01, 0x10, 0x09, 0x00]);
+    /// let uplink = Packet::uplink(0x1234_5678, 9, b"an IP packet");
+    /// let octets = uplink.encode()?;
+    /// assert_eq!(octets[..8], [0x34, 0xff, 0x00, 0x14, 0x12, 0x34, 0x56, 0x78]);
+    /// assert_eq!(octets[8..16], [0x00, 0x00, 0x00, 0x85, 0x01, 0x10, 0x09, 0x00]);
     /// assert_eq!(uplink.qfi(), Some(9));
     /// # Ok::<(), oxirush_gtp_u::Error>(())
     /// ```
-    pub fn uplink(teid: u32, qfi: u8, payload: P) -> Self {
+    #[inline]
+    pub fn uplink(teid: u32, qfi: u8, payload: impl Into<Octets<'a>>) -> Self {
         Self::g_pdu(teid, payload).with_pdu_session_container(PduSessionContainer::uplink(qfi))
     }
 
@@ -160,37 +187,40 @@ impl<P: AsRef<[u8]>> Packet<P> {
     /// ```
     /// use oxirush_gtp_u::{Packet, PduSessionContainer};
     ///
-    /// let downlink = Packet::decode(&Packet::downlink(0x2001, 9, vec![0x45]).encode()?)?;
+    /// let octets = Packet::downlink(0x2001, 9, vec![0x45]).encode()?;
+    /// let downlink = Packet::decode(&octets)?;
     /// let container = downlink.pdu_session_container();
     /// assert!(matches!(container, Some(PduSessionContainer::Downlink(_))));
     /// assert_eq!(downlink.qfi(), Some(9));
     /// # Ok::<(), oxirush_gtp_u::Error>(())
     /// ```
-    pub fn downlink(teid: u32, qfi: u8, payload: P) -> Self {
+    #[inline]
+    pub fn downlink(teid: u32, qfi: u8, payload: impl Into<Octets<'a>>) -> Self {
         Self::g_pdu(teid, payload).with_pdu_session_container(PduSessionContainer::downlink(qfi))
     }
 
     /// This message with `container` after its extension headers: a G-PDU
     /// whose PDU Session Information has more than a QFI.
-    pub fn with_pdu_session_container(mut self, container: PduSessionContainer) -> Self {
+    #[inline]
+    pub fn with_pdu_session_container(mut self, container: PduSessionContainer<'a>) -> Self {
         self.extension_headers
             .push(ExtensionHeader::PduSessionContainer(container));
         self
     }
 
     /// The PDU Session Container, if the message has one.
-    pub fn pdu_session_container(&self) -> Option<&PduSessionContainer> {
-        self.extension_headers
-            .iter()
-            .find_map(|header| match header {
-                ExtensionHeader::PduSessionContainer(container) => Some(container),
-                _ => None,
-            })
+    #[inline]
+    pub fn pdu_session_container(&self) -> Option<PduSessionContainer<'_>> {
+        self.extension_headers.pdu_session_container()
     }
 
-    /// The PDU Session Container, if the message has one, to change it.
-    pub fn pdu_session_container_mut(&mut self) -> Option<&mut PduSessionContainer> {
+    /// The PDU Session Container, if the message has one, to change it. The
+    /// extension headers of a decoded message become a list first, as
+    /// [`ExtensionHeaders::to_mut`] makes it.
+    pub fn pdu_session_container_mut(&mut self) -> Option<&mut PduSessionContainer<'a>> {
+        self.pdu_session_container()?;
         self.extension_headers
+            .to_mut()
             .iter_mut()
             .find_map(|header| match header {
                 ExtensionHeader::PduSessionContainer(container) => Some(container),
@@ -199,9 +229,9 @@ impl<P: AsRef<[u8]>> Packet<P> {
     }
 
     /// The QoS Flow Identifier of the PDU Session Container, if any.
+    #[inline]
     pub fn qfi(&self) -> Option<u8> {
-        self.pdu_session_container()
-            .and_then(PduSessionContainer::qfi)
+        self.extension_headers.qfi()
     }
 
     /// Give the PDU Session Container QoS flow `qfi` and return the former
@@ -221,20 +251,126 @@ impl<P: AsRef<[u8]>> Packet<P> {
     /// assert_eq!(Packet::g_pdu(0x1234_5678, vec![0x45]).set_qfi(5), None);
     /// ```
     pub fn set_qfi(&mut self, qfi: u8) -> Option<u8> {
+        self.qfi()?;
         self.pdu_session_container_mut()?.set_qfi(qfi)
+    }
+
+    /// Decode one GTP-U message, the whole payload of a UDP datagram. The
+    /// message borrows the datagram: nothing is copied or allocated.
+    ///
+    /// ```
+    /// use oxirush_gtp_u::{Error, Packet};
+    ///
+    /// let octets = Packet::uplink(0x1234_5678, 9, b"an IP packet").encode()?;
+    /// let packet = Packet::decode(&octets)?;
+    /// assert_eq!((packet.teid, packet.qfi()), (0x1234_5678, Some(9)));
+    /// assert_eq!(packet.payload, &octets[16..]);
+    ///
+    /// // A datagram cut short in its header
+    /// assert!(Packet::decode(&octets[..6]).is_err());
+    /// # Ok::<(), Error>(())
+    /// ```
+    ///
+    /// The extension headers are checked as they are read: a chain of more
+    /// than [`MAX_EXTENSION_HEADERS`](crate::MAX_EXTENSION_HEADERS) headers
+    /// is refused where it exceeds it.
+    #[inline]
+    pub fn decode(datagram: &'a [u8]) -> Result<Self, Error> {
+        let Some((header, rest)) = datagram.split_first_chunk::<MANDATORY_LEN>() else {
+            return Err(truncated(Part::Header, MANDATORY_LEN, datagram));
+        };
+        let flags = header[0];
+        // Version 1 and protocol type 1; the spare bit is not evaluated.
+        if flags & 0xf0 != VERSION_1_GTP {
+            return Err(Error::UnsupportedVersion(flags));
+        }
+        let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
+        if rest.len() < length {
+            return Err(truncated(Part::Message, length, rest));
+        }
+        if rest.len() > length {
+            return Err(Error::InvalidLength {
+                what: Part::Message,
+                length,
+                expected: rest.len(),
+            });
+        }
+        let message_type = MessageType(header[1]);
+        let teid = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+        let (mut sequence, mut n_pdu_number, mut next) = (None, None, 0);
+        let mut rest = rest;
+        if flags & (E | S | PN) != 0 {
+            let Some((optional, after)) = rest.split_first_chunk::<OPTIONAL_LEN>() else {
+                return Err(truncated(Part::OptionalHeader, OPTIONAL_LEN, rest));
+            };
+            rest = after;
+            if flags & S != 0 {
+                sequence = Some(u16::from_be_bytes([optional[0], optional[1]]));
+            }
+            if flags & PN != 0 {
+                n_pdu_number = Some(optional[2]);
+            }
+            if flags & E != 0 {
+                next = optional[3];
+            }
+        }
+        let (extension_headers, payload) = ExtensionHeaders::decode(next, rest)?;
+        Ok(Packet {
+            message_type,
+            teid,
+            sequence,
+            n_pdu_number,
+            extension_headers,
+            payload: Octets::borrowed(payload),
+        })
+    }
+
+    /// The message with its payload and its extension headers copied, so
+    /// that it outlives the datagram that it was decoded from.
+    ///
+    /// ```
+    /// use oxirush_gtp_u::{OwnedPacket, Packet};
+    ///
+    /// // One receive buffer, used again for each datagram; the G-PDUs of QoS
+    /// // flow 5 are kept
+    /// let datagrams = [Packet::uplink(1, 5, vec![1]), Packet::uplink(1, 9, vec![2])]
+    ///     .map(|packet| packet.encode().unwrap());
+    /// let mut buffer = [0; 2048];
+    /// let mut kept: Vec<OwnedPacket> = Vec::new();
+    /// for datagram in &datagrams {
+    ///     buffer[..datagram.len()].copy_from_slice(datagram); // as recv_from writes it
+    ///     let packet = Packet::decode(&buffer[..datagram.len()])?;
+    ///     if packet.qfi() == Some(5) {
+    ///         kept.push(packet.into_owned());
+    ///     }
+    /// }
+    /// assert_eq!(kept.len(), 1);
+    /// assert_eq!(kept[0].payload, [1].as_slice());
+    /// # Ok::<(), oxirush_gtp_u::Error>(())
+    /// ```
+    #[inline]
+    pub fn into_owned(self) -> OwnedPacket {
+        Packet {
+            message_type: self.message_type,
+            teid: self.teid,
+            sequence: self.sequence,
+            n_pdu_number: self.n_pdu_number,
+            extension_headers: self.extension_headers.into_owned(),
+            payload: self.payload.into_owned(),
+        }
     }
 }
 
-impl Packet {
+impl Packet<'static> {
     /// An Echo Request. Echo messages always carry a sequence number.
     ///
     /// ```
     /// use oxirush_gtp_u::{MessageType, Packet};
     ///
     /// // TEID 0, the S flag and the sequence number, and no information element
-    /// let bytes = Packet::echo_request(7).encode()?;
-    /// assert_eq!(bytes, [0x32, 0x01, 0x00, 0x04, 0, 0, 0, 0, 0x00, 0x07, 0, 0]);
-    /// assert_eq!(Packet::decode(&bytes)?.message_type, MessageType::ECHO_REQUEST);
+    /// let octets = Packet::echo_request(7).encode()?;
+    /// assert_eq!(octets, [0x32, 0x01, 0x00, 0x04, 0, 0, 0, 0, 0x00, 0x07, 0, 0]);
+    /// assert_eq!(Packet::decode(&octets)?.message_type, MessageType::ECHO_REQUEST);
     /// # Ok::<(), oxirush_gtp_u::Error>(())
     /// ```
     pub fn echo_request(sequence: u16) -> Self {
@@ -289,9 +425,9 @@ impl Packet {
     /// ```
     /// use oxirush_gtp_u::{MessageType, Packet};
     ///
-    /// let bytes = Packet::end_marker(0x2001).encode()?;
-    /// assert_eq!(bytes, [0x30, 0xfe, 0x00, 0x00, 0x00, 0x00, 0x20, 0x01]);
-    /// assert_eq!(Packet::decode(&bytes)?.message_type, MessageType::END_MARKER);
+    /// let octets = Packet::end_marker(0x2001).encode()?;
+    /// assert_eq!(octets, [0x30, 0xfe, 0x00, 0x00, 0x00, 0x00, 0x20, 0x01]);
+    /// assert_eq!(Packet::decode(&octets)?.message_type, MessageType::END_MARKER);
     /// # Ok::<(), oxirush_gtp_u::Error>(())
     /// ```
     pub fn end_marker(teid: u32) -> Self {
@@ -311,7 +447,9 @@ impl Packet {
         packet.sequence = Some(sequence);
         packet
     }
+}
 
+impl Packet<'_> {
     /// Make `elements` the payload, as the content of a signalling message,
     /// which [`information_elements`](Packet::information_elements) reads.
     /// A G-PDU has none: [`Error::NoInformationElements`]. On an error the
@@ -323,147 +461,10 @@ impl Packet {
         if self.message_type == MessageType::G_PDU {
             return Err(Error::NoInformationElements(self.message_type));
         }
-        self.payload = InformationElement::encode_all(elements)?;
+        self.payload = InformationElement::encode_all(elements)?.into();
         Ok(())
     }
 
-    /// Decode one GTP-U message, the whole payload of a UDP datagram.
-    ///
-    /// ```
-    /// use oxirush_gtp_u::{Error, Packet};
-    ///
-    /// let bytes = Packet::uplink(0x1234_5678, 9, b"an IP packet".to_vec()).encode()?;
-    /// let packet = Packet::decode(&bytes)?;
-    /// assert_eq!((packet.teid, packet.qfi()), (0x1234_5678, Some(9)));
-    /// assert_eq!(packet.payload, b"an IP packet");
-    ///
-    /// // A datagram cut short in its header
-    /// assert!(Packet::decode(&bytes[..6]).is_err());
-    /// # Ok::<(), Error>(())
-    /// ```
-    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        decode(bytes, <[u8]>::to_vec)
-    }
-
-    /// Decode a message while borrowing its payload from the input datagram.
-    /// The payload is copied only when [`into_owned`](Packet::into_owned) is
-    /// called.
-    ///
-    /// The extension headers are owned. A chain of more than
-    /// [`MAX_EXTENSION_HEADERS`] headers is refused where it exceeds it.
-    ///
-    /// ```
-    /// use oxirush_gtp_u::Packet;
-    ///
-    /// // The payload is a slice of the datagram
-    /// let bytes = Packet::uplink(0x1234_5678, 9, b"an IP packet".as_slice()).encode()?;
-    /// let packet = Packet::decode_borrowed(&bytes)?;
-    /// assert_eq!(packet.payload, &bytes[16..]);
-    /// # Ok::<(), oxirush_gtp_u::Error>(())
-    /// ```
-    pub fn decode_borrowed(bytes: &[u8]) -> Result<Packet<&[u8]>, Error> {
-        decode(bytes, |payload| payload)
-    }
-}
-
-/// Decode a message, whose payload `payload` makes of its octets in the
-/// datagram.
-#[inline]
-fn decode<'a, P>(bytes: &'a [u8], payload: impl Fn(&'a [u8]) -> P) -> Result<Packet<P>, Error> {
-    let Some((header, rest)) = bytes.split_first_chunk::<MANDATORY_LEN>() else {
-        return Err(truncated(Part::Header, MANDATORY_LEN, bytes));
-    };
-    let flags = header[0];
-    // Version 1 and protocol type 1; the spare bit is not evaluated.
-    if flags & 0xf0 != VERSION_1_GTP {
-        return Err(Error::UnsupportedVersion(flags));
-    }
-    let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
-    if rest.len() < length {
-        return Err(truncated(Part::Message, length, rest));
-    }
-    if rest.len() > length {
-        return Err(Error::InvalidLength {
-            what: Part::Message,
-            length,
-            expected: rest.len(),
-        });
-    }
-    let message_type = MessageType(header[1]);
-    let teid = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
-    let (mut sequence, mut n_pdu_number, mut next) = (None, None, 0);
-    let mut rest = rest;
-    if flags & (E | S | PN) != 0 {
-        let Some((optional, after)) = rest.split_first_chunk::<OPTIONAL_LEN>() else {
-            return Err(truncated(Part::OptionalHeader, OPTIONAL_LEN, rest));
-        };
-        rest = after;
-        if flags & S != 0 {
-            sequence = Some(u16::from_be_bytes([optional[0], optional[1]]));
-        }
-        if flags & PN != 0 {
-            n_pdu_number = Some(optional[2]);
-        }
-        if flags & E != 0 {
-            next = optional[3];
-        }
-    }
-    let mut extension_headers = Vec::new();
-    while next != 0 {
-        if extension_headers.len() == MAX_EXTENSION_HEADERS {
-            return Err(TOO_MANY);
-        }
-        let (content, following, after) = extension_header(rest)?;
-        extension_headers.push(ExtensionHeader::decode(next, content)?);
-        (next, rest) = (following, after);
-    }
-    Ok(Packet {
-        message_type,
-        teid,
-        sequence,
-        n_pdu_number,
-        extension_headers,
-        payload: payload(rest),
-    })
-}
-
-/// The extension header at the start of `rest`: its content, between the
-/// length and the type of the next header, that type, and what follows.
-#[inline]
-fn extension_header(rest: &[u8]) -> Result<(&[u8], u8, &[u8]), Error> {
-    let Some(&units) = rest.first() else {
-        return Err(truncated(Part::ExtensionHeader, 4, rest));
-    };
-    let size = usize::from(units) * 4;
-    if size == 0 {
-        return Err(Error::InvalidLength {
-            what: Part::ExtensionHeader,
-            length: 0,
-            expected: 4,
-        });
-    }
-    let Some((header, after)) = rest.split_at_checked(size) else {
-        return Err(truncated(Part::ExtensionHeader, size, rest));
-    };
-    Ok((&header[1..size - 1], header[size - 1], after))
-}
-
-impl Packet<&[u8]> {
-    /// Copy the borrowed payload into an owned message, moving its extension
-    /// headers without cloning them.
-    pub fn into_owned(self) -> Packet {
-        Packet {
-            message_type: self.message_type,
-            teid: self.teid,
-            sequence: self.sequence,
-            n_pdu_number: self.n_pdu_number,
-            extension_headers: self.extension_headers,
-            payload: self.payload.to_vec(),
-        }
-    }
-}
-
-impl<P: AsRef<[u8]>> Packet<P> {
     /// Decode the payload as information elements, the content of every
     /// message type except G-PDU, for which it is
     /// [`Error::NoInformationElements`].
@@ -481,19 +482,19 @@ impl<P: AsRef<[u8]>> Packet<P> {
         if self.message_type == MessageType::G_PDU {
             return Err(Error::NoInformationElements(self.message_type));
         }
-        InformationElement::decode_all(self.payload.as_ref())
+        InformationElement::decode_all(&self.payload)
     }
 
-    /// Encode the message.
+    /// Encode the message into a new buffer.
     ///
     /// ```
     /// use oxirush_gtp_u::Packet;
     ///
     /// // A G-PDU without extension header: the flags, the type, the length
     /// // of what follows the TEID, the TEID, then the payload
-    /// let bytes = Packet::g_pdu(0x1001, b"an IP packet".as_slice()).encode()?;
-    /// assert_eq!(bytes[..8], [0x30, 0xff, 0x00, 0x0c, 0x00, 0x00, 0x10, 0x01]);
-    /// assert_eq!(&bytes[8..], b"an IP packet");
+    /// let octets = Packet::g_pdu(0x1001, b"an IP packet").encode()?;
+    /// assert_eq!(octets[..8], [0x30, 0xff, 0x00, 0x0c, 0x00, 0x00, 0x10, 0x01]);
+    /// assert_eq!(&octets[8..], b"an IP packet");
     /// # Ok::<(), oxirush_gtp_u::Error>(())
     /// ```
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
@@ -502,39 +503,32 @@ impl<P: AsRef<[u8]>> Packet<P> {
         Ok(out)
     }
 
-    /// Validated wire length, including the mandatory header. No output is allocated.
+    /// The length of the encoded message, after the checks of the encoder,
+    /// which writes nothing for it.
     pub fn encoded_len(&self) -> Result<usize, Error> {
-        self.encoded_len_for_payload(self.payload.as_ref().len())
+        let header = self.header_len()?;
+        length_field(header, self.payload.len())?;
+        Ok(header + self.payload.len())
     }
 
-    fn encoded_len_for_payload(&self, payload_length: usize) -> Result<usize, Error> {
-        if self.extension_headers.len() > MAX_EXTENSION_HEADERS {
-            return Err(TOO_MANY);
-        }
+    /// The length of the header, extension headers included: the octets
+    /// that [`encode_header`](Packet::encode_header) writes in front of the
+    /// payload.
+    #[inline]
+    pub fn header_len(&self) -> Result<usize, Error> {
         let optional = self.sequence.is_some()
             || self.n_pdu_number.is_some()
-            || !self.extension_headers.is_empty();
-        // What the Length field counts. A sum that a `usize` cannot hold is
-        // reported as the largest one.
-        let mut length = payload_length;
-        if optional {
-            length = length.saturating_add(OPTIONAL_LEN);
-        }
-        for header in &self.extension_headers {
-            length = length.saturating_add(header.encoded_len()?);
-        }
-        if length > usize::from(u16::MAX) {
-            return Err(Error::OutOfRange {
-                what: Part::Length,
-                value: length as u64,
-                max: u64::from(u16::MAX),
-            });
-        }
-        Ok(MANDATORY_LEN + length)
+            || self.extension_headers.first_kind() != 0;
+        let fixed = if optional {
+            MANDATORY_LEN + OPTIONAL_LEN
+        } else {
+            MANDATORY_LEN
+        };
+        Ok(fixed + self.extension_headers.encoded_len()?)
     }
 
-    /// Append the message to a reusable buffer. On validation error its contents
-    /// and capacity remain unchanged. Call `clear()` first to replace old output.
+    /// Append the message to `out`, a buffer that is used again. On an
+    /// error `out` keeps the octets that it had: none of the message stays.
     ///
     /// ```
     /// use oxirush_gtp_u::Packet;
@@ -549,12 +543,62 @@ impl<P: AsRef<[u8]>> Packet<P> {
     /// # Ok::<(), oxirush_gtp_u::Error>(())
     /// ```
     pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), Error> {
-        let payload = self.payload.as_ref();
-        let length = self.encoded_len_for_payload(payload.len())?;
-        out.reserve(length);
-        let start = out.len();
+        let header = self.header_len()?;
+        let length = length_field(header, self.payload.len())?;
+        out.reserve(header + self.payload.len());
+        self.write_header(length, out).expect(CHECKED);
+        out.extend_from_slice(&self.payload);
+        Ok(())
+    }
+
+    /// Write the header of a message whose payload of `payload_len` octets
+    /// follows `headroom`, at the end of `headroom`, and return its length:
+    /// the message starts that many octets before the end of `headroom`.
+    /// The payload is neither read nor copied, so `self.payload` may be
+    /// empty: a message built once for a tunnel writes the header of each
+    /// of its G-PDUs.
+    ///
+    /// ```
+    /// use oxirush_gtp_u::Packet;
+    ///
+    /// // The IP packet is read into the buffer after 16 octets of room,
+    /// // and the header of the tunnel's G-PDUs written in front of it
+    /// const ROOM: usize = 16;
+    /// let header = Packet::uplink(0x1234_5678, 9, &[][..]);
+    /// let mut buffer = [0; 2048];
+    /// let ip = b"an IP packet";
+    /// buffer[ROOM..ROOM + ip.len()].copy_from_slice(ip); // as a read from a TUN writes it
+    /// let length = header.encode_header(ip.len(), &mut buffer[..ROOM])?;
+    /// let datagram = &buffer[ROOM - length..ROOM + ip.len()];
+    /// assert_eq!(datagram, Packet::uplink(0x1234_5678, 9, ip.as_slice()).encode()?);
+    /// # Ok::<(), oxirush_gtp_u::Error>(())
+    /// ```
+    ///
+    /// A `headroom` shorter than the header is [`Error::NoRoom`], and
+    /// nothing is written.
+    pub fn encode_header(&self, payload_len: usize, headroom: &mut [u8]) -> Result<usize, Error> {
+        let header = self.header_len()?;
+        let length = length_field(header, payload_len)?;
+        let Some(at) = headroom.len().checked_sub(header) else {
+            return Err(Error::NoRoom {
+                needed: header,
+                available: headroom.len(),
+            });
+        };
+        let mut out = Slice {
+            octets: &mut headroom[at..],
+            at: 0,
+        };
+        self.write_header(length, &mut out).expect(CHECKED);
+        Ok(header)
+    }
+
+    /// Append the header, with `length` in its Length field.
+    #[inline]
+    fn write_header(&self, length: u16, out: &mut impl EncodeBuffer) -> Result<(), Error> {
+        let first = self.extension_headers.first_kind();
         let mut flags = VERSION_1_GTP;
-        if !self.extension_headers.is_empty() {
+        if first != 0 {
             flags |= E;
         }
         if self.sequence.is_some() {
@@ -563,32 +607,75 @@ impl<P: AsRef<[u8]>> Packet<P> {
         if self.n_pdu_number.is_some() {
             flags |= PN;
         }
-        out.extend_from_slice(&[flags, self.message_type.0, 0, 0]);
-        out.extend_from_slice(&self.teid.to_be_bytes());
+        let [high, low] = length.to_be_bytes();
+        let [t0, t1, t2, t3] = self.teid.to_be_bytes();
+        let [s0, s1] = self.sequence.unwrap_or(0).to_be_bytes();
+        let n_pdu_number = self.n_pdu_number.unwrap_or(0);
+        let fixed = [
+            flags,
+            self.message_type.0,
+            high,
+            low,
+            t0,
+            t1,
+            t2,
+            t3,
+            s0,
+            s1,
+            n_pdu_number,
+            first,
+        ];
         if flags & (E | S | PN) != 0 {
-            out.extend_from_slice(&self.sequence.unwrap_or(0).to_be_bytes());
-            out.push(self.n_pdu_number.unwrap_or(0));
-            out.push(self.extension_headers.first().map_or(0, kind));
+            out.extend_from_slice(&fixed);
+        } else {
+            out.extend_from_slice(&fixed[..MANDATORY_LEN]);
         }
-        for (index, header) in self.extension_headers.iter().enumerate() {
-            let next = self.extension_headers.get(index + 1).map_or(0, kind);
-            header.encode(next, out)?;
-        }
-        out.extend_from_slice(payload);
-        let length = (length - MANDATORY_LEN) as u16;
-        out[start + 2..start + 4].copy_from_slice(&length.to_be_bytes());
-        Ok(())
+        self.extension_headers.encode(out)
     }
 }
 
-const TOO_MANY: Error = Error::TooManyExtensionHeaders {
-    max: MAX_EXTENSION_HEADERS,
-};
+/// Why a header that [`Packet::header_len`] measured is written.
+const CHECKED: &str = "header_len ran the checks of the header";
 
-/// The type of an extension header, as the octet that names it to the
-/// header before it.
-fn kind(header: &ExtensionHeader) -> u8 {
-    header.kind().0
+/// The Length field of a message whose header is `header` octets long and
+/// whose payload is `payload` octets long: what follows the mandatory
+/// header.
+#[inline]
+fn length_field(header: usize, payload: usize) -> Result<u16, Error> {
+    // A sum that a `usize` cannot hold is reported as the largest one.
+    let length = (header - MANDATORY_LEN).saturating_add(payload);
+    u16::try_from(length).map_err(|_| Error::OutOfRange {
+        what: Part::Length,
+        value: length as u64,
+        max: u64::from(u16::MAX),
+    })
+}
+
+/// A header written into a slice of exactly its length.
+struct Slice<'a> {
+    octets: &'a mut [u8],
+    at: usize,
+}
+
+impl EncodeBuffer for Slice<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.at
+    }
+    #[inline]
+    fn push(&mut self, byte: u8) {
+        self.octets[self.at] = byte;
+        self.at += 1;
+    }
+    #[inline]
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        self.octets[self.at..self.at + bytes.len()].copy_from_slice(bytes);
+        self.at += bytes.len();
+    }
+    #[inline]
+    fn set(&mut self, index: usize, byte: u8) {
+        self.octets[index] = byte;
+    }
 }
 
 #[cfg(test)]
@@ -640,7 +727,7 @@ mod tests {
             assert_eq!(packet.qfi(), Some(7));
             assert_eq!(
                 packet.pdu_session_container().unwrap(),
-                &PduSessionContainer::Uplink({
+                PduSessionContainer::Uplink({
                     let mut information = UplinkPduSessionInformation::new(7);
                     information.ul_qfi_sequence_number = Some(3);
                     information
@@ -651,7 +738,7 @@ mod tests {
             let mut plain = Packet::g_pdu(1, vec![0x45]);
             assert_eq!(plain.set_qfi(5), None);
             assert_eq!(plain, Packet::g_pdu(1, vec![0x45]));
-            let mut other = PduSessionContainer::Other(vec![0x20, 0]);
+            let mut other = PduSessionContainer::Other(vec![0x20, 0].into());
             assert_eq!(other.set_qfi(5), None);
             let mut downlink = PduSessionContainer::downlink(1);
             assert_eq!(downlink.set_qfi(2), Some(1));
@@ -679,15 +766,19 @@ mod tests {
     fn a_message_has_sixteen_extension_headers_at_most() {
         crate::bounded(|| {
             let mut packet = Packet::g_pdu(1, vec![0x45]);
-            packet.extension_headers = vec![ExtensionHeader::UdpPort(2152); MAX_EXTENSION_HEADERS];
+            packet.extension_headers =
+                vec![ExtensionHeader::UdpPort(2152); crate::MAX_EXTENSION_HEADERS].into();
             let bytes = packet.encode().unwrap();
             assert_eq!(packet.encoded_len(), Ok(bytes.len()));
             assert_eq!(Packet::decode(&bytes).unwrap(), packet);
             packet
                 .extension_headers
                 .push(ExtensionHeader::UdpPort(2152));
-            assert_eq!(packet.encode(), Err(TOO_MANY));
-            assert_eq!(packet.encoded_len(), Err(TOO_MANY));
+            let too_many = Error::TooManyExtensionHeaders {
+                max: crate::MAX_EXTENSION_HEADERS,
+            };
+            assert_eq!(packet.encode(), Err(too_many.clone()));
+            assert_eq!(packet.encoded_len(), Err(too_many));
         });
     }
 
@@ -698,7 +789,9 @@ mod tests {
         expected: 4,
     };
 
-    fn round_trip(packet: &Packet, wire: &str) {
+    /// `packet` encodes as `wire` by each encoder, and `wire` decodes as
+    /// `packet`, borrowing its payload, and encodes again as it came.
+    fn round_trip(packet: &Packet<'_>, wire: &str) {
         let wire = hex(wire);
         assert_eq!(packet.encode().unwrap(), wire, "encoding of {packet:?}");
         assert_eq!(packet.encoded_len().unwrap(), wire.len());
@@ -706,50 +799,54 @@ mod tests {
         packet.encode_into(&mut appended).unwrap();
         assert_eq!(&appended[2..], wire);
         assert_eq!(&appended[..2], &[0xaa, 0xbb]);
-        assert_eq!(&Packet::decode(&wire).unwrap(), packet);
-        let borrowed = Packet::decode_borrowed(&wire).unwrap();
-        assert_eq!(borrowed.encode().unwrap(), wire);
-        assert_eq!(borrowed.encoded_len().unwrap(), wire.len());
+        // The header in place, in front of the payload in the same buffer.
+        let header = packet.header_len().unwrap();
+        assert_eq!(header, wire.len() - packet.payload.len());
+        let mut buffer = vec![0x55; 64];
+        buffer.extend_from_slice(&packet.payload);
         assert_eq!(
-            borrowed.payload.as_ptr(),
-            wire[wire.len() - borrowed.payload.len()..].as_ptr()
+            packet.encode_header(packet.payload.len(), &mut buffer[..64]),
+            Ok(header)
         );
-        assert_eq!(borrowed.into_owned(), *packet);
+        assert_eq!(&buffer[64 - header..], wire);
+        assert_eq!(
+            packet.encode_header(packet.payload.len(), &mut buffer[..header - 1]),
+            Err(Error::NoRoom {
+                needed: header,
+                available: header - 1
+            })
+        );
+        let decoded = Packet::decode(&wire).unwrap();
+        assert_eq!(&decoded, packet);
+        assert!(decoded.payload.is_borrowed());
+        assert_eq!(
+            decoded.payload.as_ptr(),
+            wire[wire.len() - decoded.payload.len()..].as_ptr()
+        );
+        assert_eq!(decoded.encode().unwrap(), wire);
+        assert_eq!(decoded.encoded_len().unwrap(), wire.len());
+        assert_eq!(decoded.header_len().unwrap(), header);
+        let owned: OwnedPacket = decoded.into_owned();
+        assert_eq!(owned, *packet);
+        assert_eq!(owned.encode().unwrap(), wire);
     }
 
     #[test]
     fn constructors_accept_owned_buffers_slices_and_arrays() {
         let payload = [0x45, 0, 1];
-        let owned: Packet = Packet::g_pdu(1, payload.to_vec());
-        let borrowed: Packet<&[u8]> = Packet::g_pdu(1, &payload[..]);
+        let owned: OwnedPacket = Packet::g_pdu(1, payload.to_vec());
+        let borrowed = Packet::g_pdu(1, &payload[..]);
         let array = Packet::g_pdu(1, payload);
-        let boxed = Packet::g_pdu(1, Box::<[u8]>::from(payload));
-        assert_eq!(borrowed.encode().unwrap(), owned.encode().unwrap());
-        assert_eq!(array.encode().unwrap(), owned.encode().unwrap());
-        assert_eq!(boxed.encode().unwrap(), owned.encode().unwrap());
+        let literal = Packet::g_pdu(1, b"\x45\x00\x01");
+        let cow = Packet::g_pdu(1, std::borrow::Cow::Borrowed(&payload[..]));
+        assert!(borrowed.payload.is_borrowed() && literal.payload.is_borrowed());
+        assert!(!owned.payload.is_borrowed() && !array.payload.is_borrowed());
+        for packet in [&borrowed, &array, &literal, &cow] {
+            assert_eq!(packet.encode().unwrap(), owned.encode().unwrap());
+        }
         assert_eq!(borrowed.into_owned(), owned);
         let empty = Packet::uplink(1, 9, vec![]);
         assert_eq!(empty.qfi(), Some(9));
-    }
-
-    #[test]
-    fn encoding_validates_and_writes_one_payload_snapshot() {
-        struct Payload(std::cell::Cell<usize>);
-        impl AsRef<[u8]> for Payload {
-            fn as_ref(&self) -> &[u8] {
-                let calls = self.0.get();
-                self.0.set(calls + 1);
-                if calls == 0 {
-                    b"one"
-                } else {
-                    b"another payload"
-                }
-            }
-        }
-        let packet = Packet::g_pdu(1, Payload(std::cell::Cell::new(0)));
-        let wire = packet.encode().unwrap();
-        assert_eq!(packet.payload.0.get(), 1);
-        assert_eq!(Packet::decode(&wire).unwrap().payload, b"one");
     }
 
     #[test]
@@ -760,7 +857,7 @@ mod tests {
                 .extension_headers
                 .push(ExtensionHeader::Other {
                     kind: ExtensionHeaderType(0x21),
-                    content: vec![0; 1022],
+                    content: vec![0; 1022].into(),
                 });
             for packet in [
                 Packet::g_pdu(1, vec![0; 65536]),
@@ -857,7 +954,8 @@ mod tests {
             uplink.dl_congestion_information = Some(1000);
             packet.extension_headers = vec![ExtensionHeader::PduSessionContainer(
                 PduSessionContainer::Uplink(uplink.clone()),
-            )];
+            )]
+            .into();
             // New IE Flags 0 to 2, D1 UL PDCP Delay Result Ind, UL and DL
             // Congestion Information, padding.
             round_trip(
@@ -870,14 +968,15 @@ mod tests {
             // A later release's New IE Flag 5 and an extension octet.
             let mut uplink = UplinkPduSessionInformation::new(7);
             uplink.d1_ul_pdcp_delay_result_ind = Some(false);
-            uplink.unknown_new_ies = Some(Box::new(UnknownNewIes {
-                flags: vec![0xa0, 0x01],
+            uplink.unknown_new_ies = Some(UnknownNewIes {
+                flags: vec![0xa0, 0x01].into(),
                 // A new IE of three octets, and the padding.
-                content: vec![0xaa, 0xbb, 0xcc, 0x00, 0x00],
-            }));
+                content: vec![0xaa, 0xbb, 0xcc, 0x00, 0x00].into(),
+            });
             packet.extension_headers = vec![ExtensionHeader::PduSessionContainer(
                 PduSessionContainer::Uplink(uplink.clone()),
-            )];
+            )]
+            .into();
             round_trip(
                 &packet,
                 "34 ff 0010 00000001 0000 00 85 03 10 47 a1 01 00 aabbcc0000 00",
@@ -894,13 +993,14 @@ mod tests {
                 vec![0xa0],
                 vec![0x20, 0x01],
             ] {
-                uplink.unknown_new_ies = Some(Box::new(UnknownNewIes {
-                    flags,
-                    content: vec![],
-                }));
+                uplink.unknown_new_ies = Some(UnknownNewIes {
+                    flags: flags.into(),
+                    content: vec![].into(),
+                });
                 packet.extension_headers = vec![ExtensionHeader::PduSessionContainer(
                     PduSessionContainer::Uplink(uplink.clone()),
-                )];
+                )]
+                .into();
                 assert_eq!(packet.encode(), Err(Error::Malformed(Part::NewIeFlags)));
             }
         });
@@ -913,8 +1013,9 @@ mod tests {
     fn uplink_available_bitrates_on_the_wire() {
         crate::bounded(|| {
             let container = |uplink: &UplinkPduSessionInformation| {
-                Packet::g_pdu(1, vec![])
-                    .with_pdu_session_container(PduSessionContainer::Uplink(uplink.clone()))
+                Packet::g_pdu(1, vec![]).with_pdu_session_container(PduSessionContainer::Uplink(
+                    uplink.clone().into_owned(),
+                ))
             };
             let mut uplink = UplinkPduSessionInformation::new(7);
             uplink.ul_available_bitrate = Some(1_000_000);
@@ -944,11 +1045,11 @@ mod tests {
             uplink.dl_congestion_information = Some(1000);
             uplink.ul_available_bitrate = Some(0x0102_0304);
             uplink.dl_available_bitrate = Some(0x0506_0708);
-            uplink.unknown_new_ies = Some(Box::new(UnknownNewIes {
-                flags: vec![0x20],
+            uplink.unknown_new_ies = Some(UnknownNewIes {
+                flags: vec![0x20].into(),
                 // A new IE of three octets, and the padding.
-                content: vec![0xaa, 0xbb, 0xcc, 0, 0, 0],
-            }));
+                content: vec![0xaa, 0xbb, 0xcc, 0, 0, 0].into(),
+            });
             round_trip(
                 &container(&uplink),
                 "34 ff 001c 00000001 0000 00 85
@@ -1060,16 +1161,18 @@ mod tests {
                 // Unknown and comprehension-required: kept for the endpoint to reject.
                 ExtensionHeader::Other {
                     kind: ExtensionHeaderType(0xe0),
-                    content: vec![1, 2, 3, 4, 5, 6],
+                    content: vec![1, 2, 3, 4, 5, 6].into(),
                 },
-            ];
+            ]
+            .into();
             round_trip(
                 &packet,
                 "37 ff 0019 00000003 0102 33 40
                  01 0868 85  01 0001 20  01 0700 e0  02 010203040506 00  aa",
             );
-            assert!(packet.extension_headers[3].comprehension_required());
-            assert!(!packet.extension_headers[2].comprehension_required());
+            let headers = &packet.extension_headers;
+            assert!(headers.get(3).unwrap().comprehension_required());
+            assert!(!headers.get(2).unwrap().comprehension_required());
         });
     }
 
@@ -1130,13 +1233,15 @@ mod tests {
     #[test]
     fn follows_the_receiver_rules_of_section_5_1() {
         // E=0: the next extension header type is not interpreted.
-        let packet = Packet::decode(&hex("32 ff 0005 00000001 0007 99 85 45")).unwrap();
+        let wire = hex("32 ff 0005 00000001 0007 99 85 45");
+        let packet = Packet::decode(&wire).unwrap();
         assert_eq!(packet.sequence, Some(7));
         assert_eq!(packet.n_pdu_number, None);
         assert!(packet.extension_headers.is_empty());
         assert_eq!(packet.payload, vec![0x45]);
         // S=0: the sequence number is not interpreted either.
-        let packet = Packet::decode(&hex("31 ff 0004 00000001 0007 99 00")).unwrap();
+        let wire = hex("31 ff 0004 00000001 0007 99 00");
+        let packet = Packet::decode(&wire).unwrap();
         assert_eq!((packet.sequence, packet.n_pdu_number), (None, Some(0x99)));
         // The spare bit is not evaluated.
         assert!(Packet::decode(&hex("38 ff 0000 00000001")).is_ok());
@@ -1230,30 +1335,30 @@ mod tests {
             expected,
         };
         assert_eq!(
-            unpadded(PduSessionContainer::Other(vec![0x20])),
+            unpadded(PduSessionContainer::Other(vec![0x20].into())),
             Err(container(3, 4))
         );
         assert_eq!(
-            unpadded(PduSessionContainer::Other(vec![])),
+            unpadded(PduSessionContainer::Other(vec![].into())),
             Err(container(2, 4))
         );
         assert_eq!(
-            unpadded(PduSessionContainer::Other(vec![0x10, 0])),
+            unpadded(PduSessionContainer::Other(vec![0x10, 0].into())),
             Err(Error::InvalidType {
                 what: Part::PduSessionContainer,
                 kind: 1
             })
         );
         let mut uplink = UplinkPduSessionInformation::new(1);
-        uplink.unknown_new_ies = Some(Box::new(UnknownNewIes {
-            flags: vec![0x20],
-            content: vec![],
-        }));
+        uplink.unknown_new_ies = Some(UnknownNewIes {
+            flags: vec![0x20].into(),
+            content: vec![].into(),
+        });
         assert_eq!(
             unpadded(PduSessionContainer::Uplink(uplink.clone())),
             Err(container(5, 8))
         );
-        uplink.unknown_new_ies.as_mut().unwrap().content = vec![0; 3];
+        uplink.unknown_new_ies.as_mut().unwrap().content = vec![0; 3].into();
         assert!(unpadded(PduSessionContainer::Uplink(uplink.clone())).is_ok());
         uplink.ul_congestion_information = Some(1);
         assert_eq!(
@@ -1269,8 +1374,9 @@ mod tests {
         assert!(unpadded(PduSessionContainer::Uplink(congested)).is_ok());
         packet.extension_headers = vec![ExtensionHeader::Other {
             kind: ExtensionHeaderType(0),
-            content: vec![0, 0],
-        }];
+            content: vec![0, 0].into(),
+        }]
+        .into();
         let kept = |kind| Error::InvalidType {
             what: Part::ExtensionHeader,
             kind,
@@ -1280,14 +1386,16 @@ mod tests {
         for &kind in ExtensionHeader::TYPES {
             packet.extension_headers = vec![ExtensionHeader::Other {
                 kind,
-                content: vec![0, 0],
-            }];
+                content: vec![0, 0].into(),
+            }]
+            .into();
             assert_eq!(packet.encode(), Err(kept(kind.0)));
         }
         packet.extension_headers = vec![ExtensionHeader::Other {
             kind: ExtensionHeaderType(0x21),
-            content: vec![0],
-        }];
+            content: vec![0].into(),
+        }]
+        .into();
         assert_eq!(
             packet.encode(),
             Err(Error::InvalidLength {
@@ -1298,8 +1406,9 @@ mod tests {
         );
         packet.extension_headers = vec![ExtensionHeader::Other {
             kind: ExtensionHeaderType(0x21),
-            content: vec![0; 1022],
-        }];
+            content: vec![0; 1022].into(),
+        }]
+        .into();
         assert_eq!(
             packet.encode(),
             Err(Error::OutOfRange {
@@ -1312,7 +1421,8 @@ mod tests {
         downlink.ppi = Some(8);
         packet.extension_headers = vec![ExtensionHeader::PduSessionContainer(
             PduSessionContainer::Downlink(downlink),
-        )];
+        )]
+        .into();
         assert_eq!(
             packet.encode(),
             Err(Error::OutOfRange {
@@ -1364,9 +1474,15 @@ mod tests {
                 "34 ff 0009 00002001 0000 00 20  01 07 00 00  45",
             );
             for (header, kind) in [
-                (ExtensionHeader::RanContainer(vec![0xaa, 0xbb]), "81"),
-                (ExtensionHeader::XwRanContainer(vec![0xaa, 0xbb]), "83"),
-                (ExtensionHeader::NrRanContainer(vec![0xaa, 0xbb]), "84"),
+                (ExtensionHeader::RanContainer(vec![0xaa, 0xbb].into()), "81"),
+                (
+                    ExtensionHeader::XwRanContainer(vec![0xaa, 0xbb].into()),
+                    "83",
+                ),
+                (
+                    ExtensionHeader::NrRanContainer(vec![0xaa, 0xbb].into()),
+                    "84",
+                ),
             ] {
                 assert!(header.comprehension_required());
                 round_trip(
@@ -1378,7 +1494,9 @@ mod tests {
             let mut frame = Packet::g_pdu(0x2001, vec![]);
             frame
                 .extension_headers
-                .push(ExtensionHeader::NrRanContainer(vec![1, 2, 3, 4, 5, 6]));
+                .push(ExtensionHeader::NrRanContainer(
+                    vec![1, 2, 3, 4, 5, 6].into(),
+                ));
             round_trip(&frame, "34 ff 000c 00002001 0000 00 84  02 010203040506 00");
             // The End Marker of a forwarding tunnel between 5GS and EPS has the
             // PDU Session Container (§7.3.2).
@@ -1392,8 +1510,12 @@ mod tests {
 
     #[test]
     fn handover_headers_follow_the_receiver_and_the_sender_rules() {
-        let decode = |wire: &str| Packet::decode(&hex(wire));
-        let headers = |wire: &str| decode(wire).unwrap().extension_headers;
+        let decode = |wire: &str| Packet::decode(&hex(wire)).map(Packet::into_owned);
+        let headers = |wire: &str| {
+            let packet = decode(wire).unwrap();
+            let headers = packet.extension_headers.iter();
+            headers.map(ExtensionHeader::into_owned).collect::<Vec<_>>()
+        };
         // Spare bits and octets that a sender set are not evaluated.
         assert_eq!(
             headers("34 ff 000c 00002001 0000 00 03  02 feabcd 112233 00"),
@@ -1453,13 +1575,16 @@ mod tests {
         );
         // A container has its padding, as a header that is kept as octets.
         for (header, what) in [
-            (ExtensionHeader::RanContainer(vec![1]), Part::RanContainer),
             (
-                ExtensionHeader::XwRanContainer(vec![]),
+                ExtensionHeader::RanContainer(vec![1].into()),
+                Part::RanContainer,
+            ),
+            (
+                ExtensionHeader::XwRanContainer(vec![].into()),
                 Part::XwRanContainer,
             ),
             (
-                ExtensionHeader::NrRanContainer(vec![1, 2, 3]),
+                ExtensionHeader::NrRanContainer(vec![1, 2, 3].into()),
                 Part::NrRanContainer,
             ),
         ] {
@@ -1489,7 +1614,7 @@ mod tests {
         crate::bounded(|| {
             let frame = vec![0x02, 0x26, 0xa5, 0x03, 0x07, 0x01, 0x02, 0x03, 0, 0];
             let header = |legacy_type| ExtensionHeader::PduSetInformationContainer {
-                content: frame.clone(),
+                content: frame.clone().into(),
                 legacy_type,
             };
             let mut packet = Packet::downlink(0x2001, 9, vec![0x45]);
@@ -1498,7 +1623,7 @@ mod tests {
                 &packet,
                 "34 ff 0015 00002001 0000 00 85  01 0009 04  03 02 26a5 03 07 010203 0000 00  45",
             );
-            packet.extension_headers[1] = header(true);
+            packet.extension_headers.to_mut()[1] = header(true);
             round_trip(
                 &packet,
                 "34 ff 0015 00002001 0000 00 85  01 0009 86  03 02 26a5 03 07 010203 0000 00  45",
@@ -1512,7 +1637,7 @@ mod tests {
         packet
             .extension_headers
             .push(ExtensionHeader::PduSetInformationContainer {
-                content: vec![0x00],
+                content: vec![0x00].into(),
                 legacy_type: false,
             });
         assert_eq!(

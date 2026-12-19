@@ -30,29 +30,30 @@ pub(super) struct Route {
 
 impl Route {
     /// A packet as the tunnel's uplink G-PDU.
-    pub(super) fn uplink<P: AsRef<[u8]>>(&self, payload: P) -> Packet<P> {
+    pub(super) fn uplink<'a>(&self, payload: &'a [u8]) -> Packet<'a> {
         uplink(self.remote.teid, self.qfi, payload)
     }
 }
 
 /// A packet as an uplink G-PDU to remote TEID `teid`, with a PDU Session
 /// Container of QoS flow `qfi`, or none for `None`.
-pub(super) fn uplink<P: AsRef<[u8]>>(teid: u32, qfi: Option<u8>, payload: P) -> Packet<P> {
+pub(super) fn uplink(teid: u32, qfi: Option<u8>, payload: &[u8]) -> Packet<'_> {
     match qfi {
         Some(qfi) => Packet::uplink(teid, qfi, payload),
         None => Packet::g_pdu(teid, payload),
     }
 }
 
-/// The uplink G-PDU of `packet` of a tunnel of `payload`, an IP packet of
-/// its TUN or a frame of its TAP, as short-cut `shortcut` classes it, and
-/// the peer that it goes to: `None` where the short-cut discards it.
+/// Where the uplink G-PDU of `packet` of a tunnel of `payload`, an IP
+/// packet of its TUN or a frame of its TAP, goes as short-cut `shortcut`
+/// classes it: the remote TEID, the QoS flow and the peer, or `None` where
+/// the short-cut discards it.
 #[cfg(all(target_os = "linux", feature = "tun"))]
-pub(super) fn shortcut_uplink<'a>(
+pub(super) fn shortcut_uplink(
     shortcut: &Shortcut,
     payload: Payload,
-    packet: &'a [u8],
-) -> Option<(Packet<&'a [u8]>, std::net::SocketAddr)> {
+    packet: &[u8],
+) -> Option<(u32, Option<u8>, std::net::SocketAddr)> {
     let target = match payload {
         Payload::Ethernet => shortcut.target_frame(packet),
         _ => shortcut.target(packet),
@@ -62,7 +63,7 @@ pub(super) fn shortcut_uplink<'a>(
     };
     // `Shortcut::check` keeps the index within the tunnels.
     let remote = shortcut.tunnels[index].remote;
-    Some((uplink(remote.teid, qfi, packet), remote.address))
+    Some((remote.teid, qfi, remote.address))
 }
 
 /// A tunnel's TUN, or its TAP for [`Payload::Ethernet`], and the task that
@@ -657,10 +658,7 @@ impl RouteTable {
     /// Error Indications identify the peer's TEID and address, not our TEID.
     /// Of several tunnels to that far end, it is the first by RAN UE and
     /// session.
-    pub(super) fn error_indication_session<P: AsRef<[u8]>>(
-        &self,
-        packet: &Packet<P>,
-    ) -> Option<SessionKey> {
+    pub(super) fn error_indication_session(&self, packet: &Packet<'_>) -> Option<SessionKey> {
         let elements = packet.information_elements().ok()?;
         let teid = elements.iter().find_map(|element| match element {
             InformationElement::TeidDataI(teid) => Some(*teid),
@@ -697,10 +695,7 @@ mod tests {
         );
         for (list, (payload, (shortcut, packets))) in lists.enumerate() {
             for packet in &packets {
-                let found = shortcut_uplink(&shortcut, payload, packet).map(|(g_pdu, to)| {
-                    assert_eq!(g_pdu.payload, &packet[..]);
-                    (g_pdu.teid, g_pdu.qfi(), to)
-                });
+                let found = shortcut_uplink(&shortcut, payload, packet);
                 let target = match payload {
                     Payload::Ethernet => shortcut.target_frame(packet),
                     _ => shortcut.target(packet),
