@@ -16,7 +16,7 @@
 //! use oxirush_gtp_u::data_path::DataPath;
 //! use oxirush_gtp_u::shortcut::Shortcut;
 //! use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig};
-//! use oxirush_gtp_u::{Endpoint, RemoteTunnel};
+//! use oxirush_gtp_u::{Endpoint, Payload, RemoteTunnel};
 //!
 //! # #[tokio::main(flavor = "current_thread")]
 //! # async fn main() -> std::io::Result<()> {
@@ -26,7 +26,7 @@
 //! data_path.add_endpoint(&gnb)?;
 //!
 //! let remote = RemoteTunnel::new("192.0.2.2:2152".parse().unwrap(), 0x1001);
-//! let teid = gnb.install(1, 5, remote, Some(9))?;
+//! let teid = gnb.install(1, 5, remote, Some(9), Payload::Ip)?;
 //! let routing = Routing::UePolicy {
 //!     addresses: Addresses::ipv4("10.45.0.2".parse().unwrap()),
 //!     table: 100,
@@ -1501,12 +1501,13 @@ pub(crate) fn carried_downlink(datagram: &[u8], outer: u8) -> Option<(u32, usize
 /// packet (RFC 6040 §4.2): whether the packet goes on.
 fn mark(datagram: &mut [u8], outer: u8) -> bool {
     // The data path refuses a TAP: its tunnels carry IP packets.
-    outer != crate::datagram::CE || !crate::datagram::congested(datagram, |_| false)
+    outer != crate::datagram::CE || !crate::datagram::congested(datagram, |_| true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Payload;
     use crate::{RemoteTunnel, ip};
     use std::net::{Ipv6Addr, SocketAddrV4};
     use std::time::Duration;
@@ -1597,7 +1598,7 @@ mod tests {
                 data_path.add_endpoint(&gnb).unwrap();
                 let peer = std::net::UdpSocket::bind("127.0.0.9:0").unwrap();
                 let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x3001);
-                let teid = gnb.install(1, 1, remote, None).unwrap();
+                let teid = gnb.install(1, 1, remote, None, Payload::Ip).unwrap();
                 let ue = std::net::Ipv4Addr::new(198, 19, 1, 1);
                 let routing = crate::tun::Routing::UePolicy {
                     addresses: crate::tun::Addresses::ipv4(ue),
@@ -1654,7 +1655,7 @@ mod tests {
                 data_path.add_endpoint(&gnb).unwrap();
                 let peer = std::net::UdpSocket::bind("127.0.0.9:0").unwrap();
                 let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x3001);
-                let teid = gnb.install(1, 1, remote, None).unwrap();
+                let teid = gnb.install(1, 1, remote, None, Payload::Ip).unwrap();
                 let ue = std::net::Ipv4Addr::new(198, 19, 1, 2);
                 let routing = crate::tun::Routing::UePolicy {
                     addresses: crate::tun::Addresses::ipv4(ue),
@@ -2035,7 +2036,7 @@ mod tests {
             let data_path = DataPath::new().unwrap();
             data_path.add_endpoint(&gnb).unwrap();
             let remote = RemoteTunnel::new(upf.local_addr().unwrap(), 0x1001);
-            let teid = gnb.install(1, 1, remote, Some(9)).unwrap();
+            let teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
             upf.set_session(crate::upf_sim::Session::new(remote.teid, teid, local, 9))
                 .unwrap();
             let ue = std::net::Ipv4Addr::new(198, 19, 1, 1);
@@ -2103,7 +2104,7 @@ mod tests {
             let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
             let remote = crate::RemoteTunnel::new(peer.local_addr().unwrap(), 0x3001);
             let teids: Vec<u32> = (1..=8)
-                .map(|session| gnb.install(1, session, remote, None).unwrap())
+                .map(|session| gnb.install(1, session, remote, None, Payload::Ip).unwrap())
                 .collect();
             // The first thread, whose socket closes as it ends.
             data_path.threads[0].send(Command::Fail);

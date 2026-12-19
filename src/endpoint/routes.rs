@@ -12,7 +12,7 @@ use crate::path::lock;
 use crate::tun::TunPort;
 use crate::{InformationElement, Packet};
 
-use super::{LocalTunnel, RemoteTunnel};
+use super::{LocalTunnel, Payload, RemoteTunnel};
 
 pub(super) type SessionKey = (u32, u8);
 
@@ -21,6 +21,7 @@ pub(super) struct Route {
     pub(super) local_teid: u32,
     pub(super) remote: RemoteTunnel,
     pub(super) qfi: Option<u8>,
+    pub(super) payload: Payload,
 }
 
 impl Route {
@@ -33,13 +34,12 @@ impl Route {
     }
 }
 
-/// A tunnel's TUN and the task that reads it. Dropping it closes the TUN.
+/// A tunnel's TUN, or its TAP for [`Payload::Ethernet`], and the task that
+/// reads it. Dropping it closes the TUN.
 #[cfg(all(target_os = "linux", feature = "tun"))]
 pub(super) struct TunAttachment {
     pub(super) port: TunPort,
     pub(super) reader: tokio::task::JoinHandle<()>,
-    /// Whether the TUN is a TAP, whose tunnel carries frames.
-    pub(super) frames: bool,
 }
 
 #[cfg(all(target_os = "linux", feature = "tun"))]
@@ -144,11 +144,27 @@ impl Routes {
             .insert(key);
     }
 
-    /// Whether tunnel `key` can get a TUN.
+    /// Whether tunnel `key` can get a TUN, or a TAP for `frames`: it
+    /// carries IP packets, or frames for a TAP, and has no TUN.
     #[cfg(all(target_os = "linux", feature = "tun"))]
-    fn tun_slot(&self, key: SessionKey) -> io::Result<()> {
-        if !self.by_session.contains_key(&key) {
+    fn tun_slot(&self, key: SessionKey, frames: bool) -> io::Result<()> {
+        let Some(route) = self.by_session.get(&key) else {
             return Err(no_tunnel(key));
+        };
+        let (device, wanted) = match frames {
+            true => ("a TAP", Payload::Ethernet),
+            false => ("a TUN", Payload::Ip),
+        };
+        if route.payload != wanted {
+            let (ran_id, session_id) = key;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "RAN UE {ran_id} session {session_id} carries {}, and {device} carries {}",
+                    route.payload.describe(),
+                    wanted.describe()
+                ),
+            ));
         }
         if self.tuns.contains_key(&key) {
             let (ran_id, session_id) = key;
@@ -157,6 +173,30 @@ impl Routes {
                 format!("RAN UE {ran_id} session {session_id} has a TUN"),
             ));
         }
+        Ok(())
+    }
+
+    /// Whether tunnel `key` can carry `payload`: a tunnel with a TUN or a
+    /// TAP keeps the payload that its device carries.
+    fn keeps_its_device(&self, key: SessionKey, payload: Payload) -> io::Result<()> {
+        #[cfg(all(target_os = "linux", feature = "tun"))]
+        if let Some(route) = self.by_session.get(&key)
+            && self.tuns.contains_key(&key)
+            && route.payload != payload
+        {
+            let (ran_id, session_id) = key;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "RAN UE {ran_id} session {session_id} has a device of {}, which cannot \
+                     carry {}",
+                    route.payload.describe(),
+                    payload.describe()
+                ),
+            ));
+        }
+        #[cfg(not(all(target_os = "linux", feature = "tun")))]
+        let _ = (key, payload);
         Ok(())
     }
 }
@@ -169,8 +209,15 @@ pub(super) fn no_tunnel((ran_id, session_id): SessionKey) -> io::Error {
 }
 
 impl RouteTable {
-    pub(super) fn install(&self, key: SessionKey, remote: RemoteTunnel, qfi: Option<u8>) -> u32 {
+    pub(super) fn install(
+        &self,
+        key: SessionKey,
+        remote: RemoteTunnel,
+        qfi: Option<u8>,
+        payload: Payload,
+    ) -> io::Result<u32> {
         let routes = &mut *lock(&self.routes);
+        routes.keeps_its_device(key, payload)?;
         let local_teid = match routes.by_session.get(&key) {
             Some(route) => route.local_teid,
             None => routes.allocate_teid(),
@@ -181,9 +228,10 @@ impl RouteTable {
                 local_teid,
                 remote,
                 qfi,
+                payload,
             },
         );
-        local_teid
+        Ok(local_teid)
     }
 
     pub(super) fn install_with_teid(
@@ -192,6 +240,7 @@ impl RouteTable {
         local_teid: u32,
         remote: RemoteTunnel,
         qfi: Option<u8>,
+        payload: Payload,
     ) -> io::Result<()> {
         if local_teid == 0 {
             return Err(io::Error::new(
@@ -214,12 +263,14 @@ impl RouteTable {
                 "local TEID belongs to another session",
             ));
         }
+        routes.keeps_its_device(key, payload)?;
         routes.insert(
             key,
             Route {
                 local_teid,
                 remote,
                 qfi,
+                payload,
             },
         );
         Ok(())
@@ -284,20 +335,21 @@ impl RouteTable {
         lock(&self.routes).by_teid.get(&local_teid).copied()
     }
 
-    /// Whether the tunnel of `local_teid` carries frames: its TUN is a TAP.
-    pub(super) fn frames(&self, local_teid: u32) -> bool {
-        #[cfg(all(target_os = "linux", feature = "tun"))]
-        {
-            let routes = lock(&self.routes);
-            let key = routes.by_teid.get(&local_teid);
-            key.and_then(|key| routes.tuns.get(key))
-                .is_some_and(|tun| tun.frames)
-        }
-        #[cfg(not(all(target_os = "linux", feature = "tun")))]
-        {
-            let _ = local_teid;
-            false
-        }
+    /// Whether the tunnel of `local_teid` carries IP packets, which have an
+    /// ECN field. A TEID of no tunnel counts as one of IP packets.
+    pub(super) fn carries_ip(&self, local_teid: u32) -> bool {
+        let routes = lock(&self.routes);
+        let key = routes.by_teid.get(&local_teid);
+        let route = key.and_then(|key| routes.by_session.get(key));
+        route.is_none_or(|route| route.payload == Payload::Ip)
+    }
+
+    /// The payload of the tunnel whose far end is `remote`, the first by
+    /// RAN UE and session of several, if any.
+    pub(super) fn payload_to(&self, remote: &RemoteTunnel) -> Option<Payload> {
+        let routes = lock(&self.routes);
+        let key = routes.by_remote.get(&remote_key(remote))?.first()?;
+        routes.by_session.get(key).map(|route| route.payload)
     }
 
     /// Returns the local TEID of the removed tunnel, whose TUN closes.
@@ -345,19 +397,25 @@ impl RouteTable {
         let _tuns = std::mem::take(&mut lock(&self.routes).tuns);
     }
 
-    /// Whether tunnel `key` can get a TUN: it exists and has none.
+    /// Whether tunnel `key` can get a TUN, or a TAP for `frames`.
     #[cfg(all(target_os = "linux", feature = "tun"))]
-    pub(super) fn tun_slot(&self, key: SessionKey) -> io::Result<()> {
-        lock(&self.routes).tun_slot(key)
+    pub(super) fn tun_slot(&self, key: SessionKey, frames: bool) -> io::Result<()> {
+        lock(&self.routes).tun_slot(key, frames)
     }
 
-    /// Give tunnel `key` its TUN, if it still can get one.
+    /// Give tunnel `key` its TUN, or its TAP for `frames`, if it still can
+    /// get one.
     #[cfg(all(target_os = "linux", feature = "tun"))]
-    pub(super) fn attach_tun(&self, key: SessionKey, tun: TunAttachment) -> io::Result<()> {
+    pub(super) fn attach_tun(
+        &self,
+        key: SessionKey,
+        tun: TunAttachment,
+        frames: bool,
+    ) -> io::Result<()> {
         let mut routes = lock(&self.routes);
         // On an error `tun` closes once the lock is released: a parameter
         // is dropped after the locals.
-        routes.tun_slot(key)?;
+        routes.tun_slot(key, frames)?;
         routes.tuns.insert(key, tun);
         Ok(())
     }
@@ -430,7 +488,9 @@ mod tests {
         crate::bounded(|| {
             let table = RouteTable::default();
             assert_eq!(table.len(), 0);
-            let teid = table.install((1, 5), remote("192.0.2.1:2152", 44), Some(9));
+            let teid = table
+                .install((1, 5), remote("192.0.2.1:2152", 44), Some(9), Payload::Ip)
+                .unwrap();
             assert_eq!(table.len(), 1);
             let route = table.route((1, 5)).unwrap();
             assert_eq!(
@@ -447,7 +507,16 @@ mod tests {
         crate::bounded(|| {
             let teids = |table: &RouteTable| -> Vec<u32> {
                 (0..100)
-                    .map(|session| table.install((1, session), remote("192.0.2.1:2152", 44), None))
+                    .map(|session| {
+                        table
+                            .install(
+                                (1, session),
+                                remote("192.0.2.1:2152", 44),
+                                None,
+                                Payload::Ip,
+                            )
+                            .unwrap()
+                    })
                     .collect()
             };
             let (first, second) = (teids(&RouteTable::default()), teids(&RouteTable::default()));
@@ -472,11 +541,20 @@ mod tests {
             address: "127.0.0.1:2152".parse().unwrap(),
             teid: 42,
         };
-        table.install_with_teid((1, 5), 7, remote, Some(9)).unwrap();
-        table.install_with_teid((1, 5), 8, remote, None).unwrap();
+        table
+            .install_with_teid((1, 5), 7, remote, Some(9), Payload::Ip)
+            .unwrap();
+        table
+            .install_with_teid((1, 5), 8, remote, None, Payload::Ip)
+            .unwrap();
         assert_eq!(table.session(7), None);
         assert_eq!(table.session(8), Some((1, 5)));
-        assert_eq!(table.install((1, 5), remote, Some(10)), 8);
+        assert_eq!(
+            table
+                .install((1, 5), remote, Some(10), Payload::Ip)
+                .unwrap(),
+            8
+        );
         assert_eq!(table.route((1, 5)).unwrap().qfi, Some(10));
         table.remove_ran(1);
         assert_eq!(table.session(8), None);
@@ -510,10 +588,21 @@ mod tests {
     fn an_error_indication_finds_the_tunnel_to_the_far_end_it_names() {
         crate::bounded(|| {
             let table = RouteTable::default();
-            table.install((1, 5), remote("192.0.2.1:2152", 44), Some(9));
+            table
+                .install((1, 5), remote("192.0.2.1:2152", 44), Some(9), Payload::Ip)
+                .unwrap();
             // A dual-stack socket reports an IPv4 peer as IPv4-mapped.
-            table.install((2, 5), remote("[::ffff:192.0.2.2]:2152", 44), Some(9));
-            table.install((3, 5), remote("[2001:db8::3]:2152", 44), None);
+            table
+                .install(
+                    (2, 5),
+                    remote("[::ffff:192.0.2.2]:2152", 44),
+                    Some(9),
+                    Payload::Ip,
+                )
+                .unwrap();
+            table
+                .install((3, 5), remote("[2001:db8::3]:2152", 44), None, Payload::Ip)
+                .unwrap();
             assert_indexed(&table, 3);
             for (peer, key) in [
                 ("192.0.2.1", (1, 5)),
@@ -535,35 +624,51 @@ mod tests {
     fn a_tunnel_is_found_by_its_current_far_end_only() {
         crate::bounded(|| {
             let table = RouteTable::default();
-            let local_teid = table.install((1, 5), remote("192.0.2.1:2152", 44), Some(9));
+            let local_teid = table
+                .install((1, 5), remote("192.0.2.1:2152", 44), Some(9), Payload::Ip)
+                .unwrap();
             // The same call on an existing tunnel changes its far end in place.
             assert_eq!(
-                table.install((1, 5), remote("192.0.2.1:2152", 45), Some(9)),
+                table
+                    .install((1, 5), remote("192.0.2.1:2152", 45), Some(9), Payload::Ip)
+                    .unwrap(),
                 local_teid
             );
             assert_eq!(indicated(&table, 44, "192.0.2.1"), None);
             assert_eq!(indicated(&table, 45, "192.0.2.1"), Some((1, 5)));
             assert_indexed(&table, 1);
             // Another address with the same TEID, then the same far end again.
-            table.install((1, 5), remote("192.0.2.9:2152", 45), None);
+            table
+                .install((1, 5), remote("192.0.2.9:2152", 45), None, Payload::Ip)
+                .unwrap();
             assert_eq!(indicated(&table, 45, "192.0.2.1"), None);
             assert_eq!(indicated(&table, 45, "192.0.2.9"), Some((1, 5)));
-            table.install((1, 5), remote("192.0.2.9:2152", 45), None);
+            table
+                .install((1, 5), remote("192.0.2.9:2152", 45), None, Payload::Ip)
+                .unwrap();
             assert_eq!(indicated(&table, 45, "192.0.2.9"), Some((1, 5)));
             assert_indexed(&table, 1);
             // A local TEID that something else assigned replaces the tunnel.
             table
-                .install_with_teid((1, 5), 77, remote("192.0.2.9:2152", 46), None)
+                .install_with_teid((1, 5), 77, remote("192.0.2.9:2152", 46), None, Payload::Ip)
                 .unwrap();
             assert_eq!(indicated(&table, 45, "192.0.2.9"), None);
             assert_eq!(indicated(&table, 46, "192.0.2.9"), Some((1, 5)));
             assert_indexed(&table, 1);
             // A refused one leaves it as it was.
-            table.install((2, 5), remote("192.0.2.9:2152", 47), None);
+            table
+                .install((2, 5), remote("192.0.2.9:2152", 47), None, Payload::Ip)
+                .unwrap();
             let local_teid = table.route((2, 5)).unwrap().local_teid;
             assert!(
                 table
-                    .install_with_teid((1, 5), local_teid, remote("192.0.2.9:2152", 48), None)
+                    .install_with_teid(
+                        (1, 5),
+                        local_teid,
+                        remote("192.0.2.9:2152", 48),
+                        None,
+                        Payload::Ip
+                    )
                     .is_err()
             );
             assert_eq!(indicated(&table, 46, "192.0.2.9"), Some((1, 5)));
@@ -582,7 +687,9 @@ mod tests {
             let table = RouteTable::default();
             // As while a peer has not said its TEID yet.
             for key in [(2, 1), (1, 9), (1, 5), (3, 0)] {
-                table.install(key, remote("192.0.2.1:2152", 0), Some(9));
+                table
+                    .install(key, remote("192.0.2.1:2152", 0), Some(9), Payload::Ip)
+                    .unwrap();
             }
             assert_indexed(&table, 4);
             for key in [(1, 5), (1, 9), (2, 1), (3, 0)] {
@@ -600,10 +707,23 @@ mod tests {
             let table = RouteTable::default();
             let mut teids = Vec::new();
             for session in [0, 5, 255] {
-                teids.push(table.install((7, session), remote("192.0.2.1:2152", 44), Some(9)));
+                teids.push(
+                    table
+                        .install(
+                            (7, session),
+                            remote("192.0.2.1:2152", 44),
+                            Some(9),
+                            Payload::Ip,
+                        )
+                        .unwrap(),
+                );
             }
-            table.install((6, 255), remote("192.0.2.1:2152", 44), Some(9));
-            table.install((8, 0), remote("192.0.2.1:2152", 44), Some(9));
+            table
+                .install((6, 255), remote("192.0.2.1:2152", 44), Some(9), Payload::Ip)
+                .unwrap();
+            table
+                .install((8, 0), remote("192.0.2.1:2152", 44), Some(9), Payload::Ip)
+                .unwrap();
             let mut removed = table.remove_ran(7);
             removed.sort_unstable();
             teids.sort_unstable();

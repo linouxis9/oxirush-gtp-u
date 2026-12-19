@@ -13,7 +13,7 @@ use oxirush_gtp_u::icmp::{
 use oxirush_gtp_u::upf_sim::{self, Session, UpfSimulator, UplinkPacket};
 use oxirush_gtp_u::{
     Endpoint, Error, ExtensionHeader, ExtensionHeaderType, InformationElement, MessageType, Packet,
-    Part, PduSessionContainer, RemoteTunnel, ip,
+    Part, Payload, PduSessionContainer, RemoteTunnel, ip,
 };
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
@@ -90,7 +90,9 @@ async fn the_downlink_of_n3_has_its_qos_flow_and_that_of_s1_u_none() {
             address,
             teid: 0x1000 + session,
         };
-        let local = ran.install(1, session as u8, remote, qfi).unwrap();
+        let local = ran
+            .install(1, session as u8, remote, qfi, Payload::Ip)
+            .unwrap();
         let provisioned = match qfi {
             Some(qfi) => Session::new(remote.teid, local, ran.local_addr().unwrap(), qfi),
             None => Session::s1_u(remote.teid, local, ran.local_addr().unwrap()),
@@ -125,7 +127,7 @@ async fn n3_packets_follow_the_target_after_a_path_switch() {
         address: upf.local_addr().unwrap(),
         teid: 0x1234_5678,
     };
-    let source_teid = source.install(1, 1, remote, Some(9)).unwrap();
+    let source_teid = source.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
     upf.set_session(Session::new(
         remote.teid,
         source_teid,
@@ -145,7 +147,7 @@ async fn n3_packets_follow_the_target_after_a_path_switch() {
         Some(&PduSessionContainer::downlink(9))
     );
 
-    let target_teid = target.install(2, 1, remote, Some(9)).unwrap();
+    let target_teid = target.install(2, 1, remote, Some(9), Payload::Ip).unwrap();
     upf.switch_downlink(remote.teid, target.local_addr().unwrap(), target_teid)
         .await
         .unwrap();
@@ -370,7 +372,7 @@ async fn error_indication_from_the_upf_reaches_the_tunnel() {
         address: upf.local_addr().unwrap(),
         teid: 0x3030,
     };
-    let downlink_teid = gnb.install(4, 2, remote, Some(9)).unwrap();
+    let downlink_teid = gnb.install(4, 2, remote, Some(9), Payload::Ip).unwrap();
     upf.set_session(Session::new(
         remote.teid,
         downlink_teid,
@@ -403,7 +405,7 @@ async fn built_in_n6_reflects_icmp_echo() {
         address: upf.local_addr().unwrap(),
         teid: 0x1020,
     };
-    let downlink_teid = gnb.install(1, 1, remote, Some(9)).unwrap();
+    let downlink_teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
     upf.set_session(Session::new(
         remote.teid,
         downlink_teid,
@@ -1087,6 +1089,7 @@ async fn a_program_that_answers_for_n6_turns_the_echo_service_off() {
             5,
             RemoteTunnel::new(upf.local_addr().unwrap(), 0x1001),
             Some(9),
+            Payload::Ip,
         )
         .unwrap();
     upf.set_session(Session::new(0x1001, teid, gnb.local_addr().unwrap(), 9))

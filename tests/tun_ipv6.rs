@@ -17,7 +17,7 @@ use oxirush_gtp_u::icmp::{
     self, Icmpv6, Icmpv6Message, PrefixInformation, RouteInformation, RouterAdvertisement,
 };
 use oxirush_gtp_u::tun::{Addresses, Ipv6, Routing, TunConfig, TunPort, Vrf};
-use oxirush_gtp_u::{Endpoint, MessageType, Packet, RemoteTunnel};
+use oxirush_gtp_u::{Endpoint, MessageType, Packet, Payload, RemoteTunnel};
 use tokio::sync::watch;
 
 /// The interface identifier of the sessions.
@@ -860,7 +860,7 @@ async fn an_endpoint_solicits_a_router_in_the_tunnel_of_an_ipv6_session() {
         .await
         .unwrap();
     let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x1001);
-    gnb.install(1, 1, remote, Some(9)).unwrap();
+    gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
     let addresses = Addresses::ipv6(Ipv6::InterfaceIdentifier(IID));
     let config = TunConfig::new("oxu0000000101", policy(addresses, 101));
     gnb.attach_tun(1, 1, config).unwrap();

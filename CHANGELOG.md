@@ -182,13 +182,20 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   the fragments of one in IPv4 and 60 s in IPv6, and counts the fragments
   that it drops for its bounds. `ip::fragment_protocol` tells the protocol
   of the datagram that a packet is a fragment of.
+- `Payload`: what the G-PDUs of a tunnel carry, by the type of its PDU
+  session or PDN connection: `Ip`, `Ethernet` or `Unstructured`.
+  `Endpoint::install` and `install_with_teid` take it. Only IP packets
+  have an ECN field: the G-PDUs of the other tunnels are Not-ECT, whether
+  `send`, `send_to` or a TAP's reader sends them, and a Congestion
+  Experienced mark on one leaves its payload as it came. `attach_tun` gives
+  a tunnel of `Ip` a TUN and one of `Ethernet` a TAP, and refuses another
+  device with `InvalidInput`; `install` refuses another payload for a
+  tunnel that has a TUN or a TAP.
 - `tun::Routing::UeEthernet`: a TAP for a UE's Ethernet session, whose
   frames `TunPort` and the endpoint carry as they are. It has no address,
   route or rule, and joins the UE's VRF if it is given one. It gets the
   IPv6 settings of a TUN with IPv6 but no link-local address, so that
-  Linux sends nothing through it by itself. A frame has no ECN field: the
-  G-PDUs of the TAP's frames are Not-ECT, and a Congestion Experienced mark
-  on a G-PDU of its tunnel goes no further. `DataPath::create_tun` refuses
+  Linux sends nothing through it by itself. `DataPath::create_tun` refuses
   it with `Unsupported`.
 - The fast path carries a TAP: `FastPath::add_tun` takes one, and its
   G-PDUs carry its frames whole, with the VLAN tag that Linux holds beside
@@ -199,6 +206,8 @@ All notable changes to `oxirush-gtp-u` are recorded here.
 
 ### Changed
 
+- `Endpoint::install` and `install_with_teid` take the tunnel's `Payload`
+  last.
 - `FastPath::shortcut` takes a TUN and a `Shortcut`, where it took the
   TUN, the endpoint's address, a TEID, a remote end and a QFI:
   `Shortcut::one` gives it what these gave. It replaces what the TUN
@@ -328,6 +337,14 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   G-PDUs had the ECN field 0 and lost the mark. The endpoint and the
   user-plane test peer read the outer ECN field by ancillary data on Linux,
   and the feature `endpoint` needs `libc` there.
+
+### Migration from 0.3
+
+| 0.3 | Unreleased |
+|-----|-----|
+| `endpoint.install(ran_id, session_id, remote, qfi)` | `endpoint.install(ran_id, session_id, remote, qfi, Payload::Ip)`, or the session's other `Payload` |
+| `endpoint.install_with_teid(ran_id, session_id, teid, remote, qfi)` | `endpoint.install_with_teid(ran_id, session_id, teid, remote, qfi, Payload::Ip)` |
+| `fast_path.shortcut(tun, local, teid, remote, qfi)` | `fast_path.shortcut(tun, &Shortcut::one(local.into(), teid, remote, qfi))` |
 
 ## 0.3.1 - 2026-12-05
 

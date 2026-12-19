@@ -73,7 +73,7 @@ use oxirush_gtp_u::ebpf::FastPath;
 use oxirush_gtp_u::filter::{Direction as Way, FilterList, PacketFilter};
 use oxirush_gtp_u::shortcut::{Shortcut, Target, Tunnel};
 use oxirush_gtp_u::tun::{Addresses, Ipv6, Routing, TunConfig, TunPort, Vrf};
-use oxirush_gtp_u::{Endpoint, RemoteTunnel};
+use oxirush_gtp_u::{Endpoint, Payload, RemoteTunnel};
 
 /// The network of N3, a /24: 10.200.0.0 unless `--n3-net` gives another.
 static N3_NET: std::sync::OnceLock<[u8; 3]> = std::sync::OnceLock::new();
@@ -1429,7 +1429,14 @@ impl Gnb {
                 0x4000_0000 + index as u32,
             );
             let ran = index as u32;
-            let teid = endpoint.install(ran, 1, remote, Some(QFI)).unwrap();
+            let payload = if args.tap {
+                Payload::Ethernet
+            } else {
+                Payload::Ip
+            };
+            let teid = endpoint
+                .install(ran, 1, remote, Some(QFI), payload)
+                .unwrap();
             let name = format!("oxb{index:08x}");
             let at = Instant::now();
             // The UE's VRF, which its TUN or TAP holds.

@@ -167,7 +167,7 @@ pub mod upf_sim;
 
 #[cfg(feature = "endpoint")]
 pub use endpoint::{
-    Endpoint, LocalTunnel, PathEvent, PathState, PathTimers, ReceivedPacket, RemoteTunnel,
+    Endpoint, LocalTunnel, PathEvent, PathState, PathTimers, Payload, ReceivedPacket, RemoteTunnel,
 };
 pub use error::{Error, Part};
 pub use extension::{

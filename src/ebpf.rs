@@ -23,7 +23,7 @@
 //! use oxirush_gtp_u::ebpf::FastPath;
 //! use oxirush_gtp_u::shortcut::Shortcut;
 //! use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig};
-//! use oxirush_gtp_u::{Endpoint, RemoteTunnel};
+//! use oxirush_gtp_u::{Endpoint, Payload, RemoteTunnel};
 //!
 //! # #[tokio::main(flavor = "current_thread")]
 //! # async fn main() -> std::io::Result<()> {
@@ -32,7 +32,7 @@
 //! let fast_path = FastPath::load()?;
 //!
 //! let remote = RemoteTunnel::new("192.0.2.2:2152".parse().unwrap(), 0x1001);
-//! let teid = gnb.install(1, 5, remote, Some(9))?;
+//! let teid = gnb.install(1, 5, remote, Some(9), Payload::Ip)?;
 //! let routing = Routing::UePolicy {
 //!     addresses: Addresses::ipv4("10.45.0.2".parse().unwrap()),
 //!     table: 100,
@@ -2203,6 +2203,7 @@ fn merge_at(near: &str, far: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Payload;
 
     mod classes;
 
@@ -2629,7 +2630,7 @@ mod tests {
                     .unwrap();
                 let peer = tokio::net::UdpSocket::bind("127.0.0.9:2152").await.unwrap();
                 let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x3001);
-                let teid = gnb.install(1, 1, remote, Some(9)).unwrap();
+                let teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
                 ATTACHES.close("lo");
                 let local = "127.0.0.1:2152".parse().unwrap();
                 fast_path

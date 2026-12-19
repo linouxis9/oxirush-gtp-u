@@ -7,11 +7,14 @@ use std::time::Duration;
 
 use oxirush_gtp_u::{
     Cause, Endpoint, Error, ExtensionHeader, ExtensionHeaderType, InformationElement, MessageType,
-    Packet, Part, PduSessionContainer, ReceivedPacket, RemoteTunnel,
+    Packet, Part, Payload, PduSessionContainer, ReceivedPacket, RemoteTunnel,
 };
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc::Receiver;
 use tokio::time::timeout;
+
+#[cfg(target_os = "linux")]
+mod outer_ecn;
 
 const WAIT: Duration = Duration::from_secs(2);
 const QUIET: Duration = Duration::from_millis(100);
@@ -93,20 +96,26 @@ async fn explicit_local_teids_are_validated_and_replace_routes_atomically() {
         address: peer.local_addr().unwrap(),
         teid: 44,
     };
-    endpoint.install_with_teid(7, 1, 99, remote, None).unwrap();
+    endpoint
+        .install_with_teid(7, 1, 99, remote, None, Payload::Ip)
+        .unwrap();
     assert_ne!(original, 99);
     assert_eq!(endpoint.local_teid(7, 1), Some(99));
     assert_eq!(
         endpoint
-            .install_with_teid(8, 1, 99, remote, None)
+            .install_with_teid(8, 1, 99, remote, None, Payload::Ip)
             .unwrap_err()
             .kind(),
         io::ErrorKind::AlreadyExists
     );
-    assert!(endpoint.install_with_teid(7, 1, 0, remote, None).is_err());
     assert!(
         endpoint
-            .install_with_teid(7, 1, 100, remote, Some(64))
+            .install_with_teid(7, 1, 0, remote, None, Payload::Ip)
+            .is_err()
+    );
+    assert!(
+        endpoint
+            .install_with_teid(7, 1, 100, remote, Some(64), Payload::Ip)
             .is_err()
     );
     assert_eq!(endpoint.local_teid(7, 1), Some(99));
@@ -244,7 +253,9 @@ async fn setup() -> (Endpoint, Receiver<ReceivedPacket>, UdpSocket, u32) {
         address: peer.local_addr().unwrap(),
         teid: 44,
     };
-    let local_teid = endpoint.install(7, 1, remote, Some(9)).unwrap();
+    let local_teid = endpoint
+        .install(7, 1, remote, Some(9), Payload::Ip)
+        .unwrap();
     (endpoint, received, peer, local_teid)
 }
 
@@ -698,7 +709,7 @@ async fn s1u_tunnels_send_plain_g_pdus() {
         address: peer.local_addr().unwrap(),
         teid: 60,
     };
-    let local_teid = endpoint.install(9, 5, remote, None).unwrap();
+    let local_teid = endpoint.install(9, 5, remote, None, Payload::Ip).unwrap();
     assert_eq!(endpoint.local_teid(9, 5), Some(local_teid));
     endpoint.send(9, 5, vec![0x45]).await.unwrap();
     let uplink = reply(&peer).await;
@@ -720,13 +731,16 @@ async fn install_and_remove_tunnels() {
         teid: 50,
     };
     // Reinstalling keeps the TEID and moves the uplink.
-    assert_eq!(endpoint.install(7, 1, moved, Some(5)).unwrap(), local_teid);
+    assert_eq!(
+        endpoint.install(7, 1, moved, Some(5), Payload::Ip).unwrap(),
+        local_teid
+    );
     endpoint.send(7, 1, vec![0x45]).await.unwrap();
     let uplink = reply(&other).await;
     assert_eq!((uplink.teid, uplink.qfi()), (50, Some(5)));
 
-    let second = endpoint.install(7, 2, moved, Some(5)).unwrap();
-    let third = endpoint.install(8, 1, moved, Some(5)).unwrap();
+    let second = endpoint.install(7, 2, moved, Some(5), Payload::Ip).unwrap();
+    let third = endpoint.install(8, 1, moved, Some(5), Payload::Ip).unwrap();
     assert_eq!(
         [local_teid, second, third].len(),
         std::collections::HashSet::from([local_teid, second, third]).len()
@@ -767,10 +781,10 @@ async fn a_qfi_above_63_is_refused_and_leaves_the_tunnel_as_it_was() {
         // gets.
         for error in [
             endpoint
-                .install(ran_id, session_id, other, Some(64))
+                .install(ran_id, session_id, other, Some(64), Payload::Ip)
                 .unwrap_err(),
             endpoint
-                .install_with_teid(ran_id, session_id, 900, other, Some(64))
+                .install_with_teid(ran_id, session_id, 900, other, Some(64), Payload::Ip)
                 .unwrap_err(),
         ] {
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
@@ -787,7 +801,9 @@ async fn a_qfi_above_63_is_refused_and_leaves_the_tunnel_as_it_was() {
     let uplink = reply(&peer).await;
     assert_eq!((uplink.teid, uplink.qfi()), (44, Some(9)));
     // 63 is the highest QFI.
-    endpoint.install(8, 1, other, Some(63)).unwrap();
+    endpoint
+        .install(8, 1, other, Some(63), Payload::Ip)
+        .unwrap();
 }
 
 /// Both are refused before anything is made, so without any right to. The TUN would have
@@ -804,6 +820,22 @@ async fn a_tun_needs_its_tunnel_and_a_running_endpoint() {
     };
     let error = endpoint.attach_tun(8, 1, tun()).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    // A TUN carries IP packets, a TAP Ethernet frames, and no device the
+    // octets of an unstructured session.
+    let tap = || TunConfig::new("lo", Routing::UeEthernet { vrf: None });
+    let remote = RemoteTunnel::new("127.0.0.1:2152".parse().unwrap(), 1);
+    endpoint
+        .install(8, 2, remote, None, Payload::Ethernet)
+        .unwrap();
+    endpoint
+        .install(8, 3, remote, None, Payload::Unstructured)
+        .unwrap();
+    for (ran_id, session_id, config) in [(7, 1, tap()), (8, 2, tun()), (8, 3, tun()), (8, 3, tap())]
+    {
+        let error = endpoint.attach_tun(ran_id, session_id, config).unwrap_err();
+        let what = format!("RAN UE {ran_id} session {session_id}");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{what}");
+    }
     endpoint.shutdown().await.unwrap();
     let error = endpoint.attach_tun(7, 1, tun()).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
@@ -817,7 +849,9 @@ async fn works_over_ipv6() {
         address: peer.local_addr().unwrap(),
         teid: 45,
     };
-    let local_teid = endpoint.install(3, 2, remote, Some(1)).unwrap();
+    let local_teid = endpoint
+        .install(3, 2, remote, Some(1), Payload::Ip)
+        .unwrap();
     endpoint.send(3, 2, vec![0x60, 0]).await.unwrap();
     assert_eq!(reply(&peer).await.teid, 45);
     send(
@@ -842,7 +876,9 @@ async fn ipv4_mapped_socket_serves_ipv4_peers() {
         address: peer.local_addr().unwrap(),
         teid: 46,
     };
-    let local_teid = endpoint.install(4, 1, remote, Some(2)).unwrap();
+    let local_teid = endpoint
+        .install(4, 1, remote, Some(2), Payload::Ip)
+        .unwrap();
     endpoint.send(4, 1, vec![0x45]).await.unwrap();
     assert_eq!(reply(&peer).await.teid, 46);
     let port = endpoint.local_addr().unwrap().port();
@@ -975,4 +1011,46 @@ async fn the_ecn_field_crosses_the_tunnel_both_ways() {
     // The second goes, the first was dropped.
     assert_eq!(delivered(&mut received).await.packet.payload, packet(0b11));
     assert_eq!(endpoint.stats().ce_on_not_ect, 1);
+}
+
+/// A tunnel whose payload is not IP has no ECN field to carry: its G-PDUs
+/// are Not-ECT, sent in the tunnel or to its far end, and Congestion
+/// Experienced on one that comes leaves its payload as it came, though the
+/// payload reads as an IPv4 header that is ECN-capable, or that is not.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_tunnel_that_carries_no_ip_has_no_ecn_field() {
+    for payload in [Payload::Ethernet, Payload::Unstructured] {
+        let (endpoint, mut received) = Endpoint::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 44);
+        let local_teid = endpoint.install(7, 1, remote, Some(9), payload).unwrap();
+        // A frame to 46:xx:00:00:00:01, whose first two octets read as an
+        // IPv4 header of ECN field `ecn`.
+        let frame = |ecn: u8| {
+            let addresses = [0x46, ecn, 0, 0, 0, 1, 0x02, 0, 0, 0, 0, 2];
+            [&addresses[..], &[0x08, 0x00], &[0; 46]].concat()
+        };
+        outer_ecn::option(&peer, libc::IP_RECVTOS, 1);
+        endpoint.send(7, 1, frame(0b01)).await.unwrap();
+        assert_eq!(outer_ecn::receive(&peer).await.1, 0, "{payload:?}");
+        let uplink = Packet::uplink(44, 9, frame(0b10));
+        endpoint.send_to(&uplink, remote.address).await.unwrap();
+        assert_eq!(outer_ecn::receive(&peer).await.1, 0, "{payload:?}");
+
+        outer_ecn::option(&peer, libc::IP_TOS, 0b11);
+        for ecn in [0, 0b10] {
+            send(
+                &peer,
+                &endpoint,
+                &Packet::downlink(local_teid, 9, frame(ecn)),
+            )
+            .await;
+            let came = delivered(&mut received).await.packet.payload;
+            assert_eq!(came, frame(ecn), "{payload:?}");
+        }
+        assert_eq!(endpoint.stats().ce_on_not_ect, 0);
+    }
 }

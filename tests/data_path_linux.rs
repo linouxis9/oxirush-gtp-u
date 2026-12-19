@@ -15,7 +15,7 @@ use oxirush_gtp_u::filter::{Direction, FilterList, PacketFilter};
 use oxirush_gtp_u::shortcut::{Shortcut, Target, Tunnel};
 use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig, Vrf};
 use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
-use oxirush_gtp_u::{Endpoint, Packet, RemoteTunnel, ip};
+use oxirush_gtp_u::{Endpoint, Packet, Payload, RemoteTunnel, ip};
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
@@ -74,7 +74,7 @@ async fn the_data_path_carries_a_short_cut_tunnel_both_ways() {
     );
 
     let remote = RemoteTunnel::new(upf.local_addr().unwrap(), 0x1001);
-    let teid = gnb.install(1, 1, remote, Some(9)).unwrap();
+    let teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
     upf.set_session(Session::new(remote.teid, teid, local, 9))
         .unwrap();
     let tun = data_path.create_tun(ue_tun("oxd1", 1)).unwrap();
@@ -189,8 +189,8 @@ async fn the_data_path_leaves_and_carries_what_the_programs_do() {
     data_path.add_endpoint(&gnb).unwrap();
     let peer = UdpSocket::bind("127.0.0.9:0").await.unwrap();
     let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x3001);
-    let teid = gnb.install(1, 1, remote, Some(9)).unwrap();
-    let other = gnb.install(2, 1, remote, Some(9)).unwrap();
+    let teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
+    let other = gnb.install(2, 1, remote, Some(9), Payload::Ip).unwrap();
     let routing = Routing::UePolicy {
         addresses: Addresses::ipv4(downlink::UE),
         table: 29100,
@@ -257,7 +257,9 @@ async fn an_end_marker_comes_after_the_g_pdus_of_its_tunnel() {
     let peer = UdpSocket::bind("127.0.0.9:0").await.unwrap();
     let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x3001);
     for round in 0..20u8 {
-        let teid = gnb.install(1, round + 1, remote, None).unwrap();
+        let teid = gnb
+            .install(1, round + 1, remote, None, Payload::Ip)
+            .unwrap();
         // More than a task of Tokio takes before it yields (128), fewer than
         // the receiver holds (256).
         for index in 0..200u16 {
@@ -328,7 +330,7 @@ async fn tcp_stream(tun_mtu: Option<u32>) {
     let data_path = DataPath::new().unwrap();
     data_path.add_endpoint(&gnb).unwrap();
     let remote = RemoteTunnel::new(upf.local_addr().unwrap(), 0x1001);
-    let teid = gnb.install(1, 1, remote, Some(9)).unwrap();
+    let teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
     upf.set_session(Session::new(remote.teid, teid, local, 9))
         .unwrap();
     let n6 = TunConfig::new(
@@ -479,7 +481,9 @@ async fn the_end_marker_of_a_short_cut_tunnel_comes_after_its_g_pdus_in_the_tun(
     };
     let mut buffer = [0; 2048];
     for round in 0..250u8 {
-        let teid = gnb.install(1, round + 1, remote, None).unwrap();
+        let teid = gnb
+            .install(1, round + 1, remote, None, Payload::Ip)
+            .unwrap();
         data_path
             .shortcut(tun.index(), &Shortcut::one(local, teid, remote, Some(9)))
             .unwrap();
@@ -536,7 +540,7 @@ async fn short_cut_downlink() -> (
     data_path.add_endpoint(&gnb).unwrap();
     let peer = std::net::UdpSocket::bind("127.0.0.9:0").unwrap();
     let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x3001);
-    let teid = gnb.install(1, 1, remote, None).unwrap();
+    let teid = gnb.install(1, 1, remote, None, Payload::Ip).unwrap();
     let tun = data_path.create_tun(ue_tun("oxd1", 1)).unwrap();
     data_path
         .shortcut(tun.index(), &Shortcut::one(local, teid, remote, Some(9)))
@@ -672,8 +676,12 @@ async fn a_tun_short_cuts_several_tunnels_by_their_local_teids() {
     let (gnb, mut received, data_path, peer) = endpoint_and_peer().await;
     let local = gnb.local_addr().unwrap();
     let remote = |teid| RemoteTunnel::new(peer.local_addr().unwrap(), teid);
-    let first = gnb.install(1, 1, remote(0x3001), Some(9)).unwrap();
-    let second = gnb.install(1, 2, remote(0x3002), Some(5)).unwrap();
+    let first = gnb
+        .install(1, 1, remote(0x3001), Some(9), Payload::Ip)
+        .unwrap();
+    let second = gnb
+        .install(1, 2, remote(0x3002), Some(5), Payload::Ip)
+        .unwrap();
     let tunnels = vec![
         Tunnel::new(first, remote(0x3001)),
         Tunnel::new(second, remote(0x3002)),

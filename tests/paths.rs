@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use oxirush_gtp_u::upf_sim::UpfSimulator;
 use oxirush_gtp_u::{
     Endpoint, ExtensionHeaderType, InformationElement, InformationElementType, MessageType, Packet,
-    PathEvent, PathTimers, RemoteTunnel,
+    PathEvent, PathTimers, Payload, RemoteTunnel,
 };
 use tokio::net::UdpSocket;
 use tokio::sync::broadcast;
@@ -215,7 +215,7 @@ async fn a_peers_notification_is_delivered() {
         .unwrap();
     let upf = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let (to, address) = (gnb.local_addr().unwrap(), upf.local_addr().unwrap());
-    gnb.install(1, 5, RemoteTunnel::new(address, 7), Some(9))
+    gnb.install(1, 5, RemoteTunnel::new(address, 7), Some(9), Payload::Ip)
         .unwrap();
     let mut events = gnb.path_events();
     let notification =
@@ -250,6 +250,7 @@ async fn a_tunnel_status_is_delivered_with_its_tunnel() {
             5,
             RemoteTunnel::new(upf.local_addr().unwrap(), 7),
             Some(9),
+            Payload::Ip,
         )
         .unwrap();
     let status = |teid| {

@@ -10,7 +10,7 @@ use oxirush_gtp_u::tap::{Disposition, Reason, Reply, TappedDatagram};
 use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
 use oxirush_gtp_u::{
     Endpoint, ExtensionHeader, ExtensionHeaderType, InformationElement, LocalTunnel, MessageType,
-    Packet, ReceivedPacket, RemoteTunnel,
+    Packet, Payload, ReceivedPacket, RemoteTunnel,
 };
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc::Receiver;
@@ -78,7 +78,9 @@ impl Gnb {
             .await
             .unwrap();
         let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x5001);
-        let teid = endpoint.install(1, 5, remote, Some(9)).unwrap();
+        let teid = endpoint
+            .install(1, 5, remote, Some(9), Payload::Ip)
+            .unwrap();
         let tap = endpoint.tap();
         Self {
             endpoint,
@@ -308,7 +310,10 @@ async fn an_echo_response_to_a_request_is_path_management() {
 #[tokio::test]
 async fn the_tap_has_the_g_pdus_of_the_tunnels_asked_for() {
     let mut gnb = Gnb::new(1).await;
-    let other = gnb.endpoint.install(2, 1, gnb.remote, None).unwrap();
+    let other = gnb
+        .endpoint
+        .install(2, 1, gnb.remote, None, Payload::Ip)
+        .unwrap();
     assert_eq!(gnb.endpoint.tap_tunnel_drops(1, 5), None);
     let error = gnb.endpoint.tap_tunnel(3, 1, true).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
@@ -329,10 +334,14 @@ async fn the_tap_has_the_g_pdus_of_the_tunnels_asked_for() {
     assert!(quiet(&mut gnb.received).await);
 
     // Installed again, the tunnel keeps its mark; removed, it loses it
-    gnb.endpoint.install(1, 5, gnb.remote, Some(9)).unwrap();
+    gnb.endpoint
+        .install(1, 5, gnb.remote, Some(9), Payload::Ip)
+        .unwrap();
     assert_eq!(gnb.endpoint.tap_tunnel_drops(1, 5), Some(0));
     gnb.endpoint.remove(1, 5);
-    gnb.endpoint.install(1, 5, gnb.remote, Some(9)).unwrap();
+    gnb.endpoint
+        .install(1, 5, gnb.remote, Some(9), Payload::Ip)
+        .unwrap();
     assert_eq!(gnb.endpoint.tap_tunnel_drops(1, 5), None);
     gnb.endpoint.tap_tunnel(1, 5, true).unwrap();
     gnb.endpoint.tap_tunnel(1, 5, false).unwrap();

@@ -20,7 +20,7 @@ use oxirush_gtp_u::filter::{Direction, FilterList, PacketFilter};
 use oxirush_gtp_u::shortcut::{Shortcut, Target, Tunnel};
 use oxirush_gtp_u::tun::{Addresses, Ipv6, Routing, TunConfig, TunPort, Vrf};
 use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
-use oxirush_gtp_u::{Endpoint, Packet, RemoteTunnel, ip};
+use oxirush_gtp_u::{Endpoint, Packet, Payload, RemoteTunnel, ip};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, UdpSocket};
 use tokio::process::Command;
@@ -271,7 +271,7 @@ async fn the_first_short_cut_through_an_n3_interface_attaches_its_program() {
         address: UPF.parse().unwrap(),
         teid: 0x1001,
     };
-    gnb.install(1, 1, remote, Some(9)).unwrap();
+    gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
     assert_eq!(ingress_programs("lo"), 0);
     let port = ue_tun(&fast_path, Addresses::ipv4(UE));
     shortcut(&fast_path, &gnb, (1, 1), remote, Some(9), port.index()).unwrap();
@@ -298,7 +298,9 @@ async fn a_tap_is_carried_in_the_kernel_with_its_tags() {
         address: UPF.parse().unwrap(),
         teid: 0x1001,
     };
-    let downlink_teid = gnb.install(1, 1, remote, Some(9)).unwrap();
+    let downlink_teid = gnb
+        .install(1, 1, remote, Some(9), Payload::Ethernet)
+        .unwrap();
     let (upf, mut observed) = UpfSimulator::bind(UPF.parse().unwrap()).await.unwrap();
     let session = Session::new(remote.teid, downlink_teid, gnb.local_addr().unwrap(), 9);
     upf.set_session(session.ethernet()).unwrap();
@@ -435,7 +437,9 @@ async fn tcp_over_a_tap_is_carried_in_the_kernel() {
         address: UPF.parse().unwrap(),
         teid: 0x1001,
     };
-    let downlink_teid = gnb.install(1, 1, remote, Some(9)).unwrap();
+    let downlink_teid = gnb
+        .install(1, 1, remote, Some(9), Payload::Ethernet)
+        .unwrap();
     let tap = |name: &str, vrf: &str, table: u32| {
         let vrf = Some(Vrf::create(vrf, table).unwrap());
         TunPort::create(TunConfig::new(name, Routing::UeEthernet { vrf })).unwrap()
@@ -529,7 +533,7 @@ async fn the_downlink_of_one_upf_spreads_over_the_cpus_of_its_tun_by_its_inner_f
         address: UPF.parse().unwrap(),
         teid: 0x1001,
     };
-    let teid = gnb.install(1, 1, remote, Some(9)).unwrap();
+    let teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
     let port = ue_tun(&fast_path, Addresses::ipv4(UE));
     shortcut(&fast_path, &gnb, (1, 1), remote, Some(9), port.index()).unwrap();
     // One UPF: one socket, whose packets carry one hash.
@@ -592,7 +596,7 @@ async fn the_fragments_of_an_ipv6_datagram_reach_the_tun_on_one_cpu() {
         address: UPF.parse().unwrap(),
         teid: 0x1001,
     };
-    let teid = gnb.install(1, 1, remote, Some(9)).unwrap();
+    let teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
     let port = ue_tun(&fast_path, Addresses::ipv4v6(UE, Ipv6::Address(UE6)));
     let mut addresses = port.ipv6_addresses();
     let have = timeout(SECOND, addresses.wait_for(|have| have.contains(&UE6))).await;
@@ -734,7 +738,7 @@ async fn a_tunnel_is_carried_in_the_kernel_once_its_tun_sent_through_userspace()
         address: UPF.parse().unwrap(),
         teid: 0x1001,
     };
-    let downlink_teid = gnb.install(1, 1, remote, Some(9)).unwrap();
+    let downlink_teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
     let (_upf, _observed) = upf(remote.teid, downlink_teid, &gnb).await;
     let port = ue_tun(&fast_path, Addresses::ipv4(UE));
     assert_ne!(steering(port.name()), 0);
@@ -837,7 +841,7 @@ async fn the_short_cut_follows_handover_modification_and_release() {
         address: UPF.parse().unwrap(),
         teid: 0x2001,
     };
-    let source_teid = source.install(1, 1, remote, Some(9)).unwrap();
+    let source_teid = source.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
     let (upf, mut observed) = upf(remote.teid, source_teid, &source).await;
     let port = ue_tun(&fast_path, Addresses::ipv4(UE));
     shortcut(&fast_path, &source, (1, 1), remote, Some(9), port.index()).unwrap();
@@ -855,7 +859,7 @@ async fn the_short_cut_follows_handover_modification_and_release() {
 
     // Handover: the target's tunnel has another TEID and N3 address. The
     // source's routes go later, which leaves the target's short-cut.
-    let target_teid = target.install(7, 1, remote, Some(9)).unwrap();
+    let target_teid = target.install(7, 1, remote, Some(9), Payload::Ip).unwrap();
     fast_path.end_shortcut(port.index());
     shortcut(&fast_path, &target, (7, 1), remote, Some(9), port.index()).unwrap();
     upf.switch_downlink(remote.teid, target.local_addr().unwrap(), target_teid)
@@ -865,7 +869,7 @@ async fn the_short_cut_follows_handover_modification_and_release() {
     source.remove_ran(1);
     exchange("127.0.0.2:2152", 9).await;
     // Modification: the uplink gets another QFI, and its short-cut too.
-    target.install(7, 1, remote, Some(5)).unwrap();
+    target.install(7, 1, remote, Some(5), Payload::Ip).unwrap();
     shortcut(&fast_path, &target, (7, 1), remote, Some(5), port.index()).unwrap();
     exchange("127.0.0.2:2152", 5).await;
     let stats = fast_path.stats();
@@ -906,7 +910,9 @@ async fn tunnels_keep_their_teids_and_qfis_apart_and_match_the_encoder() {
             address: peer.local_addr().unwrap(),
             teid: 0x7000 + u32::from(i),
         };
-        let teid = gnb.install(u32::from(i), 1, remote, qfi).unwrap();
+        let teid = gnb
+            .install(u32::from(i), 1, remote, qfi, Payload::Ip)
+            .unwrap();
         let address = Ipv4Addr::new(198, 19, 1, i);
         let address6 = Ipv6Addr::new(0x2001, 0xdb8, 0x19, u16::from(i), 0, 0, 0, 1);
         let routing = Routing::UePolicy {
@@ -1051,8 +1057,8 @@ async fn only_plain_g_pdus_of_short_cut_tunnels_leave_userspace() {
         address: peer.local_addr().unwrap(),
         teid: 0x3001,
     };
-    let teid = gnb.install(1, 1, remote, Some(9)).unwrap();
-    let other = gnb.install(2, 1, remote, Some(9)).unwrap();
+    let teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
+    let other = gnb.install(2, 1, remote, Some(9), Payload::Ip).unwrap();
     let routing = Routing::UePolicy {
         addresses: Addresses::ipv4(UE),
         table: 29100,
@@ -1147,7 +1153,7 @@ async fn short_cut_tunnel_with(
         address: peer.local_addr().unwrap(),
         teid,
     };
-    let local_teid = gnb.install(1, 1, remote, Some(9)).unwrap();
+    let local_teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
     let routing = Routing::UePolicy {
         addresses: Addresses::ipv4(UE),
         table: 29100,
@@ -1222,7 +1228,7 @@ async fn a_tcp_stream_crosses_a_jumbo_n3(fast: bool) {
         address: upf.local_addr().unwrap(),
         teid: 0x1001,
     };
-    let downlink_teid = gnb.install(1, 1, remote, Some(9)).unwrap();
+    let downlink_teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
     let session = Session::new(remote.teid, downlink_teid, gnb.local_addr().unwrap(), 9);
     upf.set_session(session).unwrap();
     let n6 = TunConfig::new("oxn1", Routing::Upf { ue_address: UE }).with_mtu(9000);
@@ -1912,7 +1918,9 @@ async fn the_tcp_segments_of_a_tunnel_reach_its_tun_merged() {
             address: peer.local_addr().unwrap(),
             teid: 0x7000 + u32::from(ue),
         };
-        let teid = gnb.install(u32::from(ue), 1, remote, Some(9)).unwrap();
+        let teid = gnb
+            .install(u32::from(ue), 1, remote, Some(9), Payload::Ip)
+            .unwrap();
         let routing = Routing::UeVrf {
             vrf: Vrf::create(format!("oxr{ue}"), 29100 + u32::from(ue)).unwrap(),
             addresses: Addresses::ipv4(UE),
@@ -2095,7 +2103,7 @@ async fn a_peer_on_this_host_is_reached_through_loopback_whatever_its_address() 
         address: peer.local_addr().unwrap(),
         teid: 0x4001,
     };
-    let teid = gnb.install(1, 1, remote, Some(9)).unwrap();
+    let teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
     let routing = Routing::UePolicy {
         addresses: Addresses::ipv4(UE),
         table: 29100,
@@ -2166,7 +2174,7 @@ async fn a_peer_on_another_host_is_reached_through_the_interface_of_its_route() 
         address: peer.local_addr().unwrap(),
         teid: 0x4001,
     };
-    let teid = gnb.install(1, 1, remote, Some(9)).unwrap();
+    let teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
     let routing = Routing::UePolicy {
         addresses: Addresses::ipv4(UE),
         table: 29100,
@@ -2224,7 +2232,7 @@ async fn two_fast_paths_share_an_n3_interface() {
             address: peer.local_addr().unwrap(),
             teid: 0x5000 + u32::from(i),
         };
-        let teid = gnb.install(1, 1, remote, Some(9)).unwrap();
+        let teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
         let address = Ipv4Addr::new(198, 19, 2, i);
         let routing = Routing::UePolicy {
             addresses: Addresses::ipv4(address),
@@ -2284,8 +2292,11 @@ async fn a_tun_given_another_tunnel_leaves_the_first() {
         address: peer.local_addr().unwrap(),
         teid,
     };
-    let first = gnb.install(1, 1, tunnel(0x6101), Some(9)).unwrap();
-    gnb.install(2, 1, tunnel(0x6102), Some(9)).unwrap();
+    let first = gnb
+        .install(1, 1, tunnel(0x6101), Some(9), Payload::Ip)
+        .unwrap();
+    gnb.install(2, 1, tunnel(0x6102), Some(9), Payload::Ip)
+        .unwrap();
     let address = Ipv4Addr::new(198, 19, 4, 2);
     let port = policy_tun(&fast_path, "oxn1", address, 29103);
     shortcut(
@@ -2336,12 +2347,12 @@ async fn a_tunnel_given_another_local_teid_leaves_the_short_cut_of_the_old_one()
         address: peer.local_addr().unwrap(),
         teid: 0x6201,
     };
-    gnb.install_with_teid(1, 1, 0x7001, remote, Some(9))
+    gnb.install_with_teid(1, 1, 0x7001, remote, Some(9), Payload::Ip)
         .unwrap();
     let address = Ipv4Addr::new(198, 19, 5, 2);
     let port = policy_tun(&fast_path, "oxt1", address, 29104);
     shortcut(&fast_path, &gnb, (1, 1), remote, Some(9), port.index()).unwrap();
-    gnb.install_with_teid(1, 1, 0x7002, remote, Some(9))
+    gnb.install_with_teid(1, 1, 0x7002, remote, Some(9), Payload::Ip)
         .unwrap();
     shortcut(&fast_path, &gnb, (1, 1), remote, Some(9), port.index()).unwrap();
 
@@ -2377,7 +2388,7 @@ async fn a_tunnel_to_another_port_gets_no_short_cut() {
         address: "127.0.0.8:2153".parse().unwrap(),
         teid: 0x1001,
     };
-    gnb.install(1, 1, remote, Some(9)).unwrap();
+    gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
     let port = ue_tun(&fast_path, Addresses::ipv4(UE));
     let error = shortcut(&fast_path, &gnb, (1, 1), remote, Some(9), port.index()).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{error}");
@@ -2461,7 +2472,7 @@ async fn an_n3_interface_that_merges_datagrams_gets_no_decap() {
         address: "10.98.0.2:2152".parse().unwrap(),
         teid: 0x7001,
     };
-    let teid = gnb.install(1, 1, remote, Some(9)).unwrap();
+    let teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
     let port = policy_tun(&fast_path, "oxu1", UE, 29100);
     let SocketAddr::V4(local) = gnb.local_addr().unwrap() else {
         panic!("an IPv4 endpoint");
@@ -2544,7 +2555,7 @@ async fn a_tunnel_given_to_another_tun_leaves_the_first() {
         address: peer.local_addr().unwrap(),
         teid: 0x6001,
     };
-    let teid = gnb.install(1, 1, remote, Some(9)).unwrap();
+    let teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
     let old = policy_tun(&fast_path, "oxm1", Ipv4Addr::new(198, 19, 3, 1), 29101);
     let address = Ipv4Addr::new(198, 19, 3, 2);
     let new = policy_tun(&fast_path, "oxm2", address, 29102);
@@ -2589,7 +2600,7 @@ async fn a_tun_that_the_endpoint_attached_is_short_cut_by_its_index() {
         .unwrap();
     let peer = UdpSocket::bind("127.0.0.9:2152").await.unwrap();
     let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x7001);
-    let teid = gnb.install(1, 1, remote, Some(9)).unwrap();
+    let teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
     let routing = Routing::UePolicy {
         addresses: Addresses::ipv4(UE),
         table: 29100,

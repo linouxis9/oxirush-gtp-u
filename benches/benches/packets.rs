@@ -20,7 +20,9 @@
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
-use oxirush_gtp_u::{Endpoint, ExtensionHeader, ExtensionHeaderType, Packet, RemoteTunnel, ip};
+use oxirush_gtp_u::{
+    Endpoint, ExtensionHeader, ExtensionHeaderType, Packet, Payload, RemoteTunnel, ip,
+};
 use oxirush_gtp_u_benches::payload;
 use pprof::criterion::{Output, PProfProfiler};
 use std::hint::black_box;
@@ -115,7 +117,9 @@ fn endpoint(criterion: &mut Criterion) {
             .await
             .expect("the endpoint binds");
         let remote = RemoteTunnel::new(upf.local_addr().unwrap(), 0x1001);
-        let teid = gnb.install(1, 5, remote, Some(QFI)).expect("the tunnel");
+        let teid = gnb
+            .install(1, 5, remote, Some(QFI), Payload::Ip)
+            .expect("the tunnel");
         upf.set_session(Session::new(0x1001, teid, gnb.local_addr().unwrap(), QFI))
             .unwrap();
         (gnb, received, upf, observed)
@@ -175,7 +179,7 @@ fn tunnels(criterion: &mut Criterion) {
         for ran_id in 0..tunnels {
             let remote = RemoteTunnel::new(upf, 0x1000_0000 + ran_id);
             local_teid = gnb
-                .install(ran_id, 5, remote, Some(QFI))
+                .install(ran_id, 5, remote, Some(QFI), Payload::Ip)
                 .expect("the tunnel");
         }
         let to = gnb.local_addr().unwrap();
@@ -200,7 +204,7 @@ fn tunnels(criterion: &mut Criterion) {
         group.bench_function(BenchmarkId::new("install-remove-ran", tunnels), |bencher| {
             let remote = RemoteTunnel::new(upf, 1);
             bencher.iter(|| {
-                gnb.install(u32::MAX, 5, remote, Some(QFI))
+                gnb.install(u32::MAX, 5, remote, Some(QFI), Payload::Ip)
                     .expect("the tunnel");
                 gnb.remove_ran(black_box(u32::MAX))
             })

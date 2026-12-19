@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use oxirush_gtp_u::upf_sim::UpfSimulator;
-use oxirush_gtp_u::{Endpoint, PORT};
+use oxirush_gtp_u::{Endpoint, PORT, Payload};
 use oxirush_gtp_u::{
     ExtensionHeader, ExtensionHeaderType, MessageType, Packet, ReceiveStats, RemoteTunnel,
 };
@@ -120,6 +120,7 @@ async fn a_peer_without_a_tunnel_gets_replies_within_a_rate() {
             5,
             RemoteTunnel::new("127.0.0.61:2152".parse().unwrap(), 9),
             Some(9),
+            Payload::Ip,
         )
         .unwrap();
     // The replies go to port 2152 of the sender, but Echo Responses.

@@ -25,7 +25,7 @@ use std::hint::black_box;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use oxirush_gtp_u::{Endpoint, Packet, RemoteTunnel};
+use oxirush_gtp_u::{Endpoint, Packet, Payload, RemoteTunnel};
 
 /// The system allocator, counting what it is asked for.
 struct Counting;
@@ -157,7 +157,9 @@ fn round_trip(iterations: u64, payload: &[u8]) -> Measured {
         let (gnb, mut received) = Endpoint::bind(address).await.unwrap();
         let (upf, mut uplinks) = Endpoint::bind(address).await.unwrap();
         let (gnb_address, upf_address) = (gnb.local_addr().unwrap(), upf.local_addr().unwrap());
-        let s1u = |endpoint: &Endpoint, remote| endpoint.install(1, 5, remote, None).unwrap();
+        let s1u = |endpoint: &Endpoint, remote| {
+            endpoint.install(1, 5, remote, None, Payload::Ip).unwrap()
+        };
         let upf_teid = s1u(&upf, RemoteTunnel::new(gnb_address, 0));
         let gnb_teid = s1u(&gnb, RemoteTunnel::new(upf_address, upf_teid));
         s1u(&upf, RemoteTunnel::new(gnb_address, gnb_teid));

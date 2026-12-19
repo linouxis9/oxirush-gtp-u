@@ -17,7 +17,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     use oxirush_gtp_u::shortcut::Shortcut;
     use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig};
     use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
-    use oxirush_gtp_u::{Endpoint, RemoteTunnel};
+    use oxirush_gtp_u::{Endpoint, Payload, RemoteTunnel};
 
     let local: SocketAddr = "127.0.0.1:2152".parse()?;
     let (upf, _observed) = UpfSimulator::bind("127.0.0.8:2152".parse()?).await?;
@@ -25,7 +25,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let fast_path = FastPath::load()?;
 
     let remote = RemoteTunnel::new(upf.local_addr()?, 0x1001);
-    let teid = gnb.install(1, 5, remote, Some(9))?;
+    let teid = gnb.install(1, 5, remote, Some(9), Payload::Ip)?;
     upf.set_session(Session::new(0x1001, teid, gnb.local_addr()?, 9))?;
 
     // As in the `tun` example, then the TUN goes on the fast path and the

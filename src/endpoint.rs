@@ -47,7 +47,7 @@ pub(crate) type Left = (Vec<u8>, SocketAddr, u8);
 /// ```
 /// # #[tokio::main(flavor = "current_thread")]
 /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// use oxirush_gtp_u::{Endpoint, RemoteTunnel};
+/// use oxirush_gtp_u::{Endpoint, Payload, RemoteTunnel};
 ///
 /// // The UPF's end of PDU session 5 of RAN UE 1: the address and the TEID of
 /// // the UL NG-U UP TNL Information that NGAP carries
@@ -56,7 +56,7 @@ pub(crate) type Left = (Vec<u8>, SocketAddr, u8);
 /// // The gNB sends the session's uplink there, and receives its downlink on
 /// // the TEID that it assigns
 /// let (gnb, _received) = Endpoint::bind("127.0.0.1:0".parse()?).await?;
-/// let teid = gnb.install(1, 5, upf, Some(9))?;
+/// let teid = gnb.install(1, 5, upf, Some(9), Payload::Ip)?;
 /// assert_eq!(gnb.local_teid(1, 5), Some(teid));
 /// # Ok(())
 /// # }
@@ -117,18 +117,63 @@ impl fmt::Debug for LocalTunnel {
     }
 }
 
+/// What the G-PDUs of a tunnel carry, by the type of its PDU session or
+/// PDN connection (TS 24.501 §9.11.4.11, TS 24.301 §9.9.4.10): IP packets,
+/// Ethernet frames, or the octets of an unstructured session or a non-IP
+/// PDN connection. Only an IP packet has an ECN field, which a tunnel
+/// carries (RFC 6040): the G-PDUs of the others are Not-ECT, and Congestion
+/// Experienced on one of them leaves its payload as it is.
+///
+/// ```
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> std::io::Result<()> {
+/// use oxirush_gtp_u::{Endpoint, Payload, RemoteTunnel};
+///
+/// let (gnb, _received) = Endpoint::bind("127.0.0.1:0".parse().unwrap()).await?;
+/// let upf = "127.0.0.1:2152".parse().unwrap();
+///
+/// // PDU session 5 of IPv4, IPv6 or both, and PDU session 6 of Ethernet
+/// gnb.install(1, 5, RemoteTunnel::new(upf, 0x1001), Some(9), Payload::Ip)?;
+/// gnb.install(1, 6, RemoteTunnel::new(upf, 0x1002), Some(9), Payload::Ethernet)?;
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Payload {
+    /// IPv4 or IPv6 packets, or both, which a TUN carries
+    /// ([`Endpoint::attach_tun`]).
+    Ip,
+    /// Ethernet frames, which a TAP carries.
+    Ethernet,
+    /// Octets that the endpoint does not read, which no device carries.
+    Unstructured,
+}
+
+#[cfg(all(target_os = "linux", feature = "tun"))]
+impl Payload {
+    /// What the payload is, in an error.
+    pub(crate) fn describe(self) -> &'static str {
+        match self {
+            Self::Ip => "IP packets",
+            Self::Ethernet => "Ethernet frames",
+            Self::Unstructured => "unstructured payload",
+        }
+    }
+}
+
 /// A message for one of the endpoint's tunnels.
 ///
 /// ```
 /// # #[tokio::main(flavor = "current_thread")]
 /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// use oxirush_gtp_u::{Endpoint, RemoteTunnel};
+/// use oxirush_gtp_u::{Endpoint, Payload, RemoteTunnel};
 ///
 /// // Two endpoints with a tunnel between them
 /// let (gnb, _) = Endpoint::bind("127.0.0.1:0".parse()?).await?;
 /// let (peer, mut received) = Endpoint::bind("127.0.0.1:0".parse()?).await?;
-/// let peer_teid = peer.install(1, 5, RemoteTunnel::new(gnb.local_addr()?, 0), Some(9))?;
-/// gnb.install(1, 5, RemoteTunnel::new(peer.local_addr()?, peer_teid), Some(9))?;
+/// let gnb_end = RemoteTunnel::new(gnb.local_addr()?, 0);
+/// let peer_teid = peer.install(1, 5, gnb_end, Some(9), Payload::Ip)?;
+/// gnb.install(1, 5, RemoteTunnel::new(peer.local_addr()?, peer_teid), Some(9), Payload::Ip)?;
 ///
 /// // A G-PDU comes with the tunnel that it was sent on
 /// gnb.send(1, 5, b"an IP packet".as_slice()).await?;
@@ -165,16 +210,18 @@ pub struct ReceivedPacket {
 /// runtime.
 ///
 /// ```
-/// use oxirush_gtp_u::{Endpoint, RemoteTunnel};
+/// use oxirush_gtp_u::{Endpoint, Payload, RemoteTunnel};
 ///
 /// # #[tokio::main(flavor = "current_thread")]
 /// # async fn main() -> std::io::Result<()> {
 /// let (gnb, _) = Endpoint::bind("127.0.0.1:0".parse().unwrap()).await?;
 /// let (peer, mut received) = Endpoint::bind("127.0.0.1:0".parse().unwrap()).await?;
 /// // Each side assigns the TEID it receives on; the other sends to it.
-/// let peer_teid = peer.install(1, 5, RemoteTunnel::new(gnb.local_addr()?, 0), Some(9))?;
-/// let gnb_teid = gnb.install(1, 5, RemoteTunnel::new(peer.local_addr()?, peer_teid), Some(9))?;
-/// peer.install(1, 5, RemoteTunnel::new(gnb.local_addr()?, gnb_teid), Some(9))?;
+/// let gnb_end = RemoteTunnel::new(gnb.local_addr()?, 0);
+/// let peer_teid = peer.install(1, 5, gnb_end, Some(9), Payload::Ip)?;
+/// let peer_end = RemoteTunnel::new(peer.local_addr()?, peer_teid);
+/// let gnb_teid = gnb.install(1, 5, peer_end, Some(9), Payload::Ip)?;
+/// peer.install(1, 5, RemoteTunnel::new(gnb.local_addr()?, gnb_teid), Some(9), Payload::Ip)?;
 ///
 /// gnb.send(1, 5, b"an IP packet".to_vec()).await?;
 /// let packet = received.recv().await.unwrap();
@@ -419,7 +466,9 @@ impl Endpoint {
     /// Send any message from this endpoint's socket, with its sequence number
     /// and extension headers, without a tunnel. The response to an Echo
     /// Request that it sends is not awaited: [`echo`](Self::echo) sends one
-    /// and waits for its response.
+    /// and waits for its response. A G-PDU to the far end of a tunnel whose
+    /// [`Payload`] is not IP is Not-ECT; any other has the ECN field of its
+    /// payload, read as an IP packet.
     ///
     /// # Errors
     ///
@@ -433,7 +482,10 @@ impl Endpoint {
         if !self.is_running() {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        self.shared.socket.send(packet, to).await
+        let far = RemoteTunnel::new(to, packet.teid);
+        let payload = self.shared.routes.payload_to(&far);
+        let ip = payload.is_none_or(|payload| payload == Payload::Ip);
+        self.shared.socket.send_in_tunnel(packet, to, ip).await
     }
 
     /// Send `octets` from this endpoint's socket as they are, whether or not
@@ -583,9 +635,10 @@ impl Endpoint {
     /// Set up a tunnel as [`install`](Self::install) does, with a nonzero
     /// local TEID that something else assigned. A TEID owned by another
     /// session is rejected; validation errors leave the existing route
-    /// unchanged. A local TEID of 0 and a QFI
-    /// above 63 are [`InvalidInput`](io::ErrorKind::InvalidInput), the
-    /// second as for [`install`](Self::install).
+    /// unchanged. A local TEID of 0, a QFI above 63 and a `payload` that
+    /// the tunnel's TUN or TAP does not carry are
+    /// [`InvalidInput`](io::ErrorKind::InvalidInput), the last two as for
+    /// [`install`](Self::install).
     pub fn install_with_teid(
         &self,
         ran_id: u32,
@@ -593,35 +646,37 @@ impl Endpoint {
         local_teid: u32,
         remote: RemoteTunnel,
         qfi: Option<u8>,
+        payload: Payload,
     ) -> io::Result<()> {
-        self.shared
-            .routes
-            .install_with_teid((ran_id, session_id), local_teid, remote, qfi)
+        let key = (ran_id, session_id);
+        (self.shared.routes).install_with_teid(key, local_teid, remote, qfi, payload)
     }
 
     /// Set up the tunnel of RAN UE `ran_id` and PDU session `session_id`
-    /// toward `remote`, with uplink QoS flow `qfi` (0..=63), and return its
-    /// local TEID. For an existing tunnel this updates the remote end and
-    /// QFI and keeps the TEID. The S1-U tunnel of an eNB UE and E-RAB has no
-    /// QFI: its uplink G-PDUs carry no PDU Session Container.
+    /// toward `remote`, with uplink QoS flow `qfi` (0..=63), for the
+    /// `payload` of its session, and return its local TEID. For an existing
+    /// tunnel this updates the remote end, QFI and payload, and keeps the
+    /// TEID. The S1-U tunnel of an eNB UE and E-RAB has no QFI: its uplink
+    /// G-PDUs carry no PDU Session Container.
     ///
     /// ```
     /// # #[tokio::main(flavor = "current_thread")]
     /// # async fn main() -> std::io::Result<()> {
-    /// use oxirush_gtp_u::{Endpoint, RemoteTunnel};
+    /// use oxirush_gtp_u::{Endpoint, Payload, RemoteTunnel};
     ///
     /// let (gnb, _received) = Endpoint::bind("127.0.0.1:0".parse().unwrap()).await?;
     /// let upf = "127.0.0.1:2152".parse().unwrap();
     ///
-    /// // RAN UE 1, PDU session 5: the uplink goes to TEID 0x1001 of the UPF, in QoS
-    /// // flow 9, and the downlink comes on the TEID that the endpoint chose
-    /// let teid = gnb.install(1, 5, RemoteTunnel::new(upf, 0x1001), Some(9))?;
+    /// // RAN UE 1, PDU session 5 of IP: the uplink goes to TEID 0x1001 of the UPF,
+    /// // in QoS flow 9, and the downlink comes on the TEID that the endpoint chose
+    /// let teid = gnb.install(1, 5, RemoteTunnel::new(upf, 0x1001), Some(9), Payload::Ip)?;
     ///
     /// // The UPF moves the session to another TEID: the local one stays
-    /// assert_eq!(gnb.install(1, 5, RemoteTunnel::new(upf, 0x2002), Some(9))?, teid);
+    /// let moved = RemoteTunnel::new(upf, 0x2002);
+    /// assert_eq!(gnb.install(1, 5, moved, Some(9), Payload::Ip)?, teid);
     ///
     /// // A QFI has six bits
-    /// let refused = gnb.install(1, 5, RemoteTunnel::new(upf, 0x2002), Some(64)).unwrap_err();
+    /// let refused = gnb.install(1, 5, moved, Some(64), Payload::Ip).unwrap_err();
     /// assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput);
     /// # Ok(())
     /// # }
@@ -629,24 +684,26 @@ impl Endpoint {
     ///
     /// # Errors
     ///
-    /// [`InvalidInput`](io::ErrorKind::InvalidInput) if `qfi` is above 63:
-    /// the tunnel then stays as it was. The error holds the codec's
-    /// [`Error::OutOfRange`](crate::Error::OutOfRange) for the QFI, which
-    /// is what encoding a G-PDU with it returns.
+    /// [`InvalidInput`](io::ErrorKind::InvalidInput), and the tunnel stays as
+    /// it was:
+    /// - `qfi` is above 63. The error holds the codec's
+    ///   [`Error::OutOfRange`](crate::Error::OutOfRange) for the QFI, which
+    ///   is what encoding a G-PDU with it returns.
+    /// - The tunnel has a TUN or a TAP, which does not carry `payload`.
     pub fn install(
         &self,
         ran_id: u32,
         session_id: u8,
         remote: RemoteTunnel,
         qfi: Option<u8>,
+        payload: Payload,
     ) -> io::Result<u32> {
         if let Some(qfi) = qfi {
             crate::path::qfi(qfi)?;
         }
-        Ok(self
-            .shared
+        self.shared
             .routes
-            .install((ran_id, session_id), remote, qfi))
+            .install((ran_id, session_id), remote, qfi, payload)
     }
 
     /// Give a tunnel a Linux TUN, made as `config` says: what Linux routes
@@ -680,6 +737,9 @@ impl Endpoint {
     ///   tunnel.
     /// - [`AlreadyExists`](io::ErrorKind::AlreadyExists): the tunnel has a
     ///   TUN, or an interface has the TUN's name.
+    /// - [`InvalidInput`](io::ErrorKind::InvalidInput): the tunnel's
+    ///   [`Payload`] is not what the device carries: IP packets for a TUN,
+    ///   Ethernet frames for a TAP ([`Routing::UeEthernet`]).
     /// - [`BrokenPipe`](io::ErrorKind::BrokenPipe): the endpoint is not
     ///   running.
     /// - Another error: the TUN or its routing could not be set up, as in
@@ -694,8 +754,8 @@ impl Endpoint {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         let key = (ran_id, session_id);
-        self.shared.routes.tun_slot(key)?;
         let frames = matches!(config.routing, Routing::UeEthernet { .. });
+        self.shared.routes.tun_slot(key, frames)?;
         let port = TunPort::create(config)?;
         let index = port.index();
         let reader = tokio::spawn(forward_tun(
@@ -703,19 +763,14 @@ impl Endpoint {
             self.shared.socket.clone(),
             self.shared.routes.clone(),
             key,
-            frames,
         ));
-        let tun = TunAttachment {
-            port,
-            reader,
-            frames,
-        };
+        let tun = TunAttachment { port, reader };
         // Linux solicits a router once the TUN has its link-local address:
         // the reader carries the solicitation in the tunnel. On an error
         // `tun` stops its reader and closes the TUN.
         tun.port.add_link_local()?;
         // Unless the tunnel went away or got a TUN meanwhile.
-        self.shared.routes.attach_tun(key, tun)?;
+        self.shared.routes.attach_tun(key, tun, frames)?;
         Ok(index)
     }
 
@@ -778,11 +833,12 @@ impl Endpoint {
     /// # #[tokio::main(flavor = "current_thread")]
     /// # async fn main() -> std::io::Result<()> {
     /// use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
-    /// use oxirush_gtp_u::{Endpoint, RemoteTunnel, ip};
+    /// use oxirush_gtp_u::{Endpoint, Payload, RemoteTunnel, ip};
     ///
     /// let (peer, mut observed) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap()).await?;
     /// let (gnb, _received) = Endpoint::bind("127.0.0.1:0".parse().unwrap()).await?;
-    /// let teid = gnb.install(1, 5, RemoteTunnel::new(peer.local_addr()?, 0x1001), Some(9))?;
+    /// let upf = RemoteTunnel::new(peer.local_addr()?, 0x1001);
+    /// let teid = gnb.install(1, 5, upf, Some(9), Payload::Ip)?;
     /// peer.set_session(Session::new(0x1001, teid, gnb.local_addr()?, 9))?;
     ///
     /// // An IP packet of the UE in the tunnel of RAN UE 1, PDU session 5
@@ -809,7 +865,13 @@ impl Endpoint {
             .routes
             .route(key)
             .ok_or_else(|| routes::no_tunnel(key))?;
-        self.send_to(&route.uplink(payload), route.remote.address)
+        if !self.is_running() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        let ip = route.payload == Payload::Ip;
+        let uplink = route.uplink(payload);
+        (self.shared.socket)
+            .send_in_tunnel(&uplink, route.remote.address, ip)
             .await
     }
 }
@@ -863,8 +925,8 @@ async fn take(receiving: &Receiving, datagram: &mut [u8], from: SocketAddr, oute
         tx,
     } = receiving;
     let tapping = tap.is_open();
-    let frames = |teid| routes.frames(teid);
-    let Taken { whole, outcome } = socket.take(datagram, from, outer, tapping, frames).await;
+    let ip = |teid| routes.carries_ip(teid);
+    let Taken { whole, outcome } = socket.take(datagram, from, outer, tapping, ip).await;
     let (packet, congested_not_ect) = match outcome {
         Outcome::Role {
             packet,
@@ -1046,7 +1108,6 @@ async fn forward_tun(
     socket: Arc<DatagramSocket>,
     routes: Arc<RouteTable>,
     key: SessionKey,
-    frames: bool,
 ) {
     let mut packet = vec![0; 65535];
     loop {
@@ -1057,7 +1118,8 @@ async fn forward_tun(
             return;
         };
         let uplink = route.uplink(&packet[..length]);
-        let sent = socket.send_in_tunnel(&uplink, route.remote.address, frames);
+        let ip = route.payload == Payload::Ip;
+        let sent = socket.send_in_tunnel(&uplink, route.remote.address, ip);
         if let Err(error) = sent.await {
             debug!("N3 TUN {} uplink failed: {error}", port.name());
         }

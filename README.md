@@ -68,7 +68,8 @@ The minimum supported Rust version is 1.88.
 `Endpoint` is the N3 socket of a gNB, or the S1-U socket of an eNB, for
 labs and test tools. You give each tunnel the TEIDs (Tunnel Endpoint
 Identifiers), the addresses and the QoS flow that NGAP, S1AP or PFCP would
-negotiate.
+negotiate, and the `Payload` of its session: IP packets, Ethernet frames
+or unstructured octets.
 
 `UpfSimulator`, in `upf_sim`, is the other end: a user-plane test peer, a
 GTP-U socket whose sessions you set yourself, without PFCP. It echoes what
@@ -77,7 +78,7 @@ side of a tunnel, or a GTP-U tool, without a core network.
 
 ```rust
 use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
-use oxirush_gtp_u::{Endpoint, RemoteTunnel, ip};
+use oxirush_gtp_u::{Endpoint, Payload, RemoteTunnel, ip};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -86,8 +87,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // What the control plane would negotiate: the peer receives the
     // session's uplink on TEID 0x1001, the gNB its downlink on the TEID it
-    // assigns to RAN UE 1, PDU session 5, whose QoS flow is 9
-    let teid = gnb.install(1, 5, RemoteTunnel::new(peer.local_addr()?, 0x1001), Some(9))?;
+    // assigns to RAN UE 1, PDU session 5 of IP, whose QoS flow is 9
+    let upf = RemoteTunnel::new(peer.local_addr()?, 0x1001);
+    let teid = gnb.install(1, 5, upf, Some(9), Payload::Ip)?;
     peer.set_session(Session::new(0x1001, teid, gnb.local_addr()?, 9))?;
 
     // Uplink: an IP packet of the UE, which the peer's echo service reflects
@@ -135,7 +137,7 @@ peer the E-RAB, as an SGW would have it.
 
 ```rust
 use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
-use oxirush_gtp_u::{Endpoint, RemoteTunnel, ip};
+use oxirush_gtp_u::{Endpoint, Payload, RemoteTunnel, ip};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -143,7 +145,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (enb, mut received) = Endpoint::bind("127.0.0.1:0".parse()?).await?;
 
     // E-RAB 5 of eNB UE 1, as S1AP would set it up: no QoS flow
-    let teid = enb.install(1, 5, RemoteTunnel::new(peer.local_addr()?, 0x1001), None)?;
+    let sgw = RemoteTunnel::new(peer.local_addr()?, 0x1001);
+    let teid = enb.install(1, 5, sgw, None, Payload::Ip)?;
     peer.set_session(Session::s1_u(0x1001, teid, enb.local_addr()?))?;
 
     let (ue, server) = ("10.45.0.2:4000".parse()?, "192.0.2.1:7".parse()?);
@@ -168,13 +171,14 @@ in IPv4 and in IPv6.
 ```rust
 use oxirush_gtp_u::icmp::{self, EchoKind};
 use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
-use oxirush_gtp_u::{Endpoint, RemoteTunnel};
+use oxirush_gtp_u::{Endpoint, Payload, RemoteTunnel};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (peer, _observed) = UpfSimulator::bind("127.0.0.1:0".parse()?).await?;
     let (gnb, mut received) = Endpoint::bind("127.0.0.1:0".parse()?).await?;
-    let teid = gnb.install(1, 5, RemoteTunnel::new(peer.local_addr()?, 0x1001), Some(9))?;
+    let upf = RemoteTunnel::new(peer.local_addr()?, 0x1001);
+    let teid = gnb.install(1, 5, upf, Some(9), Payload::Ip)?;
     peer.set_session(Session::new(0x1001, teid, gnb.local_addr()?, 9))?;
 
     // The UE pings 192.0.2.1, and reads the reply that comes back down
@@ -330,7 +334,7 @@ assert_eq!(rules.uplink_frame(&tagged), Some(&5));
 
 ```rust
 use oxirush_gtp_u::upf_sim::UpfSimulator;
-use oxirush_gtp_u::{Endpoint, Packet, PathEvent, RemoteTunnel};
+use oxirush_gtp_u::{Endpoint, Packet, PathEvent, Payload, RemoteTunnel};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -362,7 +366,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // The test peer has no session with TEID 0x1001. It answers the G-PDU
     // with an Error Indication, which the receiver gets with its tunnel
-    gnb.install(1, 5, RemoteTunnel::new(peer.local_addr()?, 0x1001), Some(9))?;
+    let upf = RemoteTunnel::new(peer.local_addr()?, 0x1001);
+    gnb.install(1, 5, upf, Some(9), Payload::Ip)?;
     gnb.send(1, 5, b"an IP packet".as_slice()).await?;
     let indication = received.recv().await.expect("the endpoint is running");
     assert_eq!(indication.packet.message_type.to_string(), "Error Indication");
@@ -389,13 +394,13 @@ tunnel.
 
 ```rust
 use oxirush_gtp_u::tap::{Disposition, Reason, Reply};
-use oxirush_gtp_u::{Endpoint, Packet, RemoteTunnel};
+use oxirush_gtp_u::{Endpoint, Packet, Payload, RemoteTunnel};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (gnb, _received) = Endpoint::bind("127.0.0.1:0".parse()?).await?;
     let upf = RemoteTunnel::new("127.0.0.1:2152".parse()?, 0x1001);
-    let teid = gnb.install(1, 5, upf, Some(9))?;
+    let teid = gnb.install(1, 5, upf, Some(9), Payload::Ip)?;
 
     // The tap has every datagram that is no G-PDU, and the G-PDUs of the
     // tunnels that it asks for
@@ -541,11 +546,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig};
     use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
-    use oxirush_gtp_u::{Endpoint, RemoteTunnel};
+    use oxirush_gtp_u::{Endpoint, Payload, RemoteTunnel};
 
     let (peer, _observed) = UpfSimulator::bind("127.0.0.8:2152".parse()?).await?;
     let (gnb, _received) = Endpoint::bind("127.0.0.1:2152".parse()?).await?;
-    let teid = gnb.install(1, 5, RemoteTunnel::new(peer.local_addr()?, 0x1001), Some(9))?;
+    let upf = RemoteTunnel::new(peer.local_addr()?, 0x1001);
+    let teid = gnb.install(1, 5, upf, Some(9), Payload::Ip)?;
     peer.set_session(Session::new(0x1001, teid, gnb.local_addr()?, 9))?;
 
     // The tunnel gets a TUN with the UE's address, and a rule that routes
@@ -592,10 +598,11 @@ address from the prefix of the answer.
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     use oxirush_gtp_u::tun::{Addresses, Ipv6, Routing, TunConfig, Vrf};
-    use oxirush_gtp_u::{Endpoint, RemoteTunnel};
+    use oxirush_gtp_u::{Endpoint, Payload, RemoteTunnel};
 
     let (gnb, _received) = Endpoint::bind("192.0.2.1:2152".parse()?).await?;
-    gnb.install(1, 5, RemoteTunnel::new("192.0.2.2:2152".parse()?, 0x1001), Some(9))?;
+    let upf = RemoteTunnel::new("192.0.2.2:2152".parse()?, 0x1001);
+    gnb.install(1, 5, upf, Some(9), Payload::Ip)?;
 
     // The UE's VRF refuses a family that none of its sessions has, rather
     // than leave by the host's routes. A program bound to it uses the
@@ -619,12 +626,12 @@ A program that reads the TUN itself makes it with `TunPort::create`, calls
 `add_link_local` once it carries what the TUN gives, and learns the
 addresses from `ipv6_addresses`.
 
-An Ethernet session gets a TAP, whose frames the endpoint carries in the
-tunnel as they are. It has no address, route or rule, and Linux sends
-nothing through it by itself: an address or a bridge that a user gives it
-decides what goes into the session. A frame has no ECN field: the G-PDUs
-of the TAP's frames are Not-ECT, and a Congestion Experienced mark on a
-G-PDU of its tunnel goes no further. The fast path carries a TAP as it
+An Ethernet session, whose tunnel is installed with `Payload::Ethernet`,
+gets a TAP, whose frames the endpoint carries in the tunnel as they are.
+It has no address, route or rule, and Linux sends nothing through it by
+itself: an address or a bridge that a user gives it decides what goes into
+the session. A frame has no ECN field: the G-PDUs of a tunnel of frames
+are Not-ECT, and a Congestion Experienced mark on one goes no further. The fast path carries a TAP as it
 carries a TUN ([below](#carry-the-tunnel-in-the-kernel)); the data path
 leaves it to the endpoint.
 
@@ -675,7 +682,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     use oxirush_gtp_u::shortcut::Shortcut;
     use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig};
     use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
-    use oxirush_gtp_u::{Endpoint, RemoteTunnel};
+    use oxirush_gtp_u::{Endpoint, Payload, RemoteTunnel};
 
     let local: SocketAddr = "127.0.0.1:2152".parse()?;
     let (peer, _observed) = UpfSimulator::bind("127.0.0.8:2152".parse()?).await?;
@@ -683,7 +690,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let fast_path = FastPath::load()?;
 
     let remote = RemoteTunnel::new(peer.local_addr()?, 0x1001);
-    let teid = gnb.install(1, 5, remote, Some(9))?;
+    let teid = gnb.install(1, 5, remote, Some(9), Payload::Ip)?;
     peer.set_session(Session::new(0x1001, teid, gnb.local_addr()?, 9))?;
 
     // As in the `tun` example, then the TUN goes on the fast path and the

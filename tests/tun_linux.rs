@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig, TunPort, Vrf};
 use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
-use oxirush_gtp_u::{Endpoint, ExtensionHeader, Packet, RemoteTunnel};
+use oxirush_gtp_u::{Endpoint, ExtensionHeader, Packet, Payload, RemoteTunnel};
 use tokio::process::Command;
 
 mod outer_ecn;
@@ -218,7 +218,9 @@ async fn a_tun_of_a_tunnel_has_the_mtu_of_its_path_less_the_headers() {
         ("127.0.0.8:2152", None, 1500 - 20 - 8 - 8),
     ];
     for (session, (address, qfi, mtu)) in (1..).zip(tunnels) {
-        endpoint.install(1, session, upf(address), qfi).unwrap();
+        endpoint
+            .install(1, session, upf(address), qfi, Payload::Ip)
+            .unwrap();
         assert_eq!(endpoint.tun_mtu(1, session).unwrap(), mtu, "{address}");
     }
     let error = endpoint.tun_mtu(2, 1).unwrap_err();
@@ -233,7 +235,9 @@ async fn a_tun_of_a_tunnel_has_the_mtu_of_its_path_less_the_headers() {
         ("[::1]:2152", Some(9), 1500 - 40 - 8 - 16),
     ];
     for (session, (address, qfi, mtu)) in (1..).zip(tunnels) {
-        endpoint.install(1, session, upf(address), qfi).unwrap();
+        endpoint
+            .install(1, session, upf(address), qfi, Payload::Ip)
+            .unwrap();
         assert_eq!(endpoint.tun_mtu(1, session).unwrap(), mtu, "{address}");
     }
 }
@@ -543,7 +547,7 @@ async fn upf_tun_routes_the_kernel_s_reply_back_to_n3() {
         address: upf.local_addr().unwrap(),
         teid: 0x1001,
     };
-    let downlink_teid = gnb.install(1, 1, remote, Some(9)).unwrap();
+    let downlink_teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
     upf.set_session(Session::new(
         remote.teid,
         downlink_teid,
@@ -645,7 +649,9 @@ async fn upf_routes_32_tun_sessions_without_crossing_teids() {
             address: upf.local_addr().unwrap(),
             teid: uplink_teid,
         };
-        let downlink_teid = gnb.install(u32::from(i), 1, remote, Some(9)).unwrap();
+        let downlink_teid = gnb
+            .install(u32::from(i), 1, remote, Some(9), Payload::Ip)
+            .unwrap();
         upf.set_session(Session::new(
             uplink_teid,
             downlink_teid,
@@ -714,7 +720,7 @@ async fn an_endpoint_carries_a_tunnel_s_tun_and_closes_it_with_the_tunnel() {
     let error = gnb.attach_tun(1, 1, ue_tun("oxe1", 1)).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::NotFound);
     assert!(gone("oxe1"));
-    let teid = gnb.install(1, 1, remote, Some(9)).unwrap();
+    let teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
     upf.set_session(Session::new(
         remote.teid,
         teid,
@@ -752,7 +758,10 @@ async fn an_endpoint_carries_a_tunnel_s_tun_and_closes_it_with_the_tunnel() {
 
     // The tunnel keeps its TUN when it is installed again, here with
     // another QFI, and its removal closes the TUN.
-    assert_eq!(gnb.install(1, 1, remote, Some(5)).unwrap(), teid);
+    assert_eq!(
+        gnb.install(1, 1, remote, Some(5), Payload::Ip).unwrap(),
+        teid
+    );
     ping(&["-I", "198.19.1.1", "203.0.113.1"]).await;
     gnb.remove(1, 1);
     assert!(gone("oxe1"));
@@ -770,7 +779,8 @@ async fn an_endpoint_s_tuns_close_with_a_ue_s_tunnels_shutdown_and_the_last_clon
     for (ran_id, session_id, name, host) in
         [(1, 1, "oxe1", 1), (1, 2, "oxe2", 2), (2, 1, "oxe3", 3)]
     {
-        gnb.install(ran_id, session_id, remote, Some(9)).unwrap();
+        gnb.install(ran_id, session_id, remote, Some(9), Payload::Ip)
+            .unwrap();
         gnb.attach_tun(ran_id, session_id, ue_tun(name, host))
             .unwrap();
     }
@@ -786,7 +796,7 @@ async fn an_endpoint_s_tuns_close_with_a_ue_s_tunnels_shutdown_and_the_last_clon
     let (gnb, _received) = Endpoint::bind("127.0.0.2:0".parse().unwrap())
         .await
         .unwrap();
-    gnb.install(1, 1, remote, Some(9)).unwrap();
+    gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
     gnb.attach_tun(1, 1, ue_tun("oxe4", 4)).unwrap();
     let clone = gnb.clone();
     drop(gnb);
@@ -960,7 +970,8 @@ async fn a_tap_joins_the_ue_s_vrf_without_a_route() {
 /// A frame has no ECN field (RFC 6040 is for IP in IP): a downlink G-PDU
 /// marked Congestion Experienced gives the tunnel's TAP its frame as it
 /// came, and the uplink G-PDUs of the TAP's frames are Not-ECT, whatever the
-/// first octets of a destination address, which no IP header begins.
+/// first octets of a destination address, which no IP header begins. The
+/// tunnel keeps its payload of frames while it has the TAP.
 #[tokio::test]
 #[ignore = "needs CAP_NET_ADMIN"]
 async fn a_tap_s_frames_cross_the_tunnel_without_an_ecn_field() {
@@ -970,10 +981,13 @@ async fn a_tap_s_frames_cross_the_tunnel_without_an_ecn_field() {
         .await
         .unwrap();
     let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x1001);
-    let teid = gnb.install(1, 1, remote, None).unwrap();
+    let teid = gnb.install(1, 1, remote, None, Payload::Ethernet).unwrap();
     let routing = Routing::UeEthernet { vrf: None };
     gnb.attach_tun(1, 1, TunConfig::new("oxt4", routing))
         .unwrap();
+    // A tunnel with a TAP carries frames until it goes.
+    let error = gnb.install(1, 1, remote, None, Payload::Ip).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     ip(&["addr", "add", "198.19.3.1/24", "dev", "oxt4"]);
     let ue = tokio::net::UdpSocket::bind("198.19.3.1:5000")
         .await
@@ -1069,7 +1083,7 @@ async fn a_tapped_g_pdu_goes_to_its_tun() {
         .await
         .unwrap();
     let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x1001);
-    let teid = gnb.install(1, 1, remote, None).unwrap();
+    let teid = gnb.install(1, 1, remote, None, Payload::Ip).unwrap();
     let routing = Routing::UePolicy {
         addresses: Addresses::ipv4(addresses.1),
         table: 29011,
