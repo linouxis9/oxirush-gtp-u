@@ -55,6 +55,13 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.alloc(layout) }
     }
 
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        OCTETS.fetch_add(layout.size() as u64, Ordering::Relaxed);
+        // SAFETY: as the caller of this function promises.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         // SAFETY: as the caller of this function promises.
         unsafe { System.dealloc(ptr, layout) }
