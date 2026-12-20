@@ -145,12 +145,13 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   of its IP payload, whose own checksum holds where the G-PDU's does, and
   an IPv4 UDP datagram without a checksum. Two drivers' verdicts fall
   outside this, which the module's documentation states: ice on E830 gives
-  CHECKSUM_COMPLETE, and Linux then checks the inner checksum itself, and
-  a driver that marks a tunnel's inner checksum checked as well
-  (`csum_level` 1, mlx5 and bnxt) covers one checksum more, where the inner
-  packet is itself a UDP tunnel with a checksum. The thread that follows the MTU of the N3 interfaces follows
-  the Ethernet address of `steer`'s too. While the CPU that
-  runs `decap` cannot keep up, `steer` hands each G-PDU of a short-cut
+  CHECKSUM_COMPLETE, and Linux then checks the inner checksum itself, but
+  for about one wrong checksum in 65,535, and a driver that marks a
+  tunnel's inner checksum checked as well (`csum_level` 1, mlx5 and bnxt)
+  covers one checksum more, where the inner packet is itself a UDP tunnel
+  with a checksum. The thread that follows the MTU of the N3 interfaces
+  follows the Ethernet address of `steer`'s too. While the CPU that runs
+  `decap` cannot keep up, `steer` hands each G-PDU of a short-cut
   tunnel to one of two CPUs by the flow that it carries: the downlink of
   one UPF is no longer bounded by the CPU of the queue that it arrives
   on. A thread of the loader turns that on

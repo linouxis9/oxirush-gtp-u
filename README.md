@@ -875,8 +875,9 @@ UDP datagram qualifies only with the UDP length of its IP payload, over
 which Linux would check it. A G-PDU without a UDP checksum around a TCP
 segment keeps its headers, for `decap`. The documentation of the module
 `ebpf` states two drivers' verdicts that fall outside this: ice on E830,
-after which Linux checks the inner checksum itself, and the drivers that
-mark a tunnel's inner checksum checked too (`csum_level` 1).
+after which Linux checks the inner checksum itself, but for about one
+wrong checksum in 65,535, and the drivers that mark a tunnel's inner
+checksum checked too (`csum_level` 1).
 
 While the CPU that receives N3 cannot keep up, `steer` also hands each
 G-PDU to one of two CPUs by the flow that it carries, where Linux makes

@@ -148,8 +148,9 @@
 //!   - ice on E830, whose generic checksum gives CHECKSUM_COMPLETE, the
 //!     card's sum of the frame: after `steer` that sum still covers the
 //!     removed headers, so Linux finds it wrong, logs "hw csum failure"
-//!     once, and checks the inner checksum itself. The packet is right, at
-//!     the cost of that check for each G-PDU;
+//!     once, and checks the inner checksum itself, at the cost of that
+//!     check for each G-PDU. A wrong inner checksum whose error is the
+//!     negative of the removed headers' sum passes, about one in 65,535;
 //!   - a driver that marks a tunnel's inner checksum checked as well,
 //!     `csum_level` 1, as mlx5 and bnxt do for the tunnels that their cards
 //!     recognize: after `steer` that level covers one checksum past the
