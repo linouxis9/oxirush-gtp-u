@@ -1048,8 +1048,9 @@ Medians of ten rounds in turns on one core of an Intel Xeon E5-2680 v4 (a
 KVM guest, Linux 7.0, Rust 1.100.0, Go 1.27.4), with the code of 0.4.0 on
 2026-12-19. The go-gtp cell says how much slower or faster go-gtp is than
 this crate: "about the same" when the medians are within 10 % or the ten
-times overlap. With the code of 0.3.0 the round trip took 18.0 µs: the rise
-is a regression, which is being fixed.
+times overlap. With the code of 0.3.0 the round trip took 18.0 µs: the
+endpoint now asks Linux for the ECN field of each datagram, and prepares 32
+message headers for each read, of which one datagram each way uses one.
 
 | Packets of 64 octets, millions a second | eBPF | `DataPath` | `Endpoint` | go-gtp |
 |---|---|---|---|---|
