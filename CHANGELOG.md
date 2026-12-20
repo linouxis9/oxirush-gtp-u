@@ -12,9 +12,15 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   `add_endpoint` has its threads read an endpoint's address beside it,
   each thread with a socket of its own that joins the endpoint's
   (`SO_REUSEPORT`), where a classic BPF program gives the G-PDUs of a
-  tunnel of IP to the threads by their packets' flows (a TCP segment by
-  its addresses and ports, any other packet and every fragment by its
-  addresses), the G-PDUs of another tunnel, the End Marker and the Tunnel
+  tunnel of IP or of Ethernet to the threads by their packets' flows (a
+  TCP segment or a UDP datagram by its addresses and ports, as Linux picks
+  a TUN's queue for the uplink, any other packet and every fragment by its
+  addresses; a frame's packet behind its Ethernet header or one VLAN tag;
+  so a UDP flow can be reordered between its fragments and its whole
+  datagrams, or in IPv6 between its datagrams with an extension header
+  and those without, and a tunnel of Ethernet keeps the order of each
+  packet's flow, not of all its frames),
+  the G-PDUs of an Unstructured tunnel, the End Marker and the Tunnel
   Status to one thread by their TEID, in their order, and every other
   message to the endpoint; an End Marker, and a G-PDU of a tunnel that no
   TUN short-cuts, go from the threads to the endpoint through one queue,

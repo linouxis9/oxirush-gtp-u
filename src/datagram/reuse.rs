@@ -8,6 +8,8 @@ use std::mem::size_of;
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
+use crate::Payload;
+
 /// A socket of `address` with `SO_REUSEPORT`, which joins the sockets of
 /// that address that have it, non-blocking.
 pub(crate) fn member(address: SocketAddr) -> io::Result<OwnedFd> {
@@ -121,17 +123,24 @@ pub(crate) const NOT_IP: usize = 200;
 
 /// The program that picks, among the sockets of an address, that of each
 /// datagram (`SO_ATTACH_REUSEPORT_CBPF`), as [`by_teid`] does, but for the
-/// G-PDU of a tunnel of IP, which goes by its packet's flow to socket 1 +
-/// a hash of the flow modulo `threads`: a TCP segment by its addresses
-/// and ports, and any other packet, a fragment of a TCP segment included,
-/// by its addresses alone, so that the datagrams of a UDP flow keep to one
-/// socket whether Linux cut them or not. A G-PDU stays with its TEID where
-/// it carries a sequence number (the S flag), where its header is not of
-/// 8 octets, of 12, or of 12 and one extension header of 4, where its
-/// packet is not IPv4 without options or IPv6 with the length of what
-/// follows the header, and where its tunnel is one of `not_ip` (Ethernet,
-/// Unstructured).
-pub(crate) fn by_flow(threads: u32, not_ip: &[u32]) -> Vec<libc::sock_filter> {
+/// G-PDU of a tunnel of IP or of Ethernet, which goes by its packet's flow
+/// to socket 1 + a hash of the flow modulo `threads`: a TCP segment or a
+/// UDP datagram by its addresses and ports, and any other packet, a
+/// fragment included, by its addresses alone, as Linux picks the queue of
+/// a TUN or a TAP that a packet goes out of. A UDP flow whose datagrams are
+/// fragments in part, or in IPv6 have an extension header in part, may then
+/// go to two sockets, as it goes to two queues of a TUN. The hash folds the
+/// high half of its key into the low one before it multiplies, so that the
+/// modulo reads every bit of the addresses and ports. The packet of a frame
+/// follows its Ethernet header, or its header and one VLAN tag, and the
+/// frame must hold its packet's addresses and ports. A G-PDU stays with its
+/// TEID where it carries a sequence number (the S flag), where its header
+/// is not of 8 octets, of 12, or of 12 and one extension header of 4, where
+/// its packet is not IPv4 without options or IPv6 with the length of what
+/// follows the header (or less in a frame, which may be padded), where its
+/// frame carries no such packet, and where its tunnel is Unstructured.
+/// `not_ip` gives the tunnels of Ethernet and the Unstructured ones.
+pub(crate) fn by_flow(threads: u32, not_ip: &[(u32, Payload)]) -> Vec<libc::sock_filter> {
     if not_ip.len() > NOT_IP {
         return by_teid(threads);
     }
@@ -148,36 +157,34 @@ pub(crate) fn by_flow(threads: u32, not_ip: &[u32]) -> Vec<libc::sock_filter> {
         Label(("g-pdu", 0)),
         Load(libc::BPF_W, 4),
     ];
-    for teid in not_ip {
-        ops.push(Jeq(*teid, ("by teid", 0), ("next", 0)));
+    for (teid, payload) in not_ip {
+        let to = match payload {
+            Payload::Ethernet => ("ethernet", 0),
+            _ => ("by teid", 0),
+        };
+        ops.push(Jeq(*teid, to, ("next", 0)));
     }
     ops.extend([
-        // The flags: S, then E or PN.
-        Load(libc::BPF_B, 0),
-        Jset(0x02, ("by teid", 0), ("next", 0)),
-        Jset(0x05, ("next", 0), ("at 8", 0)),
-        Jset(0x04, ("next", 0), ("at 12", 0)),
-        // The next extension header type, then one header of 4 octets.
-        Load(libc::BPF_B, 11),
-        Jeq(0, ("at 12", 0), ("next", 0)),
-        Load(libc::BPF_B, 12),
-        Jeq(1, ("next", 0), ("by teid", 0)),
-        Load(libc::BPF_B, 15),
-        Jeq(0, ("at 16", 0), ("by teid", 0)),
-        Label(("by teid", 0)),
-        Ja(("teid", 0)),
-        Label(("at 8", 0)),
-        Ja(("", 8)),
-        Label(("at 12", 0)),
-        Ja(("", 12)),
-        Label(("at 16", 0)),
-        Ja(("", 16)),
+        Ja(("packet flags", 0)),
+        Label(("ethernet", 0)),
+        Ja(("frame flags", 0)),
     ]);
+    ops.extend(flags(0));
+    ops.extend(flags(FRAME));
     for at in [8, 12, 16] {
+        ops.extend(frame(at));
+    }
+    for at in [8, 12, 16, 22, 26, 30, 34] {
         ops.extend(packet(at));
     }
     ops.extend([
+        // A ^= A >> 16, so that the high half counts in every bit that the
+        // modulo keeps: the far end's ports, which Linux's connect()
+        // draws even, and the high bits of the addresses.
         Label(("hash", 0)),
+        Tax,
+        Alu(libc::BPF_RSH, 16),
+        XorX,
         Alu(libc::BPF_MUL, 0x9e37_79b1),
         Alu(libc::BPF_RSH, 16),
         Alu(libc::BPF_MOD, threads),
@@ -192,11 +199,93 @@ pub(crate) fn by_flow(threads: u32, not_ip: &[u32]) -> Vec<libc::sock_filter> {
     assemble(&ops)
 }
 
+/// The base of the labels of the flags of a G-PDU of Ethernet.
+const FRAME: u32 = 1;
+
+/// The instructions that read the flags of a G-PDU, S, then E or PN, and go
+/// to its packet (`base` 0) or its frame (`base` [`FRAME`]) behind a
+/// header of 8 octets, of 12, or of 12 and one extension header of 4, or to
+/// `teid`.
+fn flags(base: u32) -> Vec<Op> {
+    use Op::*;
+    let (name, to) = match base {
+        0 => ("packet flags", ""),
+        _ => ("frame flags", "frame"),
+    };
+    vec![
+        Label((name, 0)),
+        Load(libc::BPF_B, 0),
+        Jset(0x02, ("by teid", base), ("next", 0)),
+        Jset(0x05, ("next", 0), ("at 8", base)),
+        Jset(0x04, ("next", 0), ("at 12", base)),
+        // The next extension header type, then one header of 4 octets.
+        Load(libc::BPF_B, 11),
+        Jeq(0, ("at 12", base), ("next", 0)),
+        Load(libc::BPF_B, 12),
+        Jeq(1, ("next", 0), ("by teid", base)),
+        Load(libc::BPF_B, 15),
+        Jeq(0, ("at 16", base), ("by teid", base)),
+        Label(("by teid", base)),
+        Ja(("teid", 0)),
+        Label(("at 8", base)),
+        Ja((to, 8)),
+        Label(("at 12", base)),
+        Ja((to, 12)),
+        Label(("at 16", base)),
+        Ja((to, 16)),
+    ]
+}
+
+/// The instructions that go to the packet of the frame at `at` of a G-PDU,
+/// behind its Ethernet header or its header and one VLAN tag, or to `teid`
+/// where its EtherType is not IPv4's or IPv6's, or where the datagram ends
+/// before what [`packet`] reads of an IPv4 or an IPv6 packet: a frame may
+/// claim an IP length shorter than itself, and a read past the datagram
+/// would give it to the first socket.
+fn frame(at: u32) -> Vec<Op> {
+    use Op::*;
+    let label = |name: &'static str| (name, at);
+    // The packet at `packet` of the IP version of `version`, where the
+    // datagram is long enough for its ports.
+    let ip = |version: &'static str, packet: u32, ports: u32| {
+        [
+            Label(label(version)),
+            Length,
+            Jge(packet + ports + 4, ("next", 0), label("other frame")),
+            Ja(("", packet)),
+        ]
+    };
+    let mut ops = vec![
+        Label(label("frame")),
+        Load(libc::BPF_H, at + 12),
+        Jeq(0x8100, ("next", 0), label("untagged")),
+        Load(libc::BPF_H, at + 16),
+        Jeq(0x0800, label("tagged 4"), ("next", 0)),
+        Jeq(0x86dd, label("tagged 6"), label("other frame")),
+        Label(label("untagged")),
+        Jeq(0x0800, label("untagged 4"), ("next", 0)),
+        Jeq(0x86dd, label("untagged 6"), label("other frame")),
+    ];
+    ops.extend(ip("tagged 4", at + 18, 20));
+    ops.extend(ip("tagged 6", at + 18, 40));
+    ops.extend(ip("untagged 4", at + 14, 20));
+    ops.extend(ip("untagged 6", at + 14, 40));
+    ops.extend([Label(label("other frame")), Ja(("teid", 0))]);
+    ops
+}
+
 /// The instructions that hash the packet at `at` of a G-PDU, or go to
-/// `teid` where it is not plain IP.
+/// `teid` where it is not plain IP. The packet of a frame, past offset 16,
+/// may be followed by the frame's padding.
 fn packet(at: u32) -> Vec<Op> {
     use Op::*;
     let label = |name: &'static str| (name, at);
+    // Whether the length of what follows the header, in A, is that of the
+    // rest of the datagram, in X; or no more, in a frame.
+    let whole = |yes: &'static str| match at {
+        0..=16 => JeqX(label(yes), label("not ip")),
+        _ => JgtX(label("not ip"), label(yes)),
+    };
     let mut ops = vec![
         Label(label("")),
         Load(libc::BPF_B, at),
@@ -209,13 +298,15 @@ fn packet(at: u32) -> Vec<Op> {
         Alu(libc::BPF_SUB, at),
         Tax,
         Load(libc::BPF_H, at + 2),
-        JeqX(label("whole"), label("not ip")),
+        whole("whole"),
         Label(label("whole")),
-        // A fragment, or other than TCP: by its addresses.
+        // A fragment, or other than TCP and UDP: by its addresses.
         Load(libc::BPF_H, at + 6),
         Jset(0x3fff, label("addresses"), ("next", 0)),
         Load(libc::BPF_B, at + 9),
-        Jeq(6, ("next", 0), label("addresses")),
+        Jeq(6, label("ports"), ("next", 0)),
+        Jeq(17, ("next", 0), label("addresses")),
+        Label(label("ports")),
         Load(libc::BPF_W, at + 20),
         Ja(label("mix")),
         Label(label("addresses")),
@@ -234,12 +325,14 @@ fn packet(at: u32) -> Vec<Op> {
         Alu(libc::BPF_SUB, at + 40),
         Tax,
         Load(libc::BPF_H, at + 4),
-        JeqX(label("whole6"), label("not ip")),
+        whole("whole6"),
         Label(label("whole6")),
-        // An extension header, a fragment's included, or other than TCP:
-        // by its addresses.
+        // An extension header, a fragment's included, or other than TCP
+        // and UDP: by its addresses.
         Load(libc::BPF_B, at + 6),
-        Jeq(6, ("next", 0), label("addresses6")),
+        Jeq(6, label("ports6"), ("next", 0)),
+        Jeq(17, ("next", 0), label("addresses6")),
+        Label(label("ports6")),
         Load(libc::BPF_W, at + 40),
         Ja(label("mix6")),
         Label(label("addresses6")),
@@ -271,7 +364,10 @@ enum Op {
     XorX,
     Alu(u32, u32),
     Jeq(u32, L, L),
+    /// To the first label where A is the immediate or more.
+    Jge(u32, L, L),
     JeqX(L, L),
+    JgtX(L, L),
     Jset(u32, L, L),
     Ja(L),
     Ret(u32),
@@ -318,8 +414,15 @@ fn assemble(ops: &[Op]) -> Vec<libc::sock_filter> {
             Op::XorX => op(libc::BPF_ALU | libc::BPF_XOR | libc::BPF_X, 0, 0, 0),
             Op::Alu(code, k) => op(libc::BPF_ALU | code | libc::BPF_K, 0, 0, k),
             Op::Jeq(k, yes, no) => op(jump | libc::BPF_JEQ, short(yes), short(no), k),
+            Op::Jge(k, yes, no) => op(jump | libc::BPF_JGE, short(yes), short(no), k),
             Op::JeqX(yes, no) => op(
                 libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_X,
+                short(yes),
+                short(no),
+                0,
+            ),
+            Op::JgtX(yes, no) => op(
+                libc::BPF_JMP | libc::BPF_JGT | libc::BPF_X,
                 short(yes),
                 short(no),
                 0,
@@ -346,12 +449,13 @@ pub(crate) struct Steering {
 #[cfg(all(target_os = "linux", feature = "tun"))]
 impl Steering {
     /// Have `threads` threads share the datagrams of the group of `socket`
-    /// by the flows of the tunnels of IP: `not_ip` gives the others.
+    /// by the flows of the tunnels of IP and of Ethernet: `not_ip` gives
+    /// the tunnels of Ethernet and the Unstructured ones.
     pub(crate) fn start(
         &self,
         socket: &impl AsRawFd,
         threads: u32,
-        not_ip: impl FnOnce() -> Vec<u32>,
+        not_ip: impl FnOnce() -> Vec<(u32, Payload)>,
     ) -> io::Result<()> {
         let mut on = crate::path::lock(&self.threads);
         attach(socket, &by_flow(threads, &not_ip()))?;
@@ -364,7 +468,7 @@ impl Steering {
     pub(crate) fn update(
         &self,
         socket: &impl AsRawFd,
-        not_ip: impl FnOnce() -> Vec<u32>,
+        not_ip: impl FnOnce() -> Vec<(u32, Payload)>,
     ) -> io::Result<()> {
         match *crate::path::lock(&self.threads) {
             Some(threads) => attach(socket, &by_flow(threads, &not_ip())),
@@ -547,10 +651,15 @@ mod tests {
     /// An IPv6 packet of next header `next` from 2001:db8::`host` with
     /// ports `ports`.
     fn ipv6(next: u8, host: u16, ports: (u16, u16)) -> Vec<u8> {
+        let source = std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, host);
+        ipv6_from(source, next, ports)
+    }
+
+    /// An IPv6 packet of next header `next` from `source` with ports
+    /// `ports`.
+    fn ipv6_from(source: std::net::Ipv6Addr, next: u8, ports: (u16, u16)) -> Vec<u8> {
         let mut packet = vec![0x60, 0, 0, 0, 0, 40, next, 64];
-        packet.extend_from_slice(
-            &std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, host).octets(),
-        );
+        packet.extend_from_slice(&source.octets());
         packet
             .extend_from_slice(&std::net::Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 1).octets());
         let mut transport = [ports.0.to_be_bytes(), ports.1.to_be_bytes()].concat();
@@ -576,45 +685,50 @@ mod tests {
     }
 
     /// The datagrams of a flow keep to one member, in any header: those of
-    /// a TCP connection by its addresses and ports, and the others, the
-    /// fragments of a TCP segment included, by their addresses alone; the
-    /// flows of one tunnel go to several members.
+    /// a TCP connection or a UDP flow by its addresses and ports, and the
+    /// others, fragments included, by their addresses alone; the flows of
+    /// one tunnel go to several members.
     #[test]
     fn a_g_pdu_of_ip_goes_by_its_packets_flow() {
-        let program = by_flow(4, &[0x0100_0007, 3]);
-        let flows: Vec<Vec<Vec<u8>>> = (0..32u16)
-            .flat_map(|port| {
-                [
-                    shapes(7, &ipv4(TCP, 1, (1000 + port, 80), 0)).to_vec(),
-                    shapes(7, &ipv6(TCP, 1, (1000 + port, 80))).to_vec(),
-                ]
-            })
-            .collect();
-        let went = steer(4, &program, &flows.concat());
-        let mut used = std::collections::BTreeSet::new();
-        for (flow, sockets) in went.chunks(3).enumerate() {
-            assert!(sockets[0] >= 1, "flow {flow}: {sockets:?}");
-            assert!(
-                sockets.iter().all(|socket| *socket == sockets[0]),
-                "flow {flow}: {sockets:?}"
-            );
-            used.insert(sockets[0]);
+        let program = by_flow(
+            4,
+            &[(0x0100_0007, Payload::Ethernet), (3, Payload::Unstructured)],
+        );
+        for protocol in [TCP, UDP] {
+            let flows: Vec<Vec<Vec<u8>>> = (0..32u16)
+                .flat_map(|port| {
+                    [
+                        shapes(7, &ipv4(protocol, 1, (1000 + port, 80), 0)).to_vec(),
+                        shapes(7, &ipv6(protocol, 1, (1000 + port, 80))).to_vec(),
+                    ]
+                })
+                .collect();
+            let went = steer(4, &program, &flows.concat());
+            let mut used = std::collections::BTreeSet::new();
+            for (flow, sockets) in went.chunks(3).enumerate() {
+                assert!(sockets[0] >= 1, "flow {flow}: {sockets:?}");
+                assert!(
+                    sockets.iter().all(|socket| *socket == sockets[0]),
+                    "flow {flow}: {sockets:?}"
+                );
+                used.insert(sockets[0]);
+            }
+            assert!(used.len() >= 3, "{protocol}: {used:?}");
         }
-        assert!(used.len() >= 3, "{used:?}");
-        // One member for every packet of an address pair but TCP's whole
-        // segments, whatever its ports.
+        // One member for every fragment and every packet other than TCP and
+        // UDP of an address pair, whatever its ports.
         for host in 1..9 {
             let mut packets = Vec::new();
             for port in 0..8u16 {
-                packets.push(ipv4(UDP, host, (1000 + port, 53), 0));
                 // A fragment: MF set, then an offset.
                 packets.push(ipv4(UDP, host, (1000 + port, 53), 0x2000));
                 packets.push(ipv4(UDP, host, (0, 0), 0x0010));
                 packets.push(ipv4(TCP, host, (1000 + port, 80), 0x2000));
                 packets.push(ipv4(1, host, (0x0800, 0), 0));
-                packets.push(ipv6(UDP, host.into(), (1000 + port, 53)));
+                packets.push(ipv4(132, host, (1000 + port, 38412), 0));
                 packets.push(ipv6(44, host.into(), (1000 + port, 53)));
                 packets.push(ipv6(58, host.into(), (0x8000, 0)));
+                packets.push(ipv6(132, host.into(), (1000 + port, 38412)));
             }
             let datagrams: Vec<Vec<u8>> = packets
                 .iter()
@@ -637,8 +751,42 @@ mod tests {
         }
     }
 
-    /// A G-PDU stays with its TEID where its tunnel is not of IP, where it
-    /// has a sequence number, where its header is of another shape, and
+    /// Every fragment of one UDP datagram goes to one member, the first
+    /// with its ports and the others without; two flows of one address pair
+    /// can go to two members, so that a reorder is possible between a
+    /// datagram that came in fragments and one that came whole.
+    #[test]
+    fn the_fragments_of_a_datagram_keep_to_one_member() {
+        let program = by_flow(4, &[]);
+        for host in 1..9 {
+            let pieces = [
+                // MF set; then an offset, with MF; then the last.
+                ipv4(UDP, host, (5000, 53), 0x2000),
+                ipv4(UDP, host, (0x5a5a, 0x5a5a), 0x2000 | 185),
+                ipv4(UDP, host, (0xa5a5, 0xa5a5), 370),
+            ];
+            let went: Vec<usize> = pieces
+                .iter()
+                .flat_map(|piece| steer(4, &program, &shapes(7, piece)))
+                .collect();
+            assert!(went.iter().all(|socket| *socket == went[0]), "{went:?}");
+        }
+        let flows: Vec<usize> = (0..16u16)
+            .flat_map(|port| {
+                steer(
+                    4,
+                    &program,
+                    &[Packet::g_pdu(7, ipv4(UDP, 1, (5000 + port, 53), 0))
+                        .encode()
+                        .unwrap()],
+                )
+            })
+            .collect();
+        assert!(flows.iter().any(|socket| *socket != flows[0]), "{flows:?}");
+    }
+
+    /// A G-PDU stays with its TEID where its tunnel is Unstructured, where
+    /// it has a sequence number, where its header is of another shape, and
     /// where its packet is not plain IP; so do the End Marker and the
     /// Tunnel Status, and every other message goes to the first socket.
     #[test]
@@ -646,7 +794,7 @@ mod tests {
         let tcp = ipv4(TCP, 1, (1000, 80), 0);
         let mut datagrams = Vec::new();
         for teid in [7u32, 8, 9, 10] {
-            // The tunnel of Ethernet.
+            // The Unstructured tunnel.
             datagrams.extend(shapes(0x0100_0000 + teid, &tcp));
             let mut sequence = Packet::g_pdu(teid, tcp.clone());
             sequence.sequence = Some(1);
@@ -668,9 +816,9 @@ mod tests {
             datagrams.push(Packet::end_marker(teid).encode().unwrap());
             datagrams.push(tunnel_status(teid));
         }
-        let not_ip: Vec<u32> = [7u32, 8, 9, 10]
+        let not_ip: Vec<(u32, Payload)> = [7u32, 8, 9, 10]
             .iter()
-            .map(|teid| 0x0100_0000 + teid)
+            .map(|teid| (0x0100_0000 + teid, Payload::Unstructured))
             .collect();
         let went = steer(3, &by_flow(3, &not_ip), &datagrams);
         for (index, socket) in went.iter().enumerate() {
@@ -684,11 +832,156 @@ mod tests {
         assert_eq!(steer(3, &by_flow(3, &not_ip), &others), [0, 0]);
     }
 
+    /// The frame of `packet`, with a VLAN tag or without, padded to 60
+    /// octets.
+    fn frame(packet: &[u8], tagged: bool) -> Vec<u8> {
+        let mut frame = [[0x02, 0, 0, 0, 0, 1], [0x02, 0, 0, 0, 0, 2]].concat();
+        if tagged {
+            frame.extend_from_slice(&[0x81, 0, 0, 100]);
+        }
+        let ethertype: u16 = match packet[0] >> 4 {
+            4 => 0x0800,
+            _ => 0x86dd,
+        };
+        frame.extend_from_slice(&ethertype.to_be_bytes());
+        frame.extend_from_slice(packet);
+        frame.resize(frame.len().max(60), 0);
+        frame
+    }
+
+    /// The frames of a tunnel of Ethernet go by the flow of their packet,
+    /// with a VLAN tag or without, padded or not; a frame of another
+    /// EtherType, or whose packet is longer than the frame, keeps to the
+    /// TEID.
+    #[test]
+    fn a_g_pdu_of_ethernet_goes_by_its_packets_flow() {
+        let ethernet = 0x0100_0007;
+        let program = by_flow(
+            4,
+            &[(3, Payload::Unstructured), (ethernet, Payload::Ethernet)],
+        );
+        for tagged in [false, true] {
+            let mut used = std::collections::BTreeSet::new();
+            for port in 0..32u16 {
+                // A segment, and a TCP header alone, which the frame pads.
+                let mut short = ipv4(TCP, 1, (1000 + port, 80), 0);
+                short.truncate(40);
+                short[2..4].copy_from_slice(&40u16.to_be_bytes());
+                let packets = [
+                    ipv4(TCP, 1, (1000 + port, 80), 0),
+                    short,
+                    ipv6(UDP, 1, (1000 + port, 53)),
+                ];
+                for packet in packets {
+                    let went = steer(4, &program, &shapes(ethernet, &frame(&packet, tagged)));
+                    let flow = steer(4, &program, &shapes(7, &packet));
+                    assert!(went.iter().all(|socket| *socket == went[0]), "{went:?}");
+                    assert!(went[0] >= 1, "{went:?}");
+                    // The flow of its packet, as in a tunnel of IP.
+                    assert_eq!(went[0], flow[0], "port {port}");
+                    used.insert(went[0]);
+                }
+            }
+            assert!(used.len() >= 3, "{used:?}");
+        }
+        // ARP, a frame of two tags, and a packet longer than its frame.
+        let mut arp = frame(&ipv4(TCP, 1, (1000, 80), 0), false);
+        arp[12..14].copy_from_slice(&[0x08, 0x06]);
+        let mut two = frame(&ipv4(TCP, 1, (1000, 80), 0), true);
+        two.splice(16..16, [0x81, 0, 0, 200]);
+        let mut longer = frame(&ipv4(TCP, 1, (1000, 80), 0), false);
+        longer[16..18].copy_from_slice(&200u16.to_be_bytes());
+        for other in [arp, two, longer] {
+            let went = steer(4, &program, &shapes(ethernet, &other));
+            assert_eq!(went, [1 + ethernet as usize % 4; 3]);
+        }
+    }
+
+    /// A frame that ends before the addresses and the ports of its IPv4 or
+    /// IPv6 packet keeps to its TEID, whatever IP length it claims.
+    #[test]
+    fn a_frame_cut_inside_its_packet_keeps_to_its_teid() {
+        let ethernet = 0x0100_0007;
+        let program = by_flow(4, &[(ethernet, Payload::Ethernet)]);
+        let header = [[0x02, 0, 0, 0, 0, 1], [0x02, 0, 0, 0, 0, 2]].concat();
+        // An IPv6 frame cut at 40 octets.
+        let mut cut = [&header[..], &[0x86, 0xdd], &ipv6(UDP, 1, (1000, 53))].concat();
+        cut.truncate(40);
+        // An IPv6 header alone, of a payload of none and next header TCP.
+        let mut alone = ipv6(TCP, 1, (1000, 80));
+        alone.truncate(40);
+        alone[4..6].fill(0);
+        let alone = [&header[..], &[0x86, 0xdd], &alone].concat();
+        // An IPv4 header alone, of a total length of 20 and protocol UDP.
+        let mut short = ipv4(UDP, 1, (1000, 53), 0);
+        short.truncate(20);
+        short[2..4].copy_from_slice(&20u16.to_be_bytes());
+        let short = [&header[..], &[0x08, 0x00], &short].concat();
+        // The same, behind a VLAN tag.
+        let tag = |frame: &[u8]| {
+            let mut tagged = frame.to_vec();
+            tagged.splice(12..12, [0x81, 0, 0, 100]);
+            tagged
+        };
+        for frame in [
+            cut.clone(),
+            alone.clone(),
+            short.clone(),
+            tag(&cut),
+            tag(&alone),
+            tag(&short),
+        ] {
+            let went = steer(4, &program, &shapes(ethernet, &frame));
+            assert_eq!(went, [1 + ethernet as usize % 4; 3], "{frame:02x?}");
+        }
+    }
+
+    /// How many of `threads` members the flows of `packets` use, and the
+    /// most that one member takes.
+    fn spread(threads: u32, packets: &[Vec<u8>]) -> (usize, usize) {
+        let datagrams: Vec<Vec<u8>> = (packets.iter())
+            .map(|packet| Packet::g_pdu(7, packet.clone()).encode().unwrap())
+            .collect();
+        let mut counts = std::collections::BTreeMap::new();
+        for socket in steer(threads, &by_flow(threads, &[]), &datagrams) {
+            *counts.entry(socket).or_insert(0) += 1;
+        }
+        assert!(!counts.contains_key(&0), "{counts:?}");
+        (counts.len(), counts.values().copied().max().unwrap())
+    }
+
+    /// The hash reads every bit of the addresses and ports: the downlink of
+    /// connections to a UE that serves, whose far ends Linux's connect()
+    /// gives even ports, and UEs whose addresses differ in high bits alone,
+    /// use every member.
+    #[test]
+    fn the_flows_of_even_ports_and_of_high_address_bits_use_every_member() {
+        for threads in [4, 6, 8] {
+            let flows: Vec<Vec<u8>> = (0..32u16)
+                .map(|index| ipv4(TCP, 1, (40000 + 2 * index, 8080), 0))
+                .collect();
+            let (used, most) = spread(threads, &flows);
+            assert_eq!(used, threads as usize, "{threads} threads");
+            assert!(most <= 2 * 32 / threads as usize + 1, "{threads}: {most}");
+        }
+        let ues: Vec<Vec<u8>> = (0..1000u16)
+            .map(|index| {
+                let source = std::net::Ipv6Addr::new(0x2001, 0xdb8, index * 8, 0, 0, 0, 0, 1);
+                ipv6_from(source, UDP, (5000, 53))
+            })
+            .collect();
+        let (used, most) = spread(8, &ues);
+        assert_eq!(used, 8);
+        assert!(most <= 2 * 1000 / 8, "{most}");
+    }
+
     /// Past `NOT_IP` tunnels that are not of IP, every tunnel keeps to its
     /// TEID; up to it, Linux takes the program.
     #[test]
     fn many_tunnels_not_of_ip_keep_every_tunnel_to_its_teid() {
-        let not_ip: Vec<u32> = (1..=NOT_IP as u32 + 1).collect();
+        let not_ip: Vec<(u32, Payload)> = (1..=NOT_IP as u32 + 1)
+            .map(|teid| (teid, Payload::Ethernet))
+            .collect();
         let words = |program: Vec<libc::sock_filter>| -> Vec<(u16, u8, u8, u32)> {
             (program.iter())
                 .map(|op| (op.code, op.jt, op.jf, op.k))

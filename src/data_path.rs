@@ -56,15 +56,24 @@
 //! Marker or a Tunnel Status, and for those the socket of a thread. The
 //! G-PDU of a tunnel of IP ([`Payload::Ip`](crate::Payload)) whose packet
 //! is plain IPv4 or IPv6 goes by the packet's flow, so that the flows of
-//! one tunnel share the threads: a TCP segment by its addresses and ports,
-//! any other packet and every fragment by its addresses alone, so that a
-//! UDP flow keeps to one thread whether Linux cut its datagrams or not.
+//! one tunnel share the threads: a TCP segment or a UDP datagram by its
+//! addresses and ports, any other packet and every fragment by its
+//! addresses alone, as Linux picks the queue of a TUN that the same UE's
+//! uplink goes out of, so that both ways order a flow alike. The fragments
+//! of a datagram keep to one thread. A UDP flow is not kept in one order
+//! where its packets go both ways of the hash: between a datagram that
+//! came in fragments and one that came whole, and, in IPv6, between a
+//! datagram with an extension header and one without. The G-PDU of a
+//! tunnel of Ethernet goes so by the flow of its frame's packet, behind
+//! the Ethernet header or one VLAN tag: a frame keeps its order with the
+//! other frames of its packet's flow, not with every frame of its tunnel.
 //! Every other G-PDU, an End Marker and a Tunnel Status go by their TEID,
-//! in their order: those of a tunnel of Ethernet or Unstructured, a G-PDU
-//! with a sequence number or with an extension header other than one of 4
-//! octets, and every G-PDU of an endpoint that has more than 200 tunnels
-//! that do not carry IP. A thread passes what it leaves of them to the
-//! endpoint through one queue. An End Marker waits until each other thread
+//! in their order: those of an Unstructured tunnel, a frame that is not
+//! IPv4 or IPv6 behind one tag at most or that ends before its packet's
+//! ports, a G-PDU with a sequence number or with an extension header other
+//! than one of 4 octets, and every G-PDU of an endpoint that has more than
+//! 200 tunnels that do not carry IP. A thread passes what it leaves of
+//! them to the endpoint through one queue. An End Marker waits until each other thread
 //! has carried what its socket held when it came, 100 ms at most, so that
 //! it comes after the G-PDUs of its tunnel, short-cut or not. Linux hands a
 //! flow's uplink to the queue that its downlink came to, so both ways of a
@@ -2138,12 +2147,15 @@ mod tests {
         });
     }
 
-    /// The datagrams of UDP flows that are each whole or fragments keep the
-    /// order of each flow: the threads read UDP by its addresses alone, as
-    /// they read fragments, which have no ports.
+    /// The whole datagrams of a UDP flow keep their order among themselves,
+    /// and so do the fragments of a datagram: the threads read a whole
+    /// datagram by its addresses and ports, and a fragment, which has no
+    /// ports after the first, by its addresses. The order between the two
+    /// is not kept: a fragment and a whole datagram of one flow can go to
+    /// two threads, and either can pass the other.
     #[test]
     #[ignore = "needs CAP_NET_ADMIN"]
-    fn a_udp_flow_of_whole_and_fragmented_datagrams_keeps_its_order() {
+    fn a_udp_flow_and_the_fragments_of_a_datagram_keep_their_order() {
         crate::bounded(|| {
             namespace("link set lo up");
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -2194,8 +2206,117 @@ mod tests {
                     let payload = &message.packet.payload;
                     let data = &payload[payload.len() - 3..];
                     let index = u16::from_be_bytes([data[1], data[2]]);
+                    // The flow's whole datagrams, or its datagram's fragments.
+                    let fragment = u16::from_be_bytes([payload[6], payload[7]]) & 0x3fff != 0;
+                    if let Some(before) = last.insert((data[0], fragment), index) {
+                        assert!(index > before, "flow {}: {index} after {before}", data[0]);
+                    }
+                }
+            });
+        });
+    }
+
+    /// The frame of a UDP datagram of flow `flow` (its server's port
+    /// 1000 + `flow`) of a tunnel of Ethernet, with `data`.
+    fn udp_frame(flow: u8, data: &[u8]) -> Vec<u8> {
+        let server = SocketAddrV4::new([203, 0, 113, 1].into(), 1000 + u16::from(flow));
+        let ue = SocketAddrV4::new([198, 19, 1, 7].into(), 9);
+        let packet = ip::udp(server, ue, data).unwrap();
+        [
+            &[2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 2, 0x08, 0x00][..],
+            &packet,
+        ]
+        .concat()
+    }
+
+    /// The frames of each flow of a tunnel of Ethernet keep their order,
+    /// though the threads read the flows apart.
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN"]
+    fn the_frames_of_a_flow_of_a_tunnel_of_ethernet_keep_their_order() {
+        crate::bounded(|| {
+            namespace("link set lo up");
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let (gnb, mut received) = crate::Endpoint::bind("127.0.0.1:0".parse().unwrap())
+                    .await
+                    .unwrap();
+                let local = gnb.local_addr().unwrap();
+                let data_path = DataPath::new().unwrap();
+                data_path.add_endpoint(&gnb).unwrap();
+                let peer = std::net::UdpSocket::bind("127.0.0.9:0").unwrap();
+                let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x3001);
+                let teid = (gnb.install(1, 1, remote, None, crate::Payload::Ethernet)).unwrap();
+                for thread in &data_path.threads {
+                    thread.send(Command::Pause(Duration::from_millis(100)));
+                }
+                for index in 0..192u16 {
+                    let flow = (index % 64) as u8;
+                    let frame = udp_frame(flow, &[flow, (index >> 8) as u8, index as u8]);
+                    let g_pdu = Packet::g_pdu(teid, frame).encode().unwrap();
+                    peer.send_to(&g_pdu, local).unwrap();
+                }
+                let mut last = HashMap::new();
+                for _ in 0..192 {
+                    let message = tokio::time::timeout(Duration::from_secs(3), received.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let payload = &message.packet.payload;
+                    let data = &payload[payload.len() - 3..];
+                    let index = u16::from_be_bytes([data[1], data[2]]);
                     if let Some(before) = last.insert(data[0], index) {
                         assert!(index > before, "flow {}: {index} after {before}", data[0]);
+                    }
+                }
+            });
+        });
+    }
+
+    /// The End Marker of a tunnel of Ethernet, whose frames the threads
+    /// read each by its packet's flow, comes after every frame before it.
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN"]
+    fn the_end_marker_of_a_tunnel_of_ethernet_comes_after_its_frames() {
+        crate::bounded(|| {
+            namespace("link set lo up");
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let (gnb, mut received) = crate::Endpoint::bind("127.0.0.1:0".parse().unwrap())
+                    .await
+                    .unwrap();
+                let local = gnb.local_addr().unwrap();
+                let data_path = DataPath::new().unwrap();
+                data_path.add_endpoint(&gnb).unwrap();
+                let peer = std::net::UdpSocket::bind("127.0.0.9:0").unwrap();
+                let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x3001);
+                for round in 0..10u8 {
+                    let teid = gnb
+                        .install(1, round + 1, remote, None, crate::Payload::Ethernet)
+                        .unwrap();
+                    for thread in &data_path.threads {
+                        thread.send(Command::Pause(Duration::from_millis(100)));
+                    }
+                    for index in 0..192u16 {
+                        let frame = udp_frame((index % 64) as u8, &index.to_be_bytes());
+                        let g_pdu = Packet::g_pdu(teid, frame).encode().unwrap();
+                        peer.send_to(&g_pdu, local).unwrap();
+                    }
+                    peer.send_to(&Packet::end_marker(teid).encode().unwrap(), local)
+                        .unwrap();
+                    for index in 0..=192 {
+                        let message = tokio::time::timeout(Duration::from_secs(3), received.recv())
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        let end = message.packet.message_type == crate::MessageType::END_MARKER;
+                        assert_eq!(end, index == 192, "round {round}, message {index}");
                     }
                 }
             });

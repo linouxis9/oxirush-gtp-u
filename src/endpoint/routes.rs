@@ -1,7 +1,7 @@
 //! The indexes of the endpoint's tunnel registry, and the tunnels' TUNs.
 
 use std::collections::hash_map::RandomState;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::io;
 use std::net::IpAddr;
@@ -105,8 +105,9 @@ fn remote_key(remote: &RemoteTunnel) -> RemoteKey {
 struct Routes {
     by_session: HashMap<SessionKey, Route>,
     by_teid: HashMap<u32, SessionKey>,
-    /// The local TEIDs of the tunnels that do not carry IP.
-    not_ip: BTreeSet<u32>,
+    /// The local TEIDs of the tunnels that do not carry IP, with what they
+    /// carry.
+    not_ip: BTreeMap<u32, Payload>,
     /// Whether `not_ip` changed since it was last read.
     not_ip_changed: bool,
     /// The tunnels to each far end, as an Error Indication names it.
@@ -173,7 +174,7 @@ impl Routes {
         self.by_teid.remove(&route.local_teid);
         #[cfg(all(target_os = "linux", feature = "tun"))]
         self.carried.remove(&route.local_teid);
-        self.not_ip_changed |= self.not_ip.remove(&route.local_teid);
+        self.not_ip_changed |= self.not_ip.remove(&route.local_teid).is_some();
         let remote = remote_key(&route.remote);
         if let Some(tunnels) = self.by_remote.get_mut(&remote) {
             tunnels.remove(&key);
@@ -198,8 +199,11 @@ impl Routes {
         }
         self.by_session.insert(key, route);
         self.by_teid.insert(route.local_teid, key);
+        // `remove` took the tunnel's entry out: the program is written
+        // again for this one.
         if route.payload != Payload::Ip {
-            self.not_ip_changed |= self.not_ip.insert(route.local_teid);
+            self.not_ip.insert(route.local_teid, route.payload);
+            self.not_ip_changed = true;
         }
         (self.by_remote.entry(remote_key(&route.remote)))
             .or_default()
@@ -451,12 +455,17 @@ impl RouteTable {
         }
     }
 
-    /// The local TEIDs of the tunnels that do not carry IP.
+    /// The local TEIDs of the tunnels that do not carry IP, with what they
+    /// carry.
     #[cfg(all(target_os = "linux", feature = "tun"))]
-    pub(super) fn not_ip(&self) -> Vec<u32> {
+    pub(super) fn not_ip(&self) -> Vec<(u32, Payload)> {
         let mut routes = lock(&self.routes);
         routes.not_ip_changed = false;
-        routes.not_ip.iter().copied().collect()
+        routes
+            .not_ip
+            .iter()
+            .map(|(teid, payload)| (*teid, *payload))
+            .collect()
     }
 
     /// Whether the tunnels that do not carry IP changed since
