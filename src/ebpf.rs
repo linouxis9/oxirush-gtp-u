@@ -127,10 +127,11 @@
 //!   ice, bnxt and mlx5 do after XDP, and virtio_net where the host marks
 //!   the data valid), which Linux would take for the inner TCP or UDP
 //!   checksum. So `steer` decapsulates there a TCP segment or a UDP
-//!   datagram whose own checksum holds where the G-PDU's does, which the
-//!   headers alone say (RFC 1071), and an IPv4 UDP datagram without a
-//!   checksum; it leaves any other G-PDU whole, for `decap`, which takes
-//!   the verdict off as it removes the headers. While the CPU that runs
+//!   datagram, of the UDP length of its IP payload, whose own checksum
+//!   holds where the G-PDU's does, which the headers alone say (RFC 1071),
+//!   and an IPv4 UDP datagram without a checksum; it leaves any other G-PDU
+//!   whole, for `decap`, which takes the verdict off as it removes the
+//!   headers. While the CPU that runs
 //!   `decap` does not keep up, `steer` hands each G-PDU to a CPU by the
 //!   flow that it carries (a cpumap), where Linux makes its sk_buff and
 //!   `decap` runs. The G-PDUs of a UPF share their addresses and ports, so
@@ -3446,8 +3447,8 @@ mod tests {
     /// checksum holds, in a G-PDU whose UDP checksum holds, and an IPv4 UDP
     /// datagram without a checksum, lose them; one whose checksum is wrong,
     /// one in a G-PDU without a UDP checksum or with a wrong one, one that
-    /// the G-PDU does not hold exactly, and another protocol keep them, for
-    /// `decap`. A G-PDU that goes through the cpumap, whose sk_buff Linux
+    /// the G-PDU does not hold exactly, a UDP datagram whose UDP length is
+    /// not its IP payload's, and another protocol keep them, for `decap`. A G-PDU that goes through the cpumap, whose sk_buff Linux
     /// makes without a verdict, loses them in each case.
     #[test]
     #[ignore = "needs root"]
@@ -3489,7 +3490,7 @@ mod tests {
             .chain([0; 4])
             .chain(*b"payload of a segment")
             .collect();
-            let udp: Vec<u8> = [0x30, 0x39, 0x13, 0x89, 0, 28, 0, 0]
+            let udp: Vec<u8> = [0x30, 0x39, 0x13, 0x89, 0, 29, 0, 0]
                 .into_iter()
                 .chain(*b"a UDP datagram's text")
                 .collect();
@@ -3528,6 +3529,13 @@ mod tests {
                         longer.extend([0, 1]);
                         check(&g_pdu_around(&longer, true), false);
                     }
+                    // A UDP datagram whose UDP length is one octet short of
+                    // its IP payload, with a checksum over the payload:
+                    // Linux checks it over its UDP length, where it fails.
+                    let mut short = udp.clone();
+                    short[5] -= 1;
+                    let short = inner_packet(ipv4, 17, &short, 6, false);
+                    check(&g_pdu_around(&short, true), false);
                     // An ICMP or ICMPv6 Echo Request.
                     let (protocol, kind) = if ipv4 { (1, 8) } else { (58, 128) };
                     let echo = [kind, 0, 0, 0, 0, 1, 0, 1, 0xaa, 0xbb];

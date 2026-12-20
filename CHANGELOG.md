@@ -141,9 +141,9 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   a TAP's tunnel, keep the G-PDU whole, for `decap`. On the CPU that
   received it, a G-PDU loses its headers there only where no checksum of
   its inner packet can go unchecked behind the card's verdict on the
-  G-PDU's UDP checksum: a TCP segment or a UDP datagram whose own checksum
-  holds where the G-PDU's does, and an IPv4 UDP datagram without a
-  checksum. The thread that follows the MTU of the N3 interfaces follows
+  G-PDU's UDP checksum: a TCP segment or a UDP datagram, of the UDP length
+  of its IP payload, whose own checksum holds where the G-PDU's does, and
+  an IPv4 UDP datagram without a checksum. The thread that follows the MTU of the N3 interfaces follows
   the Ethernet address of `steer`'s too. While the CPU that
   runs `decap` cannot keep up, `steer` hands each G-PDU of a short-cut
   tunnel to one of two CPUs by the flow that it carries: the downlink of

@@ -870,13 +870,15 @@ headers there only where no checksum of its inner packet can go unchecked:
 a driver gives the packet the card's verdict on the G-PDU's UDP checksum,
 which Linux would take for the inner one. A TCP segment or a UDP datagram
 whose own checksum holds where the G-PDU's does, which the headers alone
-say, qualifies, and so does an IPv4 UDP datagram without a checksum. A
-G-PDU without a UDP checksum around a TCP segment keeps its headers, for
-`decap`. While the CPU that receives N3 cannot keep up,
-`steer` also hands each G-PDU to one of two CPUs by the flow that it
-carries, where Linux makes its sk_buff. A thread of the loader turns that on
-from the second second in a row in which that CPU runs out of its time or
-budget for the card (`time_squeeze` of `/proc/net/softnet_stat`), as it
+say, qualifies, and so does an IPv4 UDP datagram without a checksum; a
+UDP datagram qualifies only with the UDP length of its IP payload, over
+which Linux would check it. A G-PDU without a UDP checksum around a TCP
+segment keeps its headers, for `decap`.
+
+While the CPU that receives N3 cannot keep up, `steer` also hands each
+G-PDU to one of two CPUs by the flow that it carries, where Linux makes
+its sk_buff. A thread of the loader turns that on from the second second
+in a row in which that CPU runs out of its time or budget for the card (`time_squeeze` of `/proc/net/softnet_stat`), as it
 does near its limit, or spends 80 % of the second in interrupts and
 softirqs, as it does far past it. It turns it off from the fifth second in
 a row in which the downlink is under 0.85 of the highest rate that one CPU

@@ -1435,7 +1435,8 @@ fn steered(hash: u32) -> u32 {
 /// bnxt and mlx5 do so, and virtio_net where the host marks the data valid.
 /// So the inner packet is a TCP segment or a UDP datagram, not a fragment,
 /// with an IPv4 header without options or an IPv6 header, which the
-/// G-PDU's UDP payload holds exactly, and either
+/// G-PDU's UDP payload holds exactly, a UDP datagram whose UDP length is
+/// its IP payload's, and either
 /// - an IPv4 UDP datagram without a checksum, which Linux checks nowhere,
 ///   or
 /// - in a G-PDU with a UDP checksum, a packet whose own checksum holds
@@ -1477,11 +1478,18 @@ fn inner_checksum_holds(ctx: &XdpContext, size: usize, ipv4: bool) -> bool {
     {
         return false;
     }
-    if ipv4 && protocol == IPPROTO_UDP {
-        match at::<UDP>(ctx, offset + header) {
-            Some(udp) if udp[6] == 0 && udp[7] == 0 => return true,
-            Some(_) => {}
-            None => return false,
+    if protocol == IPPROTO_UDP {
+        let Some(udp) = at::<UDP>(ctx, offset + header) else {
+            return false;
+        };
+        // Linux trims a datagram to its UDP length, and checks it over
+        // that length (`__udp4_lib_rcv`, `udp6_csum_init`).
+        let length = u32::from(udp[4]) << 8 | u32::from(udp[5]);
+        if length != total - header as u32 {
+            return false;
+        }
+        if ipv4 && udp[6] == 0 && udp[7] == 0 {
+            return true;
         }
     }
     if outer[IP + 6] == 0 && outer[IP + 7] == 0 {
