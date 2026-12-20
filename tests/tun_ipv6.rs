@@ -761,7 +761,9 @@ fn routes_by_source(table: u32) -> Vec<String> {
 /// socket bound to a TUN leaves by that TUN, whatever address it sends
 /// from, as a probe of a UPF's check of the source needs. The IPv4 downlink
 /// of the second session reaches it where the host filters reverse paths
-/// strictly: the TUN's own filter is loose. Each route goes with its TUN.
+/// strictly: the TUN's own filter is loose. A prefix that a session takes
+/// later gets its route, and a prefix whose address goes loses it. Each
+/// route goes with its TUN.
 #[tokio::test]
 #[ignore = "needs CAP_NET_ADMIN and the vrf module"]
 async fn a_datagram_from_a_session_s_ipv6_address_leaves_by_that_session_s_tun() {
@@ -863,6 +865,40 @@ async fn a_datagram_from_a_session_s_ipv6_address_leaves_by_that_session_s_tun()
         .recv(&mut payload)
         .expect("the downlink of the second session reaches it");
     assert_eq!(&payload[..length], b"downlink");
+
+    // The second session's prefix changes: the new prefix gets its route by
+    // source, which takes what is sent from it, and the old one loses its
+    // route with its address.
+    let mut addresses = b.ipv6_addresses();
+    b.send(&router_advertisement("2001:db8:49::", None))
+        .await
+        .unwrap();
+    wait_for(&mut addresses, &[of("2001:db8:48::"), of("2001:db8:49::")]).await;
+    assert_eq!(
+        routes_by_source(100),
+        [
+            "default from 2001:db8:46::/64 dev oxu0000000101 metric 10 pref medium",
+            "default from 2001:db8:48::/64 dev oxu0000000105 metric 20 pref medium",
+            "default from 2001:db8:49::/64 dev oxu0000000105 metric 20 pref medium",
+        ]
+    );
+    let old = format!("{}/64", of("2001:db8:48::"));
+    ip(&["-6", "addr", "del", &old, "dev", "oxu0000000105"]);
+    wait_for(&mut addresses, &[of("2001:db8:49::")]).await;
+    assert_eq!(
+        routes_by_source(100),
+        [
+            "default from 2001:db8:46::/64 dev oxu0000000101 metric 10 pref medium",
+            "default from 2001:db8:49::/64 dev oxu0000000105 metric 20 pref medium",
+        ]
+    );
+    drain(&a, Duration::from_millis(200)).await;
+    drain(&b, Duration::from_millis(200)).await;
+    let new = IpAddr::from(of("2001:db8:49::"));
+    send_bound_from(ue, new, "[2001:db8:99::1]:9".parse().unwrap()).unwrap();
+    let (by_a, by_b) = tokio::join!(reaches(&a, 6), reaches(&b, 6));
+    assert_eq!((by_a, by_b), (false, true), "from {new}");
+
     b.close().unwrap();
     assert_eq!(oxirush_gtp_u::tun::retired(Duration::from_secs(30)), 0);
     assert_eq!(
