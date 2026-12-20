@@ -580,6 +580,20 @@ impl<T> FilterList<T> {
     /// the IPv4 or IPv6 packet that the frame carries after its 802.1Q
     /// tags, four at most. A frame shorter than an Ethernet header matches
     /// only a filter without a component.
+    ///
+    /// ```
+    /// use oxirush_gtp_u::filter::{Direction, FilterList, PacketFilter};
+    ///
+    /// // 5G: QFI 5 takes what the UE sends on VLAN 100, QFI 9 the rest
+    /// let vlan = PacketFilter::new(Direction::Bidirectional).c_tag_vid(100);
+    /// let rules = FilterList::new().with(vlan, 5).otherwise(9);
+    /// let mut frame = [0; 46];
+    /// frame[..6].fill(0xff); // to all
+    /// frame[12..18].copy_from_slice(&[0x81, 0x00, 0x00, 100, 0x08, 0x06]); // C-TAG, then ARP
+    /// assert_eq!(rules.uplink_frame(&frame), Some(&5));
+    /// frame[15] = 101;
+    /// assert_eq!(rules.uplink_frame(&frame), Some(&9));
+    /// ```
     pub fn uplink_frame(&self, frame: &[u8]) -> Option<&T> {
         match frame_keys(frame) {
             Some((ip, ethernet)) => self.first(Some(&ip), Some(&ethernet)),

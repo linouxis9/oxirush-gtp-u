@@ -204,9 +204,8 @@ UE's programs (`--app-cpus`) and of the far side (`--far-gen-cpus` and
 goodput and that of each stream (`stream_gbps`), and `far_cpus_busy`
 says whether the far side, rather than the path, was the bound.
 
-The TCP rows of the crate's README run `--tcp --streams 4 --mtu 1400
---rtt-samples 0`: with a TUN of 1,400 octets, a full segment fits in a
-G-PDU on the veth of 1,500, so the far UPF carries the streams in the
+With `--tcp --streams 4 --mtu 1400 --rtt-samples 0`, a full segment fits
+in a G-PDU on the veth of 1,500, so the far UPF carries the streams in the
 kernel and the near side is the bound.
 
 The near side's delivery is counted where the far side cannot lose it: the
@@ -332,6 +331,53 @@ sudo numactl --cpunodebind=0 --membind=0 target/release/fast_path --backend ebpf
   --directions downlink --sizes 64,1400 --trial 10 --trial-warmup 6 --iterations 6 \
   --search-high 900000 --cpu-rate 150000 --cpu-rate-warmup 8 > steer-1000.jsonl
 ```
+
+### Figures of `steer`
+
+The downlink of one UPF over two KVM guests of one host, linked by
+virtio_net, Linux 7.0: UDP, 3 rounds, medians and their ranges. Each trial
+held its rate for 6 s, then was measured for 10 s. The CPU is that of the
+guest's NUMA node, per packet delivered, against no `steer`. It is the
+user, system and softirq time of `/proc/stat`, which Linux counts at the
+tick and stops counting on an idle CPU: a softirq that wakes an idle CPU
+goes partly uncounted, so a CPU that idles between packets, as the second
+CPU of `steer` does at low load, counted less than it worked, and the CPU
+ratios are not exact:
+
+| UEs, packet | Without `steer` | With `steer` | CPU, each at its no-drop rate | CPU at 150 kpps |
+|-------------|-----------------|--------------|-------------------------------|-----------------|
+| 1, 64 B     | 257 (230-271) kpps | 521 (479-604) kpps, 2.0x | 2.3x | 1.1x |
+| 1, 1400 B   | 265 (226-281) kpps | 511 (424-517) kpps, 1.9x | 1.8x | 2.7x |
+| 1000, 64 B  | 177 (176-200) kpps | 463 (444-464) kpps, 2.6x | 2.4x | 3.7x |
+| 1000, 1400 B | 180 (179-181) kpps | 422 (378-467) kpps, 2.3x | 1.9x | 2.5x |
+
+At 150 kpps, below the limit of one CPU, a downlink that was steered under
+a heavier load stays steered where 150 kpps is more than 0.85 of what one
+CPU carried, as with 1,000 UEs here; with 1 UE at 64 B it is not. Two
+minutes at 160 kpps with 1,000 UEs, 0.9 of one CPU's limit, lost nothing:
+`steer` steered throughout one of them, and in the other it stopped and
+began again once, when the load dropped to 160 kpps.
+
+The figures come from the command above, with `--tuns 1` or `--tuns 1000`,
+and with `--no-steer` and without `--search-high` for the column without
+`steer`; the two minutes with `--sizes 64 --hold-rate 160000
+--hold-seconds 60`.
+
+Other ways to spread the downlink of one UPF were tried with prototypes
+that this crate does not ship, against `decap` on the CPU of N3's queue,
+and gave `steer` its form:
+
+- RPS on N3 with a flow dissector that reads the inner packet carried less
+  than XDP steering over virtio_net, with 1 or 1,000 UEs.
+- XDP steering over every CPU cost more CPU per packet than over two where
+  one CPU keeps up, by the tick's count of `/proc/stat`, which misses part
+  of the softirqs of idle CPUs: `steer` spreads over two CPUs, and only
+  while one does not keep up.
+- On a veth, whose XDP runs in generic mode, XDP steering carried a
+  fraction of what `decap` carries alone: `steer` is never attached to a
+  veth.
+- Behind XDP steering, the TUNs without RPS carried less: the TUNs keep
+  their RPS.
 
 ### Device scale
 

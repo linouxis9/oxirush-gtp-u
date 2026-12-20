@@ -76,6 +76,27 @@ pub const ALL_ROUTERS: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 2);
 /// assert_eq!(read.validate(), Ok(()));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+///
+/// With the feature `tree`, it converts to a tree with the names of the
+/// RFCs, and back:
+///
+/// ```
+/// # #[cfg(feature = "tree")] {
+/// use oxirush_gtp_u::icmp::Icmpv6;
+/// use oxirush_gtp_u::tree;
+///
+/// // Names match without case or punctuation
+/// let written = tree!({
+///     "message": "neighbor solicitation",
+///     "source address": "fe80::1111:2222:3333:4444",
+///     "destination address": "fe80::1",
+///     "target address": "fe80::1"
+/// });
+/// let solicitation = tree::from_value::<Icmpv6>(&written)?;
+/// assert_eq!(solicitation.encode()?.len(), 40 + 24);
+/// # }
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Icmpv6 {

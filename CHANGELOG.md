@@ -380,6 +380,8 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   have the same priority for both families. `Routing::UeVrf` takes a `Vrf`,
   `addresses` and the `metric` of the session's default routes, instead of
   `address`, `table` and `vrf_name`.
+- The README is shorter: TUNING.md has the guide to tuning a host for the
+  fast path, and `benches/README.md` the figures of `steer`.
 
 ### Fixed
 

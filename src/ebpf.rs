@@ -54,6 +54,9 @@
 //! ```
 //!
 //! It needs Linux 6.6 (TCX), `CAP_BPF` and `CAP_NET_ADMIN`.
+//! [TUNING.md](https://github.com/linouxis9/oxirush-gtp-u/blob/master/TUNING.md)
+//! says what it sets of the host, and what a user may set for more packets
+//! a second or a lower latency.
 //!
 //! # The programs
 //!
@@ -191,6 +194,18 @@
 //! several fast paths or other tools can share an N3 interface.
 //! [`FastPath::stats`] counts the packets carried, returned as too long and
 //! dropped.
+//!
+//! A TAP of an Ethernet session goes on the fast path as a TUN does, and its
+//! G-PDUs carry its frames whole. A VLAN tag that Linux holds beside a
+//! frame, as a VLAN device on the TAP sends it, goes into the frame.
+//! `encap` classes a frame by the components of IP and of Ethernet, as
+//! [`FilterList::uplink_frame`](crate::filter::FilterList::uplink_frame)
+//! does. A frame shorter than 34 octets goes to the TAP's reader, and so do
+//! the segments of a datagram of UDP GSO: through a TAP, which has no
+//! checksum offload, Linux loses their checksum when a program makes room
+//! in front of them. The programs merge no TCP of a TAP's downlink (GRO),
+//! since the frames of two TAPs may share the header by which GRO merges,
+//! and give a frame's G-PDU no ECN field.
 //!
 //! # What it needs and leaves
 //!
@@ -1233,8 +1248,10 @@ impl FastPath {
     /// packet discarded so is counted in
     /// [`FastPathStats::uplink_discards`], and one that the programs do not
     /// carry goes to the TUN's reader: one whose headers they do not read
-    /// far enough, one that does not fit N3, and every packet of a TUN
-    /// whose short-cut they cannot carry. Give the endpoint whose TUN it is
+    /// far enough (more than four IPv6 extension headers, or headers past
+    /// the first 94 octets of the frame), one that does not fit N3, and
+    /// every packet of a TUN whose short-cut they cannot carry. Give the
+    /// endpoint whose TUN it is
     /// the same short-cut ([`Endpoint::shortcut`](crate::Endpoint::shortcut)):
     /// its reader then classes them with the same filters, and the
     /// downlink that `decap` leaves to the endpoint goes into the TUN.

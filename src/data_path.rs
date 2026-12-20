@@ -77,7 +77,8 @@
 //! has carried what its socket held when it came, 100 ms at most, so that
 //! it comes after the G-PDUs of its tunnel, short-cut or not. Linux hands a
 //! flow's uplink to the queue that its downlink came to, so both ways of a
-//! flow keep to one thread.
+//! flow keep to one thread. Each queue of a TUN is a descriptor: a process
+//! that makes many TUNs raises its limit of open files.
 //!
 //! A TAP of an Ethernet session
 //! ([`Routing::UeEthernet`](crate::tun::Routing::UeEthernet)) has a queue
@@ -407,6 +408,12 @@ impl DataPath {
     /// Have the threads read the address of `endpoint` beside it: the
     /// G-PDUs of the tunnels that TUNs short-cut go to them, and they hand
     /// the endpoint what they leave.
+    ///
+    /// The endpoint's socket takes `SO_REUSEPORT`, and each thread binds its
+    /// address again. Another process of the same user can then bind that
+    /// address and port, take a share of its datagrams, and replace the
+    /// program that picks their socket. An endpoint without a data path has
+    /// no `SO_REUSEPORT`.
     ///
     /// # Errors
     ///

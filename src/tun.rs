@@ -104,6 +104,22 @@ pub(crate) fn routing_error(error: io::Error, what: &str) -> io::Error {
 }
 
 /// The IPv6 of a UE session.
+///
+/// ```no_run
+/// use std::net::Ipv4Addr;
+///
+/// use oxirush_gtp_u::Endpoint;
+/// use oxirush_gtp_u::tun::{Addresses, Ipv6, Routing, TunConfig, Vrf};
+///
+/// // The TUN of session 5 of RAN UE 1, of IPv4 and IPv6, in its UE's VRF
+/// fn attach(gnb: &Endpoint, vrf: Vrf) -> std::io::Result<()> {
+///     let identifier = Ipv6::InterfaceIdentifier(0x1111_2222_3333_4444);
+///     let addresses = Addresses::ipv4v6(Ipv4Addr::new(10, 45, 0, 2), identifier);
+///     let routing = Routing::UeVrf { vrf, addresses, metric: 1 };
+///     gnb.attach_tun(1, 5, TunConfig::new("ue0", routing).with_mtu(1400))?;
+///     Ok(())
+/// }
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ipv6 {
     /// The interface identifier that the network gave the session for its
@@ -209,6 +225,19 @@ pub enum Routing {
     /// whose packets are Ethernet frames, with no address, route or rule.
     /// With `vrf`, the TAP joins the UE's VRF, whose table gets no route of
     /// it. The eBPF fast path carries its frames as a TUN's packets.
+    ///
+    /// ```no_run
+    /// use oxirush_gtp_u::Endpoint;
+    /// use oxirush_gtp_u::tun::{Routing, TunConfig, Vrf};
+    ///
+    /// // The TAP of session 6 of RAN UE 1, whose tunnel is of `Payload::Ethernet`
+    /// fn attach(gnb: &Endpoint, vrf: Vrf) -> std::io::Result<()> {
+    ///     let routing = Routing::UeEthernet { vrf: Some(vrf) };
+    ///     gnb.attach_tun(1, 6, TunConfig::new("ue1", routing).with_mtu(1500))?;
+    ///     // Then, for instance: ip address add 192.168.1.2/24 dev ue1
+    ///     Ok(())
+    /// }
+    /// ```
     UeEthernet {
         /// The UE's VRF, if the UE's sessions have one.
         vrf: Option<Vrf>,

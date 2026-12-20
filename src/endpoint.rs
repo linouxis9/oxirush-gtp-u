@@ -165,6 +165,11 @@ impl Payload {
 
 /// A message for one of the endpoint's tunnels.
 ///
+/// The endpoint copies it out of its receive buffer, as it copies a
+/// [`PathEvent`], so that the program holds it for as long as it likes. A
+/// G-PDU of a tunnel with a TUN, and a message that the endpoint answers
+/// itself, is not copied.
+///
 /// ```
 /// # #[tokio::main(flavor = "current_thread")]
 /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
