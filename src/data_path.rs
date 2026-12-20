@@ -2550,7 +2550,9 @@ mod tests {
     /// A socket whose buffer stays full holds up the sends of a thread's
     /// round, one for each TUN that it reads, for 10 ms in all, and those
     /// of the next rounds not at all: the thread has its downlink to read
-    /// too.
+    /// too. The queue sends 125 octets a second, so a wait that the sends
+    /// made would last until it frees room, seconds; the bounds of the
+    /// test are far below that and far above what a loaded host adds.
     #[test]
     #[ignore = "needs CAP_NET_ADMIN"]
     fn a_full_socket_holds_up_the_sends_of_a_round_for_a_bounded_time() {
@@ -2584,21 +2586,25 @@ mod tests {
                 .collect();
             let mut waits = Waits::default();
             let started = std::time::Instant::now();
-            // The sends of eight TUNs, in one round.
+            // The sends of eight TUNs, in one round: the first waits, until
+            // the round's 10 ms end, and the others do not.
             for _ in 0..8 {
                 send(socket.as_raw_fd(), &[], &cut, &messages, &mut waits);
             }
             let took = started.elapsed();
-            assert!(took < Duration::from_millis(30), "{took:?}");
-            // The wait did not free it: the next rounds do not wait.
+            assert!(took < Duration::from_secs(1), "{took:?}");
+            assert_eq!(waits.stalled, [socket.as_raw_fd()]);
+            // The wait did not free it: the next rounds do not wait, even
+            // with a round's end an hour away.
             for _ in 0..3 {
-                waits.until = None;
+                waits.until = Some(std::time::Instant::now() + Duration::from_secs(3600));
                 let started = std::time::Instant::now();
                 for _ in 0..8 {
                     send(socket.as_raw_fd(), &[], &cut, &messages, &mut waits);
                 }
                 let took = started.elapsed();
-                assert!(took < Duration::from_millis(3), "{took:?}");
+                assert!(took < Duration::from_secs(1), "{took:?}");
+                assert_eq!(waits.stalled, [socket.as_raw_fd()]);
             }
         });
     }
