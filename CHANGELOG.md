@@ -304,9 +304,10 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   (the medians of the README's table). The endpoint asks Linux for the
   ECN field of each datagram that it receives (ancillary data), which
   costs about 4,100 more instructions a round trip, and its reads of up
-  to 32 datagrams a call cost about 5,700 more: each read clears and
+  to 32 datagrams a call cost about 5,600 more: each read clears and
   prepares 32 message headers, of which a round trip of one datagram each
-  way uses one.
+  way uses one. `benches/results/round-trip-0.4.0.md` has the runs and
+  their method.
 - An endpoint's socket, and the test peer's, ask Linux for a receive buffer
   of 8 MiB, past `net.core.rmem_max` with `CAP_NET_ADMIN`, else up to it:
   Linux's default of about 200 KiB dropped bursts of G-PDUs.
