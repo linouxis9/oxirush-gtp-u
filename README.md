@@ -857,12 +857,12 @@ sudo unshare --net sh -c 'ip link set lo up && target/debug/examples/fast_path'
 The G-PDUs of one UPF share their addresses and ports, so N3 takes them on
 one queue, and the CPU of that queue decapsulates all of them: without
 help, one CPU bounds the downlink of one UPF. Where N3's driver runs XDP in
-driver mode (virtio_net or a network card, never a veth or loopback),
-`load` attaches the program `steer` to it. `steer` decapsulates there the
-G-PDUs of the short-cut tunnels to N3's own Ethernet address, by the rules
-of `decap`, and names their TUN in their metadata, which `decap` reads:
-Linux then merges the TCP segments of a flow (GRO) before the TUN, as it
-merges those that a network card receives, and the UE's TCP stack takes
+driver mode (virtio_net or a network card, never a veth, a bond or
+loopback), `load` attaches the program `steer` to it. `steer` decapsulates
+there the G-PDUs of the short-cut tunnels to N3's own Ethernet address, by
+the rules of `decap`, and names their TUN in their metadata, which `decap`
+reads: Linux then merges the TCP segments of a flow (GRO) before the TUN,
+as it merges those that a network card receives, and the UE's TCP stack takes
 one large segment where it took many. A driver that gives XDP no room for
 metadata (ENA, gve, netvsc, vmxnet3) keeps the G-PDU whole, for `decap`,
 and so does a TAP's tunnel. On the CPU that received it, a G-PDU loses its

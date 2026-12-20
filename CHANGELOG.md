@@ -133,7 +133,7 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   Supported Extension Headers Notification an Echo Request or a G-PDU.
 - `ebpf::Options` and `FastPath::load_with`: `steer_downlink`, on by
   default, attaches the program `steer` (XDP in driver mode) to an N3
-  interface whose driver runs it, never to a veth or loopback. It
+  interface whose driver runs it, never to a veth, a bond or loopback. It
   decapsulates there the G-PDUs of the short-cut tunnels to the
   interface's own Ethernet address, and names their TUN in their metadata
   for `decap`: Linux merges the TCP segments of a flow (GRO) before the

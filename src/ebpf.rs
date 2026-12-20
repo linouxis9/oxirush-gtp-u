@@ -140,10 +140,11 @@
 //!   CPUs after the first of N3's receive interrupts, as RPS picks one. A
 //!   thread of the loader turns that on and off once a second
 //!   ([`Options::steer_downlink`]). A veth, whose XDP in driver mode would
-//!   lose the partial checksums of the packets of this host, and an
-//!   interface without a driver, as loopback, have no `steer`. No helper
-//!   gives XDP the driver's verdict on a checksum, so two drivers' verdicts
-//!   fall outside the rule above:
+//!   lose the partial checksums of the packets of this host, a bond, whose
+//!   slaves would run `steer` under their own indexes, for which it has no
+//!   address, and an interface without a driver, as loopback, have no
+//!   `steer`. No helper gives XDP the driver's verdict on a checksum, so
+//!   two drivers' verdicts fall outside the rule above:
 //!   - ice on E830, whose generic checksum gives CHECKSUM_COMPLETE, the
 //!     card's sum of the frame: after `steer` that sum still covers the
 //!     removed headers, so Linux finds it wrong, logs "hw csum failure"
@@ -1670,11 +1671,12 @@ fn xdp<'a>(ebpf: &'a mut Ebpf, name: &str) -> io::Result<&'a mut Xdp> {
 
 /// Whether the downlink of an N3 interface whose driver is `driver` is
 /// steered, with `options`: a veth, whose XDP in driver mode would lose the
-/// partial checksums of the packets of this host, and an interface without
-/// a driver, as loopback, are not. Another driver that runs no XDP refuses
-/// the attach.
+/// partial checksums of the packets of this host, a bond, which runs XDP on
+/// its slaves, under their indexes, for which `steer` has no address, and
+/// an interface without a driver, as loopback, are not. Another driver
+/// that runs no XDP refuses the attach.
 fn steers(options: &Options, driver: Option<&str>) -> bool {
-    options.steer_downlink && driver.is_some_and(|driver| driver != "veth")
+    options.steer_downlink && driver.is_some_and(|driver| driver != "veth" && driver != "bonding")
 }
 
 /// Steer the downlink of N3 interface `name` with `steer`, in driver mode,
@@ -3147,8 +3149,8 @@ mod tests {
     }
 
     /// The downlink of an N3 interface is steered where its driver runs XDP
-    /// in driver mode, never on a veth or an interface without a driver
-    /// (loopback), and never with the option off.
+    /// in driver mode, never on a veth, a bond or an interface without a
+    /// driver (loopback), and never with the option off.
     #[test]
     fn the_downlink_is_steered_by_the_driver_of_n3_unless_the_option_is_off() {
         let on = Options::default();
@@ -3161,6 +3163,7 @@ mod tests {
             assert!(!steers(&off, Some(driver)), "{driver}");
         }
         assert!(!steers(&on, Some("veth")));
+        assert!(!steers(&on, Some("bonding")));
         assert!(!steers(&on, None));
     }
 
