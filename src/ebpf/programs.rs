@@ -1431,8 +1431,9 @@ fn steered(hash: u32) -> u32 {
 /// no checksum of its inner packet goes unchecked. A driver gives the
 /// sk_buff of a frame that XDP passes the card's verdict on its UDP
 /// checksum, CHECKSUM_UNNECESSARY, which Linux takes for the first
-/// checksum after the headers, the inner TCP or UDP one: ixgbe, i40e, ice,
-/// bnxt and mlx5 do so, and virtio_net where the host marks the data valid.
+/// checksum after the headers, the inner TCP or UDP one: ixgbe, i40e, bnxt,
+/// mlx5 and ice but on E830 do so, and virtio_net where the host marks the
+/// data valid (src/ebpf.rs says what falls outside this).
 /// So the inner packet is a TCP segment or a UDP datagram, not a fragment,
 /// with an IPv4 header without options or an IPv6 header, which the
 /// G-PDU's UDP payload holds exactly, a UDP datagram whose UDP length is

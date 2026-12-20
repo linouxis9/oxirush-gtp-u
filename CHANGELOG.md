@@ -143,7 +143,12 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   its inner packet can go unchecked behind the card's verdict on the
   G-PDU's UDP checksum: a TCP segment or a UDP datagram, of the UDP length
   of its IP payload, whose own checksum holds where the G-PDU's does, and
-  an IPv4 UDP datagram without a checksum. The thread that follows the MTU of the N3 interfaces follows
+  an IPv4 UDP datagram without a checksum. Two drivers' verdicts fall
+  outside this, which the module's documentation states: ice on E830 gives
+  CHECKSUM_COMPLETE, and Linux then checks the inner checksum itself, and
+  a driver that marks a tunnel's inner checksum checked as well
+  (`csum_level` 1, mlx5 and bnxt) covers one checksum more, where the inner
+  packet is itself a UDP tunnel with a checksum. The thread that follows the MTU of the N3 interfaces follows
   the Ethernet address of `steer`'s too. While the CPU that
   runs `decap` cannot keep up, `steer` hands each G-PDU of a short-cut
   tunnel to one of two CPUs by the flow that it carries: the downlink of

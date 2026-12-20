@@ -124,24 +124,36 @@
 //!   it, a G-PDU loses its headers only where no checksum of its inner
 //!   packet can go unchecked: a driver gives the sk_buff the card's verdict
 //!   on the G-PDU's UDP checksum (CHECKSUM_UNNECESSARY, as ixgbe, i40e,
-//!   ice, bnxt and mlx5 do after XDP, and virtio_net where the host marks
-//!   the data valid), which Linux would take for the inner TCP or UDP
-//!   checksum. So `steer` decapsulates there a TCP segment or a UDP
+//!   bnxt, mlx5 and ice but on E830 do after XDP, and virtio_net where the
+//!   host marks the data valid), which Linux would take for the inner TCP
+//!   or UDP checksum. So `steer` decapsulates there a TCP segment or a UDP
 //!   datagram, of the UDP length of its IP payload, whose own checksum
 //!   holds where the G-PDU's does, which the headers alone say (RFC 1071),
 //!   and an IPv4 UDP datagram without a checksum; it leaves any other G-PDU
 //!   whole, for `decap`, which takes the verdict off as it removes the
-//!   headers. While the CPU that runs
-//!   `decap` does not keep up, `steer` hands each G-PDU to a CPU by the
-//!   flow that it carries (a cpumap), where Linux makes its sk_buff and
-//!   `decap` runs. The G-PDUs of a UPF share their addresses and ports, so
-//!   a network card puts them on one queue, whose CPU would otherwise run
-//!   `decap` for all of them. `steer` picks the CPU by the hash that `decap`
-//!   gives the packet, among two CPUs after the first of N3's receive
-//!   interrupts, as RPS picks one. A thread of the loader turns that on and
-//!   off once a second ([`Options::steer_downlink`]). A veth, whose XDP in
-//!   driver mode would lose the partial checksums of the packets of this
-//!   host, and an interface without a driver, as loopback, have no `steer`.
+//!   headers. While the CPU that runs `decap` does not keep up, `steer`
+//!   hands each G-PDU to a CPU by the flow that it carries (a cpumap),
+//!   where Linux makes its sk_buff and `decap` runs. The G-PDUs of a UPF
+//!   share their addresses and ports, so a network card puts them on one
+//!   queue, whose CPU would otherwise run `decap` for all of them. `steer`
+//!   picks the CPU by the hash that `decap` gives the packet, among two
+//!   CPUs after the first of N3's receive interrupts, as RPS picks one. A
+//!   thread of the loader turns that on and off once a second
+//!   ([`Options::steer_downlink`]). A veth, whose XDP in driver mode would
+//!   lose the partial checksums of the packets of this host, and an
+//!   interface without a driver, as loopback, have no `steer`. No helper
+//!   gives XDP the driver's verdict on a checksum, so two drivers' verdicts
+//!   fall outside the rule above:
+//!   - ice on E830, whose generic checksum gives CHECKSUM_COMPLETE, the
+//!     card's sum of the frame: after `steer` that sum still covers the
+//!     removed headers, so Linux finds it wrong, logs "hw csum failure"
+//!     once, and checks the inner checksum itself. The packet is right, at
+//!     the cost of that check for each G-PDU;
+//!   - a driver that marks a tunnel's inner checksum checked as well,
+//!     `csum_level` 1, as mlx5 and bnxt do for the tunnels that their cards
+//!     recognize: after `steer` that level covers one checksum past the
+//!     inner one, which the card did not check, where the inner packet is
+//!     itself a UDP tunnel with a checksum (VXLAN, or GTP-U in GTP-U).
 //!
 //! The N3 interface of a tunnel is the one Linux routes it through, from the
 //! endpoint's address to the peer's: the loopback interface for a peer on the
