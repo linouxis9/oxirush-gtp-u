@@ -13,7 +13,8 @@
 //! - [`Routing::UeVrf`] gives the TUN a UE session's addresses and puts it in
 //!   the UE's [`Vrf`], whose table has the TUN as a default route of each
 //!   family that the session has, with the session's metric. The UE's
-//!   sessions share the VRF.
+//!   sessions share the VRF, and what a program in the VRF sends from a
+//!   session's IPv6 address leaves by that session's TUN.
 //! - [`Routing::Upf`] routes one UE address to the TUN in the main table, so
 //!   that Linux is the network behind the test peer, as N6 is behind a UPF.
 //!   To reach another network, enable IPv4 forwarding and add the routes or
@@ -39,8 +40,15 @@
 //!   Advertisement gives, and takes its MTU, but no route of it: the TUN's
 //!   default routes are the routing's.
 //!
+//! The TUN of a UE session of IPv4 has the loose reverse path filter
+//! (`rp_filter` 2), which Linux takes over a strict one of the host: the
+//! downlink of a session that is not its VRF's default comes from a source
+//! that the VRF routes back by the default session.
+//!
 //! [`TunPort::ipv6_addresses`] says which global IPv6 addresses Linux gave
-//! the TUN; in policy mode, each has its rule by source.
+//! the TUN, once the prefix of each has its rule by source in policy mode,
+//! or, in a VRF with more than one session of IPv6, its default route by
+//! source.
 //!
 //! `recv` and `send` exchange raw IP packets with Linux, or a TAP's Ethernet
 //! frames, without a preamble or a frame check sequence. A TAP gets the
@@ -178,8 +186,9 @@ pub enum Routing {
     /// A UE session: the TUN gets `addresses` and joins the UE's `vrf`,
     /// whose table routes each family of the session to the TUN, with
     /// `metric`. The session with the lowest metric of a family is that
-    /// family's default in the VRF; a socket bound to the TUN takes the
-    /// TUN.
+    /// family's default in the VRF. What a socket bound to the VRF sends
+    /// from the session's IPv6 addresses leaves by the TUN, and so does all
+    /// that a socket bound to the TUN sends ([`Vrf`] says how).
     UeVrf {
         /// The UE's VRF.
         vrf: Vrf,

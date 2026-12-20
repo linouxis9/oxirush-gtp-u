@@ -99,11 +99,13 @@ jobs:
               a_ue_s_sessions_share_its_vrf_which_goes_with_the_last \
               a_vrf_s_table_is_its_own_and_goes_with_it \
               a_vrf_that_an_ended_process_left_is_removed_first \
+              a_datagram_from_a_session_s_ipv6_address_leaves_by_that_session_s_tun \
               a_tcp_stream_crosses_the_data_path_both_ways \
               a_tcp_stream_crosses_a_tun_larger_than_n3)" >> "$GITHUB_OUTPUT"
             echo "ebpf=$(skip the_first_short_cut_through_an_n3_interface_attaches_its_program \
               tcp_over_a_tap_is_carried_in_the_kernel \
               the_downlink_of_one_upf_spreads_over_the_cpus_of_its_tun_by_its_inner_flows \
+              the_downlink_of_a_session_beside_the_default_passes_a_strict_reverse_path_filter \
               the_fragments_of_an_ipv6_datagram_reach_the_tun_on_one_cpu \
               a_tunnel_is_carried_in_the_kernel_once_its_tun_sent_through_userspace \
               the_short_cut_follows_handover_modification_and_release \
@@ -115,7 +117,8 @@ jobs:
               a_vrf_takes_an_index_of_its_own \
               the_sockets_of_a_bound_cgroup_go_through_its_device \
               the_sockets_of_a_spreading_cgroup_take_its_devices_in_turn)" >> "$GITHUB_OUTPUT"
-            echo "lib=$(skip tun::vrf::tests::an_index_or_a_name_that_another_device_has)" >> "$GITHUB_OUTPUT"
+            echo "lib=$(skip tun::vrf::tests::an_index_or_a_name_that_another_device_has \
+              tun::vrf::tests::one_session_of_ipv6_needs_no_routes_by_source)" >> "$GITHUB_OUTPUT"
           fi
       - run: cargo test --locked --features tun --test tun_linux --test tun_cleanup --test tun_ipv6 --test data_path_linux -- --ignored ${{ steps.vrf.outputs.tun }}
         env:

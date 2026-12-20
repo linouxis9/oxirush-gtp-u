@@ -3,11 +3,13 @@
 use super::error::context;
 use super::retire::{self, Device, Kind};
 use super::routing::{remove_link, validate_name, validate_table, write_setting};
-use crate::netlink::Netlink;
+use super::watcher::{self, BySource};
+use crate::netlink::{LAST_METRIC, Netlink, SourceRoute};
 use crate::path::lock;
 use std::fmt;
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::net::Ipv6Addr;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// What the alias of a VRF of this crate starts with, before the ID of the
 /// process that made it.
@@ -15,8 +17,18 @@ const ALIAS: &str = "oxirush-gtp-u UE";
 
 /// A UE's VRF: an L3 master device for a routing table, which the TUNs of
 /// the UE's sessions join ([`Routing::UeVrf`](super::Routing::UeVrf)). A
-/// program bound to it (`ip vrf exec`, `SO_BINDTODEVICE`) leaves by the
-/// UE's default session of each family.
+/// program bound to it (`ip vrf exec`, `SO_BINDTODEVICE`) sends, of each
+/// family, from the address of the UE's default session, the one with the
+/// lowest metric.
+///
+/// While the VRF has more than one session of IPv6, each prefix of IPv6 of
+/// each session has a default route from that prefix through its TUN in the
+/// VRF's table, so that what the program sends from a session's IPv6
+/// address leaves by that session's TUN. These routes need a kernel with
+/// `CONFIG_IPV6_SUBTREES`: without it, the VRF's second session of IPv6 is
+/// an `Unsupported` error, and a UE with one session of IPv6 needs nothing
+/// of it. What the program sends from the IPv4 address of a session that is
+/// not the default leaves by the default session's TUN.
 ///
 /// Its table has an unreachable default route for IPv4 and one for IPv6,
 /// after any other route (Documentation/networking/vrf.rst): a family that
@@ -58,6 +70,18 @@ struct Inner {
     table: u32,
     // A netlink socket stays in the namespace of its creation.
     netlink: Mutex<Netlink>,
+    /// The sessions of IPv6 in the VRF.
+    ipv6: Mutex<Vec<Ipv6Session>>,
+}
+
+/// A session of IPv6 in a VRF.
+struct Ipv6Session {
+    /// Its TUN's index.
+    index: u32,
+    /// The metric of its default routes.
+    metric: u32,
+    /// Whether its prefixes have their routes by source.
+    routed: bool,
 }
 
 impl Vrf {
@@ -128,6 +152,7 @@ impl Vrf {
                 index,
                 table,
                 netlink: Mutex::new(netlink),
+                ipv6: Mutex::new(Vec::new()),
             }),
         };
         vrf.configure()?;
@@ -170,6 +195,99 @@ impl Vrf {
     pub fn table(&self) -> u32 {
         self.inner.table
     }
+
+    /// Take the session of IPv6 of TUN `index`, whose metric is `metric`,
+    /// with `netlink`. From the VRF's second session of IPv6 on, the
+    /// prefixes of each session have their default routes by source: those
+    /// of the sessions that were there get theirs before the new session's
+    /// default route may take their packets. On a kernel without
+    /// `CONFIG_IPV6_SUBTREES`, a second session is an `Unsupported` error.
+    pub(super) fn add_ipv6_session(
+        &self,
+        netlink: &mut Netlink,
+        index: u32,
+        metric: u32,
+    ) -> io::Result<()> {
+        let mut sessions = lock(&self.inner.ipv6);
+        if !sessions.is_empty() {
+            check_routes_by_source(netlink, index, self.inner.table)?;
+        }
+        sessions.push(Ipv6Session {
+            index,
+            metric,
+            routed: false,
+        });
+        if sessions.len() < 2 {
+            return Ok(());
+        }
+        for session in sessions.iter_mut().filter(|session| !session.routed) {
+            let by_source = BySource::Route {
+                table: self.inner.table,
+                metric: session.metric,
+            };
+            watcher::route_by_source(session.index, by_source, netlink)?;
+            session.routed = true;
+        }
+        Ok(())
+    }
+
+    /// Forget the session of IPv6 of TUN `index`, if it has one: its routes
+    /// go with its device.
+    pub(super) fn remove_ipv6_session(&self, index: u32) {
+        lock(&self.inner.ipv6).retain(|session| session.index != index);
+    }
+}
+
+/// Whether this kernel routes IPv6 by source (`CONFIG_IPV6_SUBTREES`), as a
+/// VRF needs for its second session of IPv6: asked once for the process,
+/// with a route of the discard prefix (RFC 6666) through TUN `index` in
+/// `table`, which goes at once. A kernel without refuses such a route as
+/// invalid.
+fn check_routes_by_source(netlink: &mut Netlink, index: u32, table: u32) -> io::Result<()> {
+    static ROUTES_BY_SOURCE: OnceLock<bool> = OnceLock::new();
+    #[cfg(test)]
+    let stubbed = WITHOUT_SUBTREES.get();
+    #[cfg(not(test))]
+    let stubbed = false;
+    let routes = match ROUTES_BY_SOURCE.get() {
+        _ if stubbed => false,
+        Some(&routes) => routes,
+        None => {
+            let probe = SourceRoute {
+                source: Ipv6Addr::new(0x100, 0, 0, 0, 0, 0, 0, 0),
+                prefix: 64,
+                index,
+                table,
+                metric: LAST_METRIC - 1,
+            };
+            let routes = match netlink.add_source_route(probe) {
+                Ok(()) => {
+                    netlink.delete_source_route(probe)?;
+                    true
+                }
+                Err(error) if error.raw_os_error() == Some(libc::EINVAL) => false,
+                Err(error) => return Err(error),
+            };
+            *ROUTES_BY_SOURCE.get_or_init(|| routes)
+        }
+    };
+    if routes {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "a second session of IPv6 in a VRF needs a kernel with \
+             CONFIG_IPV6_SUBTREES, whose routes by source have what is sent from \
+             each session's prefixes leave by its TUN",
+        ))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Set by a test of a kernel without `CONFIG_IPV6_SUBTREES`: on its
+    /// thread, the kernel then has no routes by source.
+    static WITHOUT_SUBTREES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Give `table`, VRF `name`'s, its two unreachable routes. A table that has
@@ -343,6 +461,7 @@ impl fmt::Debug for Vrf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tun::{Addresses, Ipv6, Routing, TunConfig, TunPort};
 
     /// Where the fast path keeps a chain, a VRF whose index another device
     /// has is made at the next index of its own, and a VRF whose name the
@@ -382,5 +501,62 @@ mod tests {
         );
         let error = Vrf::create("oxtaken0", 32004).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+    }
+
+    /// A UE with one session of IPv6 needs no route by source: on a kernel
+    /// without `CONFIG_IPV6_SUBTREES`, its session sets up with none, and
+    /// the VRF's second session of IPv6 is an `Unsupported` error that says
+    /// so, after which the first has still no route by source.
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN"]
+    fn one_session_of_ipv6_needs_no_routes_by_source() {
+        // SAFETY: unshare only changes this thread's namespace.
+        assert_eq!(
+            unsafe { libc::unshare(libc::CLONE_NEWNET) },
+            0,
+            "a network namespace of its own: {}",
+            io::Error::last_os_error()
+        );
+        WITHOUT_SUBTREES.set(true);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime = runtime.enter();
+        let vrf = Vrf::create("oxsubtrees", 32005).unwrap();
+        let session = |name: &str, address: &str, metric| {
+            let routing = Routing::UeVrf {
+                vrf: vrf.clone(),
+                addresses: Addresses::ipv6(Ipv6::Address(address.parse().unwrap())),
+                metric,
+            };
+            TunPort::create(TunConfig::new(name, routing))
+        };
+        let routes_by_source = || {
+            let output = std::process::Command::new("ip")
+                .args(["-6", "route", "show", "table", "32005"])
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let routes = String::from_utf8(output.stdout).unwrap();
+            assert!(routes.contains("default dev oxsub1"), "{routes}");
+            routes
+                .lines()
+                .filter(|line| line.contains(" from "))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let first = session("oxsub1", "2001:db8:46::2", 10).unwrap();
+        assert_eq!(routes_by_source(), Vec::<String>::new());
+        let error = session("oxsub2", "2001:db8:48::2", 20).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{error}");
+        assert_eq!(
+            error.to_string(),
+            "route IPv6 by source through oxsub2: a second session of IPv6 in a VRF \
+             needs a kernel with CONFIG_IPV6_SUBTREES, whose routes by source have \
+             what is sent from each session's prefixes leave by its TUN"
+        );
+        assert_eq!(routes_by_source(), Vec::<String>::new());
+        first.close().unwrap();
     }
 }

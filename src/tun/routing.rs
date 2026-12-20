@@ -2,7 +2,7 @@
 
 use super::error::{context, invalid};
 use super::retire::{self, Device, Kind};
-use super::watcher::{self, Registration};
+use super::watcher::{self, BySource, Registration};
 use super::{Addresses, Ipv6, Routing, TunConfig, Vrf};
 use crate::netlink::{LAST_METRIC, MAIN_TABLE, Netlink, Rule};
 use crate::path::lock;
@@ -326,11 +326,15 @@ impl RoutingLease {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let index = index.expect("new TUN has an interface index");
         let name = &self.name;
-        // The table and the priority of the rules by source, in policy mode.
-        let rules = match &routing {
+        // What the prefix of each IPv6 address gets in policy mode; in a
+        // VRF, the VRF gives it from its second session of IPv6 on.
+        let by_source = match &routing {
             Routing::UePolicy {
                 table, priority, ..
-            } => Some((*table, *priority)),
+            } => Some(BySource::Rule {
+                table: *table,
+                priority: *priority,
+            }),
             _ => None,
         };
         // While the TUN is down, the MTU first: a new one gives IPv6 the
@@ -344,7 +348,7 @@ impl RoutingLease {
             write_ipv6_settings(name)
                 .map_err(|e| context(e, format_args!("set up IPv6 on {name}")))?;
             // Before any IPv6 address: the watcher hears of each.
-            let (registration, addresses) = watcher::register(index, rules)
+            let (registration, addresses) = watcher::register(index, by_source)
                 .map_err(|e| context(e, format_args!("watch the IPv6 addresses of {name}")))?;
             *watched = Some(registration);
             self.addresses = addresses;
@@ -391,7 +395,7 @@ impl RoutingLease {
                 Err(None)
             }
         };
-        if let Ok((addresses, _, _)) = &session {
+        if let Ok((addresses, ..)) = &session {
             if let Some(address) = addresses.ipv4 {
                 netlink
                     .add_address(index, address.into(), 32)
@@ -414,9 +418,15 @@ impl RoutingLease {
         netlink
             .set_noqueue(index)
             .map_err(|e| context(e, format_args!("give {name} no queue")))?;
-        netlink
-            .set_up(index)
-            .map_err(|e| context(e, format_args!("set {name} up")))?;
+        // A session of IPv4 has the loose reverse path filter: a strict one
+        // drops the downlink of a session of a VRF that is not the VRF's
+        // default, whose source the VRF's table routes back by the default.
+        if matches!(&session, Ok((addresses, ..)) if addresses.ipv4.is_some()) {
+            netlink.set_up_with_loose_rp_filter(index)
+        } else {
+            netlink.set_up(index)
+        }
+        .map_err(|e| context(e, format_args!("set {name} up")))?;
         let (addresses, table, metric) = match session {
             Ok(session) => session,
             Err(Some(ue_address)) => {
@@ -426,6 +436,12 @@ impl RoutingLease {
             }
             Err(None) => return Ok(()),
         };
+        // Before the TUN's default route of IPv6: a session that becomes
+        // the VRF's default of IPv6 takes no other session's packets.
+        if let (Some(metric), Some(vrf), Some(_)) = (metric, saved_vrf.as_ref(), addresses.ipv6) {
+            vrf.add_ipv6_session(netlink, index, metric)
+                .map_err(|e| context(e, format_args!("route IPv6 by source through {name}")))?;
+        }
         let families = [
             (false, addresses.ipv4.is_some()),
             (true, addresses.ipv6.is_some()),
@@ -441,7 +457,9 @@ impl RoutingLease {
                     )
                 })?;
         }
-        if let (Some(address), Some((table, priority))) = (addresses.ipv4, rules) {
+        if let (Some(address), Some(BySource::Rule { table, priority })) =
+            (addresses.ipv4, by_source)
+        {
             let rule = Rule {
                 source: address.into(),
                 prefix: 32,
@@ -534,6 +552,9 @@ impl RoutingLease {
             vrf,
         } = &mut *cleanup;
         let mut failure = None;
+        if let (Some(vrf), Some(index)) = (vrf.as_ref(), *index) {
+            vrf.remove_ipv6_session(index);
+        }
         if let Some(rule) = rule.take() {
             match netlink.delete_rule(rule) {
                 Err(error) if !matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {

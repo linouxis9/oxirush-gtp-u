@@ -655,8 +655,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     gnb.install(1, 5, upf, Some(9), Payload::Ip)?;
 
     // The UE's VRF refuses a family that none of its sessions has, rather
-    // than leave by the host's routes. A program bound to it uses the
-    // sessions of the lowest metric.
+    // than leave by the host's routes. A program bound to it sends from the
+    // sessions of the lowest metric, and what it sends from another
+    // session's IPv6 address leaves by that session's TUN.
     let vrf = Vrf::create("208930000000001", 1001)?;
     let addresses = Addresses::ipv4v6(
         "10.45.0.2".parse()?,
@@ -1112,11 +1113,12 @@ gives the TUNs and their VRFs.
   that fits one G-PDU on N3. A TUN with IPv6 gets the settings of
   `/proc/sys/net/ipv6/conf/TUN/` that make it a host that takes Router
   Advertisements and no default route from them, whatever the host's
-  defaults; a TUN without IPv6 gets `disable_ipv6`.
+  defaults; a TUN without IPv6 gets `disable_ipv6`. A TUN of a session of
+  IPv4 gets the loose `rp_filter` (2).
 
 It sets nothing else: no sysctl of the host, no interrupt affinity, no RSS
-table, no XPS, no qdisc, no `rp_filter`, no netfilter rule and no feature
-of N3. What it sets goes with the stage and the TUNs.
+table, no XPS, no qdisc, no netfilter rule and no feature of N3. What it
+sets goes with the stage and the TUNs.
 
 The CPUs that the process may use are the ones that RPS spreads over: start
 it with `taskset -c LIST`, or in a cpuset, to choose them.
@@ -1324,9 +1326,11 @@ net.ipv4.tcp_wmem = 4096 16384 33554432
   `/sys/class/net/TUN/queues/rx-0/rps_flow_cnt` steer a flow to the CPU
   where its application reads. The first is the host's; the crate sets
   neither.
-- `rp_filter`: the crate sets none. Strict mode (1) drops a packet whose
-  source the interface it came in on does not route back to; loose mode (2)
-  only needs a route.
+- `rp_filter`: the crate makes it loose (2) on the TUN of each session of
+  IPv4, and Linux filters by the greater of the TUN's and `all`'s: a strict
+  filter (1), which drops a packet whose source the interface it came in on
+  does not route back to, would drop the downlink of a UE's session that is
+  not its VRF's default, whose source the VRF routes back by the default.
 
 Sources: [net sysctls](https://docs.kernel.org/admin-guide/sysctl/net.html),
 [IP sysctls](https://docs.kernel.org/networking/ip-sysctl.html), scaling

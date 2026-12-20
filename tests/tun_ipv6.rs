@@ -9,7 +9,7 @@
 
 use std::fs;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
@@ -667,6 +667,211 @@ async fn a_ue_s_sessions_share_its_vrf_which_goes_with_the_last() {
     assert!(exists("208930000000001"));
     drop(b);
     assert!(gone("208930000000001"));
+}
+
+/// A socket bound to the VRF and to `from` that sends one datagram to `to`.
+fn send_bound_from(device: &str, from: IpAddr, to: SocketAddr) -> io::Result<()> {
+    let socket = bound_socket(device, from)?;
+    socket.send_to(b"x", to).map(|_| ())
+}
+
+/// A UDP socket bound to device `device`, then to `from`.
+fn bound_socket(device: &str, from: IpAddr) -> io::Result<UdpSocket> {
+    let domain = if from.is_ipv4() {
+        libc::AF_INET
+    } else {
+        libc::AF_INET6
+    };
+    // SAFETY: a new descriptor, owned from here on.
+    let fd = unsafe { libc::socket(domain, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the descriptor is new and nothing else owns it.
+    let socket = unsafe { UdpSocket::from_raw_fd(fd) };
+    // SAFETY: the name and its length are those of a live string.
+    let status = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_BINDTODEVICE,
+            device.as_ptr().cast(),
+            device.len() as libc::socklen_t,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let address = SocketAddr::new(from, 0);
+    let (storage, length) = match address {
+        SocketAddr::V4(address) => {
+            // SAFETY: plain data, for which all zeros is valid.
+            let mut raw: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+            raw.sin_family = libc::AF_INET as libc::sa_family_t;
+            raw.sin_addr.s_addr = u32::from_ne_bytes(address.ip().octets());
+            // SAFETY: plain data, for which all zeros is valid.
+            let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+            // SAFETY: the storage holds every socket address.
+            unsafe { std::ptr::write((&raw mut storage).cast(), raw) };
+            (storage, size_of::<libc::sockaddr_in>())
+        }
+        SocketAddr::V6(address) => {
+            // SAFETY: plain data, for which all zeros is valid.
+            let mut raw: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+            raw.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            raw.sin6_addr.s6_addr = address.ip().octets();
+            // SAFETY: plain data, for which all zeros is valid.
+            let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+            // SAFETY: the storage holds every socket address.
+            unsafe { std::ptr::write((&raw mut storage).cast(), raw) };
+            (storage, size_of::<libc::sockaddr_in6>())
+        }
+    };
+    // SAFETY: a socket address of its length.
+    let status = unsafe {
+        libc::bind(
+            socket.as_raw_fd(),
+            (&raw const storage).cast(),
+            length as libc::socklen_t,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(socket)
+}
+
+/// The routes by source of IPv6 of `table`.
+fn routes_by_source(table: u32) -> Vec<String> {
+    let routes = ip(&["-6", "route", "show", "table", &table.to_string()]);
+    routes
+        .lines()
+        .filter(|line| line.contains(" from "))
+        .map(|line| line.trim().to_owned())
+        .collect()
+}
+
+/// A datagram from a session's IPv6 address, from a socket bound to the
+/// UE's VRF, leaves by that session's TUN, whichever session is the VRF's
+/// default: in another session's tunnel, a UPF drops it, or takes it for a
+/// spoofed one. Each session has the IPv6 address that Linux makes from the
+/// prefix of its own Router Advertisement, and an IPv4 address. The session
+/// of the higher metric comes first, and has no route by source until the
+/// VRF has a second session of IPv6: its prefix gets its route then. A
+/// socket bound to a TUN leaves by that TUN, whatever address it sends
+/// from, as a probe of a UPF's check of the source needs. The IPv4 downlink
+/// of the second session reaches it where the host filters reverse paths
+/// strictly: the TUN's own filter is loose. Each route goes with its TUN.
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN and the vrf module"]
+async fn a_datagram_from_a_session_s_ipv6_address_leaves_by_that_session_s_tun() {
+    isolate();
+    for scope in ["all", "default"] {
+        fs::write(format!("/proc/sys/net/ipv4/conf/{scope}/rp_filter"), "1").unwrap();
+    }
+    let vrf = Vrf::create("208930000000001", 100).unwrap();
+    let session = |ipv4| Addresses::ipv4v6(ipv4, Ipv6::InterfaceIdentifier(IID));
+    let first = session(Ipv4Addr::new(10, 45, 0, 2));
+    let second = session(Ipv4Addr::new(10, 46, 0, 2));
+    let b = TunPort::create(TunConfig::new("oxu0000000105", in_vrf(&vrf, second, 20))).unwrap();
+    let mut addresses = b.ipv6_addresses();
+    b.add_link_local().unwrap();
+    until(&b, Duration::from_secs(6), is_router_solicitation).await;
+    b.send(&router_advertisement("2001:db8:48::", None))
+        .await
+        .unwrap();
+    wait_for(&mut addresses, &[of("2001:db8:48::")]).await;
+    assert_eq!(routes_by_source(100), Vec::<String>::new());
+    let a = TunPort::create(TunConfig::new("oxu0000000101", in_vrf(&vrf, first, 10))).unwrap();
+    assert_eq!(
+        routes_by_source(100),
+        ["default from 2001:db8:48::/64 dev oxu0000000105 metric 20 pref medium"]
+    );
+    let mut addresses = a.ipv6_addresses();
+    a.add_link_local().unwrap();
+    until(&a, Duration::from_secs(6), is_router_solicitation).await;
+    a.send(&router_advertisement("2001:db8:46::", None))
+        .await
+        .unwrap();
+    wait_for(&mut addresses, &[of("2001:db8:46::")]).await;
+    drain(&a, Duration::from_millis(200)).await;
+    drain(&b, Duration::from_millis(200)).await;
+    let ue = "208930000000001";
+    let mut seen = Vec::new();
+    for (device, from, to, version) in [
+        (
+            ue,
+            IpAddr::from(of("2001:db8:46::")),
+            "[2001:db8:99::1]:9",
+            6,
+        ),
+        (
+            ue,
+            IpAddr::from(of("2001:db8:48::")),
+            "[2001:db8:99::1]:9",
+            6,
+        ),
+        (
+            "oxu0000000101",
+            IpAddr::from(Ipv4Addr::new(10, 46, 0, 2)),
+            "192.0.2.1:9",
+            4,
+        ),
+        (
+            "oxu0000000101",
+            IpAddr::from(of("2001:db8:48::")),
+            "[2001:db8:99::1]:9",
+            6,
+        ),
+    ] {
+        send_bound_from(device, from, to.parse().unwrap()).unwrap();
+        let (by_a, by_b) = tokio::join!(reaches(&a, version), reaches(&b, version));
+        seen.push(format!("{device} from {from}: first {by_a}, second {by_b}"));
+    }
+    assert_eq!(
+        seen,
+        [
+            format!(
+                "{ue} from {}: first true, second false",
+                of("2001:db8:46::")
+            ),
+            format!(
+                "{ue} from {}: first false, second true",
+                of("2001:db8:48::")
+            ),
+            "oxu0000000101 from 10.46.0.2: first true, second false".to_owned(),
+            format!(
+                "oxu0000000101 from {}: first true, second false",
+                of("2001:db8:48::")
+            ),
+        ]
+    );
+    let rp_filter = fs::read_to_string("/proc/sys/net/ipv4/conf/oxu0000000105/rp_filter");
+    assert_eq!(rp_filter.unwrap().trim(), "2");
+    let socket = bound_socket(ue, IpAddr::from(Ipv4Addr::new(10, 46, 0, 2))).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let SocketAddr::V4(to) = socket.local_addr().unwrap() else {
+        panic!("an IPv4 socket");
+    };
+    let from = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 9);
+    let downlink = oxirush_gtp_u::ip::udp(from, to, b"downlink").unwrap();
+    b.send(&downlink).await.unwrap();
+    let mut payload = [0; 16];
+    let length = socket
+        .recv(&mut payload)
+        .expect("the downlink of the second session reaches it");
+    assert_eq!(&payload[..length], b"downlink");
+    b.close().unwrap();
+    assert_eq!(oxirush_gtp_u::tun::retired(Duration::from_secs(30)), 0);
+    assert_eq!(
+        routes_by_source(100),
+        ["default from 2001:db8:46::/64 dev oxu0000000101 metric 10 pref medium"]
+    );
+    a.close().unwrap();
+    assert_eq!(oxirush_gtp_u::tun::retired(Duration::from_secs(30)), 0);
+    assert_eq!(routes_by_source(100), Vec::<String>::new());
 }
 
 #[tokio::test]

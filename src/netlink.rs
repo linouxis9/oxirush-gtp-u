@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use netlink_packet_core::{
-    NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST, NetlinkHeader,
-    NetlinkMessage, NetlinkPayload,
+    DefaultNla, NLA_F_NESTED, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_EXCL, NLM_F_REPLACE,
+    NLM_F_REQUEST, NetlinkHeader, NetlinkMessage, NetlinkPayload,
 };
 use netlink_packet_route::address::{
     AddressAttribute, AddressFlags, AddressHeaderFlags, AddressMessage, AddressScope,
@@ -36,6 +36,17 @@ pub(crate) struct Rule {
     pub prefix: u8,
     pub table: u32,
     pub priority: u32,
+}
+
+/// A default route of IPv6 by source: what comes from `source/prefix`
+/// leaves by link `index`, in `table`, with `metric`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SourceRoute {
+    pub source: Ipv6Addr,
+    pub prefix: u8,
+    pub index: u32,
+    pub table: u32,
+    pub metric: u32,
 }
 
 /// The highest metric of a route: that of the unreachable default route of
@@ -316,6 +327,21 @@ impl Netlink {
         message.header.index = index;
         message.header.flags = LinkFlags::Up;
         message.header.change_mask = LinkFlags::Up;
+        self.request(RouteNetlinkMessage::SetLink(message), 0)
+    }
+
+    /// Set device `index` up, its reverse path filter of IPv4 loose
+    /// (`rp_filter` 2) in the same message: Linux filters by the greater
+    /// of the device's setting and that of `all`, so the filter is loose
+    /// whatever the host's settings are.
+    pub fn set_up_with_loose_rp_filter(&mut self, index: u32) -> io::Result<()> {
+        let mut message = LinkMessage::default();
+        message.header.index = index;
+        message.header.flags = LinkFlags::Up;
+        message.header.change_mask = LinkFlags::Up;
+        message
+            .attributes
+            .push(LinkAttribute::Other(loose_rp_filter()));
         self.request(RouteNetlinkMessage::SetLink(message), 0)
     }
 
@@ -673,6 +699,23 @@ impl Netlink {
     pub fn delete_rule(&mut self, rule: Rule) -> io::Result<()> {
         self.request(RouteNetlinkMessage::DelRule(rule_message(rule)), 0)
     }
+
+    /// Route everything of IPv6 from `source/prefix` through link `index`
+    /// in `table`, with `metric`: a route by source, which a kernel without
+    /// `CONFIG_IPV6_SUBTREES` refuses with `EINVAL`.
+    pub fn add_source_route(&mut self, route: SourceRoute) -> io::Result<()> {
+        self.request(
+            RouteNetlinkMessage::NewRoute(source_route_message(route)),
+            NLM_F_CREATE | NLM_F_EXCL,
+        )
+    }
+
+    pub fn delete_source_route(&mut self, route: SourceRoute) -> io::Result<()> {
+        self.request(
+            RouteNetlinkMessage::DelRoute(source_route_message(route)),
+            0,
+        )
+    }
 }
 
 /// What Linux announces of the IPv6 addresses of the links of the network
@@ -884,6 +927,37 @@ fn rule_message(rule: Rule) -> RuleMessage {
         .push(RuleAttribute::Priority(rule.priority));
     message.attributes.push(RuleAttribute::Source(rule.source));
     message.attributes.push(RuleAttribute::Table(rule.table));
+    message
+}
+
+/// `IFLA_AF_SPEC`, whose `AF_INET` has `IFLA_INET_CONF` with
+/// `IPV4_DEVCONF_RP_FILTER` 2 alone (include/uapi/linux/if_link.h and
+/// ip.h): the netlink crate's own form of the configuration writes every
+/// setting.
+fn loose_rp_filter() -> DefaultNla {
+    const IFLA_AF_SPEC: u16 = 26;
+    const IFLA_INET_CONF: u16 = 1;
+    const IPV4_DEVCONF_RP_FILTER: u16 = 8;
+    let attribute = |kind: u16, value: &[u8]| {
+        let mut attribute = Vec::with_capacity(4 + value.len());
+        attribute.extend_from_slice(&((4 + value.len()) as u16).to_ne_bytes());
+        attribute.extend_from_slice(&kind.to_ne_bytes());
+        attribute.extend_from_slice(value);
+        attribute
+    };
+    let setting = attribute(IPV4_DEVCONF_RP_FILTER, &2u32.to_ne_bytes());
+    let settings = attribute(IFLA_INET_CONF | NLA_F_NESTED, &setting);
+    let inet = attribute(libc::AF_INET as u16 | NLA_F_NESTED, &settings);
+    DefaultNla::new(IFLA_AF_SPEC | NLA_F_NESTED, inet)
+}
+
+fn source_route_message(route: SourceRoute) -> RouteMessage {
+    let mut message = route_message(AddressFamily::Inet6, route.table, Some(route.metric));
+    message.header.source_prefix_length = route.prefix;
+    message
+        .attributes
+        .push(RouteAttribute::Source(RouteAddress::Inet6(route.source)));
+    message.attributes.push(RouteAttribute::Oif(route.index));
     message
 }
 

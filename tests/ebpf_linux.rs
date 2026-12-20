@@ -581,6 +581,63 @@ async fn the_downlink_of_one_upf_spreads_over_the_cpus_of_its_tun_by_its_inner_f
     assert!(cpus.len() > 1, "every inner flow on CPU {cpus:?}");
 }
 
+/// The downlink of a UE's session that is not its VRF's default of IPv4
+/// reaches the session on the fast path, where the host filters reverse
+/// paths strictly: the VRF's table routes its source back by the default
+/// session, but the TUN's own filter is loose.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn the_downlink_of_a_session_beside_the_default_passes_a_strict_reverse_path_filter() {
+    isolate();
+    for scope in ["all", "default"] {
+        std::fs::write(format!("/proc/sys/net/ipv4/conf/{scope}/rp_filter"), "1").unwrap();
+    }
+    let fast_path = FastPath::load().unwrap();
+    let gnb = bind("127.0.0.1:2152").await;
+    let remote = RemoteTunnel {
+        address: UPF.parse().unwrap(),
+        teid: 0x1002,
+    };
+    let teid = gnb.install(1, 2, remote, Some(9), Payload::Ip).unwrap();
+    let vrf = Vrf::create("oxr1", 29100).unwrap();
+    let second = Ipv4Addr::new(10, 46, 0, 2);
+    let mut ports = Vec::new();
+    for (name, address, metric) in [("oxu1", UE, 1), ("oxu2", second, 2)] {
+        let routing = Routing::UeVrf {
+            vrf: vrf.clone(),
+            addresses: Addresses::ipv4(address),
+            metric,
+        };
+        let port = TunPort::create(TunConfig::new(name, routing)).unwrap();
+        add_tun(&fast_path, port.index());
+        ports.push(port);
+    }
+    ip(&["rule", "add", "pref", "32765", "table", "local"]);
+    ip(&["rule", "del", "pref", "0"]);
+    let rp_filter = std::fs::read_to_string("/proc/sys/net/ipv4/conf/oxu2/rp_filter").unwrap();
+    assert_eq!(rp_filter.trim(), "2");
+    shortcut(&fast_path, &gnb, (1, 2), remote, Some(9), ports[1].index()).unwrap();
+    let upf = UdpSocket::bind(UPF).await.unwrap();
+    upf.connect("127.0.0.1:2152").await.unwrap();
+    let server = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 9);
+    // The address is local in the VRF alone: a socket of the VRF takes
+    // what comes to it.
+    let socket = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+    socket.bind_device(Some(b"oxr1")).unwrap();
+    let ue = SocketAddrV4::new(second, socket.local_addr().unwrap().port());
+    let inner = ip::udp(server, ue, b"downlink").unwrap();
+    upf.send(&Packet::g_pdu(teid, inner).encode().unwrap())
+        .await
+        .unwrap();
+    let mut payload = [0; 16];
+    let length = timeout(SECOND, socket.recv(&mut payload))
+        .await
+        .expect("the downlink of the second session reaches it")
+        .unwrap();
+    assert_eq!(&payload[..length], b"downlink");
+    assert_eq!(fast_path.stats().downlink_packets, 1);
+}
+
 /// The fragments of an IPv6 datagram go to the TUN in the kernel, where
 /// Linux reassembles the datagram, and are hashed on their addresses alone,
 /// as IPv4 fragments are: the fragments of every datagram between two

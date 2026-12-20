@@ -4,12 +4,16 @@
 //!
 //! Linux announces an address again each time a Router Advertisement
 //! refreshes its lifetimes: the watcher keeps the addresses that it has seen
-//! on each TUN, so that each is told, and has its rule, once. Announcements
-//! that found the socket full are lost (`ENOBUFS`): it then asks Linux for
-//! every address. A TUN in policy mode gets a rule by source for the prefix
-//! of each address, which goes with the address, or with the TUN.
+//! on each TUN, so that each is told, and has its rule or its route, once.
+//! Announcements that found the socket full are lost (`ENOBUFS`): it then
+//! asks Linux for every address. For the prefix of each address, a TUN in
+//! policy mode gets a rule by source, which goes with the address, or with
+//! the TUN; a TUN of a VRF that has more than one session of IPv6 gets a
+//! default route from that prefix in the VRF's table, which goes with the
+//! address, or with the TUN's device.
 
-use crate::netlink::{AddressEvents, Ipv6Address, Netlink, Rule};
+use super::error::context;
+use crate::netlink::{AddressEvents, Ipv6Address, Netlink, Rule, SourceRoute};
 use crate::path::lock;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -32,41 +36,88 @@ struct Watcher {
     stop: AtomicBool,
 }
 
+/// What a TUN gets for the prefix of each of its global IPv6 addresses.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum BySource {
+    /// A rule by source to the TUN's table, at `priority`: policy mode.
+    Rule { table: u32, priority: u32 },
+    /// A default route from the prefix through the TUN, in the VRF's
+    /// `table`, with the session's `metric`.
+    Route { table: u32, metric: u32 },
+}
+
+/// The rule or the route of one prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Entry {
+    Rule(Rule),
+    Route(SourceRoute),
+}
+
+impl Entry {
+    fn add(self, netlink: &mut Netlink) -> io::Result<()> {
+        match self {
+            Entry::Rule(rule) => netlink.add_rule(rule),
+            Entry::Route(route) => netlink.add_source_route(route),
+        }
+    }
+
+    fn delete(self, netlink: &mut Netlink) -> io::Result<()> {
+        match self {
+            Entry::Rule(rule) => netlink.delete_rule(rule),
+            Entry::Route(route) => netlink.delete_source_route(route),
+        }
+    }
+}
+
 /// What the watcher keeps of a TUN.
 struct Watched {
+    index: u32,
     /// The addresses seen there, with the length of their prefix.
     seen: BTreeMap<Ipv6Addr, u8>,
-    /// The table and the priority of the rules by source, in policy mode.
-    rules: Option<(u32, u32)>,
+    by_source: Option<BySource>,
     addresses: watch::Sender<Vec<Ipv6Addr>>,
 }
 
 impl Watched {
-    /// The rule by source of `address/prefix`, in policy mode.
-    fn rule(&self, address: Ipv6Addr, prefix: u8) -> Option<Rule> {
-        self.rules.map(|(table, priority)| Rule {
-            source: IpAddr::V6(masked(address, prefix)),
-            prefix,
-            table,
-            priority,
+    /// The rule or the route of `address/prefix`.
+    fn entry(&self, address: Ipv6Addr, prefix: u8) -> Option<Entry> {
+        let source = masked(address, prefix);
+        self.by_source.map(|by_source| match by_source {
+            BySource::Rule { table, priority } => Entry::Rule(Rule {
+                source: IpAddr::V6(source),
+                prefix,
+                table,
+                priority,
+            }),
+            BySource::Route { table, metric } => Entry::Route(SourceRoute {
+                source,
+                prefix,
+                index: self.index,
+                table,
+                metric,
+            }),
         })
     }
 
-    /// The rules by source of every address seen.
+    /// The rules by source of every address seen: the routes go with the
+    /// TUN's device.
     fn all_rules(&self) -> Vec<Rule> {
         let mut rules: Vec<Rule> = self
             .seen
             .iter()
-            .filter_map(|(&address, &prefix)| self.rule(address, prefix))
+            .filter_map(|(&address, &prefix)| match self.entry(address, prefix) {
+                Some(Entry::Rule(rule)) => Some(rule),
+                _ => None,
+            })
             .collect();
         rules.dedup();
         rules
     }
 
-    fn has_rule(&self, rule: Rule) -> bool {
+    fn has_entry(&self, entry: Entry) -> bool {
         self.seen
             .iter()
-            .any(|(&address, &prefix)| self.rule(address, prefix) == Some(rule))
+            .any(|(&address, &prefix)| self.entry(address, prefix) == Some(entry))
     }
 
     fn publish(&self) {
@@ -92,17 +143,19 @@ pub(super) struct Registration {
 }
 
 /// Watch the global IPv6 addresses of link `index` of this thread's network
-/// namespace, with the rules of `rules` (a table and a priority) in policy
-/// mode. Linux announces to the watcher every address added from now on.
+/// namespace, each of whose prefixes gets what `by_source` says. Linux
+/// announces to the watcher every address added from now on; a TUN is told
+/// of an address once its prefix has its rule or its route.
 pub(super) fn register(
     index: u32,
-    rules: Option<(u32, u32)>,
+    by_source: Option<BySource>,
 ) -> io::Result<(Registration, watch::Receiver<Vec<Ipv6Addr>>)> {
     let namespace = namespace()?;
     let (addresses, receiver) = watch::channel(Vec::new());
     let watched = Watched {
+        index,
         seen: BTreeMap::new(),
-        rules,
+        by_source,
         addresses,
     };
     let mut watchers = lock(&WATCHERS);
@@ -118,9 +171,45 @@ pub(super) fn register(
     Ok((Registration { watcher, index }, receiver))
 }
 
+/// Give TUN `index` of this thread's network namespace what `by_source`
+/// says for the prefix of each of its global IPv6 addresses: from now on,
+/// and with `netlink` for each address already seen.
+pub(super) fn route_by_source(
+    index: u32,
+    by_source: BySource,
+    netlink: &mut Netlink,
+) -> io::Result<()> {
+    let namespace = namespace()?;
+    let watchers = lock(&WATCHERS);
+    let Some((_, watcher)) = watchers.iter().find(|(id, _)| *id == namespace) else {
+        return Ok(());
+    };
+    let mut tuns = lock(&watcher.tuns);
+    let Some(watched) = tuns.get_mut(&index) else {
+        return Ok(());
+    };
+    watched.by_source = Some(by_source);
+    let mut entries: Vec<Entry> = watched
+        .seen
+        .iter()
+        .filter_map(|(&address, &prefix)| watched.entry(address, prefix))
+        .collect();
+    entries.dedup();
+    for entry in entries {
+        match entry.add(netlink) {
+            Err(error) if error.raw_os_error() != Some(libc::EEXIST) => {
+                return Err(context(error, format_args!("add {entry:?}")));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 impl Registration {
     /// Stop watching the TUN, and remove the rules of its addresses with
-    /// `netlink`: the first failure is returned.
+    /// `netlink`: the first failure is returned. Its routes go with its
+    /// device.
     pub(super) fn close(self, netlink: &mut Netlink) -> io::Result<()> {
         let watched = {
             let mut watchers = lock(&WATCHERS);
@@ -221,17 +310,17 @@ impl Watcher {
             let Some(watched) = tuns.get_mut(&change.index) else {
                 continue;
             };
-            let rule = watched.rule(change.address, change.prefix);
+            let entry = watched.entry(change.address, change.prefix);
             if added {
                 if watched.seen.contains_key(&change.address) {
                     continue;
                 }
-                let new_rule = rule.filter(|&rule| !watched.has_rule(rule));
+                let new_entry = entry.filter(|&entry| !watched.has_entry(entry));
                 watched.seen.insert(change.address, change.prefix);
-                if let Some(rule) = new_rule {
-                    match requests.add_rule(rule) {
+                if let Some(entry) = new_entry {
+                    match entry.add(requests) {
                         Err(error) if error.raw_os_error() != Some(libc::EEXIST) => {
-                            tracing::warn!("add the rule {rule:?}: {error}");
+                            tracing::warn!("add {entry:?}: {error}");
                         }
                         _ => {}
                     }
@@ -240,15 +329,15 @@ impl Watcher {
                 if watched.seen.remove(&change.address).is_none() {
                     continue;
                 }
-                if let Some(rule) = rule.filter(|&rule| !watched.has_rule(rule)) {
-                    match requests.delete_rule(rule) {
+                if let Some(entry) = entry.filter(|&entry| !watched.has_entry(entry)) {
+                    match entry.delete(requests) {
                         Err(error)
                             if !matches!(
                                 error.raw_os_error(),
                                 Some(libc::ENOENT | libc::ESRCH)
                             ) =>
                         {
-                            tracing::warn!("remove the rule {rule:?}: {error}");
+                            tracing::warn!("remove {entry:?}: {error}");
                         }
                         _ => {}
                     }
@@ -291,11 +380,12 @@ fn changes(tuns: &HashMap<u32, Watched>, present: &[Ipv6Address]) -> Vec<(Ipv6Ad
 mod tests {
     use super::*;
 
-    fn watched(rules: Option<(u32, u32)>) -> (Watched, watch::Receiver<Vec<Ipv6Addr>>) {
+    fn watched(by_source: Option<BySource>) -> (Watched, watch::Receiver<Vec<Ipv6Addr>>) {
         let (addresses, receiver) = watch::channel(Vec::new());
         let watched = Watched {
+            index: 7,
             seen: BTreeMap::new(),
-            rules,
+            by_source,
             addresses,
         };
         (watched, receiver)
@@ -313,20 +403,49 @@ mod tests {
     /// of one prefix, which goes with the last of them.
     #[test]
     fn the_rule_of_an_address_is_for_its_prefix() {
-        let (mut tun, _) = watched(Some((100, 20000)));
+        let (mut tun, _) = watched(Some(BySource::Rule {
+            table: 100,
+            priority: 20000,
+        }));
         let first: Ipv6Addr = "2001:db8:46::1111:2222:3333:4444".parse().unwrap();
-        let rule = tun.rule(first, 64).unwrap();
+        let Some(Entry::Rule(rule)) = tun.entry(first, 64) else {
+            panic!("a rule");
+        };
         assert_eq!(rule.source, "2001:db8:46::".parse::<IpAddr>().unwrap());
         assert_eq!((rule.prefix, rule.table, rule.priority), (64, 100, 20000));
         tun.seen.insert(first, 64);
         tun.seen.insert("2001:db8:46::5".parse().unwrap(), 64);
         tun.seen.insert("2001:db8:64::7".parse().unwrap(), 128);
         assert_eq!(tun.all_rules().len(), 2);
-        assert!(tun.has_rule(rule));
+        assert!(tun.has_entry(Entry::Rule(rule)));
         tun.seen.remove(&first);
-        assert!(tun.has_rule(rule));
+        assert!(tun.has_entry(Entry::Rule(rule)));
         let (vrf, _) = watched(None);
-        assert_eq!(vrf.rule(first, 64), None);
+        assert_eq!(vrf.entry(first, 64), None);
+    }
+
+    /// In a VRF, the route of an address is a default route from its
+    /// prefix through the TUN, in the VRF's table, with the session's
+    /// metric: no rule goes with the TUN.
+    #[test]
+    fn the_route_of_an_address_is_from_its_prefix() {
+        let (mut tun, _) = watched(Some(BySource::Route {
+            table: 100,
+            metric: 2,
+        }));
+        let address: Ipv6Addr = "2001:db8:48::1111:2222:3333:4444".parse().unwrap();
+        assert_eq!(
+            tun.entry(address, 64),
+            Some(Entry::Route(SourceRoute {
+                source: "2001:db8:48::".parse().unwrap(),
+                prefix: 64,
+                index: 7,
+                table: 100,
+                metric: 2,
+            }))
+        );
+        tun.seen.insert(address, 64);
+        assert!(tun.all_rules().is_empty());
     }
 
     /// After lost announcements, every address of the namespace gives the
