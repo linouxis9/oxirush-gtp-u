@@ -334,7 +334,9 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   next free index. A VRF is made once, at an index of its own off those
   chains, far above the indexes that Linux gives. With 10,000 UEs, each a TUN in its own VRF,
   the uplink of 64 B on one host went from 0.73 Mpps to the 1.9 Mpps that
-  the generators sent, at 2.5 to 2.7 µs of CPU a packet against 9.0 to 9.1.
+  the generators sent, at 2.5 to 2.7 µs of CPU a packet against 9.0 to 9.1,
+  by the tick's count of `/proc/stat`, which misses part of the softirqs of
+  a CPU that idles between packets.
 - A TUN that closes and a VRF that goes are removed by a thread of the
   process, in batches: each batch puts its devices in a device group of the
   process and deletes the group, which Linux does in one pass. 1,000 UEs,

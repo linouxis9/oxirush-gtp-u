@@ -263,7 +263,11 @@ The threads and the devices' receive work are bound to CPUs by role:
 
 The busy time of each side and of each CPU is read from `/proc/stat`,
 without the generators' time in user mode, and each trial counts what the
-CPUs' backlogs dropped (`/proc/net/softnet_stat`). The defaults are CPUs 2
+CPUs' backlogs dropped (`/proc/net/softnet_stat`). That busy time is the
+user, system and softirq time that Linux counts at the tick, which it stops
+on an idle CPU: a CPU that wakes for a softirq and idles again between
+packets counts less than it works, so the CPU per packet of a path whose
+CPUs idle is too low. The defaults are CPUs 2
 to 17, one NUMA node of the machine below.
 
 The search and the CPU time take these options:

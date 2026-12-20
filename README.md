@@ -888,7 +888,12 @@ would cost two to four times the CPU per packet there.
 The downlink of one UPF over two KVM guests of one host, linked by
 virtio_net, Linux 7.0: UDP, 3 rounds, medians and their ranges. Each trial
 held its rate for 6 s, then was measured for 10 s. The CPU is that of the
-guest's NUMA node, per packet delivered, against no `steer`:
+guest's NUMA node, per packet delivered, against no `steer`. It is the
+user, system and softirq time of `/proc/stat`, which Linux counts at the
+tick and stops counting on an idle CPU: a softirq that wakes an idle CPU
+goes partly uncounted, so a CPU that idles between packets, as the second
+CPU of `steer` does at low load, counted less than it worked, and the CPU
+ratios are not exact:
 
 | UEs, packet | Without `steer` | With `steer` | CPU, each at its no-drop rate | CPU at 150 kpps |
 |-------------|-----------------|--------------|-------------------------------|-----------------|
@@ -1493,8 +1498,9 @@ and gave `steer` its form:
 - RPS on N3 with a flow dissector that reads the inner packet carried less
   than XDP steering over virtio_net, with 1 or 1,000 UEs.
 - XDP steering over every CPU cost more CPU per packet than over two where
-  one CPU keeps up: `steer` spreads over two CPUs, and only while one does
-  not keep up.
+  one CPU keeps up, by the tick's count of `/proc/stat`, which misses part
+  of the softirqs of idle CPUs: `steer` spreads over two CPUs, and only
+  while one does not keep up.
 - On a veth, whose XDP runs in generic mode, XDP steering carried a
   fraction of what `decap` carries alone: `steer` is never attached to a
   veth.
