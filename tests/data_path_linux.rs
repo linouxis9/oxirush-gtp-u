@@ -972,33 +972,42 @@ async fn a_packet_goes_by_the_former_short_cut_or_the_new_one_never_by_both() {
     let tun = data_path.create_tun(ue_tun("oxd1", 1)).unwrap();
     let index = tun.index();
     data_path.shortcut(index, &lists[1]).unwrap();
+    // The swaps go on until the packets have gone by both short-cuts, 10 s
+    // at most, so that they overlap the traffic.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let swapping = {
-        let data_path = data_path.clone();
+        let (data_path, stop) = (data_path.clone(), stop.clone());
         std::thread::spawn(move || {
-            for turn in 0..2000 {
+            let mut turn = 0;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                 data_path.shortcut(index, &lists[turn % 2]).unwrap();
+                turn += 1;
+                std::thread::yield_now();
             }
         })
     };
     let ue = ue_socket(1).await;
+    // How many G-PDUs went as each (TEID, QFI).
     let mut seen = std::collections::BTreeMap::new();
-    let mut datagram = vec![0; 2048];
-    let mut take = |length: usize, datagram: &[u8]| {
-        let (teid, qfi, ..) = g_pdu(&datagram[..length]);
-        *seen.entry((teid, qfi)).or_insert(0u64) += 1;
+    let take = |seen: &mut std::collections::BTreeMap<_, u64>, datagram: &[u8]| {
+        let (teid, qfi, ..) = g_pdu(datagram);
+        *seen.entry((teid, qfi)).or_insert(0) += 1;
     };
-    while !swapping.is_finished() {
+    let mut datagram = vec![0; 2048];
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while seen.len() < 2 && std::time::Instant::now() < deadline {
         for _ in 0..32 {
             ue.send_to(&[5; 64], SERVER).await.unwrap();
         }
         while let Ok(length) = peer.try_recv(&mut datagram) {
-            take(length, &datagram);
+            take(&mut seen, &datagram[..length]);
         }
         tokio::task::yield_now().await;
     }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
     swapping.join().unwrap();
     while let Ok(Ok(length)) = timeout(Duration::from_millis(100), peer.recv(&mut datagram)).await {
-        take(length, &datagram);
+        take(&mut seen, &datagram[..length]);
     }
     let kinds: Vec<(u32, Option<u8>)> = seen.keys().copied().collect();
     assert_eq!(kinds, [(0x6101, Some(1)), (0x6102, Some(3))], "{seen:?}");
