@@ -7,12 +7,13 @@
 #![cfg(target_os = "linux")]
 
 use std::io;
-use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::net::{Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::time::{Duration, SystemTime};
 
 use oxirush_gtp_u::capture::{Disposition, Reason};
 use oxirush_gtp_u::data_path::DataPath;
 use oxirush_gtp_u::tun::{Addresses, Ipv6, Routing, TunConfig, TunPort};
+use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
 use oxirush_gtp_u::{Endpoint, MessageType, OwnedPacket, Packet, Payload, RemoteTunnel, ip};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc::Receiver;
@@ -232,6 +233,96 @@ async fn the_endpoint_keeps_what_is_not_the_tun_s() {
     let notification = MessageType::SUPPORTED_EXTENSION_HEADERS_NOTIFICATION;
     answer(&header, notification).await;
     assert!(captured(&tun).is_empty(), "a packet reached the TUN");
+}
+
+/// The receiver reports the address of a Router Advertisement, and a packet that
+/// is sent from it at once goes into the tunnel. It ends with the TUN. Each
+/// endpoint has its own, also for a session of the same numbers.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn an_endpoint_reports_each_ipv6_address_once_packets_from_it_go_into_the_tun() {
+    isolate();
+    let not_found = |gnb: &Endpoint, text: &str| {
+        let error = gnb.ipv6_addresses(1, 5).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(error.to_string(), text);
+    };
+    let mut endpoints = Vec::new();
+    for number in [1, 2] {
+        let any = "127.0.0.1:0".parse().unwrap();
+        let (gnb, received) = Endpoint::bind(any).await.unwrap();
+        let (upf, observed) = UpfSimulator::bind(any).await.unwrap();
+        not_found(&gnb, "no tunnel for RAN UE 1 session 5");
+        endpoints.push((number, gnb, received, upf, observed));
+    }
+    for round in 0..5 {
+        let mut receivers = Vec::new();
+        for (number, gnb, _, upf, _) in &endpoints {
+            let remote = RemoteTunnel::new(upf.local_addr().unwrap(), 0x1001);
+            let teid = gnb.install(1, 5, remote, Some(9), Payload::Ip).unwrap();
+            not_found(gnb, "RAN UE 1 session 5 has no TUN");
+            let prefix = Ipv6Addr::new(0x2001, 0xdb8, round, *number, 0, 0, 0, 0);
+            let session = Session::new(0x1001, teid, gnb.local_addr().unwrap(), 9);
+            upf.set_session(session.with_ipv6(prefix)).unwrap();
+            let routing = Routing::UePolicy {
+                addresses: Addresses::ipv6(Ipv6::InterfaceIdentifier(7)),
+                table: 29100 + u32::from(*number),
+                priority: 15100,
+            };
+            let config = TunConfig::new(format!("oxu{number}"), routing);
+            gnb.attach_tun(1, 5, config).unwrap();
+            receivers.push((prefix, gnb.ipv6_addresses(1, 5).unwrap()));
+        }
+        for ((_, _, _, _, observed), (prefix, addresses)) in
+            endpoints.iter_mut().zip(&mut receivers)
+        {
+            let known = timeout(5 * SECOND, addresses.wait_for(|known| !known.is_empty()));
+            let known = known.await.expect("no address").unwrap().clone();
+            let ue = Ipv6Addr::from(u128::from(*prefix) | 7);
+            let application = std::net::UdpSocket::bind((known[0], 4000)).unwrap();
+            application.send_to(b"at once", SERVER6).unwrap();
+            assert_eq!(known, [ue]);
+            // After the Router Solicitation.
+            let sent = async {
+                loop {
+                    let packet = observed.recv().await.unwrap().packet.payload;
+                    if packet.ends_with(b"at once") {
+                        break packet;
+                    }
+                }
+            };
+            let sent = timeout(SECOND, sent).await.expect("not in the tunnel");
+            assert_eq!(sent[8..24], ue.octets());
+        }
+        // The TUN of the first endpoint closes, and that of the second stays.
+        let mut second = receivers.pop().unwrap().1;
+        let mut first = receivers.pop().unwrap().1;
+        let ended = async |receiver: &mut tokio::sync::watch::Receiver<Vec<Ipv6Addr>>| {
+            while timeout(SECOND, receiver.changed()).await.unwrap().is_ok() {}
+            assert!(receiver.borrow().is_empty());
+        };
+        endpoints[0].1.remove(1, 5);
+        not_found(&endpoints[0].1, "no tunnel for RAN UE 1 session 5");
+        ended(&mut first).await;
+        assert!(second.has_changed().is_ok() && !second.borrow().is_empty());
+        endpoints[1].1.remove(1, 5);
+        ended(&mut second).await;
+    }
+
+    // A TUN without IPv6.
+    let gnb = &endpoints[0].1;
+    let remote = RemoteTunnel::new("127.0.0.9:2152".parse().unwrap(), 0x1001);
+    gnb.install(1, 5, remote, None, Payload::Ip).unwrap();
+    let routing = Routing::UePolicy {
+        addresses: Addresses::ipv4(UE),
+        table: 29100,
+        priority: 15100,
+    };
+    gnb.attach_tun(1, 5, TunConfig::new("oxu4", routing))
+        .unwrap();
+    let mut addresses = gnb.ipv6_addresses(1, 5).unwrap();
+    assert!(addresses.borrow().is_empty());
+    addresses.changed().await.unwrap_err();
 }
 
 /// A thread applies RFC 6040 to what it writes: a packet that is

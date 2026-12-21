@@ -249,6 +249,11 @@ impl Registration {
             let mut watchers = lock(&WATCHERS);
             let mut tuns = lock(&self.watcher.tuns);
             let watched = tuns.remove(&self.index);
+            // Without this, `Receiver::wait_for` finds the last addresses after the
+            // end too.
+            if let Some(watched) = &watched {
+                watched.addresses.send_replace(Vec::new());
+            }
             if tuns.is_empty() {
                 watchers.retain(|(_, watcher)| !Arc::ptr_eq(watcher, &self.watcher));
                 self.watcher.stop.store(true, Ordering::Relaxed);

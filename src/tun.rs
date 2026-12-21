@@ -24,12 +24,11 @@
 //! A TUN has IPv6 only if its [`Addresses`] do. [`Ipv6::Address`] gives it a
 //! fixed address. With [`Ipv6::InterfaceIdentifier`], Linux solicits a router
 //! and builds the address from the prefix that the router advertises.
-//! [`TunPort::ipv6_addresses`] reports each address once its routing works.
 //!
-//! After [`Endpoint::attach_tun`](crate::Endpoint::attach_tun), use
-//! `ip -6 address show dev NAME`. With [`UePolicy`](Routing::UePolicy), also
-//! wait until `ip -6 rule` shows the prefix. An earlier packet does not go into
-//! the TUN.
+//! [`Endpoint::ipv6_addresses`](crate::Endpoint::ipv6_addresses) and
+//! [`TunPort::ipv6_addresses`] report each address once its routing works. Wait
+//! for them before you send: Linux shows an address earlier, and a packet sent
+//! then does not go into the TUN.
 //!
 //! `attach_tun` starts the solicitation. For a device that you create yourself,
 //! call [`TunPort::add_link_local`] once something carries its packets. Without
@@ -643,7 +642,12 @@ impl TunPort {
     /// Returns a receiver of the device's global IPv6 addresses.
     ///
     /// It changes when Linux adds or removes an address, for example after a
-    /// Router Advertisement. An address appears once its routing works.
+    /// Router Advertisement. An address appears once packets from it go into
+    /// the TUN.
+    ///
+    /// The receiver ends when the device closes: its methods that wait then
+    /// return an error. For a device without IPv6, it stays empty and has ended
+    /// already.
     pub fn ipv6_addresses(&self) -> watch::Receiver<Vec<Ipv6Addr>> {
         self.inner.routing.ipv6_addresses()
     }

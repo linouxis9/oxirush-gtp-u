@@ -3973,20 +3973,11 @@ async fn a_tun_of_one_tunnel_needs_no_short_cut_of_the_endpoint() {
         .unwrap();
     decap_on("lo", 1);
 
-    // The rule for the prefix of the Router Advertisement. Linux shows the
-    // address earlier, and a packet sent then does not go into the TUN.
-    let start = std::time::Instant::now();
-    loop {
-        let shown = std::process::Command::new("ip")
-            .args(["-6", "rule"])
-            .output()
-            .unwrap();
-        if String::from_utf8_lossy(&shown.stdout).contains("15100:") {
-            break;
-        }
-        assert!(start.elapsed() < 2 * SECOND, "no Router Advertisement");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let mut addresses = gnb.ipv6_addresses(1, 5).unwrap();
+    timeout(2 * SECOND, addresses.wait_for(|known| !known.is_empty()))
+        .await
+        .expect("no Router Advertisement")
+        .unwrap();
     let (ue, n6) = (UE.to_string(), N6.to_string());
     let (ue6, n6_6) = (UE6.to_string(), SERVER6.ip().to_string());
     let expect = |uplinks: &mut tokio::sync::mpsc::UnboundedReceiver<(SocketAddr, _)>,

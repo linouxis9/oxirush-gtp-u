@@ -56,6 +56,7 @@ Endpoint:
 TUN:
 
 - TUNs carry IPv6. With `Ipv6::InterfaceIdentifier`, Linux takes the address from the Router Advertisement of the network. With `Ipv6::Address`, you give it.
+- `Endpoint::ipv6_addresses` and `TunPort::ipv6_addresses` report each IPv6 address of a TUN once you can send from it.
 - A TUN carries only the IP versions of its session. The endpoint counts the downlink packets that it drops for this in `ReceiveStats::other_family_drops`.
 - `Routing::UeEthernet` creates a TAP for an Ethernet session.
 - `tun::Vrf` is a VRF that the TUNs of a UE share.

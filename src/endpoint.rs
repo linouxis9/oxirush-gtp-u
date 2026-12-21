@@ -1,5 +1,7 @@
 use std::fmt;
 use std::io;
+#[cfg(all(target_os = "linux", feature = "tun"))]
+use std::net::Ipv6Addr;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,7 +10,7 @@ use std::sync::{Mutex, Weak};
 use std::time::Duration;
 
 #[cfg(all(target_os = "linux", feature = "tun"))]
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::{AbortHandle, JoinHandle};
 #[cfg(all(target_os = "linux", feature = "tun"))]
@@ -731,6 +733,7 @@ impl Endpoint {
     /// [`Ipv6::InterfaceIdentifier`](crate::tun::Ipv6::InterfaceIdentifier),
     /// Linux sends a Router Solicitation through the tunnel, and takes its
     /// address from the Router Advertisement.
+    /// [`ipv6_addresses`](Self::ipv6_addresses) reports the address.
     ///
     /// # Threads
     ///
@@ -868,6 +871,52 @@ impl Endpoint {
             joined.watch = Some(self.shared.runtime.spawn(watch).abort_handle());
         }
         Ok(index)
+    }
+
+    /// Returns a receiver of the global IPv6 addresses of a TUN.
+    ///
+    /// It changes when Linux adds or removes an address, for example after a
+    /// Router Advertisement. An address appears once packets from it go into
+    /// the TUN.
+    ///
+    /// The receiver ends when the TUN closes: its methods that wait then return
+    /// an error. For a TUN without IPv6 and for a TAP, it stays empty and has
+    /// ended already.
+    ///
+    /// # Errors
+    ///
+    /// [`NotFound`](io::ErrorKind::NotFound): there is no such tunnel, or
+    /// [`attach_tun`](Self::attach_tun) gave it no TUN.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::net::Ipv6Addr;
+    ///
+    /// use oxirush_gtp_u::Endpoint;
+    /// use oxirush_gtp_u::tun::{Addresses, Ipv6, Routing, TunConfig};
+    ///
+    /// // Returns the address that the network gives to session 5 of UE 1
+    /// async fn attach(gnb: &Endpoint) -> Result<Ipv6Addr, Box<dyn std::error::Error>> {
+    ///     let routing = Routing::UePolicy {
+    ///         addresses: Addresses::ipv6(Ipv6::InterfaceIdentifier(0x1111_2222_3333_4444)),
+    ///         table: 100,
+    ///         priority: 100,
+    ///     };
+    ///     gnb.attach_tun(1, 5, TunConfig::new("ue0", routing))?;
+    ///
+    ///     let mut addresses = gnb.ipv6_addresses(1, 5)?;
+    ///     let known = addresses.wait_for(|addresses| !addresses.is_empty()).await?;
+    ///     Ok(known[0])
+    /// }
+    /// ```
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    pub fn ipv6_addresses(
+        &self,
+        ran_id: u32,
+        session_id: u8,
+    ) -> io::Result<watch::Receiver<Vec<Ipv6Addr>>> {
+        (self.shared.routes).ipv6_addresses((ran_id, session_id))
     }
 
     /// Returns the MTU that a TUN of this tunnel should have.

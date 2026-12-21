@@ -5,9 +5,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::io;
 use std::net::IpAddr;
+#[cfg(all(target_os = "linux", feature = "tun"))]
+use std::net::Ipv6Addr;
 use std::sync::Mutex;
 #[cfg(all(target_os = "linux", feature = "tun"))]
 use std::sync::{Arc, Weak};
+
+#[cfg(all(target_os = "linux", feature = "tun"))]
+use tokio::sync::watch;
 
 #[cfg(all(target_os = "linux", feature = "tun"))]
 use crate::data_path::Core;
@@ -650,6 +655,25 @@ impl RouteTable {
         routes.tuns.insert(key, tun);
         routes.tell([key], routes.teids(key));
         Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    pub(super) fn ipv6_addresses(
+        &self,
+        key: SessionKey,
+    ) -> io::Result<watch::Receiver<Vec<Ipv6Addr>>> {
+        let routes = lock(&self.routes);
+        if !routes.by_session.contains_key(&key) {
+            return Err(no_tunnel(key));
+        }
+        let (ran_id, session_id) = key;
+        let tun = routes.tuns.get(&key).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("RAN UE {ran_id} session {session_id} has no TUN"),
+            )
+        })?;
+        Ok(tun.port.ipv6_addresses())
     }
 
     // [`Shortcut::check`] has accepted `shortcut`. The TUN does not have to
