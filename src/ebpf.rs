@@ -157,7 +157,7 @@ use crate::shortcut::{self, Shortcut};
 use crate::tun::{Versions, rps, versions_of};
 
 mod bound;
-pub use bound::BoundSockets;
+pub use bound::{BoundSockets, BoundSocketsStats};
 mod layout;
 mod offloads;
 use layout::{

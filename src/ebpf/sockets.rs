@@ -44,9 +44,10 @@ static TAG: Global<[u8; 4]> = Global::new([0; 4]);
 #[map]
 static CGROUP: CgroupArray = CgroupArray::with_max_entries(1, 0);
 
-// Counts the packets that got no tag and were dropped.
+// Counts the packets of the cgroup that got the tag, and those that were
+// dropped without it.
 #[map]
-static UNTAGGED: Array<u64> = Array::with_max_entries(1, 0);
+static TAGGED: Array<u64> = Array::with_max_entries(2, 0);
 
 const DNS: u16 = 53;
 
@@ -114,18 +115,23 @@ pub fn tag(ctx: TcContext) -> i32 {
     if ctx.skb_under_cgroup(&CGROUP, 0) != Ok(true) {
         return TC_ACT_UNSPEC;
     }
-    // SAFETY: a helper on this program's packet.
-    let room = unsafe { bpf_skb_change_head(ctx.skb.skb, 4, 0) } == 0;
-    if room && ctx.store(0, &TAG.load(), 0).is_ok() {
-        // Ends the chain. For Linux the packet is still IP, and `uplink` would
-        // carry it with the tag.
-        return TC_ACT_OK as i32;
-    }
-    if let Some(count) = UNTAGGED.get_ptr_mut(0) {
+    // SAFETY: the context's packet, and a helper on it. Linux knows how many
+    // packets it joined to this one.
+    let (packets, room) = unsafe {
+        let skb = ctx.skb.skb;
+        ((*skb).gso_segs.max(1), bpf_skb_change_head(skb, 4, 0) == 0)
+    };
+    let tagged = room && ctx.store(0, &TAG.load(), 0).is_ok();
+    if let Some(count) = TAGGED.get_ptr_mut(u32::from(!tagged)) {
         // SAFETY: the map's value, which the CPUs share, added to at once.
-        unsafe { atomic_xadd::<u64, u64, { AtomicOrdering::SeqCst }>(count, 1) };
+        unsafe { atomic_xadd::<u64, u64, { AtomicOrdering::SeqCst }>(count, packets.into()) };
     }
-    TC_ACT_SHOT as i32
+    // Both end the chain. For Linux the packet is still IP, and `uplink` would
+    // carry it with the tag.
+    match tagged {
+        true => TC_ACT_OK as i32,
+        false => TC_ACT_SHOT as i32,
+    }
 }
 
 #[panic_handler]

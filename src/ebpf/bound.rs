@@ -59,11 +59,25 @@ pub struct BoundSockets {
     tag: Option<Tag>,
 }
 
+/// Counters of a [`BoundSockets::tagged`], from [`BoundSockets::stats`].
+///
+/// Linux can join several packets. Each of them counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BoundSocketsStats {
+    /// Packets that got the tag. The reader of the TUN gets fewer if it is too
+    /// slow.
+    pub tagged: u64,
+    /// Packets that were dropped because Linux had no room for the tag. This
+    /// can happen to a packet of more than about 16,000 octets.
+    pub dropped: u64,
+}
+
 // The program that tags the packets of the cgroup.
 struct Tag {
     // The program leaves the TUN when all copies of this are closed.
     link: OwnedFd,
-    untagged: Array<MapData, u64>,
+    counts: Array<MapData, u64>,
 }
 
 // The names of the cgroups: this, the process ID, `-` and a number.
@@ -168,15 +182,19 @@ impl BoundSockets {
         Self::make(&[tun], Some(tag))
     }
 
-    /// Returns how many packets were dropped because Linux had no room for the
-    /// tag of [`tagged`](Self::tagged).
+    /// Returns the counters of the packets that [`tagged`](Self::tagged) marks.
     ///
-    /// Linux has no room in a packet of more than about 16,000 octets. This
-    /// does not happen if the MTU of the TUN is lower.
-    pub fn untagged(&self) -> u64 {
-        (self.tag.as_ref())
-            .and_then(|tag| tag.untagged.get(&0, 0).ok())
-            .unwrap_or(0)
+    /// They stay 0 for a value of [`new`](Self::new) or
+    /// [`spread`](Self::spread).
+    pub fn stats(&self) -> BoundSocketsStats {
+        let count = |at| {
+            let tag = self.tag.as_ref();
+            tag.and_then(|tag| tag.counts.get(&at, 0).ok()).unwrap_or(0)
+        };
+        BoundSocketsStats {
+            tagged: count(0),
+            dropped: count(1),
+        }
     }
 
     /// Creates a cgroup that spreads its connections over several devices.
@@ -359,9 +377,9 @@ impl Tag {
             .try_into()
             .map_err(load)?;
         cgroups.set(0, cgroup.as_raw_fd(), 0).map_err(load)?;
-        let untagged = ebpf
-            .take_map("UNTAGGED")
-            .ok_or_else(|| map("UNTAGGED"))?
+        let counts = ebpf
+            .take_map("TAGGED")
+            .ok_or_else(|| map("TAGGED"))?
             .try_into()
             .map_err(load)?;
         let program: &mut SchedClassifier = ebpf
@@ -380,7 +398,7 @@ impl Tag {
         .map_err(|error| loading(&format!("attach tag to TUN {tun}"), &error, &RIGHTS))?;
         // SAFETY: a descriptor that the system call just opened.
         let link = unsafe { OwnedFd::from_raw_fd(link) };
-        Ok(Self { link, untagged })
+        Ok(Self { link, counts })
     }
 }
 
@@ -504,7 +522,7 @@ mod tests {
             "tag",
             "TAG",
             "CGROUP",
-            "UNTAGGED",
+            "TAGGED",
         ] {
             let symbol = format!("\0{name}\0");
             assert!(
