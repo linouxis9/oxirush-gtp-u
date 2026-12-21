@@ -75,8 +75,8 @@
 //! `--security-opt unmask=/proc/sys` makes it writable.
 //!
 //! With a read-only `/proc/sys`, Linux keeps IPv6 on for the TUN of an IPv4
-//! session. The crate drops every IPv6 packet sent into that TUN and does not
-//! count it, so a program that uses IPv6 there gets no answer.
+//! session. The crate drops all IPv6 packets of that session, in both
+//! directions, so a program that uses IPv6 there gets no answer.
 
 use crate::netlink::Netlink;
 use std::fmt;

@@ -95,6 +95,9 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   `upf_sim::ROUTER_ADDRESS`, its link-local address, with a Neighbor
   Advertisement (TS 23.501 §5.8.2.2.3). It sends no Router Advertisement
   that nothing asked for.
+- A TUN carries only the IP versions of its session. The endpoint counts
+  the downlink packets that it drops for this in
+  `ReceiveStats::other_family_drops`.
 - `Session::without_ipv4` and `without_ipv6`: the test peer drops the
   T-PDUs of an IP version that their session does not have, and counts
   them in `ReceiveStats::other_family_drops`. A session of `Session::new`
