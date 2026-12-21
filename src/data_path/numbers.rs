@@ -1,27 +1,58 @@
-//! Maps whose keys are numbers that this process gives out: an endpoint's
-//! place, a local TEID, a TUN's number.
+//! Maps whose keys are a few small numbers: an endpoint's place, a local
+//! TEID, a TUN's number.
 
 use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
+use std::hash::{BuildHasher, Hasher, RandomState};
 
-/// A map by such numbers. Its hash is a multiplication, not the keyed hash
-/// of the standard library, which costs more than the rest of a lookup.
+/// A map by such numbers. Its hash is two multiplications, not the hash of
+/// the standard library, which costs more than the rest of a lookup.
 ///
-/// Whoever chooses the keys of a map without a keyed hash can make them
-/// collide. A peer chooses only what is looked up, not what is in the map,
-/// and a lookup is no longer than the keys that are in the map make it.
-pub(super) type Numbers<K, V> = HashMap<K, V, BuildHasherDefault<Folded>>;
+/// Another node may choose the TEIDs, as an SMF does for a UPF. The second
+/// factor is random, so that no TEIDs can be chosen that share one place in
+/// the map and make its lookups long.
+pub(super) type Numbers<K, V> = HashMap<K, V, Factor>;
 
-/// The numbers written so far, each multiplied by an odd constant, with the
-/// upper half of the product folded onto the lower one: the map reads both
-/// the lowest and the highest bits.
-#[derive(Default)]
-pub(super) struct Folded(u64);
+/// The random factor of a map, which is odd.
+#[derive(Clone)]
+pub(super) struct Factor(u64);
+
+impl Default for Factor {
+    fn default() -> Self {
+        Self(RandomState::new().hash_one(0) | 1)
+    }
+}
+
+impl BuildHasher for Factor {
+    type Hasher = Folded;
+
+    fn build_hasher(&self) -> Folded {
+        Folded {
+            numbers: 0,
+            factor: self.0,
+        }
+    }
+}
+
+/// The numbers of a key, side by side: two of 32 bits stay apart.
+pub(super) struct Folded {
+    numbers: u64,
+    factor: u64,
+}
+
+/// The product of the two, its upper half folded onto the lower one: a map
+/// reads both the lowest and the highest bits of a hash.
+fn folded(one: u64, other: u64) -> u64 {
+    let product = u128::from(one) * u128::from(other);
+    product as u64 ^ (product >> 64) as u64
+}
+
+/// The golden ratio, whose multiples spread evenly.
+const RATIO: u64 = 0x9e37_79b9_7f4a_7c15;
 
 impl Hasher for Folded {
     fn write(&mut self, octets: &[u8]) {
         for octet in octets {
-            self.write_u64(u64::from(*octet));
+            self.numbers = folded(self.numbers ^ u64::from(*octet), RATIO);
         }
     }
 
@@ -34,19 +65,19 @@ impl Hasher for Folded {
     }
 
     fn write_u64(&mut self, number: u64) {
-        // The golden ratio, whose multiples spread evenly.
-        let product = u128::from(self.0 ^ number) * 0x9e37_79b9_7f4a_7c15;
-        self.0 = product as u64 ^ (product >> 64) as u64;
+        self.numbers = self.numbers.rotate_left(32) ^ number;
     }
 
     fn finish(&self) -> u64 {
-        self.0
+        // The first multiplication breaks up numbers in a row, for which
+        // some of the random factors would do badly.
+        folded(folded(self.numbers, RATIO), self.factor)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::hash::{BuildHasher, Hash};
+    use std::hash::Hash;
 
     use super::*;
 
@@ -54,7 +85,7 @@ mod tests {
     /// has, by the lowest bits of their hash, and the number of values of
     /// its highest seven, which a map compares before the keys.
     fn spread<K: Hash>(keys: impl Iterator<Item = K>) -> (usize, usize) {
-        let hash = BuildHasherDefault::<Folded>::default();
+        let hash = Factor::default();
         let hashes: Vec<u64> = keys.map(|key| hash.hash_one(key)).collect();
         let places = (hashes.len() * 8 / 7).next_power_of_two();
         let mut held = vec![0; places];
@@ -84,14 +115,29 @@ mod tests {
         for endpoint in [0usize, 1, 7] {
             for step in [1u32, 2, 3, 256, 0x1000, 0x1_0000, 0x10_0000] {
                 let (most, tags) = spread((0..4096).map(|n| (endpoint, n * step)));
-                assert!(most <= 8, "{most} by steps of {step:#x}");
+                assert!(most <= 12, "{most} by steps of {step:#x}");
                 assert!(tags > 100, "{tags} by steps of {step:#x}");
             }
             let (most, tags) = spread(random.iter().map(|teid| (endpoint, *teid)));
-            assert!(most <= 8 && tags > 100, "{most}, {tags}");
+            assert!(most <= 12 && tags > 100, "{most}, {tags}");
         }
         let (most, tags) = spread(0u32..4096);
-        assert!(most <= 8 && tags > 100, "{most}, {tags}");
+        assert!(most <= 12 && tags > 100, "{most}, {tags}");
+    }
+
+    /// TEIDs that all share one place of a map whose hash has no random
+    /// factor, which a node could choose, spread over a map as any others.
+    #[test]
+    fn chosen_teids_spread_over_a_map() {
+        let places = 4096;
+        let chosen: Vec<u32> = (0..u32::MAX)
+            .filter(|teid| folded(u64::from(*teid), RATIO) & (places - 1) == 0)
+            .take(2000)
+            .collect();
+        for _ in 0..100 {
+            let (most, tags) = spread(chosen.iter().map(|teid| (0usize, *teid)));
+            assert!(most <= 12 && tags > 100, "{most}, {tags}");
+        }
     }
 
     /// A map by numbers does what one of the standard library's hash does,
