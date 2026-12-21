@@ -173,7 +173,7 @@ fn attach(
 
 [`examples/fast_path.rs`](examples/fast_path.rs) is the whole program. The
 [`tun`](https://docs.rs/oxirush-gtp-u/latest/oxirush_gtp_u/tun/) module describes VRFs, IPv6
-and Ethernet sessions. [TUNING.md](TUNING.md) lists host settings for a higher packet rate.
+and Ethernet sessions. [TUNING.md](TUNING.md) lists host settings for higher rates.
 
 ## Run a program through a tunnel
 
@@ -348,14 +348,12 @@ arrives.
 
 - It has no control plane (NGAP, S1AP, PFCP), and no GTP′, GTPv0 or GTPv2.
 - GTP-U has no authentication. Anyone who reaches the port can send packets into a tunnel.
-- The test UPF has no QoS or charging, and its TUN is IPv4 only.
 - The fast path needs IPv4 and port 2152 for the endpoint and its peers. UEs can use IPv6.
 
 ## Performance
 
 Each cell has millions of packets per second, Gbit/s, and the factor against
-[go-gtp](https://github.com/wmnsk/go-gtp) v0.8.12. Userspace is `Endpoint::attach_tun`, and
-eBPF is `FastPath`.
+[go-gtp](https://github.com/wmnsk/go-gtp) v0.8.12.
 
 | Packets of 64 octets | eBPF | Userspace | go-gtp |
 |---|---|---|---|
@@ -383,7 +381,6 @@ ends run on one machine.
 | Codec, a G-PDU of 1,400 octets | This crate | go-gtp | Factor |
 |---|---|---|---|
 | Encode, with a PDU Session Container | … | … | … |
-| Encode the header in front of the payload | … | none | |
 | Decode, with a PDU Session Container | … | … | … |
 | Round trip between two endpoints, over loopback | … | … | … |
 
@@ -394,8 +391,8 @@ Between two hosts, with all G-PDUs from one peer:
 | eBPF | … | … | … |
 | go-gtp | … | … | … |
 
-Medians on a KVM guest (Intel Xeon E5-2680 v4), with Linux 7.0, Rust 1.100.0 and Go
-1.27.5. [`benches/README.md`](benches/README.md) has more results and commands.
+Medians on a KVM guest (Intel Xeon E5-2680 v4). [`benches/README.md`](benches/README.md)
+has the versions, more results and the commands.
 
 ## Contributing
 
