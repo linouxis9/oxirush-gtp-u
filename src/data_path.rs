@@ -2040,8 +2040,14 @@ fn send(
                     };
                     let left = left.as_millis().max(1) as libc::c_int;
                     // SAFETY: one pollfd, which the call writes.
-                    if unsafe { libc::poll(&raw mut ready, 1, left) } == 0 {
+                    let polled = unsafe { libc::poll(&raw mut ready, 1, left) };
+                    if polled == 0 {
                         waits.stalled.push(socket);
+                    } else if polled < 0
+                        && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+                    {
+                        // A signal of the program: it waits for what is left.
+                        waited = false;
                     }
                     continue;
                 }
@@ -3191,6 +3197,79 @@ mod tests {
                 assert!(took < Duration::from_secs(1), "{took:?}");
                 assert_eq!(waits.stalled, [socket.as_raw_fd()]);
             }
+        });
+    }
+
+    /// A signal that comes while a send waits for room loses no G-PDU: the
+    /// threads block none of the program's signals.
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN"]
+    fn a_signal_during_a_wait_loses_no_g_pdu() {
+        extern "C" fn nothing(_: libc::c_int) {}
+        crate::bounded(|| {
+            namespace(
+                "link add d0 type dummy
+                 addr add 10.98.0.1/24 dev d0
+                 link set d0 up",
+            );
+            // A queue that takes about 1 ms for each G-PDU.
+            let output = std::process::Command::new("tc")
+                .args("qdisc add dev d0 root tbf rate 8mbit burst 1600 limit 1000000".split(' '))
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let socket = std::net::UdpSocket::bind("10.98.0.1:2152").unwrap();
+            socket.set_nonblocking(true).unwrap();
+            reuse::set_int(&socket, libc::SOL_SOCKET, libc::SO_SNDBUF, 4096).unwrap();
+            // SAFETY: a handler that does nothing, for a signal that no other
+            // test uses.
+            unsafe {
+                libc::signal(
+                    libc::SIGUSR2,
+                    nothing as extern "C" fn(libc::c_int) as usize,
+                )
+            };
+            // SAFETY: a call without an argument.
+            let sender = unsafe { libc::pthread_self() };
+            let sent = std::sync::atomic::AtomicBool::new(false);
+            let (went, lost) = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while !sent.load(Ordering::Relaxed) {
+                        // SAFETY: the scope ends after this thread, in the
+                        // thread that gets the signal.
+                        unsafe { libc::pthread_kill(sender, libc::SIGUSR2) };
+                        std::thread::sleep(Duration::from_micros(100));
+                    }
+                });
+                let cut = vec![0x30; 32 * 1000];
+                let messages: Vec<Message> = (0..32)
+                    .map(|index| Message {
+                        room: None,
+                        start: index * 1000,
+                        length: 1000,
+                        segment: 0,
+                        count: 1,
+                        ecn: 0,
+                        to: "10.98.0.2:2152".parse().unwrap(),
+                    })
+                    .collect();
+                let mut waits = Waits {
+                    until: Some(std::time::Instant::now() + Duration::from_secs(10)),
+                    ..Waits::default()
+                };
+                let buffers = &mut SendBuffers::default();
+                let result = send(
+                    socket.as_raw_fd(),
+                    &[],
+                    &cut,
+                    &messages,
+                    buffers,
+                    &mut waits,
+                );
+                sent.store(true, Ordering::Relaxed);
+                result
+            });
+            assert_eq!((went, lost), (32, 0));
         });
     }
 
