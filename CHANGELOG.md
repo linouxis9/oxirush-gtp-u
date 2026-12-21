@@ -87,6 +87,7 @@ Test UPF:
 - `ip::checksum` is faster: 480 instructions for 1,400 octets, before 3,300.
 - `FastPath::add_tun` returns before the uplink program is attached. `FastPath::attached` waits for it.
 - The fast path merges the TCP segments of the downlink before the TUN (GRO).
+- The UDP uplink of the fast path is about 13 % faster, with 1,000 TUNs. While the programs carry the uplink of a TUN, its checksum and segmentation offloads are off, as `ethtool -k` shows. Before Linux 6.11, they stay on.
 - Closed TUNs and VRFs are removed in the background, in batches.
 - A TUN has no qdisc, which saves about 68 KiB of memory for each.
 - The uplink of the fast path stays as fast with thousands of TUNs.

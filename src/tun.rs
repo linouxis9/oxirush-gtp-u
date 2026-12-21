@@ -103,7 +103,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use tokio::sync::watch;
 
-mod device;
+pub(crate) mod device;
 mod error;
 mod retire;
 mod routing;
@@ -400,49 +400,46 @@ impl Versions {
     }
 }
 
-// The TUNs of this process that do not carry all IP versions, by the cookie of
-// their network namespace and their index. The fast path only knows the index.
+// The IP versions of each TUN of this process, by the cookie of its network
+// namespace and its index. The fast path only knows the index.
 #[cfg(fast_path)]
-static LIMITED: std::sync::Mutex<std::collections::BTreeMap<(u64, u32), Versions>> =
+static MADE: std::sync::Mutex<std::collections::BTreeMap<(u64, u32), Versions>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+// `None` for a TUN of another program.
 #[cfg(fast_path)]
-pub(crate) fn versions_of(namespace: u64, index: u32) -> Versions {
-    let limited = crate::path::lock(&LIMITED);
-    (limited.get(&(namespace, index)).copied()).unwrap_or(Versions::ALL)
+pub(crate) fn versions_of(namespace: u64, index: u32) -> Option<Versions> {
+    (crate::path::lock(&MADE).get(&(namespace, index))).copied()
 }
 
-// Removes the entry of a TUN in [`LIMITED`] when it is dropped.
+// Removes the entry of a TUN in [`MADE`] when it is dropped.
 #[cfg(fast_path)]
-struct Limited(Option<(u64, u32)>);
+struct Made(Option<(u64, u32)>);
 
 #[cfg(fast_path)]
-impl Limited {
+impl Made {
     // Linux before 5.14 has no such cookie, and no fast path.
     fn new(netlink: &Netlink, index: u32, versions: Versions) -> Self {
-        let key = (versions != Versions::ALL)
-            .then(|| netlink.namespace().ok())
-            .flatten()
-            .map(|namespace| (namespace, index));
+        let key = (netlink.namespace().ok()).map(|namespace| (namespace, index));
         if let Some(key) = key {
-            crate::path::lock(&LIMITED).insert(key, versions);
+            crate::path::lock(&MADE).insert(key, versions);
         }
         Self(key)
     }
 }
 
 #[cfg(fast_path)]
-impl Drop for Limited {
+impl Drop for Made {
     fn drop(&mut self) {
         if let Some(key) = self.0 {
-            crate::path::lock(&LIMITED).remove(&key);
+            crate::path::lock(&MADE).remove(&key);
         }
     }
 }
 
 struct Inner {
     #[cfg(fast_path)]
-    _limited: Limited,
+    _made: Made,
     routing: RoutingLease,
     device: TunDevice,
     index: u32,
@@ -528,12 +525,12 @@ impl TunPort {
         }
         let versions = Versions::of(&config.routing);
         #[cfg(fast_path)]
-        let limited = Limited::new(&netlink, index, versions);
+        let made = Made::new(&netlink, index, versions);
         let routing = RoutingLease::create(config, netlink, index, device.fd())?;
         Ok(Self {
             inner: Arc::new(Inner {
                 #[cfg(fast_path)]
-                _limited: limited,
+                _made: made,
                 routing,
                 device,
                 index,
@@ -562,8 +559,8 @@ impl TunPort {
     /// for this TUN.
     ///
     /// This is so for the TUN of a [`DataPath`](crate::data_path::DataPath) on
-    /// Linux 6.2 or later. If Linux drops such a packet, its counters show one
-    /// drop for all the datagrams.
+    /// Linux 6.2 or later, except while a `FastPath` carries its uplink. If Linux
+    /// drops such a packet, its counters show one drop for all the datagrams.
     pub fn takes_joined_udp(&self) -> bool {
         self.offloads() == Some(true)
     }

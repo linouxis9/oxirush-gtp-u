@@ -21,7 +21,7 @@ CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="unshare --user --map-root-user --n
   cargo test --features tun --test tun_linux --test tun_cleanup --test tun_ipv6 \
   -- --ignored
 
-# Data path and fast path, as root, on Linux 6.6 or later
+# Data path and fast path, as root, on Linux 6.11 or later
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo \
   cargo test --features ebpf --lib --test attach_tun_linux \
   --test attach_tun_process_linux --test data_path_linux --test ebpf_linux \

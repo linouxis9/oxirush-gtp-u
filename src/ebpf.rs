@@ -95,6 +95,13 @@
 //! The programs send G-PDUs with a UDP checksum of 0, and do not check the UDP
 //! checksum of the G-PDUs that they receive.
 //!
+//! While the programs carry the uplink of a TUN that this process created, the
+//! checksum and segmentation offloads of the TUN are off, as `ethtool -k` shows.
+//! This makes the uplink of UDP faster. When the shortcut ends, they are on
+//! again. Offloads that you turned off stay off. Each change waits until no TUN
+//! was added or removed for 100 ms. Before Linux 6.11, the offloads stay on,
+//! because an application cannot use `UDP_SEGMENT` without them.
+//!
 //! [TUNING.md](https://github.com/linouxis9/oxirush-gtp-u/blob/master/TUNING.md)
 //! lists the host settings that make the fast path faster.
 //!
@@ -130,6 +137,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -151,11 +159,13 @@ use crate::tun::{Versions, rps, versions_of};
 mod bound;
 pub use bound::BoundSockets;
 mod layout;
+mod offloads;
 use layout::{
     Carried, DISCARD, DOWNLINK_PACKETS, DownlinkKey, Entry, FILTERS, FRAMES, FrameFilters,
     NO_CONTAINER, NO_IPV4, NO_IPV6, STATE_NUMBERS, TUNNELS, Target, TunState, UPLINK_DISCARDS,
     UPLINK_DROPS, UPLINK_OVERSIZED, UPLINK_PACKETS,
 };
+use offloads::Offloads;
 
 // Built from `ebpf/programs.rs` by `ebpf/build.sh`.
 static OBJECT: &[u8] = aya::include_bytes_aligned!("ebpf/gtpu.o");
@@ -226,9 +236,8 @@ struct Inner {
     stop: Arc<AtomicBool>,
     // The error that ended this thread, if any.
     mtus: Arc<Mutex<Option<(io::ErrorKind, String)>>>,
-    // TUNs for the attaching thread, in order, each with the number of its
-    // `add_tun`.
-    uplinks: std::sync::mpsc::Sender<(u32, u64)>,
+    // For the thread of `follow_tuns`.
+    tasks: std::sync::mpsc::Sender<Task>,
     uplink_attach_failures: AtomicU64,
     // Signals each change of `Tun::uplink`, and each TUN that goes.
     changed: tokio::sync::Notify,
@@ -245,6 +254,14 @@ impl Drop for Inner {
             state.end_shortcut(tun);
         }
     }
+}
+
+// For the thread of `follow_tuns`.
+enum Task {
+    // Attach the uplink program of this TUN, with the number of its `add_tun`.
+    Attach(u32, u64),
+    // Look at the offload of this TUN: it has a first shortcut now, or none.
+    Offload(u32),
 }
 
 // The bits of a state number, without those of its TUN.
@@ -278,6 +295,8 @@ struct Shortcuts {
     retired: Vec<u32>,
     // Wakes `reclaim`.
     retiring: Arc<std::sync::Condvar>,
+    // For the tasks of the offloads. `None` if they stay on.
+    offloads: Option<std::sync::mpsc::Sender<Task>>,
 }
 
 // The state of a TUN, and its number in `STATES`.
@@ -386,6 +405,8 @@ impl Shortcuts {
         let result = self.publish(tun, mark, number, &state, ethernet.as_deref(), &keys);
         if result.is_err() {
             self.remove(tun);
+        } else if former.is_none() {
+            self.look_at_offload(tun);
         }
         result
     }
@@ -425,6 +446,7 @@ impl Shortcuts {
         let Some(resolved) = self.tuns.remove(&tun) else {
             return;
         };
+        self.look_at_offload(tun);
         let _ = self.uplinks.remove(&resolved.mark(tun));
         for key in resolved.keys() {
             if self.owners.get(&key) == Some(&tun) {
@@ -450,6 +472,12 @@ impl Shortcuts {
                     self.n3s.remove(&tunnel.n3);
                 }
             }
+        }
+    }
+
+    fn look_at_offload(&self, tun: u32) {
+        if let Some(tasks) = &self.offloads {
+            let _ = tasks.send(Task::Offload(tun));
         }
     }
 
@@ -623,6 +651,8 @@ struct Tun {
     // Whether this is a TAP.
     frames: bool,
     versions: Versions,
+    // Whether this process made it.
+    made_here: bool,
 }
 
 impl Tun {
@@ -835,6 +865,8 @@ impl FastPath {
         attach(&mut ebpf, "deliver", &near)?;
         // Last, because the next `load` removes a stage that is up without its
         // program.
+        stage.netlink.set_up(index)?;
+        let offloads = offloads::segments_without_offload(&near);
         stage.set_up(far_index)?;
         let mut map = |name| {
             ebpf.take_map(name)
@@ -844,6 +876,7 @@ impl FastPath {
         let (states, stats) = (map("STATES")?, map("STATS")?);
         let frame_filters = map("FRAME_FILTERS")?;
         let retiring = Arc::new(std::sync::Condvar::new());
+        let (tasks, to_do) = std::sync::mpsc::channel();
         let shortcuts = Arc::new(Mutex::new(Shortcuts {
             uplinks: Map::try_from(uplinks).map_err(io::Error::other)?,
             downlinks: Map::try_from(downlinks).map_err(io::Error::other)?,
@@ -856,6 +889,7 @@ impl FastPath {
             next: 0,
             retired: Vec::new(),
             retiring: retiring.clone(),
+            offloads: offloads.then(|| tasks.clone()),
         }));
         let stop = Arc::new(AtomicBool::new(false));
         {
@@ -893,20 +927,19 @@ impl FastPath {
             _from_the_start: from_the_start,
             stage,
         };
-        let (uplinks, to_attach) = std::sync::mpsc::channel();
         let inner = Arc::new(Inner {
             programs: Mutex::new(ebpf),
             state: Mutex::new(state),
             stop,
             mtus,
-            uplinks,
+            tasks,
             uplink_attach_failures: AtomicU64::new(0),
             changed: tokio::sync::Notify::new(),
         });
-        let attaching = Arc::downgrade(&inner);
+        let following = Arc::downgrade(&inner);
         std::thread::Builder::new()
             .name("gtp-u fast path TUNs".into())
-            .spawn(move || attach_uplinks(&attaching, &to_attach))?;
+            .spawn(move || follow_tuns(&following, &to_do))?;
         Ok(Self { inner })
     }
 
@@ -976,7 +1009,7 @@ impl FastPath {
                 return Ok(());
             }
             let namespace = state.stage.netlink.namespace();
-            let versions = namespace.map_or(Versions::ALL, |space| versions_of(space, tun));
+            let versions = (namespace.ok()).and_then(|space| versions_of(space, tun));
             state.added += 1;
             state.waiting += 1;
             let added = state.added;
@@ -986,13 +1019,14 @@ impl FastPath {
                     uplink: UplinkProgram::Waiting,
                     added,
                     frames,
-                    versions,
+                    versions: versions.unwrap_or(Versions::ALL),
+                    made_here: versions.is_some(),
                 },
             );
             (state.spreads, added)
         };
         // The thread only ends with the last clone.
-        let _ = self.inner.uplinks.send((tun, added));
+        let _ = self.inner.tasks.send(Task::Attach(tun, added));
         if spreads && let Err(error) = rps::spread(&name, tun) {
             tracing::warn!("TUN {name} does not spread the downlink over the CPUs: {error}");
         }
@@ -1307,6 +1341,14 @@ impl State {
     fn end_shortcut(&mut self, tun: u32) {
         lock(&self.shortcuts).remove(tun);
     }
+
+    // Whether the programs carry the uplink of this TUN, and it goes with this
+    // process. Another TUN would keep the change if this process were killed.
+    fn takes_offload(&self, tun: u32) -> bool {
+        (self.tuns.get(&tun))
+            .is_some_and(|tun| tun.made_here && matches!(tun.uplink, UplinkProgram::On { .. }))
+            && lock(&self.shortcuts).tuns.contains_key(&tun)
+    }
 }
 
 fn target_of(target: shortcut::Target) -> Target {
@@ -1516,57 +1558,98 @@ fn program<'a>(ebpf: &'a mut Ebpf, name: &str) -> io::Result<&'a mut SchedClassi
         .map_err(io::Error::other)
 }
 
-// The attaching thread: attaches `uplink` to each waiting TUN in order, until
-// the fast path is dropped. One thread is enough: each attach holds RTNL for a
-// grace period.
-fn attach_uplinks(inner: &Weak<Inner>, to_attach: &std::sync::mpsc::Receiver<(u32, u64)>) {
-    while let Ok((tun, added)) = to_attach.recv() {
+// Attaches the uplink programs and sets the offloads of the TUNs, until the fast
+// path is dropped. One thread is enough: each of these calls holds the RTNL lock,
+// and an attach holds it for a grace period.
+//
+// The offloads wait until no TUN came or went for `QUIET`: the calls would make
+// the set-up of the next TUNs slower, which needs the same lock.
+fn follow_tuns(inner: &Weak<Inner>, tasks: &std::sync::mpsc::Receiver<Task>) {
+    const QUIET: Duration = Duration::from_millis(100);
+    let mut offloads = Offloads::default();
+    let mut waiting = BTreeSet::new();
+    let mut quiet = QUIET;
+    loop {
+        let task = if waiting.is_empty() {
+            tasks.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        } else {
+            tasks.recv_timeout(quiet)
+        };
         let Some(inner) = inner.upgrade() else {
             return;
         };
-        let mut programs = lock(&inner.programs);
-        // `remove_tun` can remove the TUN meanwhile, and `add_tun` can add another
-        // one with the same index.
-        let waits = |state: &State| {
-            (state.tuns.get(&tun))
-                .filter(|tun| tun.added == added && matches!(tun.uplink, UplinkProgram::Waiting))
-                .map(Tun::program)
-        };
-        let Some(name) = waits(&lock(&inner.state)) else {
-            continue;
-        };
-        let attached = attach_uplink(&mut programs, name, tun);
-        let mut state = lock(&inner.state);
-        let waited = waits(&state).is_some();
-        if waited {
-            state.waiting -= 1;
+        match task {
+            Ok(task) => {
+                quiet = QUIET;
+                let tun = match task {
+                    Task::Attach(tun, added) => {
+                        attach_uplink_of(&inner, tun, added);
+                        tun
+                    }
+                    Task::Offload(tun) => tun,
+                };
+                waiting.insert(tun);
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                quiet = Duration::ZERO;
+                let Some(tun) = waiting.pop_first() else {
+                    continue;
+                };
+                let state = lock(&inner.state);
+                if lock(&state.shortcuts).offloads.is_some() {
+                    let takes = state.takes_offload(tun);
+                    drop(state);
+                    offloads.follow(tun, takes);
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
         }
-        match attached {
-            Ok(link) if waited => {
-                if let Some(entry) = state.tuns.get_mut(&tun) {
-                    entry.uplink = UplinkProgram::On { _link: link };
-                }
-            }
-            // The program of a TUN that went meanwhile.
-            Ok(link) => {
-                drop(state);
-                drop(link);
-            }
-            Err(_) if !waited => {}
-            Err(error) => {
-                if inner.uplink_attach_failures.fetch_add(1, Ordering::Relaxed) == 0 {
-                    tracing::warn!(
-                        "the uplink of TUN {tun} stays in userspace, further failures are only counted: \
-                         {error}"
-                    );
-                }
-                if let Some(entry) = state.tuns.get_mut(&tun) {
-                    entry.uplink = UplinkProgram::Failed(error.kind(), error.to_string());
-                }
-            }
-        }
-        inner.changed.notify_waiters();
     }
+}
+
+fn attach_uplink_of(inner: &Inner, tun: u32, added: u64) {
+    let mut programs = lock(&inner.programs);
+    // `remove_tun` can remove the TUN meanwhile, and `add_tun` can add another one
+    // with the same index.
+    let waits = |state: &State| {
+        (state.tuns.get(&tun))
+            .filter(|tun| tun.added == added && matches!(tun.uplink, UplinkProgram::Waiting))
+            .map(Tun::program)
+    };
+    let Some(name) = waits(&lock(&inner.state)) else {
+        return;
+    };
+    let attached = attach_uplink(&mut programs, name, tun);
+    let mut state = lock(&inner.state);
+    let waited = waits(&state).is_some();
+    if waited {
+        state.waiting -= 1;
+    }
+    match attached {
+        Ok(link) if waited => {
+            if let Some(entry) = state.tuns.get_mut(&tun) {
+                entry.uplink = UplinkProgram::On { _link: link };
+            }
+        }
+        // The program of a TUN that went meanwhile.
+        Ok(link) => {
+            drop(state);
+            drop(link);
+        }
+        Err(_) if !waited => {}
+        Err(error) => {
+            if inner.uplink_attach_failures.fetch_add(1, Ordering::Relaxed) == 0 {
+                tracing::warn!(
+                    "the uplink of TUN {tun} stays in userspace, further failures are only counted: \
+                     {error}"
+                );
+            }
+            if let Some(entry) = state.tuns.get_mut(&tun) {
+                entry.uplink = UplinkProgram::Failed(error.kind(), error.to_string());
+            }
+        }
+    }
+    inner.changed.notify_waiters();
 }
 
 fn attach_uplink(ebpf: &mut Ebpf, name: &str, tun: u32) -> io::Result<Uplink> {
@@ -2022,6 +2105,119 @@ mod tests {
             while decap("n3") == 0 {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
+        });
+    }
+
+    #[test]
+    #[ignore = "needs root"]
+    fn the_offloads_of_a_tun_are_off_while_the_programs_carry_its_uplink() {
+        let _one = lock(&crate::data_path::SHARED);
+        crate::bounded(|| {
+            isolate();
+            let status = std::process::Command::new("ip")
+                .args(["link", "set", "lo", "up"])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let local: SocketAddr = "127.0.0.1:2152".parse().unwrap();
+            let remote = RemoteTunnel::new("127.0.0.8:2152".parse().unwrap(), 0x1001);
+            let _entered = runtime.enter();
+            let (gnb, _received) = runtime.block_on(crate::Endpoint::bind(local)).unwrap();
+            let tun = |name: &str, session: u8| {
+                let teid = gnb
+                    .install(1, session, remote, Some(9), Payload::Ip)
+                    .unwrap();
+                let routing = Routing::UePolicy {
+                    addresses: Addresses::ipv4(Ipv4Addr::new(198, 18, 0, session)),
+                    table: 29100 + u32::from(session),
+                    priority: 15100 + u32::from(session),
+                };
+                let config = crate::tun::TunConfig::new(name, routing);
+                let tun = gnb.attach_tun(1, session, config).unwrap();
+                (tun, Shortcut::one(local, teid, remote, Some(9)))
+            };
+            let ((first, one), (second, two)) = (tun("oxf1", 1), tun("oxf2", 2));
+            // Of the checksum offload and of those that Linux changes with it.
+            // They can change between two reads.
+            let all = |name: &str, on: bool| {
+                [
+                    "tx-checksum-ip-generic",
+                    "tx-tcp-segmentation",
+                    "tx-tcp6-segmentation",
+                    "tx-udp-segmentation",
+                ]
+                .iter()
+                .all(|feature| feature_on(name, feature).unwrap() == on)
+            };
+
+            let fast_path = FastPath::load().unwrap();
+            fast_path.add_tun(first).unwrap();
+            until("the uplink of oxf1 came on", || {
+                fast_path.stats().uplinks_waiting == 0
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(all("oxf1", true), "off without a shortcut");
+            // Before Linux 6.11, they stay on.
+            if lock(&lock(&fast_path.inner.state).shortcuts)
+                .offloads
+                .is_none()
+            {
+                fast_path.shortcut(first, &one).unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+                assert!(all("oxf1", true));
+                return;
+            }
+            for _ in 0..2 {
+                fast_path.shortcut(first, &one).unwrap();
+                until("off with a shortcut", || all("oxf1", false));
+                fast_path.end_shortcut(first);
+                until("on without the shortcut", || all("oxf1", true));
+            }
+            fast_path.shortcut(first, &one).unwrap();
+            until("off with a new shortcut", || all("oxf1", false));
+            fast_path.remove_tun(first);
+            until("on after remove_tun", || all("oxf1", true));
+            fast_path.add_tun(first).unwrap();
+            fast_path.shortcut(first, &one).unwrap();
+            until("off once the uplink is on", || all("oxf1", false));
+
+            // The second TUN takes the tunnel of the first.
+            fast_path.add_tun(second).unwrap();
+            fast_path.shortcut(second, &one).unwrap();
+            until("the two TUNs changed", || {
+                all("oxf1", true) && all("oxf2", false)
+            });
+
+            // The TUN of another program keeps its own.
+            let _other = crate::tun::device::TunDevice::create("oxf3", 1, true, false).unwrap();
+            let status = std::process::Command::new("ip")
+                .args(["link", "set", "oxf3", "up"])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let index = Netlink::new().unwrap().index_of("oxf3").unwrap();
+            fast_path.add_tun(index).unwrap();
+            until("the uplink of oxf3 came on", || {
+                fast_path.stats().uplinks_waiting == 0
+            });
+            fast_path.shortcut(index, &one).unwrap();
+            until("oxf2 has no shortcut", || all("oxf2", true));
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(all("oxf3", true), "changed the TUN of another program");
+            fast_path.shortcut(second, &one).unwrap();
+            until("off again", || all("oxf2", false));
+
+            // What the user turned off stays off.
+            ethtool("oxf1", &mut [ETHTOOL_STXCSUM, 0], "test").unwrap();
+            fast_path.shortcut(first, &two).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            drop(fast_path);
+            until("on after the drop", || all("oxf2", true));
+            assert!(all("oxf1", false), "turned on what the user turned off");
         });
     }
 

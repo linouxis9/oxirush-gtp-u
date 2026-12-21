@@ -7,7 +7,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 use tokio::io::{Interest, unix::AsyncFd};
 
-pub(super) struct TunDevice {
+pub(crate) struct TunDevice {
     io: AsyncFd<File>,
     // All queues but the first.
     queues: Vec<Arc<OwnedFd>>,
@@ -57,7 +57,7 @@ impl TunDevice {
     // With several queues, Linux gives each flow to one of them. With
     // `offloads`, each packet starts with a `virtio_net_hdr`, and Linux joins
     // TCP segments, and UDP datagrams from Linux 6.2 on, up to 64 KiB.
-    pub(super) fn create(name: &str, queues: usize, offloads: bool, tap: bool) -> io::Result<Self> {
+    pub(crate) fn create(name: &str, queues: usize, offloads: bool, tap: bool) -> io::Result<Self> {
         let flags = if tap { libc::IFF_TAP } else { libc::IFF_TUN };
         let flags = flags | if queues > 1 { libc::IFF_MULTI_QUEUE } else { 0 };
         let flags = flags | if offloads { libc::IFF_VNET_HDR } else { 0 };
