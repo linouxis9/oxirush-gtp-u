@@ -12,11 +12,13 @@ use core::ffi::c_void;
 use core::intrinsics::{AtomicOrdering, atomic_xadd};
 
 use aya_ebpf::Global;
-use aya_ebpf::bindings::{SO_BINDTOIFINDEX, SOL_SOCKET};
-use aya_ebpf::helpers::bpf_setsockopt;
-use aya_ebpf::macros::{cgroup_sock, cgroup_sock_addr, map};
-use aya_ebpf::maps::Array;
-use aya_ebpf::programs::{SockAddrContext, SockContext};
+use aya_ebpf::bindings::{
+    SO_BINDTOIFINDEX, SOL_SOCKET, TC_ACT_OK, TC_ACT_SHOT, TC_ACT_UNSPEC,
+};
+use aya_ebpf::helpers::{bpf_setsockopt, bpf_skb_change_head};
+use aya_ebpf::macros::{cgroup_sock, cgroup_sock_addr, classifier, map};
+use aya_ebpf::maps::{Array, CgroupArray};
+use aya_ebpf::programs::{SockAddrContext, SockContext, TcContext};
 
 // The interface index of the first device. Set by the loader.
 #[unsafe(no_mangle)]
@@ -33,6 +35,18 @@ static DEVICES: Array<u32> = Array::with_max_entries(1, 0);
 // Counts the sockets that took a turn.
 #[map]
 static TURN: Array<u64> = Array::with_max_entries(1, 0);
+
+// The tag of `BoundSockets::tagged`. Set by the loader.
+#[unsafe(no_mangle)]
+static TAG: Global<[u8; 4]> = Global::new([0; 4]);
+
+// The cgroup whose packets get the tag.
+#[map]
+static CGROUP: CgroupArray = CgroupArray::with_max_entries(1, 0);
+
+// Counts the packets that got no tag and were dropped.
+#[map]
+static UNTAGGED: Array<u64> = Array::with_max_entries(1, 0);
 
 const DNS: u16 = 53;
 
@@ -91,6 +105,27 @@ fn spread(ctx: &SockAddrContext) -> i32 {
         )
     };
     1
+}
+
+// Egress of a TUN. Puts the tag before the IP header of each packet of the
+// cgroup, and of the cgroups below it.
+#[classifier]
+pub fn tag(ctx: TcContext) -> i32 {
+    if ctx.skb_under_cgroup(&CGROUP, 0) != Ok(true) {
+        return TC_ACT_UNSPEC;
+    }
+    // SAFETY: a helper on this program's packet.
+    let room = unsafe { bpf_skb_change_head(ctx.skb.skb, 4, 0) } == 0;
+    if room && ctx.store(0, &TAG.load(), 0).is_ok() {
+        // Ends the chain. For Linux the packet is still IP, and `uplink` would
+        // carry it with the tag.
+        return TC_ACT_OK as i32;
+    }
+    if let Some(count) = UNTAGGED.get_ptr_mut(0) {
+        // SAFETY: the map's value, which the CPUs share, added to at once.
+        unsafe { atomic_xadd::<u64, u64, { AtomicOrdering::SeqCst }>(count, 1) };
+    }
+    TC_ACT_SHOT as i32
 }
 
 #[panic_handler]

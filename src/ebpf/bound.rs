@@ -3,17 +3,18 @@
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use aya::EbpfLoader;
-use aya::maps::Array;
-use aya::programs::{CgroupSock, CgroupSockAddr, ProgramFd};
+use aya::maps::{Array, CgroupArray, MapData};
+use aya::programs::{CgroupSock, CgroupSockAddr, ProgramFd, SchedClassifier};
+use aya::{Ebpf, EbpfLoader};
 
-use super::{CAP_BPF, CAP_NET_ADMIN, Rights, bpf, loading};
+use super::{BPF_LINK_CREATE, BPF_TCX_EGRESS, CAP_BPF, CAP_NET_ADMIN, Rights, bpf, loading};
+use crate::tun::TAG;
 
 // Built from `src/ebpf/sockets.rs`.
 static OBJECT: &[u8] = aya::include_bytes_aligned!("sockets.o");
@@ -55,6 +56,14 @@ static OBJECT: &[u8] = aya::include_bytes_aligned!("sockets.o");
 pub struct BoundSockets {
     cgroup: PathBuf,
     procs: File,
+    tag: Option<Tag>,
+}
+
+// The program that tags the packets of the cgroup.
+struct Tag {
+    // The program leaves the TUN when all copies of this are closed.
+    link: OwnedFd,
+    untagged: Array<MapData, u64>,
 }
 
 // The names of the cgroups: this, the process ID, `-` and a number.
@@ -85,7 +94,89 @@ impl BoundSockets {
     ///   cgroup of a `BoundSockets`.
     /// - Any other error of Linux.
     pub fn new(device: u32) -> io::Result<Self> {
-        Self::make(&[device])
+        Self::make(&[device], None)
+    }
+
+    /// Creates a cgroup that binds its sockets to a TUN, and marks the packets
+    /// that they send.
+    ///
+    /// [`TunPort::recv`](crate::tun::TunPort::recv) returns such a packet with
+    /// the four octets of `tag` before its IP header. So the program that reads
+    /// the TUN can tell the packets of this cgroup from those of others, and
+    /// handle them in another way. The fast paths leave these packets to
+    /// `recv`.
+    ///
+    /// The first octet of `tag` must be less than 16. No IP packet begins with
+    /// such an octet. The others are yours.
+    ///
+    /// `tun` is the interface index of a TUN that you read, from
+    /// [`TunPort::create`](crate::tun::TunPort::create),
+    /// [`DataPath::create_tun`](crate::data_path::DataPath::create_tun) or
+    /// [`FastPath::add_tun`](crate::ebpf::FastPath::add_tun). It cannot be a TAP
+    /// or a VRF.
+    ///
+    /// These packets have no tag:
+    ///
+    /// - Packets that Linux sends itself, such as ICMP errors, and the last
+    ///   acknowledgments of a closed TCP connection.
+    /// - Packets of a process that you added to the cgroup by its ID, after the
+    ///   value is dropped.
+    /// - Packets of a process that closed the descriptors that it inherited,
+    ///   after the value is dropped.
+    ///
+    /// It needs Linux 6.6.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidInput`](io::ErrorKind::InvalidInput) if the first octet
+    /// of `tag` is 16 or more, and the errors of [`new`](Self::new).
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::process::Command;
+    /// use oxirush_gtp_u::ebpf::BoundSockets;
+    /// use oxirush_gtp_u::tun::TunPort;
+    ///
+    /// # async fn run(tun: TunPort) -> std::io::Result<()> {
+    /// const TAG: [u8; 4] = [0, 0, 0, 7];
+    /// let bound = BoundSockets::tagged(tun.index(), TAG)?;
+    /// let mut ping = Command::new("ping");
+    /// ping.args(["-c", "1", "192.0.2.1"]);
+    /// let mut ping = bound.enter(&mut ping).spawn()?;
+    ///
+    /// let mut buffer = vec![0; 65535];
+    /// let length = tun.recv(&mut buffer).await?;
+    /// match buffer[..length].strip_prefix(&TAG) {
+    ///     Some(packet) => println!("{} octets from ping", packet.len()),
+    ///     None => println!("{length} octets from another program"),
+    /// }
+    /// # ping.wait()?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn tagged(tun: u32, tag: [u8; TAG]) -> io::Result<Self> {
+        if tag[0] >= 16 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "invalid first octet of the tag: {}, expected 0 to 15",
+                    tag[0]
+                ),
+            ));
+        }
+        Self::make(&[tun], Some(tag))
+    }
+
+    /// Returns how many packets were dropped because Linux had no room for the
+    /// tag of [`tagged`](Self::tagged).
+    ///
+    /// Linux has no room in a packet of more than about 16,000 octets. This
+    /// does not happen if the MTU of the TUN is lower.
+    pub fn untagged(&self) -> u64 {
+        (self.tag.as_ref())
+            .and_then(|tag| tag.untagged.get(&0, 0).ok())
+            .unwrap_or(0)
     }
 
     /// Creates a cgroup that spreads its connections over several devices.
@@ -132,10 +223,10 @@ impl BoundSockets {
                 "missing device: expected at least one",
             ));
         }
-        Self::make(devices)
+        Self::make(devices, None)
     }
 
-    fn make(devices: &[u32]) -> io::Result<Self> {
+    fn make(devices: &[u32], tag: Option<[u8; TAG]>) -> io::Result<Self> {
         static MADE: AtomicU32 = AtomicU32::new(0);
         RIGHTS.check("load the socket programs")?;
         let name = format!(
@@ -165,11 +256,16 @@ impl BoundSockets {
                 return Err(context(error, format_args!("open {}", cgroup.display())));
             }
         };
-        let bound = Self { cgroup, procs };
+        let mut bound = Self {
+            cgroup,
+            procs,
+            tag: None,
+        };
         let count = u32::try_from(devices.len()).map_err(io::Error::other)?;
         let mut ebpf = EbpfLoader::new()
             .override_global("DEVICE", &devices[0], true)
             .override_global("COUNT", &count, true)
+            .override_global("TAG", &tag.unwrap_or_default(), true)
             .map_max_entries("DEVICES", count)
             .load(OBJECT)
             .map_err(load)?;
@@ -213,6 +309,9 @@ impl BoundSockets {
                 attach(program.fd().map_err(load)?, kind)?;
             }
         }
+        if tag.is_some() {
+            bound.tag = Some(Tag::attach(&mut ebpf, &directory, devices[0])?);
+        }
         Ok(bound)
     }
 
@@ -229,10 +328,18 @@ impl BoundSockets {
     /// Spawn the command before you drop `self`.
     pub fn enter<'c>(&self, command: &'c mut Command) -> &'c mut Command {
         let procs = self.procs.as_raw_fd();
-        // SAFETY: the closure allocates nothing, and write(2) is safe to
-        // call between a fork and an exec.
+        let link = self.tag.as_ref().map(|tag| tag.link.as_raw_fd());
+        // SAFETY: the closure allocates nothing, and write(2) and fcntl(2) are
+        // safe to call between a fork and an exec.
         unsafe {
             command.pre_exec(move || {
+                // The program inherits the link: its packets have the tag also
+                // after `self`.
+                if let Some(link) = link
+                    && libc::fcntl(link, libc::F_SETFD, 0) != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
                 // `0` is the process that writes it.
                 match libc::write(procs, b"0".as_ptr().cast(), 1) {
                     1 => Ok(()),
@@ -240,6 +347,40 @@ impl BoundSockets {
                 }
             })
         }
+    }
+}
+
+impl Tag {
+    fn attach(ebpf: &mut Ebpf, cgroup: &File, tun: u32) -> io::Result<Self> {
+        let map = |name: &str| io::Error::other(format!("no eBPF map {name}"));
+        let mut cgroups: CgroupArray<_> = ebpf
+            .map_mut("CGROUP")
+            .ok_or_else(|| map("CGROUP"))?
+            .try_into()
+            .map_err(load)?;
+        cgroups.set(0, cgroup.as_raw_fd(), 0).map_err(load)?;
+        let untagged = ebpf
+            .take_map("UNTAGGED")
+            .ok_or_else(|| map("UNTAGGED"))?
+            .try_into()
+            .map_err(load)?;
+        let program: &mut SchedClassifier = ebpf
+            .program_mut("tag")
+            .ok_or_else(|| io::Error::other("no eBPF program tag"))?
+            .try_into()
+            .map_err(load)?;
+        program.load().map_err(load)?;
+        let program = program.fd().map_err(load)?.as_fd().as_raw_fd() as u32;
+        // Before all programs of the TUN.
+        const BPF_F_BEFORE: u32 = 1 << 3;
+        let link = bpf(
+            BPF_LINK_CREATE,
+            &[program, tun, BPF_TCX_EGRESS, BPF_F_BEFORE],
+        )
+        .map_err(|error| loading(&format!("attach tag to TUN {tun}"), &error, &RIGHTS))?;
+        // SAFETY: a descriptor that the system call just opened.
+        let link = unsafe { OwnedFd::from_raw_fd(link) };
+        Ok(Self { link, untagged })
     }
 }
 
@@ -339,6 +480,14 @@ mod tests {
     }
 
     #[test]
+    fn a_tag_cannot_begin_as_an_ip_packet() {
+        for first in [16, 0x45, 0x60] {
+            let refused = BoundSockets::tagged(1, [first, 0, 0, 1]).err().unwrap();
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{refused}");
+        }
+    }
+
+    #[test]
     fn the_embedded_object_holds_what_the_loader_names() {
         // An ELF object for the eBPF machine (247), little-endian.
         assert_eq!(&OBJECT[..4], b"\x7fELF");
@@ -352,6 +501,10 @@ mod tests {
             "COUNT",
             "DEVICES",
             "TURN",
+            "tag",
+            "TAG",
+            "CGROUP",
+            "UNTAGGED",
         ] {
             let symbol = format!("\0{name}\0");
             assert!(

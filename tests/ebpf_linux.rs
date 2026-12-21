@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use aya::programs::{SchedClassifier, TcAttachType};
+use oxirush_gtp_u::data_path::DataPath;
 use oxirush_gtp_u::ebpf::{BoundSockets, FastPath};
 use oxirush_gtp_u::filter::{Direction, FilterList, PacketFilter};
 use oxirush_gtp_u::icmp::{self, Icmpv6, Icmpv6Message, PrefixInformation, RouterAdvertisement};
@@ -3371,6 +3372,176 @@ fn a_bound_process_cannot_bind_sockets() {
         ])
         .env("IN_A_BOUND_CGROUP", "1");
     assert!(bound.enter(&mut command).status().unwrap().success());
+}
+
+const TAG: [u8; 4] = [0, 1, 5, 0];
+
+/// Sends `size` octets of `octet` in UDP from `UE` to `N6`, in a process of
+/// `bound`. With `segment`, Linux cuts them to datagrams of that size.
+fn send_in(bound: &BoundSockets, octet: u8, size: usize, segment: u16) {
+    let mut command = std::process::Command::new("true");
+    bound.enter(&mut command);
+    let datagram = vec![octet; size];
+    let source = std::net::SocketAddr::from((UE, 4000));
+    // SAFETY: `UdpSocket` allocates nothing, and _exit is safe to call
+    // between a fork and an exec.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut command, move || {
+            let socket = std::net::UdpSocket::bind(source)?;
+            let segment = libc::c_int::from(segment);
+            let set = libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_UDP,
+                libc::UDP_SEGMENT,
+                (&raw const segment).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            socket.send_to(&datagram, (N6, 9))?;
+            libc::_exit(if set == 0 { 0 } else { 1 })
+        });
+    }
+    assert!(command.status().unwrap().success());
+}
+
+/// The next UDP datagram from `UE` that `tun` returns, with its tag.
+async fn next_datagram(tun: &TunPort) -> (Vec<u8>, Vec<u8>) {
+    let mut buffer = vec![0; 65535];
+    timeout(SECOND, async {
+        loop {
+            let length = tun.recv(&mut buffer).await.unwrap();
+            let tagged = buffer[..length].strip_prefix(&TAG);
+            let (tag, packet) = match tagged {
+                Some(packet) => (TAG.to_vec(), packet),
+                None => (Vec::new(), &buffer[..length]),
+            };
+            if let Ok((source, _, payload)) = ip::parse_udp(packet)
+                && *source.ip() == UE
+            {
+                return (tag, payload.to_vec());
+            }
+        }
+    })
+    .await
+    .expect("no datagram")
+}
+
+/// The packets of a program in a tagged cgroup come to the TUN's reader with
+/// the tag before their IP header, on a plain TUN and past each fast path.
+/// The packets of other programs have no tag, and the fast paths carry them.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn the_packets_of_a_tagged_cgroup_come_to_the_reader_with_the_tag() {
+    isolate();
+    // The `/sys` of `isolate` hides the cgroups.
+    mount(Some(c"cgroup2"), c"/sys/fs/cgroup", Some(c"cgroup2"), 0);
+    let (gnb, _received) = Endpoint::bind("127.0.0.1:2152".parse().unwrap())
+        .await
+        .unwrap();
+    let peer = UdpSocket::bind("127.0.0.9:2152").await.unwrap();
+    let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x3001);
+    let teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
+    let one = Shortcut::one(gnb.local_addr().unwrap(), teid, remote, Some(9));
+    let config = || {
+        let routing = Routing::UePolicy {
+            addresses: Addresses::ipv4(UE),
+            table: 29100,
+            priority: 15100,
+        };
+        TunConfig::new("oxu1", routing).with_mtu(65535)
+    };
+    let fast_path = FastPath::load().unwrap();
+    let data_path = DataPath::new().unwrap();
+    data_path.add_endpoint(&gnb).unwrap();
+    for path in ["none", "programs", "threads"] {
+        let tun = match path {
+            "threads" => data_path.create_tun(config()).unwrap(),
+            _ => TunPort::create(config()).unwrap(),
+        };
+        // Before and after the program of the TUN, which comes on its own
+        // thread.
+        let first = BoundSockets::tagged(tun.index(), TAG).unwrap();
+        match path {
+            "programs" => {
+                add_tun(&fast_path, tun.index());
+                fast_path.shortcut(tun.index(), &one).unwrap();
+            }
+            "threads" => data_path.shortcut(tun.index(), &one).unwrap(),
+            _ => {}
+        }
+        let second = BoundSockets::tagged(tun.index(), TAG).unwrap();
+        for bound in [&first, &second] {
+            // One of normal size, then the most that Linux joins.
+            send_in(bound, 1, 100, 0);
+            assert_eq!(
+                next_datagram(&tun).await,
+                (TAG.to_vec(), vec![1; 100]),
+                "{path}"
+            );
+            send_in(bound, 2, 65_507, 1300);
+            for n in 0..51 {
+                let next = next_datagram(&tun).await;
+                let size = if n < 50 { 1300 } else { 507 };
+                assert_eq!(next, (TAG.to_vec(), vec![2; size]), "{path}");
+            }
+            assert_eq!(bound.untagged(), 0);
+            // Linux has no room for the tag of such a long packet.
+            send_in(bound, 3, 65_507, 0);
+            assert_eq!(bound.untagged(), 1);
+        }
+        assert!(peer.try_recv(&mut [0; 2048]).is_err(), "{path} carried one");
+
+        let other = UdpSocket::bind((UE, 4001)).await.unwrap();
+        other.send_to(&[3; 100], (N6, 9)).await.unwrap();
+        if path == "none" {
+            assert_eq!(next_datagram(&tun).await, (vec![], vec![3; 100]));
+        } else {
+            let mut datagram = vec![0; 2048];
+            let size = timeout(SECOND, peer.recv(&mut datagram)).await;
+            let packet = Packet::decode(&datagram[..size.expect(path).unwrap()]).unwrap();
+            let (.., payload) = ip::parse_udp(&packet.payload).unwrap();
+            assert_eq!(payload, [3; 100], "{path}");
+        }
+        drop((first, second));
+        if path == "none" {
+            detached("oxu1", TcAttachType::Egress);
+        }
+        tun.close().unwrap();
+        while exists("oxu1") {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+}
+
+/// The packets of a process have the tag after the `BoundSockets` is dropped,
+/// and the program leaves the TUN with the process.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn a_process_that_outlives_its_bound_sockets_keeps_the_tag() {
+    isolate();
+    // The `/sys` of `isolate` hides the cgroups.
+    mount(Some(c"cgroup2"), c"/sys/fs/cgroup", Some(c"cgroup2"), 0);
+    let routing = Routing::UePolicy {
+        addresses: Addresses::ipv4(UE),
+        table: 29100,
+        priority: 15100,
+    };
+    let tun = TunPort::create(TunConfig::new("oxu1", routing)).unwrap();
+    let bound = BoundSockets::tagged(tun.index(), TAG).unwrap();
+    let cgroup = bound.cgroup().to_owned();
+    // A program of its own, as descriptors close when it starts.
+    let mut command = std::process::Command::new("bash");
+    let send = format!("read; echo late > /dev/udp/{N6}/9");
+    command.args(["-c", &send]).stdin(Stdio::piped());
+    let mut process = bound.enter(&mut command).spawn().unwrap();
+    drop(bound);
+    process.stdin.take().unwrap().write_all(b"\n").unwrap();
+    assert_eq!(
+        next_datagram(&tun).await,
+        (TAG.to_vec(), b"late\n".to_vec())
+    );
+    assert!(process.wait().unwrap().success());
+    detached("oxu1", TcAttachType::Egress);
+    std::fs::remove_dir(cgroup).unwrap();
 }
 
 /// Whether socket `socket` is bound to device `name`.

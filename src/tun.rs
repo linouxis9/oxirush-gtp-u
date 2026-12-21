@@ -623,7 +623,7 @@ impl TunPort {
     /// A longer packet is cut to the length of `buffer`. 65,535 octets are
     /// always enough, and 1,500 are enough for a TUN with the default MTU. A
     /// TAP also needs 14 octets for the Ethernet header, and 4 for each VLAN
-    /// tag.
+    /// tag. A tag of `BoundSockets::tagged` needs 4.
     pub async fn recv(&self, buffer: &mut [u8]) -> io::Result<usize> {
         let Some(left) = &self.inner.left else {
             loop {

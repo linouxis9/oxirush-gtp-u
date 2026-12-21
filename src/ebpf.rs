@@ -671,14 +671,17 @@ enum UplinkProgram {
     Failed(io::ErrorKind, String),
 }
 
+// Attaches a program and returns its link.
+const BPF_LINK_CREATE: libc::c_long = 28;
+// The outgoing packets of a network interface.
+const BPF_TCX_EGRESS: u32 = 47;
+
 // The TCX link of a program on a TUN. The program leaves the TUN when this drops,
 // or when the process ends.
 struct Uplink(OwnedFd);
 
 impl Uplink {
     fn attach(program: &SchedClassifier, tun: u32) -> io::Result<Self> {
-        const BPF_LINK_CREATE: libc::c_long = 28;
-        const BPF_TCX_EGRESS: u32 = 47;
         let program = program.fd().map_err(io::Error::other)?;
         let program = program.as_fd().as_raw_fd() as u32;
         // The last number is for flags. Without one, the program comes last.
