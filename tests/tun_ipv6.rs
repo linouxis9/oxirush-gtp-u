@@ -227,7 +227,8 @@ async fn until(port: &TunPort, wait: Duration, wanted: impl Fn(&[u8]) -> bool) -
     packets
 }
 
-/// Wait until the TUN has `addresses`, in any order.
+/// Wait until the TUN has `addresses`, in any order. Linux takes about two
+/// seconds to check an address (DAD), and longer on a busy host.
 async fn wait_for(receiver: &mut watch::Receiver<Vec<Ipv6Addr>>, addresses: &[Ipv6Addr]) {
     let mut wanted = addresses.to_vec();
     wanted.sort();
@@ -236,7 +237,7 @@ async fn wait_for(receiver: &mut watch::Receiver<Vec<Ipv6Addr>>, addresses: &[Ip
         have.sort();
         have == wanted
     };
-    let waited = tokio::time::timeout(Duration::from_secs(3), receiver.wait_for(same))
+    let waited = tokio::time::timeout(Duration::from_secs(30), receiver.wait_for(same))
         .await
         .map(|have| have.map(|_| ()));
     assert!(
