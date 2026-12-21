@@ -10,6 +10,7 @@
 | `Packet::decode(&datagram)?`, kept after the datagram | `Packet::decode(&datagram)?.into_owned()` |
 | `Packet` or `Packet<Vec<u8>>` in a struct, a channel or a task | `OwnedPacket` |
 | `Packet<&[u8]>`, `&Packet<P>` | `Packet<'_>`, `&Packet<'_>` |
+| `ExtensionHeader`, `PduSessionContainer`, `UplinkPduSessionInformation` or `UnknownNewIes` in a struct or a function | `OwnedExtensionHeader`, `OwnedPduSessionContainer`, `OwnedUplinkPduSessionInformation`, `OwnedUnknownNewIes`, or the same name with `<'_>` |
 | `packet.payload` as a `Vec<u8>` | `packet.payload`, an `Octets`: a slice, `into_vec()`, `to_mut()` |
 | `content: vec![..]`, `PduSessionContainer::Other(vec![..])`, `UnknownNewIes { flags: vec![..], .. }` | `vec![..].into()` |
 | `packet.extension_headers = vec![..]` | `vec![..].into()` |
@@ -22,10 +23,12 @@
 | `endpoint.attach_tun(..)`, carried by the Tokio task of the endpoint | The same call, carried by threads. Without threads: `TunPort::create`, `Endpoint::send` and the receiver of `Endpoint::bind` |
 | `fast_path.shortcut(tun, local, teid, remote, qfi)` | `fast_path.shortcut(tun, &Shortcut::one(local.into(), teid, remote, qfi))` |
 | `Routing::UePolicy { address, .. }` | `Routing::UePolicy { addresses: Addresses::ipv4(address), .. }` |
-| `Routing::UeVrf { address, table, vrf_name }` | `Routing::UeVrf { vrf: Vrf::create(vrf_name, table)?, addresses: Addresses::ipv4(address), metric }` |
+| `Routing::UeVrf { address, table, vrf_name }` | `Routing::UeVrf { vrf: Vrf::create(vrf_name, table)?, addresses: Addresses::ipv4(address), metric }`. The session with the lowest `metric` is the default |
 | `echo.source`, `echo.destination`, each an `Ipv4Addr` | Each an `IpAddr` |
 
-`Endpoint::attach_tun` starts up to eight threads per process. A TUN then uses up to eight file descriptors, and the address of the endpoint gets `SO_REUSEPORT`. The [documentation](https://docs.rs/oxirush-gtp-u/latest/oxirush_gtp_u/struct.Endpoint.html#method.attach_tun) lists the packets that can be reordered.
+`Endpoint::attach_tun` starts up to eight threads per process. Each TUN, and each endpoint with a TUN, then uses up to eight file descriptors. The address of the endpoint gets `SO_REUSEPORT`.
+
+The uplink of a UDP flow can be reordered when an answer comes after a pause of more than 3 seconds. The [documentation](https://docs.rs/oxirush-gtp-u/latest/oxirush_gtp_u/struct.Endpoint.html#method.attach_tun) lists the other cases.
 
 The features `endpoint` and `tun` need tokio 1.39. On Linux, `endpoint` needs `libc`. The fast path also needs `CAP_PERFMON`.
 
@@ -53,7 +56,7 @@ Endpoint:
 
 TUN:
 
-- TUNs carry IPv6. Linux takes the address from the Router Advertisement of the network.
+- TUNs carry IPv6. With `Ipv6::InterfaceIdentifier`, Linux takes the address from the Router Advertisement of the network. With `Ipv6::Address`, you give it.
 - `Routing::UeEthernet` creates a TAP for an Ethernet session.
 - `tun::Vrf` is a VRF that the TUNs of a UE share.
 - `TunConfig::mtu` and `TunConfig::altname` set the MTU and an alternative name.
@@ -98,7 +101,7 @@ Test UPF:
 - The fast path no longer drops these uplink packets: those sent while a shortcut ends, packets longer than about 16 KiB, and packets in a VXLAN or GRE tunnel of the UE.
 - A caller that pings through the endpoint gets every fragment of a fragmented Echo Reply.
 - The fast path ignores frames for another host or for a VLAN.
-- The error of `TunPort` and `Vrf` no longer prints its cause twice in a report of the whole error chain.
+- The error of `TunPort` and `Vrf` no longer prints its cause twice in a report of the whole error chain. Its `source()` no longer has the error of Linux: `kind()` has the kind, and the text has the rest.
 - `rx-gro-list` on the network interface sent the whole downlink through userspace without a message. A warning now names the command that turns it off.
 - A TUN without IPv6 sends no MLD report on a host that forwards IPv6.
 
