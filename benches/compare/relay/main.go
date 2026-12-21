@@ -21,6 +21,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 	"unsafe"
 
 	"github.com/wmnsk/go-gtp/gtpv1"
@@ -67,6 +68,7 @@ func main() {
 	conn := gtpv1.NewUPlaneConn(local)
 	conn.DisableErrorIndication()
 	go func() { check(conn.ListenAndServe(context.Background())) }()
+	receiveBuffer(local.Port)
 
 	byTEID := make(map[uint32]*tunnel, len(tunnels))
 	for _, t := range tunnels {
@@ -78,6 +80,26 @@ func main() {
 	}
 	fmt.Println("ready")
 	select {}
+}
+
+// Give the socket on port the receive buffer that an endpoint of this crate
+// asks for, 8 MiB. go-gtp keeps Linux's default, which holds about 90 G-PDUs
+// of 1,400 octets, fewer than the generators send at once, and has no call for
+// it: the socket is found among the descriptors, once go-gtp has made it.
+func receiveBuffer(port int) {
+	for {
+		for fd := range 1 << 10 {
+			address, err := unix.Getsockname(fd)
+			if err != nil {
+				continue
+			}
+			if at, ok := address.(*unix.SockaddrInet4); ok && at.Port == port {
+				check(unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, 8<<20))
+				return
+			}
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 // What Linux sends to the device goes to the tunnel's peer.

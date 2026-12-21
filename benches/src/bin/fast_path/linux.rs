@@ -2179,6 +2179,22 @@ fn counters_json(values: &[u64; COUNTERS.len()]) -> String {
     format!("{{{}}}", members.join(","))
 }
 
+/// Wait until the path has delivered what the trial before left in its
+/// queues, which the next one would count as its own: those of 1,000 TUNs
+/// hold 500,000 packets.
+fn drained(delivered: impl Fn() -> u64) {
+    let mut before = delivered();
+    loop {
+        std::thread::sleep(Duration::from_millis(200));
+        let after = delivered();
+        // Linux may send a packet of its own meanwhile.
+        if after.wrapping_sub(before) < 10 {
+            return;
+        }
+        before = after;
+    }
+}
+
 /// What a trial reads before and after.
 struct Meter<'a> {
     args: &'a Args,
@@ -2235,6 +2251,7 @@ impl Meter<'_> {
             let far = self.far.as_deref().map_or([0; COUNTERS.len()], counters);
             (counters("/proc/thread-self/net"), far)
         };
+        drained(&delivered);
         let before = (delivered(), cpu_times(), softnet(), fast(), snmp());
         let at = Instant::now();
         let threads = start(rate, stop.clone());

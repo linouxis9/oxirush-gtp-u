@@ -157,6 +157,8 @@ The benchmark gives each of them a VRF, the UE's address and a default
 route, as the endpoint's have. go-gtp sends a G-PDU without a PDU Session
 Container, 8 octets shorter than the endpoint's. It reads a datagram into
 1,500 octets and drops a longer G-PDU: `--tcp` needs `--mtu 1400` with it.
+Its socket gets the receive buffer that an endpoint asks for, 8 MiB: Linux's
+default holds fewer G-PDUs of 1,400 octets than the generators send at once.
 
 ```sh
 (cd compare && CGO_ENABLED=0 go build -buildvcs=false -o ../target/relay ./relay)
@@ -273,7 +275,8 @@ to 17, one NUMA node of the machine below.
 The search and the CPU time take these options:
 
 - `--trial S` and `--iterations N`: the seconds of each trial of the
-  search, and the number of its bisections;
+  search, and the number of its bisections. A trial starts once the path has
+  delivered what the one before left in its queues;
 - `--trial-warmup S`: with two hosts, each trial first runs its rate for S
   seconds unmeasured, so that a fast path that changes what it does by the
   load (`steer`) is measured in its steady state;
