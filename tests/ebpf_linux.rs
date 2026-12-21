@@ -3788,14 +3788,15 @@ async fn a_tun_of_one_tunnel_needs_no_short_cut_of_the_endpoint() {
         .unwrap();
     decap_on("lo", 1);
 
-    // The address of the Router Advertisement.
+    // The rule for the prefix of the Router Advertisement. Linux shows the
+    // address earlier, and a packet sent then does not go into the TUN.
     let start = std::time::Instant::now();
     loop {
         let shown = std::process::Command::new("ip")
-            .args(["-6", "address", "show", "dev", "oxu1"])
+            .args(["-6", "rule"])
             .output()
             .unwrap();
-        if String::from_utf8_lossy(&shown.stdout).contains(&UE6.to_string()) {
+        if String::from_utf8_lossy(&shown.stdout).contains("15100:") {
             break;
         }
         assert!(start.elapsed() < 2 * SECOND, "no Router Advertisement");
