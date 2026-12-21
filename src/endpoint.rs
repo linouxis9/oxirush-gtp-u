@@ -302,6 +302,9 @@ struct Shared {
     /// The data path whose threads read the endpoint's address.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     joined: Arc<Mutex<Option<Joined>>>,
+    /// The runtime of `bind`, whose tasks the endpoint lives on.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    runtime: tokio::runtime::Handle,
     routes: Arc<RouteTable>,
     paths: Arc<Paths>,
     tap: Arc<Tap<LocalTunnel>>,
@@ -484,6 +487,8 @@ impl Endpoint {
             steering: Default::default(),
             #[cfg(all(target_os = "linux", feature = "tun"))]
             joined: Default::default(),
+            #[cfg(all(target_os = "linux", feature = "tun"))]
+            runtime: tokio::runtime::Handle::current(),
             routes,
             paths,
             tap,
@@ -1055,7 +1060,8 @@ impl Endpoint {
                 self.shared.joined.clone(),
                 self.shared.socket.clone(),
             );
-            joined.watch = Some(tokio::spawn(watch).abort_handle());
+            // The caller's runtime may end before the endpoint.
+            joined.watch = Some(self.shared.runtime.spawn(watch).abort_handle());
         }
         Ok(index)
     }

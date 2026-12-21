@@ -3883,6 +3883,36 @@ mod tests {
         });
     }
 
+    /// A thread that ends closes the TUNs, and the next `attach_tun` works,
+    /// also where the runtime that `attach_tun` was called on is gone.
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN"]
+    fn a_thread_ends_after_the_runtime_of_attach_tun() {
+        let _one = lock(&SHARED);
+        crate::bounded(|| {
+            namespace("link set lo up");
+            let home = runtime();
+            let bound = Endpoint::bind("127.0.0.1:0".parse().unwrap());
+            let (gnb, _received) = home.block_on(bound).unwrap();
+            let remote = RemoteTunnel::new("127.0.0.9:2152".parse().unwrap(), 0x3001);
+            for ran_id in [1, 2] {
+                gnb.install(ran_id, 1, remote, None, Payload::Ip).unwrap();
+            }
+            let other = runtime();
+            other.block_on(async { gnb.attach_tun(1, 1, ue_tun(1)).unwrap() });
+            drop(other);
+            process().unwrap().threads[0].send(Command::Fail);
+            home.block_on(async {
+                let stayed = stays(1).await;
+                let next = gnb.attach_tun(2, 1, ue_tun(2));
+                assert!(
+                    !stayed && next.is_ok(),
+                    "the TUN stayed open: {stayed}; the next one: {next:?}"
+                );
+            });
+        });
+    }
+
     /// The data path passes the outer ECN field down as the endpoint does
     /// (RFC 6040 §4.2): ECT(1) to an ECT(0) packet, CE to an ECN-capable
     /// one; it leaves a Not-ECT packet under CE to the endpoint, which
