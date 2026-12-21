@@ -771,8 +771,8 @@ impl Endpoint {
     /// part of the datagrams.
     ///
     /// If a thread fails, the TUNs close, and the log has an error. Attach them
-    /// again to go on. If you added the endpoint to a `DataPath`, create a new
-    /// endpoint and a new `DataPath` instead.
+    /// again to go on. If you added the endpoint to a `DataPath`, first drop
+    /// that `DataPath` and add the endpoint to a new one.
     ///
     /// To carry the packets yourself, without threads, create a
     /// [`TunPort`](crate::tun::TunPort) and use [`send`](Self::send) and the

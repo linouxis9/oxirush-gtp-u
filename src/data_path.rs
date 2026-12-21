@@ -167,7 +167,8 @@ pub struct DataPathStats {
     /// Threads that failed. The log has an error.
     ///
     /// The endpoints then get all datagrams. But nothing reads the TUN queues
-    /// of a failed thread. To go on, create a new `DataPath` and new endpoints.
+    /// of a failed thread. To go on, drop this `DataPath`, and add the endpoints
+    /// to a new one.
     pub threads_ended: u64,
 }
 
