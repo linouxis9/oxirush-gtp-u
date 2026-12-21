@@ -131,10 +131,6 @@ impl fmt::Debug for LocalTunnel {
 ///
 /// It depends on the type of the PDU session or PDN connection.
 ///
-/// If an endpoint has more than 200 tunnels of [`Ethernet`](Self::Ethernet) and
-/// [`Unstructured`](Self::Unstructured), each of its tunnels uses a single
-/// thread for the downlink of its TUN.
-///
 /// # Examples
 ///
 /// ```
@@ -185,12 +181,13 @@ impl Payload {
 /// // Two endpoints with a tunnel between them
 /// let (gnb, _) = Endpoint::bind("127.0.0.1:0".parse()?).await?;
 /// let (peer, mut received) = Endpoint::bind("127.0.0.1:0".parse()?).await?;
-/// let gnb_end = RemoteTunnel::new(gnb.local_addr()?, 0);
-/// let peer_teid = peer.install(1, 5, gnb_end, Some(9), Payload::Ip)?;
-/// gnb.install(1, 5, RemoteTunnel::new(peer.local_addr()?, peer_teid), Some(9), Payload::Ip)?;
+/// let gnb_end = RemoteTunnel::new(gnb.local_addr()?, 0x2001);
+/// let peer_end = RemoteTunnel::new(peer.local_addr()?, 0x1001);
+/// gnb.install_with_teid(1, 5, 0x2001, peer_end, Some(9), Payload::Ip)?;
+/// peer.install_with_teid(1, 5, 0x1001, gnb_end, Some(9), Payload::Ip)?;
 ///
 /// // The message says which tunnel it arrived on
-/// gnb.send(1, 5, b"an IP packet".as_slice()).await?;
+/// gnb.send(1, 5, b"an IP packet").await?;
 /// let message = received.recv().await.expect("the endpoint is running");
 /// assert_eq!((message.ran_id, message.session_id), (1, 5));
 /// assert_eq!(message.packet.qfi(), Some(9));
@@ -238,14 +235,13 @@ pub struct ReceivedPacket {
 /// # async fn main() -> std::io::Result<()> {
 /// let (gnb, _) = Endpoint::bind("127.0.0.1:0".parse().unwrap()).await?;
 /// let (peer, mut received) = Endpoint::bind("127.0.0.1:0".parse().unwrap()).await?;
-/// // Each side sends to the TEID that the other side assigned
-/// let gnb_end = RemoteTunnel::new(gnb.local_addr()?, 0);
-/// let peer_teid = peer.install(1, 5, gnb_end, Some(9), Payload::Ip)?;
-/// let peer_end = RemoteTunnel::new(peer.local_addr()?, peer_teid);
-/// let gnb_teid = gnb.install(1, 5, peer_end, Some(9), Payload::Ip)?;
-/// peer.install(1, 5, RemoteTunnel::new(gnb.local_addr()?, gnb_teid), Some(9), Payload::Ip)?;
+/// // Each side chooses its own TEID, and sends to the TEID of the other side
+/// let gnb_end = RemoteTunnel::new(gnb.local_addr()?, 0x2001);
+/// let peer_end = RemoteTunnel::new(peer.local_addr()?, 0x1001);
+/// gnb.install_with_teid(1, 5, 0x2001, peer_end, Some(9), Payload::Ip)?;
+/// peer.install_with_teid(1, 5, 0x1001, gnb_end, Some(9), Payload::Ip)?;
 ///
-/// gnb.send(1, 5, b"an IP packet".to_vec()).await?;
+/// gnb.send(1, 5, b"an IP packet").await?;
 /// let packet = received.recv().await.unwrap();
 /// assert_eq!((packet.ran_id, packet.session_id), (1, 5));
 /// assert_eq!(packet.packet.qfi(), Some(9));
@@ -651,8 +647,12 @@ impl Endpoint {
     ///
     /// It returns once the threads that carried the TUNs have closed their
     /// sockets. After that, sending returns
-    /// [`BrokenPipe`](io::ErrorKind::BrokenPipe). The UDP port stays in use
-    /// until the last clone is dropped. Calling this again is safe.
+    /// [`BrokenPipe`](io::ErrorKind::BrokenPipe). Calling this again is safe.
+    ///
+    /// The UDP port stays in use until the last clone is dropped. With a
+    /// multi-threaded runtime, it can stay in use for a moment more. If a new
+    /// [`bind`](Self::bind) then returns
+    /// [`AddrInUse`](io::ErrorKind::AddrInUse), try again.
     ///
     /// # Errors
     ///
@@ -984,8 +984,12 @@ impl Endpoint {
     /// the limit of open files, a new TUN or endpoint uses a single one, and a
     /// single thread reads it.
     ///
-    /// The threads keep the network namespace of the endpoint that started them,
-    /// as long as an endpoint uses them.
+    /// If an endpoint has more than 200 tunnels of [`Payload::Ethernet`] and
+    /// [`Payload::Unstructured`], a single thread carries the downlink of each
+    /// of its tunnels.
+    ///
+    /// The threads stay in the network namespace of the endpoint that started
+    /// them.
     ///
     /// The endpoint's address gets `SO_REUSEPORT` with its first TUN. Another
     /// process of the same user can then bind the same address and receive a
@@ -1006,16 +1010,15 @@ impl Endpoint {
     /// - [`NotFound`](io::ErrorKind::NotFound): there is no such tunnel.
     /// - [`AlreadyExists`](io::ErrorKind::AlreadyExists): the tunnel has a TUN,
     ///   or another TUN carries it because of a [`shortcut`](Self::shortcut).
-    ///   Or the name, the table or the address of the TUN is in use.
     /// - [`InvalidInput`](io::ErrorKind::InvalidInput): the tunnel carries IP
-    ///   packets and `config` is for a TAP, or the other way round. Or a
-    ///   setting of `config` is invalid.
+    ///   packets and `config` is for a TAP, or the other way round.
     /// - [`BrokenPipe`](io::ErrorKind::BrokenPipe): the endpoint is shut down.
-    /// - [`PermissionDenied`](io::ErrorKind::PermissionDenied): the process
-    ///   does not have `CAP_NET_ADMIN`. The first TUN of an endpoint also needs
-    ///   `CAP_SYS_ADMIN` if the calling thread is in another network namespace
-    ///   than the endpoint.
-    /// - Any other error of Linux, for the TUN, the threads or their sockets.
+    /// - [`PermissionDenied`](io::ErrorKind::PermissionDenied): the first TUN of
+    ///   an endpoint needs `CAP_SYS_ADMIN` if the calling thread is in another
+    ///   network namespace than the endpoint.
+    /// - The errors of [`TunPort::create`](crate::tun::TunPort::create), for
+    ///   example if a killed process left its routing rule.
+    /// - Any other error of Linux, for the threads or their sockets.
     ///
     /// # Panics
     ///
@@ -1109,9 +1112,9 @@ impl Endpoint {
     /// then applies from the first packet of the TUN. Until the TUN exists, the
     /// downlink of its tunnels goes where it went before.
     ///
-    /// If a [`FastPath`](crate::ebpf::FastPath) carries the TUN, give the
-    /// endpoint the same shortcut. Packets that the eBPF programs leave to
-    /// userspace then use the same tunnels.
+    /// If a [`FastPath`](crate::ebpf::FastPath) carries a TUN of several
+    /// tunnels, give the endpoint the same shortcut. Packets that the eBPF
+    /// programs leave to userspace then use the same tunnels.
     ///
     /// The call replaces the former shortcut in one step. If the shortcut of
     /// another TUN had one of the tunnels, that TUN loses the tunnel, and
@@ -1274,7 +1277,7 @@ impl Endpoint {
     /// let uplink = observed.recv().await.unwrap();
     /// assert_eq!((uplink.uplink_teid, uplink.packet.qfi()), (0x1001, Some(9)));
     ///
-    /// // There is no tunnel for session 6
+    /// // UE 2 has no tunnel
     /// let missing = gnb.send(2, 1, ip::udp(ue, server, b"hello")?).await.unwrap_err();
     /// assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
     /// # Ok(())

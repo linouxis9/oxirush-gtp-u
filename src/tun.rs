@@ -24,12 +24,13 @@
 //! A TUN has IPv6 only if its [`Addresses`] do. [`Ipv6::Address`] gives it a
 //! fixed address. With [`Ipv6::InterfaceIdentifier`], Linux solicits a router
 //! and builds the address from the prefix that the router advertises.
-//! [`TunPort::ipv6_addresses`] reports the addresses.
+//! [`TunPort::ipv6_addresses`] reports the addresses. After
+//! [`Endpoint::attach_tun`](crate::Endpoint::attach_tun), use
+//! `ip -6 address show dev NAME`.
 //!
-//! [`Endpoint::attach_tun`](crate::Endpoint::attach_tun) starts the
-//! solicitation. For a device that you create yourself, call
-//! [`TunPort::add_link_local`] once something carries its packets. Without this
-//! call, the device gets no IPv6 address.
+//! `attach_tun` starts the solicitation. For a device that you create yourself,
+//! call [`TunPort::add_link_local`] once something carries its packets. Without
+//! this call, the device gets no IPv6 address.
 //!
 //! The crate sets the IPv6 options of each device, so the defaults of the host
 //! do not matter. Linux sends nothing through a TUN on its own, except these
@@ -42,7 +43,9 @@
 //! `main` to wait for it. Otherwise, VRFs may stay.
 //!
 //! A process that is killed or calls `std::process::exit` leaves its VRFs and
-//! routing rules behind. [`Vrf::create`] replaces an old VRF of the same name.
+//! routing rules behind. Ctrl-C kills a process too: wait for
+//! `tokio::signal::ctrl_c`, and return from `main`. [`Vrf::create`] replaces an
+//! old VRF of the same name.
 //!
 //! Remove the rules with `ip rule del priority N` and
 //! `ip -6 rule del priority N`. Each call removes one rule, so repeat it until
@@ -152,6 +155,7 @@ pub enum Ipv6 {
     /// identifier.
     ///
     /// The network gives the identifier to the UE when it sets up the session.
+    /// [`Endpoint::attach_tun`](crate::Endpoint::attach_tun) or
     /// [`TunPort::add_link_local`] starts the process: Linux sends a Router
     /// Solicitation from `fe80::IID`, and the Router Advertisement brings the
     /// prefix.
@@ -291,6 +295,8 @@ pub struct TunConfig {
     /// and `tcpdump -i`.
     pub altname: Option<String>,
     /// The MTU. `None` keeps the default of Linux, 1,500.
+    /// [`Endpoint::tun_mtu`](crate::Endpoint::tun_mtu) returns one that fits the
+    /// path to the peer.
     ///
     /// A TUN with IPv6 needs at least 1,280.
     pub mtu: Option<u32>,
