@@ -64,6 +64,20 @@
 //! without running destructors, as on SIGKILL, leaves the rules or the VRF
 //! behind; the TUN goes with the process, and [`Vrf::create`] removes the
 //! VRF that such a process left.
+//!
+//! # Containers
+//!
+//! A container needs `CAP_NET_ADMIN` and the device `/dev/net/tun`.
+//!
+//! Container engines mount `/proc/sys` read-only by default. A session of
+//! IPv4 works there. A session with IPv6 and a TAP need a writable
+//! `/proc/sys`, and creating their device fails without one. To get it:
+//!
+//! - Podman: `--security-opt unmask=/proc/sys`
+//! - Docker: `--security-opt systempaths=unconfined`
+//!
+//! Where Linux could not turn IPv6 off, a TUN without IPv6 drops the IPv6
+//! packets that Linux sends into it.
 
 use crate::netlink::Netlink;
 use std::fmt;
@@ -410,6 +424,12 @@ impl TunPort {
         self.inner.device.offloads()
     }
 
+    /// Whether `packet`, which Linux sent into the TUN, is dropped: an IPv6
+    /// packet, where the TUN has no IPv6 but Linux could not turn it off.
+    pub(crate) fn ignores(&self, packet: &[u8]) -> bool {
+        self.inner.routing.ignores_ipv6() && packet.first().is_some_and(|first| first >> 4 == 6)
+    }
+
     /// Whether the device is a TAP, whose packets are Ethernet frames.
     pub(crate) fn frames(&self) -> bool {
         self.inner.device.tap()
@@ -452,7 +472,12 @@ impl TunPort {
     /// MTU was not changed.
     pub async fn recv(&self, buffer: &mut [u8]) -> io::Result<usize> {
         let Some(left) = &self.inner.left else {
-            return self.inner.device.recv(buffer).await;
+            loop {
+                let length = self.inner.device.recv(buffer).await?;
+                if !self.ignores(&buffer[..length]) {
+                    return Ok(length);
+                }
+            }
         };
         let packet = (left.lock().await.recv().await).ok_or(io::ErrorKind::UnexpectedEof)?;
         let length = packet.len().min(buffer.len());

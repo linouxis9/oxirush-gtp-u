@@ -652,3 +652,95 @@ fn stamp(socket: &std::net::UdpSocket) {
     };
     assert_eq!(status, 0, "{}", io::Error::last_os_error());
 }
+
+/// Mounts /proc/sys read-only for this thread, as a container has it.
+fn read_only_settings() {
+    // SAFETY: unshare only changes this thread's namespaces, and each mount
+    // gets C strings.
+    unsafe {
+        assert_eq!(libc::unshare(libc::CLONE_NEWNS), 0);
+        let settings = c"/proc/sys".as_ptr();
+        let mount = |from, to, flags| {
+            let status = libc::mount(from, to, std::ptr::null(), flags, std::ptr::null());
+            assert_eq!(status, 0, "{}", io::Error::last_os_error());
+        };
+        mount(
+            std::ptr::null(),
+            c"/".as_ptr(),
+            libc::MS_REC | libc::MS_PRIVATE,
+        );
+        mount(settings, settings, libc::MS_BIND | libc::MS_REC);
+        mount(
+            settings,
+            settings,
+            libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY,
+        );
+    }
+}
+
+/// In a container with a read-only /proc/sys a session of IPv4 has its TUN,
+/// and none of the IPv6 packets of Linux goes into the tunnel. A session of
+/// IPv6 has none, and the error says why.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn a_read_only_proc_sys_leaves_ipv4() {
+    isolate();
+    // Linux then sends an MLD report for each new device.
+    std::fs::write("/proc/sys/net/ipv6/conf/all/forwarding", "1").unwrap();
+    read_only_settings();
+    let (gnb, _received) = Endpoint::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let peer = UdpSocket::bind("127.0.0.9:0").await.unwrap();
+    let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x3001);
+    let teid = gnb.install(1, 1, remote, None, Payload::Ip).unwrap();
+    let error = gnb.attach_tun(1, 1, ue_tun("oxu1")).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::ReadOnlyFilesystem);
+    assert!(error.to_string().contains("/proc/sys"), "{error}");
+
+    let ipv4 = |name: &str, ue: std::net::Ipv4Addr| {
+        let routing = Routing::UePolicy {
+            addresses: Addresses::ipv4(ue),
+            table: 29100 + u32::from(ue.octets()[3]),
+            priority: 15100,
+        };
+        TunConfig::new(name, routing)
+    };
+    let index = gnb.attach_tun(1, 1, ipv4("oxu2", UE)).unwrap();
+    // A program's own TUN too.
+    let ue = std::net::Ipv4Addr::new(198, 18, 0, 3);
+    let port = oxirush_gtp_u::tun::TunPort::create(ipv4("oxu3", ue)).unwrap();
+    let tun = capture("oxu2");
+    let program = std::net::UdpSocket::bind("[::]:0").unwrap();
+    let group = "ff02::fb".parse().unwrap();
+    for index in [index, port.index()] {
+        program.join_multicast_v6(&group, index).unwrap();
+    }
+    // Linux repeats a report within a second.
+    tokio::time::sleep(SECOND + SECOND / 2).await;
+    let reports = captured(&tun);
+    assert!(
+        reports.iter().any(|packet| packet[0] >> 4 == 6),
+        "no report"
+    );
+    let server = SocketAddrV4::new(N6, 9);
+    for (ue, port) in [(UE, None), (ue, Some(&port))] {
+        let application = UdpSocket::bind((ue, 0)).await.unwrap();
+        application.send_to(b"up", server).await.unwrap();
+        let packet = match port {
+            None => uplink(&peer).await.payload.to_vec(),
+            Some(port) => {
+                let mut packet = vec![0; 2048];
+                let received = timeout(3 * SECOND, port.recv(&mut packet)).await;
+                let size = received.expect("no packet").unwrap();
+                packet.truncate(size);
+                packet
+            }
+        };
+        assert_eq!(ip::parse_udp(&packet).unwrap().2, b"up");
+    }
+    let packet = ip::udp(server, SocketAddrV4::new(UE, 9), b"down").unwrap();
+    captured(&tun);
+    send(&peer, &gnb, &Packet::g_pdu(teid, packet.clone())).await;
+    assert!(packets(&tun, 1).await.contains(&packet));
+}

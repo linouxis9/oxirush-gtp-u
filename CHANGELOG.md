@@ -412,6 +412,8 @@ All notable changes to `oxirush-gtp-u` are recorded here.
 
 ### Fixed
 
+- An IPv4 session gets its TUN in a container with a read-only `/proc/sys`,
+  the default of Podman and Docker. It failed with `ReadOnlyFilesystem`.
 - The downlink of a fast path spreads over several CPUs whatever the
   receive queue of N3 that it comes on. Before, only what came on the first
   queue did.

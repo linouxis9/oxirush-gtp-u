@@ -1127,7 +1127,7 @@ struct Queue {
     /// Whether the TUN is a TAP, whose packets are Ethernet frames.
     frames: bool,
     /// Holds the queue's descriptor open.
-    _port: TunPort,
+    port: TunPort,
     owner: Owner,
 }
 
@@ -1382,7 +1382,7 @@ impl Worker {
                             vnet: port.offloads().is_some(),
                             uso: port.offloads().unwrap_or(false),
                             frames: port.frames(),
-                            _port: port,
+                            port,
                             owner,
                         };
                         self.tuns.insert(id, queue);
@@ -1645,7 +1645,14 @@ impl Worker {
                 }
                 break;
             }
-            lengths[count] = read as usize + vnet - offload::VNET;
+            let length = read as usize + vnet - offload::VNET;
+            if queue
+                .port
+                .ignores(&self.packets[count][HEADER + offload::VNET..][..length])
+            {
+                continue;
+            }
+            lengths[count] = length;
             count += 1;
         }
         if count == 0 {

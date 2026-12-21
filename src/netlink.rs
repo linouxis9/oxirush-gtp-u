@@ -368,7 +368,6 @@ impl Netlink {
     }
 
     /// Give link `index` no IPv6 addresses, not even a link-local one.
-    #[cfg(fast_path)]
     pub fn disable_ipv6_addresses(&mut self, index: u32) -> io::Result<()> {
         use netlink_packet_route::link::{AfSpecInet6, AfSpecUnspec, In6AddrGenMode};
         let mut message = LinkMessage::default();

@@ -121,17 +121,35 @@ fn ipv6_of(routing: &Routing) -> Option<Ipv6> {
 
 /// Write `value` into the IPv6 setting `key` of device `name`, in the
 /// network namespace of this thread. A setting that this kernel does not
-/// have is a `NotFound` error.
+/// have is a `NotFound` error. One that has the value already is no error
+/// where /proc/sys is read-only, as in a container.
 pub(super) fn write_setting(name: &str, key: &str, value: &str) -> io::Result<()> {
-    std::fs::write(format!("/proc/sys/net/ipv6/conf/{name}/{key}"), value)
+    let path = format!("/proc/sys/net/ipv6/conf/{name}/{key}");
+    match std::fs::write(&path, value) {
+        Err(error)
+            if error.kind() == io::ErrorKind::ReadOnlyFilesystem
+                && std::fs::read_to_string(&path).is_ok_and(|has| has.trim() == value) =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
 }
 
-/// Turn IPv6 off on device `name`, which is down: where the kernel has no
-/// IPv6, there is nothing to do.
-fn disable_ipv6(name: &str) -> io::Result<()> {
+/// Turn IPv6 off on device `name` of index `index`, which is down: whether
+/// it is off. Where the kernel has no IPv6, there is nothing to do.
+///
+/// Where /proc/sys is read-only, the device gets no IPv6 address instead.
+/// Linux then sends no Router Solicitation through it, but still sends MLD
+/// reports from `::`: for the all-routers group on a host that forwards
+/// IPv6, and for each group that a program joins on the device.
+fn disable_ipv6(name: &str, index: u32, netlink: &mut Netlink) -> io::Result<bool> {
     match write_setting(name, "disable_ipv6", "1") {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::ReadOnlyFilesystem => {
+            netlink.disable_ipv6_addresses(index).map(|()| false)
+        }
+        result => result.map(|()| true),
     }
 }
 
@@ -187,7 +205,13 @@ fn write_ipv6_settings(name: &str) -> io::Result<()> {
             error
         }
     })?;
-    std::fs::write(&path, "1")?;
+    std::fs::write(&path, "1").map_err(|error| {
+        if error.kind() == io::ErrorKind::ReadOnlyFilesystem {
+            context(error, "IPv6 and TAPs need a writable /proc/sys")
+        } else {
+            error
+        }
+    })?;
     for (key, value) in IPV6_SETTINGS {
         match write_setting(name, key, value) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -208,6 +232,8 @@ pub(super) struct RoutingLease {
     /// `add_link_local` adds.
     identifier: Option<u64>,
     addresses: watch::Receiver<Vec<Ipv6Addr>>,
+    /// Whether the TUN has no IPv6, but Linux may send IPv6 packets into it.
+    ignores_ipv6: bool,
     cleanup: Mutex<Cleanup>,
 }
 
@@ -278,6 +304,7 @@ impl RoutingLease {
             name,
             identifier,
             addresses,
+            ignores_ipv6: false,
             cleanup: Mutex::new(Cleanup {
                 netlink,
                 index: Some(index),
@@ -299,6 +326,10 @@ impl RoutingLease {
 
     pub(super) fn name(&self) -> &str {
         &self.name
+    }
+
+    pub(super) fn ignores_ipv6(&self) -> bool {
+        self.ignores_ipv6
     }
 
     pub(super) fn ipv6_addresses(&self) -> watch::Receiver<Vec<Ipv6Addr>> {
@@ -363,7 +394,9 @@ impl RoutingLease {
             // The TUN has no IPv6: Linux sends no Router Solicitation through
             // it, and no MLD report, which a host that forwards IPv6 sends
             // for a new device as it comes up.
-            disable_ipv6(name).map_err(|e| context(e, format_args!("disable IPv6 on {name}")))?;
+            let disabled = disable_ipv6(name, index, netlink)
+                .map_err(|e| context(e, format_args!("disable IPv6 on {name}")))?;
+            self.ignores_ipv6 = !disabled;
         }
         // A UE session's addresses, and the table and the metric of its
         // default routes; or the UE address of the test peer's session, and
