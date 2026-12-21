@@ -151,7 +151,7 @@ const RAN_CONTAINER: u8 = ExtensionHeaderType::RAN_CONTAINER.0;
 const LONG_PDCP_PDU_NUMBER_LEGACY: u8 = ExtensionHeaderType::LONG_PDCP_PDU_NUMBER_LEGACY.0;
 const XW_RAN_CONTAINER: u8 = ExtensionHeaderType::XW_RAN_CONTAINER.0;
 const NR_RAN_CONTAINER: u8 = ExtensionHeaderType::NR_RAN_CONTAINER.0;
-const PDU_SESSION_CONTAINER: u8 = ExtensionHeaderType::PDU_SESSION_CONTAINER.0;
+pub(crate) const PDU_SESSION_CONTAINER: u8 = ExtensionHeaderType::PDU_SESSION_CONTAINER.0;
 const PDU_SET_INFORMATION_CONTAINER_LEGACY: u8 =
     ExtensionHeaderType::PDU_SET_INFORMATION_CONTAINER_LEGACY.0;
 const PDCP_PDU_NUMBER: u8 = ExtensionHeaderType::PDCP_PDU_NUMBER.0;
@@ -650,6 +650,21 @@ impl<'a> ExtensionHeaders<'a> {
         match &self.0 {
             Chain::Read { first, .. } => *first,
             Chain::Listed(headers) => headers.first().map_or(0, |header| header.kind().0),
+        }
+    }
+
+    /// The octets of a chain that is one PDU Session Container of one unit,
+    /// as most G-PDUs of N3 have: its length, its two octets and the type of
+    /// the next header, 0.
+    #[inline]
+    pub(crate) fn container_alone(&self) -> Option<&[u8; 4]> {
+        match &self.0 {
+            Chain::Read {
+                first: PDU_SESSION_CONTAINER,
+                octets,
+                ..
+            } => octets.as_slice().try_into().ok(),
+            _ => None,
         }
     }
 

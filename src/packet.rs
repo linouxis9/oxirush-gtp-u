@@ -4,7 +4,7 @@ use std::fmt;
 use std::net::IpAddr;
 
 use crate::error::truncated;
-use crate::extension::{DOWNLINK, EncodeBuffer, UPLINK};
+use crate::extension::{DOWNLINK, EncodeBuffer, PDU_SESSION_CONTAINER, UPLINK};
 use crate::octets::Octets;
 use crate::types::Teid;
 use crate::{
@@ -557,11 +557,18 @@ impl Packet<'_> {
     /// # Ok::<(), oxirush_gtp_u::Error>(())
     /// ```
     pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), Error> {
-        let header = self.header_len()?;
-        let length = length_field(header, self.payload.len())?;
-        out.reserve(header + self.payload.len());
-        self.write_header(length, out).expect(CHECKED);
-        out.extend_from_slice(&self.payload);
+        let payload = &*self.payload;
+        match self.short_header(payload.len()) {
+            Some(Short::Plain(header)) => append(&header, payload, out),
+            Some(Short::Container(header)) => append(&header, payload, out),
+            None => {
+                let header = self.header_len()?;
+                let length = length_field(header, payload.len())?;
+                out.reserve(header + payload.len());
+                self.write_header(length, out).expect(CHECKED);
+                out.extend_from_slice(payload);
+            }
+        }
         Ok(())
     }
 
@@ -590,7 +597,68 @@ impl Packet<'_> {
     ///
     /// A `headroom` shorter than the header is [`Error::NoRoom`], and
     /// nothing is written.
+    #[inline]
     pub fn encode_header(&self, payload_len: usize, headroom: &mut [u8]) -> Result<usize, Error> {
+        match self.short_header(payload_len) {
+            Some(Short::Plain(header)) => prepend(header, headroom),
+            Some(Short::Container(header)) => prepend(header, headroom),
+            None => self.encode_any_header(payload_len, headroom),
+        }
+    }
+
+    /// The header of a message whose payload is `payload_len` octets long,
+    /// where it has no optional field, as in most G-PDUs of S1-U, or one PDU
+    /// Session Container of one unit alone, as in most of N3: what
+    /// [`encode_any_header`](Self::encode_any_header) writes, at once.
+    /// `None` for another message, and for a payload too long for one.
+    #[inline]
+    fn short_header(&self, payload_len: usize) -> Option<Short> {
+        if self.sequence.is_some() || self.n_pdu_number.is_some() {
+            return None;
+        }
+        let [t0, t1, t2, t3] = self.teid.to_be_bytes();
+        let kind = self.message_type.0;
+        if let Some(&[c0, c1, c2, c3]) = self.extension_headers.container_alone() {
+            let length = length_field(MANDATORY_LEN + OPTIONAL_LEN + 4, payload_len).ok()?;
+            let [high, low] = length.to_be_bytes();
+            return Some(Short::Container([
+                VERSION_1_GTP | E,
+                kind,
+                high,
+                low,
+                t0,
+                t1,
+                t2,
+                t3,
+                0,
+                0,
+                0,
+                PDU_SESSION_CONTAINER,
+                c0,
+                c1,
+                c2,
+                c3,
+            ]));
+        }
+        if !self.extension_headers.is_empty() {
+            return None;
+        }
+        let [high, low] = length_field(MANDATORY_LEN, payload_len).ok()?.to_be_bytes();
+        Some(Short::Plain([
+            VERSION_1_GTP,
+            kind,
+            high,
+            low,
+            t0,
+            t1,
+            t2,
+            t3,
+        ]))
+    }
+
+    /// [`encode_header`](Self::encode_header), a field at a time.
+    #[inline(never)]
+    fn encode_any_header(&self, payload_len: usize, headroom: &mut [u8]) -> Result<usize, Error> {
         let header = self.header_len()?;
         let length = length_field(header, payload_len)?;
         let Some(at) = headroom.len().checked_sub(header) else {
@@ -646,6 +714,34 @@ impl Packet<'_> {
         }
         self.extension_headers.encode(out)
     }
+}
+
+/// A header that is written at once.
+enum Short {
+    Plain([u8; 8]),
+    Container([u8; 16]),
+}
+
+/// Append `header` and `payload` to `out`.
+#[inline]
+fn append(header: &[u8], payload: &[u8], out: &mut Vec<u8>) {
+    out.reserve(header.len() + payload.len());
+    out.extend_from_slice(header);
+    out.extend_from_slice(payload);
+}
+
+/// Write `header` at the end of `headroom` and return its length.
+#[inline]
+fn prepend<const N: usize>(header: [u8; N], headroom: &mut [u8]) -> Result<usize, Error> {
+    let available = headroom.len();
+    let Some(room) = headroom.last_chunk_mut() else {
+        return Err(Error::NoRoom {
+            needed: N,
+            available,
+        });
+    };
+    *room = header;
+    Ok(N)
 }
 
 /// Why a header that [`Packet::header_len`] measured is written.
@@ -735,6 +831,64 @@ mod tests {
                 }
             }
             assert_eq!(built[0].encode().is_err(), qfi > 63);
+        }
+    }
+
+    /// A header that is written at once is the one that is written a field at
+    /// a time, whatever the octets of its PDU Session Container, the other
+    /// fields, the length of the payload and the room.
+    #[test]
+    fn a_header_written_at_once_is_the_one_written_by_field() {
+        let same = |packet: &Packet<'_>, payload: usize, room: usize| {
+            let (mut once, mut by_field) = ([0xaa; 24], [0xaa; 24]);
+            let written = packet.encode_header(payload, &mut once[..room]);
+            let expected = packet.encode_any_header(payload, &mut by_field[..room]);
+            assert_eq!(written, expected, "{packet:?} {payload} {room}");
+            assert_eq!(once, by_field, "{packet:?} {payload} {room}");
+            written
+        };
+        let payload = [0x45; 5];
+        let mut at_once = 0;
+        for flags in 0..=u16::MAX {
+            let [first, second] = flags.to_be_bytes();
+            let mut octets = hex("34 ff 0000 12345678 0000 00 85 01 0000 00");
+            octets[3] = 8 + payload.len() as u8;
+            (octets[13], octets[14]) = (first, second);
+            octets.extend_from_slice(&payload);
+            let Ok(packet) = Packet::decode(&octets) else {
+                continue;
+            };
+            assert_eq!(same(&packet, payload.len(), 24), Ok(16));
+            assert_eq!(packet.encode().unwrap(), octets, "{flags:#06x}");
+            at_once += usize::from(matches!(packet.short_header(0), Some(Short::Container(_))));
+        }
+        assert!(at_once > 1000, "{at_once}");
+        let packet = Packet::uplink(u32::MAX, 63, &[][..]);
+        let mut others = vec![packet.clone(), Packet::g_pdu(7, &[][..])];
+        others.push(Packet {
+            message_type: MessageType::END_MARKER,
+            ..packet.clone()
+        });
+        others.push(Packet {
+            sequence: Some(0x0102),
+            ..packet.clone()
+        });
+        others.push(Packet {
+            n_pdu_number: Some(3),
+            ..packet.clone()
+        });
+        let twice = packet.with_pdu_session_container(PduSessionContainer::uplink(1));
+        others.push(twice);
+        for packet in &others {
+            let header = packet.header_len().unwrap();
+            for room in 0..=24 {
+                assert_eq!(same(packet, 1400, room).is_ok(), room >= header);
+            }
+            // The Length field holds what follows the mandatory header.
+            let most = usize::from(u16::MAX) + MANDATORY_LEN - header;
+            for payload in [0, 1, most - 1, most, most + 1, usize::MAX] {
+                assert_eq!(same(packet, payload, 24).is_ok(), payload <= most);
+            }
         }
     }
 

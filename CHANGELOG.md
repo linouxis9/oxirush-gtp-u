@@ -300,6 +300,10 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   Container without an optional field: the decoder now checks such a chain
   at once, and `Packet::qfi` reads the QFI of a container that comes first
   without walking the chain.
+- The header of a message without an optional field, as most G-PDUs of S1-U
+  have, or with one such container alone is written at once by
+  `Packet::encode_header`, `encode_into` and `encode`, where it was measured
+  and appended a field at a time.
 - `Packet::pdu_session_container` returns the container, decoded from the
   datagram, where it returned a reference to it.
 - `UplinkPduSessionInformation::unknown_new_ies` is an
