@@ -347,22 +347,21 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   waited for the rest of the attach's grace period each.
 - The TUNs and VRFs that the crate makes keep off the chains of Linux's
   table of devices by index that hold the stage's near end and the N3
-  interfaces of the fast path. Linux looks those up by their index for
-  every packet of the uplink, in a chain of the index's last octet, newest
-  device first: they were last in chains that grew with the UEs. A TUN
-  that Linux gives an index of such a chain goes, and the next one takes the
-  next free index. A VRF is made once, at an index of its own off those
-  chains, far above the indexes that Linux gives. With 10,000 UEs, each a
-  TUN in its own VRF, those walks took most of the CPU time of an uplink
-  packet.
+  interfaces of the fast path. Linux looks those up by their index for every
+  packet of the uplink, in a chain of the index's last octet, newest device
+  first: they were last in chains that grew with the UEs. A TUN that Linux
+  gives an index of such a chain goes, and the next one takes the next free
+  index. A VRF is made once, at an index of its own off those chains, far
+  above the indexes that Linux gives. With 10,000 UEs, each a TUN in its own
+  VRF, those walks took most of the CPU time of an uplink packet.
 - A TUN that closes and a VRF that goes are removed by a thread of the
   process, in batches: each batch puts its devices in a device group of the
   process and deletes the group, which Linux does in one pass. Most of the
   time that is left is the VRFs' own waits for RCU readers, which a host
-  that expedites RCU shortens: `TUNING.md` has the times. A TUN or a VRF
-  made with the name, the alternative name or the table of one that waits
-  comes after it. The minimum `libc` is 0.2.171, and Linux before 5.14 removes
-  each device at once, as before.
+  that expedites RCU shortens (`TUNING.md`). A TUN or a VRF made with the
+  name, the alternative name or the table of one that waits comes after it.
+  The minimum `libc` is 0.2.171, and Linux before 5.14 removes each device
+  at once, as before.
 - The fast path carries the IPv6 packets of a TUN both ways, in G-PDUs over
   IPv4, as it carries its IPv4 packets. `decap` leaves to userspace an
   ICMPv6 Echo Reply, a Router Solicitation, a Router Advertisement, an

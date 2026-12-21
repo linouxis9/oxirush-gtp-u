@@ -282,40 +282,23 @@ shows udev's work while the devices come up. Source: NetworkManager.conf(5),
 
 ## Thousands of UEs
 
-How long UEs take to come and to go, each a TUN in its own VRF with one
-tunnel, on the KVM guest of [the figures of the fast path](benches/README.md#figures-of-the-fast-path)
-(56 vCPUs, Linux 7.0): 3 rounds of the benchmark's `--setup-only`, medians
-and their ranges. The setup ends when the last TUN's `uplink` is on, and
-the time in `add_tun` and `shortcut` is part of it. The memory is what the
-host's slab grew by, per UE. The removal one device at a time is that of
-0.3.1, measured the same way:
+UEs, each a TUN in its own VRF, take time to come and to go, and most of it
+is Linux's waits. Linux waits for RCU readers each time that it attaches
+`uplink` to a TUN or detaches it, and twice when it removes a VRF, and it
+holds its lock of the network configuration (RTNL) meanwhile, which the
+next TUN and VRF wait for: one UE after another, however many threads make
+the UEs. `add_tun` returns at once, and a thread of the fast path attaches
+the TUNs' `uplink` meanwhile. The rest of the time, and the kernel's memory
+of a UE, grow with the devices of the host.
 
-| UEs, path | Setup | In `add_tun` and `shortcut` | Slab a UE | Removal in batches | One device at a time |
-|-----------|-------|-----------------------------|-----------|--------------------|----------------------|
-| 1,000, fast path | 8.0 s (7.8-8.5) | 0.11 s | 127 KiB | 19.8 s (19.7-21.4) | 39.2 s (31.6-41.6) |
-| 5,000, fast path | 46 s (45-48) | 0.56 s | 169 KiB | 119 s (119-125) | 266 s (264-291) |
-| 10,000, fast path | 105 s (102-107) | 1.2 s | 182 KiB | 316 s (316-317) | not measured |
-| 10,000, userspace | 33 s (33-37) | none | 174 KiB | 264 s (256-269) | not measured |
-| 1,000, fast path, `rcu_expedited` | 1.4 s (1.3-1.4) | 0.10 s | 134 KiB | 2.0 s (2.0-2.2) | 21.5 s (20.2-27.1) |
+Expedited RCU (`rcupdate.rcu_expedited=1` on the kernel command line, or
+`echo 1 > /sys/kernel/rcu_expedited`) shortens each wait, at the cost of an
+interrupt of every CPU at each wait on the host. The benchmark times the
+setup and the removal on a host ([`benches/README.md`](benches/README.md#device-scale)):
 
 ```sh
 sudo target/release/fast_path --backend ebpf --tuns 1000 --setup-only
-sudo target/release/fast_path --backend userspace --tuns 10000 --setup-only
 ```
-
-with `--tuns` 1000, 5000 or 10000, and the last row with `echo 1 >
-/sys/kernel/rcu_expedited` for the run.
-`add_tun` returns at once, and a thread of the fast path attaches the TUNs'
-`uplink` meanwhile. Linux waits for RCU readers each time that it attaches
-`uplink` to a TUN or detaches it, and twice when it removes a VRF, and it
-holds its lock of the network configuration (RTNL) meanwhile, which the
-next TUN and VRF wait for: those waits make most of both times, one UE
-after another, however many threads make the UEs. Expedited RCU
-(`rcupdate.rcu_expedited=1` on the kernel command line, or `echo 1 >
-/sys/kernel/rcu_expedited`) shortens each wait, at the cost of an interrupt
-of every CPU at each wait on the host. The rest grows with the devices of
-the host: a UE took 8.0 ms to set up with 1,000 UEs and 10.5 ms with
-10,000, and its slab memory grows as well.
 
 A TUN that closes and a VRF whose last clone goes are removed in the
 background, by a thread that removes them in batches: each batch is one
