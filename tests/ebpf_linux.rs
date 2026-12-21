@@ -29,11 +29,13 @@ use tokio::net::{TcpListener, TcpSocket, UdpSocket};
 use tokio::process::Command;
 use tokio::time::timeout;
 
+mod arrival;
 mod downlink;
 mod packet_socket;
 #[path = "../src/ebpf/tests/rights.rs"]
 mod rights;
 mod versions;
+use arrival::Before;
 use downlink::{N6, SERVER6, UE, UE6, checksummed, fragments, fragments4, ipv6, udp6};
 use packet_socket::{capture, captured, inject_as};
 use rights::with_rights;
@@ -1183,12 +1185,14 @@ async fn tunnels_keep_their_teids_and_qfis_apart_and_match_the_encoder() {
         ports.push((port, address, address6, remote.teid, teid, qfi));
     }
     let mut datagram = vec![0; 2048];
+    let counted = || format!("{:?} {:?}", fast_path.stats(), gnb.stats());
     for (_, address, address6, uplink_teid, downlink_teid, qfi) in &ports {
         let application = UdpSocket::bind((*address, 4000)).await.unwrap();
+        let before = Before::now(counted);
         application.send_to(b"uplink", server).await.unwrap();
-        let (size, from) = timeout(SECOND, peer.recv_from(&mut datagram))
+        let (size, from) = before
+            .arrival("the IPv4 uplink", peer.recv_from(&mut datagram))
             .await
-            .unwrap()
             .unwrap();
         assert_eq!(from, gnb.local_addr().unwrap());
         // The programs' G-PDU is the one the endpoint's encoder writes.
@@ -1210,19 +1214,21 @@ async fn tunnels_keep_their_teids_and_qfis_apart_and_match_the_encoder() {
             Some(qfi) => Packet::downlink(*downlink_teid, *qfi, reply),
             None => Packet::g_pdu(*downlink_teid, reply),
         };
+        let before = Before::now(counted);
         peer.send_to(&reply.encode().unwrap(), from).await.unwrap();
-        let (size, from) = timeout(SECOND, application.recv_from(&mut datagram))
+        let (size, from) = before
+            .arrival("the IPv4 downlink", application.recv_from(&mut datagram))
             .await
-            .unwrap()
             .unwrap();
         assert_eq!((&datagram[..size], from), (&b"downlink"[..], server.into()));
 
         // The same in IPv6.
         let application = UdpSocket::bind((*address6, 4000)).await.unwrap();
+        let before = Before::now(counted);
         application.send_to(b"uplink6", SERVER6).await.unwrap();
-        let (size, from) = timeout(SECOND, peer.recv_from(&mut datagram))
+        let (size, from) = before
+            .arrival("the IPv6 uplink", peer.recv_from(&mut datagram))
             .await
-            .unwrap()
             .unwrap();
         let packet = Packet::decode(&datagram[..size]).unwrap();
         let expected = match qfi {
@@ -1241,10 +1247,11 @@ async fn tunnels_keep_their_teids_and_qfis_apart_and_match_the_encoder() {
             Some(qfi) => Packet::downlink(*downlink_teid, *qfi, reply),
             None => Packet::g_pdu(*downlink_teid, reply),
         };
+        let before = Before::now(counted);
         peer.send_to(&reply.encode().unwrap(), from).await.unwrap();
-        let (size, from) = timeout(SECOND, application.recv_from(&mut datagram))
+        let (size, from) = before
+            .arrival("the IPv6 downlink", application.recv_from(&mut datagram))
             .await
-            .unwrap()
             .unwrap();
         assert_eq!(
             (&datagram[..size], from),
