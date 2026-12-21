@@ -28,11 +28,9 @@
 //!     table: 100,
 //!     priority: 100,
 //! };
-//! let shortcut = Shortcut::one(local, teid, remote, Some(9));
-//! gnb.shortcut(1, 5, &shortcut)?;
 //! let tun = gnb.attach_tun(1, 5, TunConfig::new("ue0", routing))?;
 //! fast_path.add_tun(tun)?;
-//! fast_path.shortcut(tun, &shortcut)?;
+//! fast_path.shortcut(tun, &Shortcut::one(local, teid, remote, Some(9)))?;
 //!
 //! // Remove the TUN before its tunnel
 //! fast_path.end_shortcut(tun);
@@ -44,15 +42,18 @@
 //!
 //! # Requirements
 //!
-//! - Linux 6.6 or later, `CAP_BPF`, `CAP_NET_ADMIN` and `CAP_PERFMON`.
-//!   Otherwise, [`FastPath::load`] returns an error.
-//! - IPv4 and port 2152 for the endpoint and its peers. Otherwise,
-//!   [`FastPath::shortcut`] returns an error. The packets of the UE can be
-//!   IPv6.
+//! - Linux 6.6 or later.
+//! - `CAP_BPF`, `CAP_NET_ADMIN` and `CAP_PERFMON` in the initial user
+//!   namespace, so not in a rootless container.
+//! - IPv4 and port 2152 for the endpoint and its peers. The packets of the UE
+//!   can be IPv6.
 //! - `rx-gro-list` off on the network interface toward the peer. This is the
 //!   default. If it is on, the downlink stays in userspace, and a warning is
 //!   logged. Turn it off before you call `load`: the fast path does not look at
 //!   it again.
+//!
+//! Without the first two, [`FastPath::load`] returns an error. Without the
+//! third, [`FastPath::shortcut`] does.
 //!
 //! Call every method in the network namespace where you called `load`.
 //!
@@ -74,18 +75,12 @@
 //! - All packets of a new TUN, until its program is attached.
 //! - Packets that do not fit the MTU of the network interface.
 //!
-//! The endpoint carries these packets. For this, give it the same shortcut with
+//! The endpoint carries these packets. If the shortcut has several tunnels, give
+//! it to the endpoint too, with
 //! [`Endpoint::shortcut`](crate::Endpoint::shortcut), before you attach the
 //! TUN. If you created the TUN with
 //! [`TunPort::create`](crate::tun::TunPort::create), carry these packets
 //! yourself.
-//!
-//! # Changes of a tunnel
-//!
-//! A shortcut has its own copy of the peer's address and TEID. After an
-//! `install` that changes a tunnel, set the shortcut again, on the `FastPath`
-//! and on the endpoint. Otherwise, the uplink still goes to the former peer. Do
-//! the same after a change of the QoS rules.
 //!
 //! # Effects on the host
 //!
@@ -127,21 +122,6 @@
 //! Without root's rights, or if `/sys` shows another network namespace (as after
 //! `unshare --net`), only the TUNs that this process creates after `load` get
 //! RPS.
-//!
-//! To set RPS there, the crate changes `net.core.rps_default_mask` of the
-//! network namespace while it creates a device. A device that another program
-//! creates in this moment gets RPS too. If the process is killed in this moment,
-//! the setting stays.
-//!
-//! # The object
-//!
-//! The crate contains the compiled programs, `gtpu.o` and `sockets.o` in
-//! `src/ebpf`, and their source, `programs.rs` and `sockets.rs`. So you need no
-//! nightly toolchain and no eBPF linker to build the crate.
-//!
-//! To rebuild them, run `ebpf/build.sh`. It needs `bpf-linker`, and the nightly
-//! toolchain of `ebpf/rust-toolchain.toml` with `rust-src`. CI also rebuilds
-//! them, and fails if the result differs.
 
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -1151,7 +1131,7 @@ impl FastPath {
     /// 4G UE can have.
     pub const TUNNELS: usize = TUNNELS;
 
-    /// The largest number of uplink filters in a [`Shortcut`].
+    /// The largest number of uplink filters in a [`Shortcut`]: 32.
     pub const FILTERS: usize = FILTERS;
 
     /// Sets the tunnels of a TUN, and carries their packets in the kernel.
@@ -1160,9 +1140,9 @@ impl FastPath {
     /// one TUN: if another TUN had one of these tunnels, that TUN goes back to
     /// userspace.
     ///
-    /// Give the endpoint the same shortcut with
-    /// [`Endpoint::shortcut`](crate::Endpoint::shortcut), for the packets that
-    /// stay in userspace.
+    /// If the shortcut has several tunnels, also give it to the endpoint, with
+    /// [`Endpoint::shortcut`](crate::Endpoint::shortcut). The endpoint then
+    /// sends the packets that stay in userspace into the same tunnels.
     ///
     /// Set the shortcut again after an `install` that changes a tunnel, and
     /// after a change of the QoS rules. Otherwise, the uplink still goes to the
