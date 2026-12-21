@@ -1224,6 +1224,7 @@ impl Worker {
         self.stopped = false;
         // SAFETY: plain data, for which all zeros is valid.
         let mut events: [libc::epoll_event; 64] = unsafe { std::mem::zeroed() };
+        let mut buffers = SendBuffers::default();
         loop {
             // SAFETY: room for the events, which the call writes.
             let ready = unsafe {
@@ -1258,7 +1259,7 @@ impl Worker {
                     continue;
                 }
                 if token & TUN != 0 {
-                    self.uplink(token as u32);
+                    self.uplink(token as u32, &mut buffers);
                 } else {
                     self.downlink(token as usize);
                 }
@@ -1622,7 +1623,7 @@ impl Worker {
     }
 
     /// Carry what queue `tun` has.
-    fn uplink(&mut self, tun: u32) {
+    fn uplink(&mut self, tun: u32, buffers: &mut SendBuffers) {
         let Some(queue) = self.tuns.get(&tun) else {
             return;
         };
@@ -1754,6 +1755,7 @@ impl Worker {
             &self.packets,
             &self.cut,
             &self.messages,
+            buffers,
             &mut self.waits,
         );
         add(&self.counters.uplink_packets, sent as u64);
@@ -1816,6 +1818,18 @@ struct Waits {
     stalled: Vec<RawFd>,
 }
 
+/// What `sendmmsg` reads of the messages of a send, whose room a thread
+/// keeps from one send to the next. The pointers in it are those of the
+/// last send.
+#[derive(Default)]
+struct SendBuffers {
+    /// The address of each run of messages to one peer.
+    names: Vec<(libc::sockaddr_storage, libc::socklen_t)>,
+    parts: Vec<libc::iovec>,
+    controls: Vec<[u64; 8]>,
+    headers: Vec<libc::mmsghdr>,
+}
+
 /// Send `messages` with `sendmmsg`, each to its peer with its ECN field: the
 /// G-PDUs that went, and those that did not. A full socket's waits end at
 /// `waits.until`, and a socket that stays full through a wait is not
@@ -1826,24 +1840,38 @@ fn send(
     rooms: &[Vec<u8>],
     cut: &[u8],
     messages: &[Message],
+    buffers: &mut SendBuffers,
     waits: &mut Waits,
 ) -> (usize, usize) {
     let count = messages.len();
-    let names: Vec<_> = (messages.iter())
-        .map(|message| reuse::socket_address(message.to))
-        .collect();
-    // SAFETY: plain data, for which all zeros is valid.
-    let mut headers: Vec<libc::mmsghdr> = vec![unsafe { std::mem::zeroed() }; count];
-    let mut parts: Vec<libc::iovec> = vec![unsafe { std::mem::zeroed() }; count];
-    let mut controls: Vec<[u64; 8]> = vec![[0; 8]; count];
-    for (index, message) in messages.iter().enumerate() {
+    let SendBuffers {
+        names,
+        parts,
+        controls,
+        headers,
+    } = buffers;
+    // The G-PDUs of a tunnel, which all go to one peer.
+    let runs = || messages.chunk_by(|one, next| one.to == next.to);
+    names.clear();
+    names.extend(runs().map(|run| reuse::socket_address(run[0].to)));
+    // No pointer into these is taken before they have their room.
+    if headers.len() < count {
+        // SAFETY: plain data, for which all zeros is valid.
+        headers.resize(count, unsafe { std::mem::zeroed() });
+        // SAFETY: as above.
+        parts.resize(count, unsafe { std::mem::zeroed() });
+        controls.resize(count, [0; 8]);
+    }
+    let named = runs()
+        .zip(&*names)
+        .flat_map(|(run, name)| run.iter().map(move |message| (message, name)));
+    for (index, (message, (name, name_length))) in named.enumerate() {
         let (level, kind) = match message.to {
             SocketAddr::V6(to) if to.ip().to_ipv4_mapped().is_none() => {
                 (libc::IPPROTO_IPV6, libc::IPV6_TCLASS)
             }
             _ => (libc::IPPROTO_IP, libc::IP_TOS),
         };
-        let (name, name_length) = &names[index];
         let bytes = match message.room {
             Some(room) => &rooms[room][message.start..message.start + message.length],
             None => &cut[message.start..message.start + message.length],
@@ -1857,9 +1885,13 @@ fn send(
         header.msg_namelen = *name_length;
         header.msg_iov = &raw mut parts[index];
         header.msg_iovlen = 1;
+        header.msg_control = std::ptr::null_mut();
+        header.msg_controllen = 0;
         if message.ecn == 0 && message.segment == 0 {
             continue;
         }
+        // Zeros where the macros read the length of a message to come.
+        controls[index] = [0; 8];
         header.msg_control = controls[index].as_mut_ptr().cast();
         header.msg_controllen = size_of::<[u64; 8]>();
         // SAFETY: at most two control messages, of an int and of a u16,
@@ -2937,6 +2969,7 @@ mod tests {
                 &[],
                 &cut,
                 &messages,
+                &mut SendBuffers::default(),
                 &mut Waits::default(),
             );
             let took = started.elapsed();
@@ -2983,12 +3016,19 @@ mod tests {
                     to,
                 })
                 .collect();
-            let mut waits = Waits::default();
+            let (mut buffers, mut waits) = (SendBuffers::default(), Waits::default());
             let started = std::time::Instant::now();
             // The sends of eight TUNs, in one round: the first waits, until
             // the round's 10 ms end, and the others do not.
             for _ in 0..8 {
-                send(socket.as_raw_fd(), &[], &cut, &messages, &mut waits);
+                send(
+                    socket.as_raw_fd(),
+                    &[],
+                    &cut,
+                    &messages,
+                    &mut buffers,
+                    &mut waits,
+                );
             }
             let took = started.elapsed();
             assert!(took < Duration::from_secs(1), "{took:?}");
@@ -2999,11 +3039,117 @@ mod tests {
                 waits.until = Some(std::time::Instant::now() + Duration::from_secs(3600));
                 let started = std::time::Instant::now();
                 for _ in 0..8 {
-                    send(socket.as_raw_fd(), &[], &cut, &messages, &mut waits);
+                    send(
+                        socket.as_raw_fd(),
+                        &[],
+                        &cut,
+                        &messages,
+                        &mut buffers,
+                        &mut waits,
+                    );
                 }
                 let took = started.elapsed();
                 assert!(took < Duration::from_secs(1), "{took:?}");
                 assert_eq!(waits.stalled, [socket.as_raw_fd()]);
+            }
+        });
+    }
+
+    /// Each G-PDU goes to the peer of its message, in order, with its octets
+    /// and its ECN field, whatever the sends before it left in the room that
+    /// the thread keeps: 500 sends of 1 to 32 messages at random, to three
+    /// peers of both families, alone or several to a send.
+    #[test]
+    fn each_message_goes_as_it_is_whatever_the_sends_before_it() {
+        crate::bounded(|| {
+            let bind = |address: &str| {
+                let socket = std::net::UdpSocket::bind(address).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                reuse::set_int(&socket, libc::SOL_SOCKET, libc::SO_RCVBUF, 1 << 20).unwrap();
+                crate::datagram::receive_options(&socket, address.starts_with('[')).unwrap();
+                socket
+            };
+            let peers = [bind("127.0.0.1:0"), bind("127.0.0.1:0"), bind("[::1]:0")];
+            let mut batches = [Batch::new(), Batch::new(), Batch::new()];
+            // One socket for both families, as an endpoint of [::] has.
+            let socket = std::net::UdpSocket::bind("[::]:0").unwrap();
+            let to = peers.each_ref().map(|peer| match peer.local_addr() {
+                Ok(SocketAddr::V4(peer)) => {
+                    SocketAddr::from((peer.ip().to_ipv6_mapped(), peer.port()))
+                }
+                peer => peer.unwrap(),
+            });
+            let mut state = 0x9e37_79b9u32;
+            let mut random = |below: usize| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as usize % below
+            };
+            let (mut buffers, mut waits) = (SendBuffers::default(), Waits::default());
+            for round in 0..500 {
+                let (mut rooms, mut cut, mut messages) = (Vec::new(), Vec::new(), Vec::new());
+                let mut expected = [const { Vec::new() }; 3];
+                let mut peer = 0;
+                for _ in 0..1 + random(32) {
+                    // Runs of one peer, as those of a tunnel.
+                    if random(4) == 0 {
+                        peer = random(3);
+                    }
+                    let (segment, last) = (1 + random(200), 1 + random(200));
+                    let (count, ecn) = (1 + random(3), random(4) as u8);
+                    let length = (count - 1) * segment + last.min(segment);
+                    let octets: Vec<u8> = (0..length).map(|_| random(256) as u8).collect();
+                    for g_pdu in octets.chunks(segment) {
+                        expected[peer].push((g_pdu.to_vec(), ecn));
+                    }
+                    let start = random(20);
+                    let room = random(2) == 0;
+                    let start = if room {
+                        rooms.push([vec![0xee; start], octets].concat());
+                        start
+                    } else {
+                        cut.extend_from_slice(&octets);
+                        cut.len() - length
+                    };
+                    messages.push(Message {
+                        room: room.then(|| rooms.len() - 1),
+                        start,
+                        length,
+                        segment: if count > 1 { segment as u16 } else { 0 },
+                        count,
+                        ecn,
+                        to: to[peer],
+                    });
+                }
+                let total = messages.iter().map(|message| message.count).sum();
+                let sent = send(
+                    socket.as_raw_fd(),
+                    &rooms,
+                    &cut,
+                    &messages,
+                    &mut buffers,
+                    &mut waits,
+                );
+                assert_eq!(sent, (total, 0), "round {round}");
+                for ((peer, batch), expected) in peers.iter().zip(&mut batches).zip(expected) {
+                    let mut received = Vec::new();
+                    while received.len() < expected.len() {
+                        // Loopback may deliver them a moment later.
+                        let mut octet = [0];
+                        peer.peek(&mut octet).unwrap_or_else(|error| {
+                            let (have, all) = (received.len(), expected.len());
+                            panic!("round {round}: {have} of {all}: {error}")
+                        });
+                        batch.read_now(peer.as_raw_fd()).unwrap();
+                        for (datagram, _, ecn) in batch.datagrams() {
+                            received.push((datagram.to_vec(), ecn));
+                        }
+                    }
+                    assert_eq!(received, expected, "round {round}");
+                }
             }
         });
     }
@@ -3037,6 +3183,7 @@ mod tests {
                 &[],
                 &cut,
                 &[together],
+                &mut SendBuffers::default(),
                 &mut Waits::default(),
             );
             assert_eq!(sent, (3, 0));
