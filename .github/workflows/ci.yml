@@ -169,6 +169,24 @@ jobs:
             grep -qx "src/ebpf/$file" "$files"
           done
 
+  examples:
+    name: Examples in a crate of their own
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # As a reader copies them: without the `cfg`s of this crate's build script.
+      - run: |
+          cargo new "$RUNNER_TEMP/copied"
+          cp -r examples "$RUNNER_TEMP/copied/"
+          cd "$RUNNER_TEMP/copied"
+          cargo add oxirush-gtp-u --path "$GITHUB_WORKSPACE" --features ebpf
+          cargo add tokio --features macros,net,rt,time
+          cargo check --examples
+        env:
+          RUSTFLAGS: -D warnings
+
   wireshark:
     name: Wire format against Wireshark
     runs-on: ubuntu-latest

@@ -39,7 +39,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         table: 100,
         priority: 100,
     };
-    gnb.attach_tun(1, 5, TunConfig::new("ue0", routing))?;
+    // With this MTU, each packet fits in one G-PDU.
+    let config = TunConfig::new("ue0", routing).with_mtu(gnb.tun_mtu(1, 5)?);
+    gnb.attach_tun(1, 5, config)?;
 
     // This socket uses the address of the UE, so its packets go through the
     // tunnel. The test UPF echoes them, whatever their destination.

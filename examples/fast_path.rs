@@ -6,8 +6,12 @@
 //! sudo unshare --net sh -c 'ip link set lo up && target/debug/examples/fast_path'
 //! ```
 
-// Linux, on a little-endian architecture of aya: see build.rs.
-#[cfg(fast_path)]
+// The fast path does not run on 32-bit x86 or on big-endian machines.
+#[cfg(all(
+    target_os = "linux",
+    target_endian = "little",
+    not(target_arch = "x86")
+))]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::net::{Ipv4Addr, SocketAddr};
@@ -35,12 +39,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         table: 100,
         priority: 100,
     };
-    // For the packets that the programs leave to the endpoint.
-    let shortcut = Shortcut::one(local, teid, remote, Some(9));
-    gnb.shortcut(1, 5, &shortcut)?;
-    let tun = gnb.attach_tun(1, 5, TunConfig::new("ue0", routing))?;
+    let config = TunConfig::new("ue0", routing).with_mtu(gnb.tun_mtu(1, 5)?);
+    let tun = gnb.attach_tun(1, 5, config)?;
     fast_path.add_tun(tun)?;
-    fast_path.shortcut(tun, &shortcut)?;
+    // The endpoint still carries what the programs leave, such as ping replies.
+    fast_path.shortcut(tun, &Shortcut::one(local, teid, remote, Some(9)))?;
     // `add_tun` returns before its program is attached. Until then, the
     // endpoint carries the packets.
     while fast_path.stats().uplinks_waiting > 0 {
@@ -58,7 +61,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[cfg(not(fast_path))]
+#[cfg(not(all(
+    target_os = "linux",
+    target_endian = "little",
+    not(target_arch = "x86")
+)))]
 fn main() {
-    eprintln!("this example needs Linux, on a little-endian architecture of aya");
+    eprintln!("this example needs Linux, and no 32-bit x86 or big-endian machine");
 }
