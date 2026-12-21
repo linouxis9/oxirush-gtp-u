@@ -2827,6 +2827,18 @@ async fn a_tun_that_the_endpoint_attached_is_short_cut_by_its_index() {
     assert_eq!(format!("{fast_path:?}"), "FastPath { tuns: 0 }");
 }
 
+/// Sets its flags when it goes, also in a panic: a scope waits for the
+/// threads that run until then.
+struct Ends<'a>([&'a AtomicBool; 2]);
+
+impl Drop for Ends<'_> {
+    fn drop(&mut self) {
+        for flag in self.0 {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 /// The packets that go one way through a tunnel, each with its number.
 #[derive(Default)]
 struct Stream {
@@ -2955,6 +2967,7 @@ async fn no_packet_is_lost_where_the_fast_path_takes_a_tun_and_gives_it_back() {
     // The switch that goes on, and the packets sent before each.
     let mut switches = Vec::new();
     std::thread::scope(|scope| {
+        let _ends = Ends([&stop, &end]);
         scope.spawn(|| {
             up.send(&stop, |number| {
                 application.send_to(number, server).unwrap();
@@ -2989,7 +3002,6 @@ async fn no_packet_is_lost_where_the_fast_path_takes_a_tun_and_gives_it_back() {
             let sent = |stream: &Stream| stream.sent.load(Ordering::Relaxed);
             switches.push((name, sent(&up), sent(&down)));
         };
-        let start = std::time::Instant::now();
         for _ in 0..8 {
             switch("load");
             let fast_path = FastPath::load().unwrap();
@@ -3002,6 +3014,7 @@ async fn no_packet_is_lost_where_the_fast_path_takes_a_tun_and_gives_it_back() {
                     fast_path
                         .shortcut(tun, &Shortcut::one(local, teid, remote, None))
                         .unwrap();
+                    let start = std::time::Instant::now();
                     loop {
                         let stats = fast_path.stats();
                         if stats.uplink_packets > before.uplink_packets + 50
@@ -3009,7 +3022,7 @@ async fn no_packet_is_lost_where_the_fast_path_takes_a_tun_and_gives_it_back() {
                         {
                             break;
                         }
-                        assert!(start.elapsed() < 20 * SECOND, "{stats:?}");
+                        assert!(start.elapsed() < 10 * SECOND, "{stats:?}");
                         std::thread::sleep(Duration::from_millis(1));
                     }
                     switch("end_shortcut");
@@ -3104,6 +3117,7 @@ async fn no_packet_of_a_large_send_is_lost_where_the_fast_path_is_dropped() {
     // What each flow had sent before each drop.
     let mut drops = Vec::new();
     std::thread::scope(|scope| {
+        let _ends = Ends([&stop, &end]);
         for (flow, socket) in flows.iter().zip(&sockets) {
             let stop = &stop;
             scope.spawn(move || {
