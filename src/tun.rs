@@ -674,8 +674,9 @@ impl TunPort {
     /// the TUN.
     ///
     /// The receiver ends when the device closes: its methods that wait then
-    /// return an error. For a device without IPv6, it stays empty and has ended
-    /// already.
+    /// return an error. It also ends if the crate can no longer follow the
+    /// addresses; the log then has a warning. For a device without IPv6, it
+    /// stays empty and has ended already.
     pub fn ipv6_addresses(&self) -> watch::Receiver<Vec<Ipv6Addr>> {
         self.inner.routing.ipv6_addresses()
     }

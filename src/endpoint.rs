@@ -873,8 +873,9 @@ impl Endpoint {
     /// the TUN.
     ///
     /// The receiver ends when the TUN closes: its methods that wait then return
-    /// an error. For a TUN without IPv6 and for a TAP, it stays empty and has
-    /// ended already.
+    /// an error. It also ends if the crate can no longer follow the addresses;
+    /// the log then has a warning. For a TUN without IPv6 and for a TAP, it stays
+    /// empty and has ended already.
     ///
     /// # Errors
     ///

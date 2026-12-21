@@ -29,6 +29,11 @@ struct Watcher {
     tuns: Mutex<HashMap<u32, Watched>>,
     // Set when the last TUN goes.
     stop: AtomicBool,
+    // Whether the thread failed. It changes under the lock of `WATCHERS`.
+    failed: AtomicBool,
+    // Test: makes the thread fail.
+    #[cfg(test)]
+    broken: AtomicBool,
 }
 
 // What the prefix of each address gets.
@@ -153,6 +158,13 @@ impl Watched {
         Ok(())
     }
 
+    // Ends the receivers. Without the empty list, `Receiver::wait_for` would find
+    // the last addresses after the end too.
+    fn end(&mut self) {
+        self.addresses.send_replace(Vec::new());
+        self.addresses = watch::Sender::new(Vec::new());
+    }
+
     fn publish(&self) {
         let addresses: Vec<Ipv6Addr> = self.seen.keys().copied().collect();
         self.addresses.send_if_modified(|current| {
@@ -192,11 +204,16 @@ pub(super) fn register(
     let watcher = match watchers.iter().find(|(id, _)| *id == namespace) {
         Some((_, watcher)) => watcher.clone(),
         None => {
-            let watcher = start()?;
+            let watcher = Arc::new(Watcher::new(HashMap::new()));
+            follow(&watcher)?;
             watchers.push((namespace, watcher.clone()));
             watcher
         }
     };
+    if watcher.failed.load(Ordering::Relaxed) {
+        follow(&watcher)?;
+        watcher.failed.store(false, Ordering::Relaxed);
+    }
     lock(&watcher.tuns).insert(index, watched);
     Ok((Registration { watcher, index }, receiver))
 }
@@ -248,11 +265,9 @@ impl Registration {
         let watched = {
             let mut watchers = lock(&WATCHERS);
             let mut tuns = lock(&self.watcher.tuns);
-            let watched = tuns.remove(&self.index);
-            // Without this, `Receiver::wait_for` finds the last addresses after the
-            // end too.
-            if let Some(watched) = &watched {
-                watched.addresses.send_replace(Vec::new());
+            let mut watched = tuns.remove(&self.index);
+            if let Some(watched) = &mut watched {
+                watched.end();
             }
             if tuns.is_empty() {
                 watchers.retain(|(_, watcher)| !Arc::ptr_eq(watcher, &self.watcher));
@@ -281,17 +296,17 @@ pub(super) fn namespace() -> io::Result<Namespace> {
     Ok((file.dev(), file.ino()))
 }
 
-// The thread runs in the network namespace of this thread.
-fn start() -> io::Result<Arc<Watcher>> {
+// Starts the thread, in the network namespace of this thread.
+fn follow(watcher: &Arc<Watcher>) -> io::Result<()> {
     let events = AddressEvents::new()?;
-    let requests = Netlink::new()?;
-    let watcher = Arc::new(Watcher {
-        tuns: Mutex::new(HashMap::new()),
-        stop: AtomicBool::new(false),
-    });
+    let mut requests = Netlink::new()?;
+    // What a former thread missed.
+    if !lock(&watcher.tuns).is_empty() {
+        watcher.ask(&mut requests)?;
+    }
     #[cfg(test)]
     if tests::DEAF.get() {
-        return Ok(watcher);
+        return Ok(());
     }
     let thread = watcher.clone();
     std::thread::Builder::new()
@@ -301,18 +316,43 @@ fn start() -> io::Result<Arc<Watcher>> {
                 tracing::warn!(
                     "new IPv6 addresses of the TUNs get no rule or route any more: {error}"
                 );
+                thread.fail();
             }
         })?;
-    Ok(watcher)
+    Ok(())
 }
 
 impl Watcher {
+    fn new(tuns: HashMap<u32, Watched>) -> Self {
+        Self {
+            tuns: Mutex::new(tuns),
+            stop: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            #[cfg(test)]
+            broken: AtomicBool::new(false),
+        }
+    }
+
+    // Ends the receivers. The next TUN starts a new thread.
+    fn fail(&self) {
+        // No TUN registers meanwhile.
+        let _watchers = lock(&WATCHERS);
+        self.failed.store(true, Ordering::Relaxed);
+        for watched in lock(&self.tuns).values_mut() {
+            watched.end();
+        }
+    }
+
     // Runs until `stop`. After lost announcements it asks for all addresses.
     // After another error it opens a new socket. A second error within a second
     // ends it.
     fn run(&self, mut events: AddressEvents, mut requests: Netlink) -> io::Result<()> {
         let mut listened_again: Option<Instant> = None;
         while !self.stop.load(Ordering::Relaxed) {
+            #[cfg(test)]
+            if self.broken.load(Ordering::Relaxed) {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
             match events.next() {
                 Ok(changes) => self.apply(&mut requests, changes),
                 Err(error) if error.kind() == io::ErrorKind::TimedOut => {}
@@ -440,10 +480,7 @@ mod tests {
     ) -> (Arc<Watcher>, Registration, watch::Receiver<Vec<Ipv6Addr>>) {
         let (mut tun, addresses) = watched(by_source);
         tun.index = NO_DEVICE;
-        let watcher = Arc::new(Watcher {
-            tuns: Mutex::new(HashMap::from([(NO_DEVICE, tun)])),
-            stop: AtomicBool::new(false),
-        });
+        let watcher = Arc::new(Watcher::new(HashMap::from([(NO_DEVICE, tun)])));
         let registration = Registration {
             watcher: watcher.clone(),
             index: NO_DEVICE,
@@ -615,6 +652,64 @@ mod tests {
         first.close().unwrap();
     }
 
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN"]
+    fn the_receivers_end_with_the_thread_and_the_next_tun_has_a_new_one() {
+        // SAFETY: unshare only changes this thread's namespace.
+        assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let ip = |arguments: &str| {
+            let output = std::process::Command::new("ip")
+                .args(arguments.split(' '))
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "ip {arguments}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let create = |name: &str, address: &str, table| {
+            let routing = Routing::UePolicy {
+                addresses: Addresses::ipv6(Ipv6::Address(address.parse().unwrap())),
+                table,
+                priority: table,
+            };
+            TunPort::create(TunConfig::new(name, routing)).unwrap()
+        };
+        runtime.block_on(async {
+            let long = Duration::from_secs(10);
+            let wait = |mut receiver: watch::Receiver<Vec<Ipv6Addr>>, address: &str| {
+                let address: Ipv6Addr = address.parse().unwrap();
+                async move {
+                    let seen = receiver.wait_for(|seen| seen.contains(&address));
+                    let seen = tokio::time::timeout(long, seen).await;
+                    seen.expect("no change and no end").is_ok()
+                }
+            };
+            let first = create("oxend1", "2001:db8:46::2", 15021);
+            let watcher = {
+                let namespace = namespace().unwrap();
+                let watchers = lock(&WATCHERS);
+                let found = watchers.iter().find(|(id, _)| *id == namespace);
+                found.unwrap().1.clone()
+            };
+            watcher.broken.store(true, Ordering::Relaxed);
+            assert!(!wait(first.ipv6_addresses(), "2001:db8:47::2").await);
+            assert!(!wait(first.ipv6_addresses(), "2001:db8:46::2").await);
+
+            ip("-6 address add 2001:db8:47::2/64 dev oxend1 nodad");
+            assert!(!ip("-6 rule show").contains("2001:db8:47::/64"));
+            watcher.broken.store(false, Ordering::Relaxed);
+            let second = create("oxend2", "2001:db8:48::2", 15022);
+            assert!(ip("-6 rule show").contains("from 2001:db8:47::/64 lookup 15021"));
+            ip("-6 address add 2001:db8:49::2/64 dev oxend2 nodad");
+            assert!(wait(second.ipv6_addresses(), "2001:db8:49::2").await);
+            first.close().unwrap();
+            assert!(!ip("-6 rule show").contains("15021"));
+        });
+    }
+
     fn watched(by_source: Option<BySource>) -> (Watched, watch::Receiver<Vec<Ipv6Addr>>) {
         let (addresses, receiver) = watch::channel(Vec::new());
         let watched = Watched {
@@ -707,10 +802,7 @@ mod tests {
 
     #[test]
     fn each_address_is_told_once() {
-        let watcher = Watcher {
-            tuns: Mutex::new(HashMap::new()),
-            stop: AtomicBool::new(false),
-        };
+        let watcher = Watcher::new(HashMap::new());
         let (tun, mut receiver) = watched(None);
         lock(&watcher.tuns).insert(7, tun);
         // The socket is not used in a VRF.
