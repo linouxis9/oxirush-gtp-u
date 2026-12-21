@@ -150,12 +150,13 @@ sudo target/release/fast_path --backend ebpf --tuns 1000 --dump DIR > ebpf-1000.
 ```
 
 The backend `go-gtp` carries the same tunnels in userspace with go-gtp's
-`UPlaneConn`, in the program `compare/relay`, which makes the TUNs and
-reads them, a goroutine each, and hands what the connection receives to
-them from as many goroutines as the path has CPUs. The benchmark gives each
-of its TUNs a VRF, the UE's address and a default route, as the endpoint's
-have. go-gtp sends a G-PDU without a PDU Session Container, 8 octets
-shorter than the endpoint's.
+`UPlaneConn`, in the program `compare/relay`, which makes the TUNs, or the
+TAPs with `--tap`, and reads them, a goroutine each, and hands what the
+connection receives to them from as many goroutines as the path has CPUs.
+The benchmark gives each of them a VRF, the UE's address and a default
+route, as the endpoint's have. go-gtp sends a G-PDU without a PDU Session
+Container, 8 octets shorter than the endpoint's. It reads a datagram into
+1,500 octets and drops a longer G-PDU: `--tcp` needs `--mtu 1400` with it.
 
 ```sh
 (cd compare && CGO_ENABLED=0 go build -buildvcs=false -o ../target/relay ./relay)
@@ -448,8 +449,8 @@ of 1,400 octets with one TUN at every rate that the search tried: its rate
 is 0.
 
 With a TAP instead of each TUN (`--tap`), for the frames of Ethernet
-sessions, in rounds of their own of the same kind, without go-gtp, which
-has no TAP, and without the round trips:
+sessions, in rounds of their own of the same kind, without go-gtp and
+without the round trips:
 
 | 1 tunnel | eBPF | `DataPath` | `Endpoint` |
 |---|---|---|---|

@@ -43,8 +43,7 @@
 //! TUN: the tunnels carry frames. The TAP has the UE's address, and the
 //! server as its gateway, whose MAC address its neighbour table holds, so
 //! that Linux sends no ARP; the downlink's frames go from that address to
-//! the TAP's. It carries IPv4 datagrams, through the backends `ebpf`,
-//! `data-path` and `userspace`, without round trips.
+//! the TAP's. It carries IPv4 datagrams, without round trips.
 //!
 //! With `--n3 DEVICE --far HOST --far-n3 DEVICE`, the two sides run on two
 //! hosts, and N3 is a device of each, a network card, which the benchmark
@@ -441,17 +440,9 @@ fn parse() -> Args {
     // The far side gets the arguments that it needs, not --rtt-samples.
     if args.tap
         && args.far_side.is_none()
-        && (args.tcp
-            || args.ipv6
-            || args.rtt_samples > 0
-            || !matches!(
-                args.backend,
-                Backend::Ebpf | Backend::DataPath | Backend::Userspace
-            ))
+        && (args.tcp || args.ipv6 || args.rtt_samples > 0 || args.backend == Backend::Direct)
     {
-        usage(
-            "--tap carries IPv4 datagrams, through the backend ebpf, data-path or userspace, with --rtt-samples 0",
-        );
+        usage("--tap carries IPv4 datagrams through a tunnel, with --rtt-samples 0");
     }
     if args.streams == 0 || args.streams > 1 && !args.tcp {
         usage("--streams needs one stream at least, and --tcp");
@@ -1552,8 +1543,9 @@ impl Gnb {
         }
     }
 
-    /// go-gtp's relay with the same tunnels, its TUNs each in a VRF of its
-    /// own, with the UE's address and its default route, as the endpoint's.
+    /// go-gtp's relay with the same tunnels, its TUNs or TAPs each in a VRF
+    /// of its own, with the UE's address and its default route, as the
+    /// endpoint's.
     fn relay(args: &Args) -> Self {
         use std::io::{BufRead, Write};
         let start = Instant::now();
@@ -1576,6 +1568,7 @@ impl Gnb {
         let mut child = std::process::Command::new(args.relay.as_deref().unwrap())
             .arg(format!("{}:{PORT}", gnb_address()))
             .arg(args.path_cpus.len().to_string())
+            .arg(if args.tap { "tap" } else { "tun" })
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .spawn()
@@ -1594,17 +1587,21 @@ impl Gnb {
             let vrf = Vrf::create(format!("oxbv{index:08x}"), 20000 + index as u32).unwrap();
             write(&format!("/proc/sys/net/ipv6/conf/{name}/disable_ipv6"), "1");
             writeln!(batch, "link set {name} master {}", vrf.name()).unwrap();
-            writeln!(batch, "address add {}/32 dev {name}", ue(index)).unwrap();
             if let Some(mtu) = args.mtu {
                 writeln!(batch, "link set {name} mtu {mtu}").unwrap();
             }
             writeln!(batch, "link set {name} up").unwrap();
-            writeln!(
-                batch,
-                "route add default dev {name} table {} metric 1",
-                vrf.table()
-            )
-            .unwrap();
+            if args.tap {
+                batch.push_str(&tap_commands(args, index, name));
+            } else {
+                writeln!(batch, "address add {}/32 dev {name}", ue(index)).unwrap();
+                writeln!(
+                    batch,
+                    "route add default dev {name} table {} metric 1",
+                    vrf.table()
+                )
+                .unwrap();
+            }
             vrfs.push(vrf);
         }
         ip_batch(&batch);
