@@ -327,6 +327,10 @@ static OBJECT: &[u8] = aya::include_bytes_aligned!("ebpf/gtpu.o");
 /// random digits.
 const STAGE: &str = "oxs";
 
+/// How long to wait at most until the stage sends packets. It takes Linux
+/// less than a millisecond on an idle host.
+const STAGE_WAIT: Duration = Duration::from_secs(1);
+
 /// The alias of the stage's far end: what tells a stage that a killed
 /// process left from an interface of that name that is not one.
 const STAGE_ALIAS: &str = "oxirush-gtp-u fast path stage";
@@ -953,6 +957,28 @@ impl Stage {
         let far_index = stage.netlink.index_of(far)?;
         Ok((stage, far_index))
     }
+
+    /// Set both ends up, `far` the far one, and wait until they send packets.
+    fn set_up(&mut self, far: u32) -> io::Result<()> {
+        let ends = [self.index, far];
+        for end in ends {
+            self.netlink.set_up(end)?;
+        }
+        let start = Instant::now();
+        for end in ends {
+            while !self.netlink.sends(end)? {
+                if start.elapsed() > STAGE_WAIT {
+                    tracing::warn!(
+                        "the stage of the fast path does not send after {STAGE_WAIT:?}: \
+                         the first packets may be lost"
+                    );
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_micros(100));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Stage {
@@ -977,6 +1003,9 @@ impl FastPath {
     ///
     /// It steers the downlink of each N3 interface whose driver runs XDP
     /// ([`Options::steer_downlink`]).
+    ///
+    /// The call blocks while Linux loads the programs and sets the stage up,
+    /// which can take a second or two on a busy host.
     pub fn load() -> io::Result<Self> {
         Self::load_with(Options::default())
     }
@@ -1089,8 +1118,7 @@ impl FastPath {
         attach(&mut ebpf, "deliver", &near, TcAttachType::Ingress)?;
         // Up only now: a stage that is up without its program is a dead
         // process's, which the next load removes.
-        stage.netlink.set_up(index)?;
-        stage.netlink.set_up(far_index)?;
+        stage.set_up(far_index)?;
         let mut map = |name| {
             ebpf.take_map(name)
                 .ok_or_else(|| io::Error::other(format!("no eBPF map {name}")))
@@ -3122,6 +3150,50 @@ mod tests {
         lock(shortcuts).states.get(&number, 0).ok()
     }
 
+    /// The packets that interface `name` dropped when it was to send them.
+    fn dropped(name: &str) -> u64 {
+        let devices = std::fs::read_to_string("/proc/thread-self/net/dev").unwrap();
+        let counters = (devices.lines())
+            .find_map(|line| line.trim().strip_prefix(name)?.strip_prefix(':'))
+            .unwrap();
+        // Eight counters of what it received, then those of what it sent.
+        let counter = counters.split_whitespace().nth(8 + 3).unwrap();
+        counter.parse().unwrap()
+    }
+
+    /// Both ends of a stage that is up send: Linux drops what they send
+    /// until a work of its own saw their carrier, which waits while other
+    /// devices are made.
+    #[test]
+    #[ignore = "needs root"]
+    fn a_stage_that_is_up_sends() {
+        crate::bounded(|| {
+            isolate();
+            let stop = AtomicBool::new(false);
+            let lost: u64 = std::thread::scope(|scope| {
+                for name in ["oxa", "oxb"] {
+                    let stop = &stop;
+                    scope.spawn(move || {
+                        while !stop.load(Ordering::Relaxed) {
+                            drop(Stage::create(name, &format!("{name}far")).unwrap());
+                        }
+                    });
+                }
+                let lost = (0..20).map(|_| {
+                    let (mut stage, far) = Stage::create("oxsa", "oxsb").unwrap();
+                    stage.set_up(far).unwrap();
+                    inject(stage.index, &[0; 60]);
+                    inject(far, &[0; 60]);
+                    dropped("oxsa") + dropped("oxsb")
+                });
+                let lost = lost.sum();
+                stop.store(true, Ordering::Relaxed);
+                lost
+            });
+            assert_eq!(lost, 0);
+        });
+    }
+
     /// An announced link that is no N3 of a short-cut, or whose MTU did not
     /// change, has nothing written; a TUN with a tunnel through it has the
     /// MTU in each such tunnel.
@@ -3638,7 +3710,11 @@ mod tests {
 
     /// Send `frame` out of interface `name`, whose peer receives it.
     fn inject_on(name: &str, frame: &[u8]) {
-        let index = Netlink::new().unwrap().index_of(name).unwrap();
+        inject(Netlink::new().unwrap().index_of(name).unwrap(), frame);
+    }
+
+    /// Send `frame` out of interface `index`.
+    fn inject(index: u32, frame: &[u8]) {
         // SAFETY: no pointer.
         let socket =
             unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW | libc::SOCK_CLOEXEC, 0) };

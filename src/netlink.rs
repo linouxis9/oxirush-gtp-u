@@ -437,6 +437,18 @@ impl Netlink {
         )
     }
 
+    /// Whether Linux sends the packets of veth `index`, whose two ends are up.
+    /// A moment passes until it does: a work of the kernel has to see the
+    /// carrier first, and Linux drops the packets until then.
+    #[cfg(fast_path)]
+    pub fn sends(&mut self, index: u32) -> io::Result<bool> {
+        use netlink_packet_route::link::State;
+        let mut message = LinkMessage::default();
+        message.header.index = index;
+        let up = LinkAttribute::OperState(State::Up);
+        Ok(self.get_link(message)?.attributes.contains(&up))
+    }
+
     /// Whether link `index` is a veth that was set up, with `alias`.
     #[cfg(fast_path)]
     pub fn is_up_veth(&mut self, index: u32, alias: &str) -> bool {
