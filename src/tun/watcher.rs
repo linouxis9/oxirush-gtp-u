@@ -55,6 +55,10 @@ enum Entry {
 
 impl Entry {
     fn add(self, netlink: &mut Netlink) -> io::Result<()> {
+        #[cfg(test)]
+        if tests::REFUSED.get() {
+            return Err(io::Error::from_raw_os_error(libc::EPERM));
+        }
         match self {
             Entry::Rule(rule) => netlink.add_rule(rule),
             Entry::Route(route) => netlink.add_source_route(route),
@@ -120,6 +124,28 @@ impl Watched {
             .any(|(&address, &prefix)| self.entry(address, prefix) == Some(entry))
     }
 
+    /// Take `address/prefix` among the TUN's addresses, once its prefix has
+    /// its rule or its route, which `netlink` adds where no address seen has
+    /// brought it. An address whose rule or route Linux refuses is not
+    /// taken: the next announcement of it tries again.
+    fn take(&mut self, address: Ipv6Addr, prefix: u8, netlink: &mut Netlink) -> io::Result<()> {
+        if self.seen.contains_key(&address) {
+            return Ok(());
+        }
+        let entry = self.entry(address, prefix);
+        if let Some(entry) = entry.filter(|&entry| !self.has_entry(entry)) {
+            match entry.add(netlink) {
+                Err(error) if error.raw_os_error() != Some(libc::EEXIST) => {
+                    return Err(context(error, format_args!("add {entry:?}")));
+                }
+                _ => {}
+            }
+        }
+        self.seen.insert(address, prefix);
+        self.publish();
+        Ok(())
+    }
+
     fn publish(&self) {
         let addresses: Vec<Ipv6Addr> = self.seen.keys().copied().collect();
         self.addresses.send_if_modified(|current| {
@@ -137,6 +163,7 @@ fn masked(address: Ipv6Addr, prefix: u8) -> Ipv6Addr {
 }
 
 /// A TUN's place with the watcher of its namespace.
+#[cfg_attr(test, derive(Clone))]
 pub(super) struct Registration {
     watcher: Arc<Watcher>,
     index: u32,
@@ -210,13 +237,9 @@ impl Registration {
     /// Tell the TUN of `address/128`, which the caller gave it: the prefix
     /// has its rule or its route when this returns, whenever the watcher
     /// hears of the address.
-    pub(super) fn written(&self, address: Ipv6Addr, netlink: &mut Netlink) {
-        let address = Ipv6Address {
-            index: self.index,
-            address,
-            prefix: 128,
-        };
-        self.watcher.apply(netlink, vec![(address, true)]);
+    pub(super) fn written(&self, address: Ipv6Addr, netlink: &mut Netlink) -> io::Result<()> {
+        (lock(&self.watcher.tuns).get_mut(&self.index))
+            .map_or(Ok(()), |watched| watched.take(address, 128, netlink))
     }
 
     /// Stop watching the TUN, and remove the rules of its addresses with
@@ -312,55 +335,54 @@ impl Watcher {
         Ok(())
     }
 
-    /// Every address that Linux has, against those seen on each TUN.
+    /// Every address that Linux has, against those seen on each TUN. The
+    /// TUNs are locked before the list is read: an address that is written
+    /// to a TUN meanwhile is taken after it, and is not missed in the list.
     fn ask(&self, requests: &mut Netlink) -> io::Result<()> {
+        let mut tuns = lock(&self.tuns);
         let present = requests.ipv6_addresses()?;
-        let changes = changes(&lock(&self.tuns), &present);
-        self.apply(requests, changes);
+        #[cfg(test)]
+        tests::listed();
+        let changes = changes(&tuns, &present);
+        change(&mut tuns, requests, changes);
         Ok(())
     }
 
     fn apply(&self, requests: &mut Netlink, changes: Vec<(Ipv6Address, bool)>) {
-        let mut tuns = lock(&self.tuns);
-        for (change, added) in changes {
-            let Some(watched) = tuns.get_mut(&change.index) else {
-                continue;
-            };
-            let entry = watched.entry(change.address, change.prefix);
-            if added {
-                if watched.seen.contains_key(&change.address) {
-                    continue;
-                }
-                let new_entry = entry.filter(|&entry| !watched.has_entry(entry));
-                watched.seen.insert(change.address, change.prefix);
-                if let Some(entry) = new_entry {
-                    match entry.add(requests) {
-                        Err(error) if error.raw_os_error() != Some(libc::EEXIST) => {
-                            tracing::warn!("add {entry:?}: {error}");
-                        }
-                        _ => {}
-                    }
-                }
-            } else {
-                if watched.seen.remove(&change.address).is_none() {
-                    continue;
-                }
-                if let Some(entry) = entry.filter(|&entry| !watched.has_entry(entry)) {
-                    match entry.delete(requests) {
-                        Err(error)
-                            if !matches!(
-                                error.raw_os_error(),
-                                Some(libc::ENOENT | libc::ESRCH)
-                            ) =>
-                        {
-                            tracing::warn!("remove {entry:?}: {error}");
-                        }
-                        _ => {}
-                    }
-                }
+        change(&mut lock(&self.tuns), requests, changes);
+    }
+}
+
+/// Take the addresses that Linux added to each TUN of `tuns`, and forget
+/// those that it removed.
+fn change(
+    tuns: &mut HashMap<u32, Watched>,
+    requests: &mut Netlink,
+    changes: Vec<(Ipv6Address, bool)>,
+) {
+    for (change, added) in changes {
+        let Some(watched) = tuns.get_mut(&change.index) else {
+            continue;
+        };
+        if added {
+            if let Err(error) = watched.take(change.address, change.prefix, requests) {
+                tracing::warn!("{error}");
             }
-            watched.publish();
+            continue;
         }
+        if watched.seen.remove(&change.address).is_none() {
+            continue;
+        }
+        let entry = watched.entry(change.address, change.prefix);
+        if let Some(entry) = entry.filter(|&entry| !watched.has_entry(entry)) {
+            match entry.delete(requests) {
+                Err(error) if !matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {
+                    tracing::warn!("remove {entry:?}: {error}");
+                }
+                _ => {}
+            }
+        }
+        watched.publish();
     }
 }
 
@@ -401,6 +423,118 @@ mod tests {
         /// Set by a test whose watcher hears of no address, as one that has
         /// had no CPU yet.
         pub(super) static DEAF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Set by a test on whose thread Linux refuses every rule and route
+        /// by source.
+        pub(super) static REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// What a test does once `ask` has read the list of the addresses.
+        static LISTED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn listed() {
+        if let Some(then) = LISTED.take() {
+            then();
+        }
+    }
+
+    /// An index that no device has.
+    const NO_DEVICE: u32 = i32::MAX as u32;
+
+    /// A watcher without its thread, and its TUN `NO_DEVICE`.
+    fn one_tun(
+        by_source: Option<BySource>,
+    ) -> (Arc<Watcher>, Registration, watch::Receiver<Vec<Ipv6Addr>>) {
+        let (mut tun, addresses) = watched(by_source);
+        tun.index = NO_DEVICE;
+        let watcher = Arc::new(Watcher {
+            tuns: Mutex::new(HashMap::from([(NO_DEVICE, tun)])),
+            stop: AtomicBool::new(false),
+        });
+        let registration = Registration {
+            watcher: watcher.clone(),
+            index: NO_DEVICE,
+        };
+        (watcher, registration, addresses)
+    }
+
+    /// A written address that Linux gives no route by source is an error,
+    /// also when the watcher heard of the address first and failed too, and
+    /// is not among the TUN's addresses.
+    #[test]
+    fn a_written_address_without_its_route_is_an_error() {
+        // A route through no device: Linux refuses it.
+        let (watcher, registration, addresses) = one_tun(Some(BySource::Route {
+            table: 32013,
+            metric: 10,
+        }));
+        let mut netlink = Netlink::new().unwrap();
+        let announced = address(NO_DEVICE, "2001:db8:46::2", 128);
+        for heard_first in [false, true] {
+            if heard_first {
+                watcher.apply(&mut netlink, vec![(announced, true)]);
+            }
+            registration
+                .written(announced.address, &mut netlink)
+                .expect_err("no route by source, and no error");
+            assert_eq!(*addresses.borrow(), Vec::<Ipv6Addr>::new());
+        }
+    }
+
+    /// The watcher that lost announcements asks for every address: one that
+    /// a TUN gets once the list is read stays among the TUN's addresses.
+    #[test]
+    fn an_address_written_after_the_list_was_read_stays() {
+        let (watcher, registration, addresses) = one_tun(None);
+        let written: Ipv6Addr = "2001:db8:46::2".parse().unwrap();
+        let write = {
+            let watcher = watcher.clone();
+            let done = std::rc::Rc::new(std::cell::Cell::new(false));
+            move || {
+                // As soon as the lock of the TUNs lets it
+                if !done.get() && watcher.tuns.try_lock().is_ok() {
+                    done.set(true);
+                    registration
+                        .written(written, &mut Netlink::new().unwrap())
+                        .unwrap();
+                }
+            }
+        };
+        LISTED.set(Some(Box::new(write.clone())));
+        watcher.ask(&mut Netlink::new().unwrap()).unwrap();
+        write();
+        assert_eq!(*addresses.borrow(), [written]);
+    }
+
+    /// `create` returns the error, and leaves no TUN.
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN"]
+    fn a_tun_whose_written_address_gets_no_rule_is_not_made() {
+        // SAFETY: unshare only changes this thread's namespace.
+        assert_eq!(
+            unsafe { libc::unshare(libc::CLONE_NEWNET) },
+            0,
+            "a network namespace of its own: {}",
+            io::Error::last_os_error()
+        );
+        DEAF.set(true);
+        REFUSED.set(true);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime = runtime.enter();
+        let routing = Routing::UePolicy {
+            addresses: Addresses::ipv6(Ipv6::Address("2001:db8:46::2".parse().unwrap())),
+            table: 32014,
+            priority: 15014,
+        };
+        let error = TunPort::create(TunConfig::new("oxrefused", routing))
+            .expect_err("a TUN whose address has no rule");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+        assert!(error.to_string().contains("2001:db8:46::2"), "{error}");
+        crate::tun::retired(Duration::from_secs(10));
+        let devices = std::fs::read_to_string("/proc/thread-self/net/dev").unwrap();
+        assert!(!devices.contains("oxrefused"), "{devices}");
     }
 
     /// A written IPv6 address has its rule by source, or its route by source

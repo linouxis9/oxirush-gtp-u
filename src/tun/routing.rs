@@ -458,7 +458,7 @@ impl RoutingLease {
                 })?;
         }
         if let (Some(Ipv6::Address(address)), Some(watched)) = (addresses.ipv6, &watched) {
-            watched.written(address, netlink);
+            watched.written(address, netlink)?;
         }
         if let (Some(address), Some(BySource::Rule { table, priority })) =
             (addresses.ipv4, by_source)
