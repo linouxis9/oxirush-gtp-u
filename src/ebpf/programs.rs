@@ -615,9 +615,9 @@ pub fn decap(ctx: TcContext) -> i32 {
         // comparison above.
         let [mark, tun, hash] = unsafe { *(meta as *const [u32; 3]) };
         if mark == DECAPSULATED {
-            // SAFETY: helpers.
+            // SAFETY: a helper.
             unsafe { bpf_set_hash(skb, hash) };
-            return unsafe { bpf_redirect(tun, u64::from(BPF_F_INGRESS)) as i32 };
+            return receive(&ctx, tun);
         }
     }
     // SAFETY: the context is this program's packet.
@@ -713,8 +713,23 @@ pub fn decap(ctx: TcContext) -> i32 {
             return unsafe { bpf_redirect(far, 0) as i32 };
         }
     }
-    // SAFETY: a helper.
-    unsafe { bpf_redirect(tun, u64::from(BPF_F_INGRESS)) as i32 }
+    receive(&ctx, tun)
+}
+
+/// Have TUN or TAP `tun` receive the packet, which its RPS then spreads.
+///
+/// The packet still has the number of the queue of N3 that it came on. RPS
+/// reads the CPUs of the TUN's queue of that number, and does nothing where
+/// the TUN has no such queue. 0 says that no queue is recorded: RPS then
+/// reads the CPUs of the TUN's first queue, however many the TUN has and
+/// whatever the queue of N3.
+#[inline(always)]
+fn receive(ctx: &TcContext, tun: u32) -> i32 {
+    // SAFETY: the context is this program's packet, and a helper.
+    unsafe {
+        (*ctx.skb.skb).queue_mapping = 0;
+        bpf_redirect(tun, u64::from(BPF_F_INGRESS)) as i32
+    }
 }
 
 /// The G-PDU of `total` octets of a TAP's tunnel, whose frame follows
@@ -750,11 +765,9 @@ fn decap_frame(ctx: &TcContext, size: usize, total: u32, tap: u32) -> i32 {
         return NEXT;
     }
     count(DOWNLINK_PACKETS);
-    // SAFETY: helpers.
-    unsafe {
-        bpf_set_hash(ctx.skb.skb, hash);
-        bpf_redirect(tap, u64::from(BPF_F_INGRESS)) as i32
-    }
+    // SAFETY: a helper.
+    unsafe { bpf_set_hash(ctx.skb.skb, hash) };
+    receive(ctx, tap)
 }
 
 /// Ingress of the stage's near end: the TCP packets that `decap` sent

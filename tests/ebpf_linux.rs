@@ -545,35 +545,58 @@ async fn one_upf_spreads(make: impl FnOnce() -> (FastPath, TunPort)) {
     let teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
     shortcut(&fast_path, &gnb, (1, 1), remote, Some(9), port.index()).unwrap();
     // One UPF: one socket, whose packets carry one hash.
-    let upf = UdpSocket::bind(UPF).await.unwrap();
-    upf.connect("127.0.0.1:2152").await.unwrap();
+    let upf = std::net::UdpSocket::bind(UPF).unwrap();
+    upf.connect("127.0.0.1:2152").unwrap();
+    let cpus = cpus_of_inner_flows(teid, 32, |packet| upf.send(packet).map(drop)).await;
+    assert_eq!(fast_path.stats().downlink_packets, 32 * 8);
+    assert!(cpus.len() > 1, "every inner flow on CPU {cpus:?}");
+}
+
+/// The CPUs that received the datagrams of `flows` flows to the UE, which
+/// `send` sends in G-PDUs to tunnel `teid`: eight of each flow, one flow
+/// after the other. The datagrams of a flow come in their order.
+async fn cpus_of_inner_flows(
+    teid: u32,
+    flows: usize,
+    send: impl Fn(&[u8]) -> io::Result<()>,
+) -> std::collections::BTreeSet<libc::c_int> {
+    const EACH: u8 = 8;
     let server = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 9);
-    let mut cpus = std::collections::BTreeSet::new();
-    for _ in 0..32 {
+    let mut sockets = Vec::new();
+    for _ in 0..flows {
         // The UE's address is local in its VRF alone. Linux keeps the CPU
         // that received a datagram for a connected socket only.
         let socket = UdpSocket::bind("0.0.0.0:0").await.unwrap();
         socket.bind_device(Some(b"oxr1")).unwrap();
         socket.connect(server).await.unwrap();
-        let SocketAddr::V4(ue) = socket.local_addr().unwrap() else {
-            panic!("an IPv4 socket");
-        };
-        let inner = ip::udp(server, ue, b"downlink").unwrap();
-        upf.send(&Packet::g_pdu(teid, inner).encode().unwrap())
-            .await
-            .unwrap();
-        let mut payload = [0; 16];
-        timeout(SECOND, socket.recv(&mut payload))
-            .await
-            .unwrap()
-            .unwrap();
+        sockets.push(socket);
+    }
+    for number in 0..EACH {
+        for socket in &sockets {
+            let SocketAddr::V4(ue) = socket.local_addr().unwrap() else {
+                panic!("an IPv4 socket");
+            };
+            let inner = ip::udp(server, ue, &[number]).unwrap();
+            send(&Packet::g_pdu(teid, inner).encode().unwrap()).unwrap();
+        }
+    }
+    let mut cpus = std::collections::BTreeSet::new();
+    for (flow, socket) in sockets.iter().enumerate() {
+        for number in 0..EACH {
+            let mut payload = [0; 16];
+            let size = timeout(SECOND, socket.recv(&mut payload))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(payload[..size], [number], "flow {flow}");
+        }
         // The CPU that received the datagram for the socket.
         let mut cpu: libc::c_int = -1;
         let mut length = size_of::<libc::c_int>() as libc::socklen_t;
         // SAFETY: an int and its length, which the call fills.
         let status = unsafe {
             libc::getsockopt(
-                std::os::fd::AsRawFd::as_raw_fd(&socket),
+                std::os::fd::AsRawFd::as_raw_fd(socket),
                 libc::SOL_SOCKET,
                 libc::SO_INCOMING_CPU,
                 (&raw mut cpu).cast(),
@@ -583,8 +606,7 @@ async fn one_upf_spreads(make: impl FnOnce() -> (FastPath, TunPort)) {
         assert_eq!(status, 0, "{}", io::Error::last_os_error());
         cpus.insert(cpu);
     }
-    assert_eq!(fast_path.stats().downlink_packets, 32);
-    assert!(cpus.len() > 1, "every inner flow on CPU {cpus:?}");
+    cpus
 }
 
 /// The CPUs that the queues of a new device spread what they receive over.
@@ -643,6 +665,14 @@ async fn the_downlink_spreads_for_a_user_other_than_root() {
             let refused = std::fs::write("/sys/class/net/lo/queues/rx-0/rps_cpus", "1");
             let refused = refused.unwrap_err();
             assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+            // The stage is made twice. Neither is left where `load` fails
+            // after that: here at the programs, without CAP_PERFMON.
+            let refused = with_rights(&[CAP_BPF, CAP_NET_ADMIN], FastPath::load);
+            assert_eq!(
+                refused.err().unwrap().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(stages(), Vec::<String>::new());
             let fast_path = FastPath::load().unwrap();
             let port = ue_tun(&fast_path, Addresses::ipv4(UE));
             let stage = stages();
@@ -655,10 +685,68 @@ async fn the_downlink_spreads_for_a_user_other_than_root() {
         })
     })
     .await;
-    // The fast path is gone: a TUN is as Linux makes it.
+    // Once the fast path is gone, a TUN is as Linux makes it. One of its
+    // threads may hold it for a moment more.
+    let start = std::time::Instant::now();
+    while !stages().is_empty() {
+        assert!(start.elapsed() < SECOND, "the stage stays: {:?}", stages());
+        std::thread::sleep(Duration::from_millis(1));
+    }
     let port = user(&|| tun("oxu9"));
     assert_eq!(steering("oxu9"), 1);
     drop(port);
+}
+
+/// It spreads whatever the queue of N3 that the UPF's flow came on: Linux
+/// keeps the number of that queue with a packet, and the TUN has one queue.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn the_downlink_spreads_from_every_queue_of_n3() {
+    isolate();
+    let queues = ["numtxqueues", "4", "numrxqueues", "4"];
+    let peers: Vec<std::net::UdpSocket> = {
+        // SAFETY: gettid has no preconditions.
+        let here = unsafe { libc::gettid() }.to_string();
+        std::thread::spawn(move || {
+            // SAFETY: unshare only changes this thread's namespace.
+            assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0);
+            let veth = ["type", "veth", "peer", "name", "oxn3a", "netns", &here];
+            ip(&[
+                &["link", "add", "oxn3b"],
+                &queues[..],
+                &veth[..],
+                &queues[..],
+            ]
+            .concat());
+            ip(&["addr", "add", "10.98.0.2/24", "dev", "oxn3b"]);
+            ip(&["link", "set", "oxn3b", "up"]);
+            let flow = |_| {
+                let socket = std::net::UdpSocket::bind("10.98.0.2:0").unwrap();
+                socket.connect("10.98.0.1:2152").unwrap();
+                socket
+            };
+            (0..16).map(flow).collect()
+        })
+        .join()
+        .unwrap()
+    };
+    ip(&["addr", "add", "10.98.0.1/24", "dev", "oxn3a"]);
+    ip(&["link", "set", "oxn3a", "up"]);
+    let fast_path = FastPath::load().unwrap();
+    let gnb = bind("10.98.0.1:2152").await;
+    let remote = RemoteTunnel {
+        address: "10.98.0.2:2152".parse().unwrap(),
+        teid: 0x1001,
+    };
+    let teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
+    let port = ue_tun(&fast_path, Addresses::ipv4(UE));
+    shortcut(&fast_path, &gnb, (1, 1), remote, Some(9), port.index()).unwrap();
+    for (flow, peer) in peers.iter().enumerate() {
+        let send = |packet: &[u8]| peer.send(packet).map(drop);
+        let cpus = cpus_of_inner_flows(teid, 16, send).await;
+        assert!(cpus.len() > 1, "each packet of flow {flow} on CPU {cpus:?}");
+    }
+    assert_eq!(fast_path.stats().downlink_packets, 16 * 16 * 8);
 }
 
 /// A namespace of `unshare --net` alone, whose devices the caller's `/sys`
