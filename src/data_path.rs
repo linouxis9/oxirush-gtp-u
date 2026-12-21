@@ -2468,10 +2468,13 @@ mod tests {
                     table: 29108,
                     priority: 15108,
                 };
-                // The threads take their commands late.
-                for thread in &data_path.core.threads {
-                    thread.send(Command::Pause(Duration::from_millis(200)));
+                // The threads take their commands late, and the last one
+                // later than the others.
+                let (last, others) = data_path.core.threads.split_last().unwrap();
+                for thread in others {
+                    thread.send(Command::Pause(Duration::from_millis(20)));
                 }
+                last.send(Command::Pause(Duration::from_millis(200)));
                 let at = std::time::Instant::now();
                 let tun = data_path
                     .create_tun(TunConfig::new("oxg8", routing))
@@ -3812,6 +3815,66 @@ mod tests {
         assert_eq!(received.expect("no downlink").unwrap(), 4);
     }
 
+    /// A thread that waits for room in a full socket ends its wait when the
+    /// socket closes.
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN"]
+    fn a_wait_for_room_ends_when_the_socket_closes() {
+        crate::bounded(|| {
+            namespace(
+                "link add d0 type dummy
+                 addr add 10.98.0.1/24 dev d0
+                 link set d0 up",
+            );
+            // A queue that sends nothing: what the socket sent stays in it.
+            let output = std::process::Command::new("tc")
+                .args("qdisc add dev d0 root tbf rate 1kbit burst 1600 limit 1000000".split(' '))
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let local = "10.98.0.1:2152".parse().unwrap();
+            let member = Arc::new(reuse::member(local).unwrap());
+            reuse::set_int(&*member, libc::SOL_SOCKET, libc::SO_SNDBUF, 4096).unwrap();
+            let (to, length) = reuse::socket_address("10.98.0.2:2152".parse().unwrap());
+            let datagram = [0u8; 1000];
+            // SAFETY: a datagram and an address that outlive the call.
+            while unsafe {
+                libc::sendto(
+                    member.as_raw_fd(),
+                    datagram.as_ptr().cast(),
+                    datagram.len(),
+                    0,
+                    (&raw const to).cast(),
+                    length,
+                )
+            } > 0
+            {}
+            let address = Address {
+                local,
+                ipv6: false,
+                members: vec![Arc::downgrade(&member)],
+                steering: Arc::default(),
+            };
+            let waits = member.clone();
+            let waiting = std::thread::spawn(move || {
+                let mut ready = libc::pollfd {
+                    fd: waits.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                // SAFETY: one pollfd, which the call writes.
+                unsafe { libc::poll(&raw mut ready, 1, 3000) }
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!waiting.is_finished(), "the socket has room");
+            let closed = std::time::Instant::now();
+            address.close();
+            assert_eq!(waiting.join().unwrap(), 1);
+            let took = closed.elapsed();
+            assert!(took < Duration::from_secs(1), "{took:?}");
+        });
+    }
+
     /// An endpoint that is dropped waits for no thread, whatever each does,
     /// and its address is free. One that is shut down waits, and blocks no
     /// other task.
@@ -3826,7 +3889,7 @@ mod tests {
                 .build()
                 .unwrap();
             runtime.block_on(async {
-                let pause = Duration::from_millis(500);
+                let pause = Duration::from_secs(1);
                 let peer = tokio::net::UdpSocket::bind("127.0.0.9:0").await.unwrap();
                 let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x3001);
                 let local: SocketAddr = "127.0.0.1:2152".parse().unwrap();
