@@ -220,10 +220,12 @@ net.ipv4.tcp_wmem = 4096 16384 33554432
   1,000, and the CPU that the TUN's RPS feeds still dropped packets.
 - `netdev_budget` and `netdev_budget_usecs` bound one NAPI cycle; raise them
   when the third column (`time_squeeze`) grows.
-- `rmem_default` is the receive buffer of the endpoint's socket, which sets
-  none of its own: the userspace backend drops at a full buffer, which
-  `nstat -az UdpRcvbufErrors` counts. `rmem_max` and `wmem_max` cap what a
-  socket asks for.
+- `rmem_max` and `wmem_max` cap the buffers that a socket asks for. The
+  sockets of an endpoint ask for 8 MiB, and with `CAP_NET_ADMIN` they get it
+  past the cap. `nstat -az UdpRcvbufErrors` counts the datagrams dropped at a
+  full receive buffer.
+- `Endpoint::stats` counts the packets that the userspace backend lost between
+  a tunnel and its TUN, in `tun_drops`.
 - `net.ipv4.udp_mem` (pages) bounds what every UDP socket of the host holds
   together; its default comes from the memory at boot.
 - `tcp_rmem` and `tcp_wmem` cap the buffers of a UE's TCP through its TUN:
