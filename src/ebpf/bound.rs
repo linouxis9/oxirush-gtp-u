@@ -1,18 +1,19 @@
 // [`BoundSockets`].
 
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use aya::EbpfLoader;
 use aya::maps::Array;
-use aya::programs::{CgroupAttachMode, CgroupSock, CgroupSockAddr};
-use aya::{Ebpf, EbpfLoader};
+use aya::programs::{CgroupSock, CgroupSockAddr, ProgramFd};
 
-use super::{CAP_BPF, CAP_NET_ADMIN, Rights, loading};
+use super::{CAP_BPF, CAP_NET_ADMIN, Rights, bpf, loading};
 
 // Built from `src/ebpf/sockets.rs`.
 static OBJECT: &[u8] = aya::include_bytes_aligned!("sockets.o");
@@ -26,9 +27,13 @@ static OBJECT: &[u8] = aya::include_bytes_aligned!("sockets.o");
 /// each socket that is created in it. It needs `CAP_BPF`, `CAP_NET_ADMIN`,
 /// cgroup version 2, and the right to create that cgroup. Root has them.
 ///
-/// Keep the value while the program runs. Dropping it removes the cgroup. If a
-/// process is still in the cgroup, the cgroup stays, and the new sockets of
-/// this process are no longer bound.
+/// Dropping the value removes the cgroup. If a process is still in the cgroup,
+/// the cgroup stays, and the new sockets of this process are bound as before.
+/// The same holds if your process is killed. A later `BoundSockets` under the
+/// same cgroup removes it, when it is empty and your process has ended.
+///
+/// A process of a `BoundSockets` cannot create another one: a socket has one
+/// device.
 ///
 /// # Examples
 ///
@@ -50,8 +55,16 @@ static OBJECT: &[u8] = aya::include_bytes_aligned!("sockets.o");
 pub struct BoundSockets {
     cgroup: PathBuf,
     procs: File,
-    // Attached to the cgroup.
-    ebpf: Option<Ebpf>,
+}
+
+// The names of the cgroups: this, the process ID, `-` and a number.
+const PREFIX: &str = "oxirush-gtp-u-";
+
+// The process that created the cgroup `name`. `None` for another cgroup.
+fn creator(name: &OsStr) -> Option<libc::pid_t> {
+    let (process, number) = name.to_str()?.strip_prefix(PREFIX)?.split_once('-')?;
+    number.parse::<u32>().ok()?;
+    process.parse().ok().filter(|&process| process > 0)
 }
 
 impl BoundSockets {
@@ -68,6 +81,8 @@ impl BoundSockets {
     ///   version 2.
     /// - [`PermissionDenied`](io::ErrorKind::PermissionDenied): `CAP_BPF` or
     ///   `CAP_NET_ADMIN` is missing, or the process may not create a cgroup.
+    /// - [`ResourceBusy`](io::ErrorKind::ResourceBusy): the process is in the
+    ///   cgroup of a `BoundSockets`.
     /// - Any other error of Linux.
     pub fn new(device: u32) -> io::Result<Self> {
         Self::make(&[device])
@@ -124,11 +139,20 @@ impl BoundSockets {
         static MADE: AtomicU32 = AtomicU32::new(0);
         RIGHTS.check("load the socket programs")?;
         let name = format!(
-            "oxirush-gtp-u-{}-{}",
+            "{PREFIX}{}-{}",
             std::process::id(),
             MADE.fetch_add(1, Ordering::Relaxed)
         );
-        let cgroup = own_cgroup()?.join(name);
+        let own = own_cgroup()?;
+        if let Some(outer) = own.iter().find(|name| creator(name).is_some()) {
+            let outer = outer.display();
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                format!("cannot bind sockets: cgroup {outer} of this process binds them already"),
+            ));
+        }
+        remove_former(&own);
+        let cgroup = own.join(name);
         std::fs::create_dir(&cgroup)
             .map_err(|error| context(error, format_args!("create cgroup {}", cgroup.display())))?;
         let procs = File::options()
@@ -141,11 +165,7 @@ impl BoundSockets {
                 return Err(context(error, format_args!("open {}", cgroup.display())));
             }
         };
-        let mut bound = Self {
-            cgroup,
-            procs,
-            ebpf: None,
-        };
+        let bound = Self { cgroup, procs };
         let count = u32::try_from(devices.len()).map_err(io::Error::other)?;
         let mut ebpf = EbpfLoader::new()
             .override_global("DEVICE", &devices[0], true)
@@ -162,10 +182,16 @@ impl BoundSockets {
             table.set(index, device, 0).map_err(load)?;
         }
         let directory = File::open(&bound.cgroup)?;
-        let attached = |error: aya::programs::ProgramError| {
-            let cgroup = bound.cgroup.display();
-            let what = format!("attach the socket programs to {cgroup}");
-            loading(&what, &error, &RIGHTS)
+        // The programs stay for as long as the cgroup.
+        let attach = |program: &ProgramFd, kind: u32| {
+            const BPF_PROG_ATTACH: libc::c_long = 8;
+            let (cgroup, program) = (directory.as_raw_fd(), program.as_fd().as_raw_fd());
+            // Without a flag, no cgroup below can replace the program.
+            bpf(BPF_PROG_ATTACH, &[cgroup as u32, program as u32, kind, 0]).map_err(|error| {
+                let cgroup = bound.cgroup.display();
+                let what = format!("attach the socket programs to {cgroup}");
+                loading(&what, &error, &RIGHTS)
+            })
         };
         let program: &mut CgroupSock = ebpf
             .program_mut("bind_socket")
@@ -173,23 +199,20 @@ impl BoundSockets {
             .try_into()
             .map_err(load)?;
         program.load().map_err(load)?;
-        program
-            .attach(&directory, CgroupAttachMode::Single)
-            .map_err(attached)?;
+        const BPF_CGROUP_INET_SOCK_CREATE: u32 = 2;
+        attach(program.fd().map_err(load)?, BPF_CGROUP_INET_SOCK_CREATE)?;
         if count > 1 {
-            for name in ["spread_connect4", "spread_connect6"] {
+            // BPF_CGROUP_INET4_CONNECT and BPF_CGROUP_INET6_CONNECT.
+            for (name, kind) in [("spread_connect4", 10), ("spread_connect6", 11)] {
                 let program: &mut CgroupSockAddr = ebpf
                     .program_mut(name)
                     .ok_or_else(|| io::Error::other(format!("no eBPF program {name}")))?
                     .try_into()
                     .map_err(load)?;
                 program.load().map_err(load)?;
-                program
-                    .attach(&directory, CgroupAttachMode::Single)
-                    .map_err(attached)?;
+                attach(program.fd().map_err(load)?, kind)?;
             }
         }
-        bound.ebpf = Some(ebpf);
         Ok(bound)
     }
 
@@ -222,9 +245,27 @@ impl BoundSockets {
 
 impl Drop for BoundSockets {
     fn drop(&mut self) {
-        drop(self.ebpf.take());
-        if let Err(error) = std::fs::remove_dir(&self.cgroup) {
-            tracing::warn!("cannot remove cgroup {}: {error}", self.cgroup.display());
+        match std::fs::remove_dir(&self.cgroup) {
+            // A process is in it.
+            Err(error) if error.kind() == io::ErrorKind::ResourceBusy => {}
+            Err(error) => {
+                tracing::warn!("cannot remove cgroup {}: {error}", self.cgroup.display());
+            }
+            Ok(()) => {}
+        }
+    }
+}
+
+// Removes the empty cgroups in `parent` whose `BoundSockets` could not: a
+// process was in them, or its own process was killed.
+fn remove_former(parent: &Path) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if creator(&entry.file_name()).is_some_and(crate::tun::gone) {
+            // Fails while a process is in it.
+            let _ = std::fs::remove_dir(entry.path());
         }
     }
 }
@@ -281,6 +322,20 @@ mod tests {
             "cannot load the socket programs: CAP_BPF and CAP_NET_ADMIN are needed \
              in the initial user namespace"
         );
+    }
+
+    #[test]
+    fn the_name_of_a_cgroup_has_the_process_that_created_it() {
+        let creator = |name: &str| creator(OsStr::new(name));
+        assert_eq!(creator("oxirush-gtp-u-4242-0"), Some(4242));
+        for other in [
+            "user.slice",
+            "oxirush-gtp-u-4242",
+            "oxirush-gtp-u-a-0",
+            "oxirush-gtp-u-0-0",
+        ] {
+            assert_eq!(creator(other), None, "{other}");
+        }
     }
 
     #[test]

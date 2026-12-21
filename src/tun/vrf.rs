@@ -331,10 +331,7 @@ fn remove_stale(netlink: &mut Netlink, name: &str) -> io::Result<()> {
     let Some(process) = process else {
         return Err(in_use(foreign(alias.as_deref())));
     };
-    // SAFETY: signal 0 sends nothing: it only asks whether the process is.
-    let gone = unsafe { libc::kill(process, 0) } != 0
-        && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-    if !gone {
+    if !gone(process) {
         return Err(in_use(format!(
             "process {process} has a VRF with this name"
         )));
@@ -368,6 +365,13 @@ fn remove_stale(netlink: &mut Netlink, name: &str) -> io::Result<()> {
         remove_routes(netlink, table, name);
     }
     Ok(())
+}
+
+// Whether no process has the ID `process`.
+pub(crate) fn gone(process: libc::pid_t) -> bool {
+    // SAFETY: signal 0 sends nothing: it only asks whether the process is.
+    let sent = unsafe { libc::kill(process, 0) };
+    sent != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
 pub(super) fn remove_routes(netlink: &mut Netlink, table: u32, name: &str) {

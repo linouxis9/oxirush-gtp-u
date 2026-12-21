@@ -115,6 +115,8 @@ use device::TunDevice;
 pub use retire::retired;
 use routing::RoutingLease;
 pub use vrf::Vrf;
+#[cfg(fast_path)]
+pub(crate) use vrf::gone;
 
 // Whether Linux refused the device itself with EINVAL, and not its routing. It
 // does this for multiple queues or offloads.

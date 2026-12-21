@@ -7,8 +7,9 @@
 #![cfg(fast_path)]
 
 use std::ffi::{CStr, CString};
-use std::io;
+use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::os::fd::AsRawFd;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -3283,6 +3284,93 @@ fn the_sockets_of_a_bound_cgroup_go_through_its_device() {
     assert!(!bound_to(b"oxv1"), "the caller's socket");
     drop(bound);
     assert!(!cgroup.exists(), "{cgroup:?}");
+}
+
+/// The sockets of a process stay bound after the `BoundSockets` of its cgroup
+/// is dropped, as after its owner was killed, also if the process closed the
+/// descriptors that it inherited.
+#[test]
+#[ignore = "needs root"]
+fn a_process_that_outlives_its_bound_sockets_stays_bound() {
+    isolate();
+    // The `/sys` of `isolate` hides the cgroups.
+    mount(Some(c"cgroup2"), c"/sys/fs/cgroup", Some(c"cgroup2"), 0);
+    ip(&["link", "add", "oxv1", "type", "vrf", "table", "100"]);
+    let index = std::fs::read_to_string("/sys/class/net/oxv1/ifindex").unwrap();
+    let bound = BoundSockets::new(index.trim().parse().unwrap()).unwrap();
+    let cgroup = bound.cgroup().to_owned();
+    let (dropped, mut drops) = std::io::pipe().unwrap();
+    let mut command = std::process::Command::new("true");
+    bound.enter(&mut command);
+    let wait = dropped.as_raw_fd();
+    // SAFETY: the check allocates nothing, and _exit is safe to call
+    // between a fork and an exec.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut command, move || {
+            libc::read(wait, [0u8].as_mut_ptr().cast(), 1);
+            libc::close_range(3, libc::c_uint::MAX, 0);
+            libc::_exit(if bound_to(b"oxv1") { 0 } else { 1 })
+        });
+    }
+    // `status` returns when the process has ended.
+    let process = std::thread::spawn(move || command.status().unwrap());
+    let entered = || {
+        !std::fs::read(cgroup.join("cgroup.procs"))
+            .unwrap()
+            .is_empty()
+    };
+    while !entered() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop(bound);
+    assert!(cgroup.exists(), "removed with a process in it");
+    drops.write_all(&[0]).unwrap();
+    let status = process.join().unwrap();
+    std::fs::remove_dir(&cgroup).unwrap();
+    assert_eq!(status.code(), Some(0), "the socket is not bound");
+}
+
+/// A `BoundSockets` removes the empty cgroups of processes that have ended.
+#[test]
+#[ignore = "needs root"]
+fn the_cgroup_of_a_process_that_was_killed_is_removed_later() {
+    isolate();
+    // The `/sys` of `isolate` hides the cgroups.
+    mount(Some(c"cgroup2"), c"/sys/fs/cgroup", Some(c"cgroup2"), 0);
+    let bound = BoundSockets::new(1).unwrap();
+    let parent = bound.cgroup().parent().unwrap().to_owned();
+    let mut ended = std::process::Command::new("true").spawn().unwrap();
+    ended.wait().unwrap();
+    let left = parent.join(format!("oxirush-gtp-u-{}-0", ended.id()));
+    std::fs::create_dir(&left).unwrap();
+    let other = BoundSockets::new(1).unwrap();
+    assert!(!left.exists(), "{left:?}");
+    assert!(bound.cgroup().exists() && other.cgroup().exists());
+}
+
+/// A process of a `BoundSockets` cannot create another: the sockets would
+/// have the device of the outer one.
+#[test]
+#[ignore = "needs root"]
+fn a_bound_process_cannot_bind_sockets() {
+    if std::env::var_os("IN_A_BOUND_CGROUP").is_some() {
+        let error = BoundSockets::new(1).err().unwrap();
+        assert_eq!(error.kind(), std::io::ErrorKind::ResourceBusy, "{error}");
+        return;
+    }
+    isolate();
+    // The `/sys` of `isolate` hides the cgroups.
+    mount(Some(c"cgroup2"), c"/sys/fs/cgroup", Some(c"cgroup2"), 0);
+    let bound = BoundSockets::new(1).unwrap();
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--ignored",
+            "--exact",
+            "a_bound_process_cannot_bind_sockets",
+        ])
+        .env("IN_A_BOUND_CGROUP", "1");
+    assert!(bound.enter(&mut command).status().unwrap().success());
 }
 
 /// Whether socket `socket` is bound to device `name`.
