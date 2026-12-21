@@ -1018,7 +1018,7 @@ impl Endpoint {
         let (core, endpoint) = match known {
             Some(known) => known,
             None => {
-                let core = crate::data_path::process()?;
+                let core = crate::data_path::process(self)?;
                 let fault = Arc::default();
                 let endpoint = core.join(self, &fault)?;
                 *joined = Some(Joined {

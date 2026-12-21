@@ -408,12 +408,16 @@ pub(crate) type Released = channel::Receiver<std::convert::Infallible>;
 
 /// The data path that the endpoints of the process share: started by the
 /// first that needs it, and anew after one of its threads ended.
-pub(crate) fn process() -> io::Result<Arc<Core>> {
+///
+/// The threads start in the network namespace of `endpoint`, which its
+/// socket keeps already, and not in the caller's, which may be a UE's: a
+/// namespace lasts as long as a thread in it.
+pub(crate) fn process(endpoint: &Endpoint) -> io::Result<Arc<Core>> {
     let mut process = lock(&PROCESS);
     if let Some(core) = process.upgrade().filter(|core| !core.faulted()) {
         return Ok(core);
     }
-    let mut core = Core::new()?;
+    let mut core = reuse::beside(endpoint.socket(), Core::new)?;
     // They end by themselves once the last endpoint of the process that has
     // or had a TUN is gone (`Drop for Core`), each after the event that it
     // handles: that endpoint waits for none.
@@ -3632,7 +3636,7 @@ mod tests {
                 let teid = kept.install(1, 1, remote, None, Payload::Ip).unwrap();
                 kept.attach_tun(1, 1, ue_tun(2)).unwrap();
                 let gnb = bind().await;
-                let core = process().unwrap();
+                let core = shared();
                 let hold = || {
                     for thread in &core.threads {
                         thread.send(Command::Pause(pause));
@@ -3695,7 +3699,7 @@ mod tests {
                     both_ways(ue, gnb.local_addr().unwrap(), teid, &peer).await;
                     endpoints.push((ue, gnb, teid, received));
                 }
-                let core = process().unwrap();
+                let core = shared();
                 core.threads[0].send(Command::Fail);
                 for (ue, ..) in &endpoints {
                     let closed = async {
@@ -3716,7 +3720,7 @@ mod tests {
                     gnb.attach_tun(1, 1, ue_tun(*ue)).unwrap();
                     both_ways(*ue, local, *teid, &peer).await;
                 }
-                assert!(!Arc::ptr_eq(&core, &process().unwrap()));
+                assert!(!Arc::ptr_eq(&core, &shared()));
             });
         });
     }
@@ -3744,7 +3748,7 @@ mod tests {
                 let attached = gnb.attach_tun(1, 1, ue_tun(1));
                 REFUSE_QUEUES.set(false);
                 attached.unwrap();
-                assert_eq!(process().unwrap().queues.load(Ordering::Relaxed), 1);
+                assert_eq!(shared().queues.load(Ordering::Relaxed), 1);
                 both_ways(1, gnb.local_addr().unwrap(), teid, &peer).await;
             });
         });
@@ -3825,6 +3829,11 @@ mod tests {
         true
     }
 
+    /// The threads that the endpoints of the process share.
+    fn shared() -> Arc<Core> {
+        lock(&PROCESS).upgrade().expect("the process has threads")
+    }
+
     /// Two threads that end one after the other close the TUNs once: the one
     /// that the program attaches again, on new threads, stays.
     #[test]
@@ -3839,7 +3848,7 @@ mod tests {
                 let (gnb, _received) = Endpoint::bind(address).await.unwrap();
                 gnb.install(1, 1, remote, None, Payload::Ip).unwrap();
                 gnb.attach_tun(1, 1, ue_tun(1)).unwrap();
-                let core = process().unwrap();
+                let core = shared();
                 core.threads[1].send(Command::Pause(Duration::from_millis(100)));
                 core.threads[1].send(Command::Fail);
                 core.threads[0].send(Command::Fail);
@@ -3849,7 +3858,7 @@ mod tests {
                 // The second thread ends too.
                 std::thread::sleep(Duration::from_millis(200));
                 gnb.attach_tun(1, 1, ue_tun(1)).unwrap();
-                assert!(!process().unwrap().faulted());
+                assert!(!shared().faulted());
                 assert!(stays(1).await, "the TUN on the new threads closed");
             });
         });
@@ -3901,7 +3910,7 @@ mod tests {
             let other = runtime();
             other.block_on(async { gnb.attach_tun(1, 1, ue_tun(1)).unwrap() });
             drop(other);
-            process().unwrap().threads[0].send(Command::Fail);
+            shared().threads[0].send(Command::Fail);
             home.block_on(async {
                 let stayed = stays(1).await;
                 let next = gnb.attach_tun(2, 1, ue_tun(2));
@@ -3909,6 +3918,45 @@ mod tests {
                     !stayed && next.is_ok(),
                     "the TUN stayed open: {stayed}; the next one: {next:?}"
                 );
+            });
+        });
+    }
+
+    /// The threads keep no network namespace of a UE alive: here the one that
+    /// the first `attach_tun` was called from, whose TUN is gone.
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN"]
+    fn the_threads_are_in_no_namespace_of_a_ue() {
+        let _one = lock(&SHARED);
+        crate::bounded(|| {
+            namespace("link set lo up");
+            let own = || std::fs::File::open("/proc/thread-self/ns/net").unwrap();
+            let home = own();
+            runtime().block_on(async {
+                let remote = RemoteTunnel::new("127.0.0.9:2152".parse().unwrap(), 0x3001);
+                let address = "127.0.0.1:0".parse().unwrap();
+                let (gnb, _received) = Endpoint::bind(address).await.unwrap();
+                for ran_id in [1, 2] {
+                    gnb.install(ran_id, 1, remote, None, Payload::Ip).unwrap();
+                }
+                namespace("link set lo up");
+                let of_ue = std::fs::read_link("/proc/thread-self/ns/net").unwrap();
+                gnb.attach_tun(1, 1, ue_tun(1)).unwrap();
+                // SAFETY: setns only changes this thread's namespace.
+                let status = unsafe { libc::setns(home.as_raw_fd(), libc::CLONE_NEWNET) };
+                assert_eq!(status, 0, "{}", io::Error::last_os_error());
+                gnb.attach_tun(2, 1, ue_tun(2)).unwrap();
+                gnb.remove(1, 1);
+                crate::tun::retired(Duration::from_secs(3));
+                let holders: Vec<String> = std::fs::read_dir("/proc/self/task")
+                    .unwrap()
+                    .map(|task| task.unwrap().path())
+                    .filter(|task| {
+                        std::fs::read_link(task.join("ns/net")).is_ok_and(|its| its == of_ue)
+                    })
+                    .map(|task| std::fs::read_to_string(task.join("comm")).unwrap())
+                    .collect();
+                assert!(holders.is_empty(), "in the UE's namespace: {holders:?}");
             });
         });
     }
