@@ -13,9 +13,9 @@
 //!   for it, and it is that of the caller's network namespace, whatever
 //!   `/sys` shows. Linux has it in each version that has TCX.
 
-use std::fs::File;
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::linux::net::SocketAddrExt as _;
+use std::os::unix::net::{SocketAddr, UnixDatagram};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -122,24 +122,24 @@ pub(crate) fn spread_from_the_start<T>(make: impl FnOnce() -> T) -> (io::Result<
     }
 }
 
-/// The default mask, set until it is dropped.
+/// The default mask, set until it is dropped. A process that is killed
+/// meanwhile leaves it set.
 struct DefaultMask {
-    /// Locked, so that another thread or process does not take the mask of
-    /// this one for the one to put back.
-    _locked: File,
+    /// So that another thread or process does not take the mask of this one
+    /// for the one to put back.
+    _lock: UnixDatagram,
     before: String,
 }
 
 impl DefaultMask {
     fn set() -> io::Result<Self> {
         let cpus = allowed_cpus()?;
-        let locked = File::open(DEFAULT_MASK)?;
-        lock_file(&locked)?;
+        let lock = lock_mask()?;
         // From here on the former mask comes back, also where Linux refuses
         // the new one.
         let mask = Self {
             before: std::fs::read_to_string(DEFAULT_MASK)?,
-            _locked: locked,
+            _lock: lock,
         };
         std::fs::write(DEFAULT_MASK, cpus)?;
         Ok(mask)
@@ -155,19 +155,22 @@ impl Drop for DefaultMask {
     }
 }
 
-/// Lock `file` against every other opening of it.
-fn lock_file(file: &File) -> io::Result<()> {
+/// The lock of the mask: a socket of an abstract name, which one socket of a
+/// network namespace has at a time. The mask is that of the namespace too,
+/// whichever `/proc` a process sees, and Linux frees the name with the
+/// process.
+fn lock_mask() -> io::Result<UnixDatagram> {
+    let name = SocketAddr::from_abstract_name("oxirush-gtp-u net.core.rps_default_mask")?;
     let start = Instant::now();
     loop {
-        // SAFETY: the descriptor is that of an open file.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(());
+        match UnixDatagram::bind_addr(&name) {
+            Err(error)
+                if error.kind() == io::ErrorKind::AddrInUse && start.elapsed() <= PATIENCE =>
+            {
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            result => return result,
         }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::WouldBlock || start.elapsed() > PATIENCE {
-            return Err(error);
-        }
-        std::thread::sleep(Duration::from_micros(100));
     }
 }
 
@@ -281,8 +284,7 @@ mod tests {
             let mask = || std::fs::read_to_string(DEFAULT_MASK).unwrap();
             let before = mask();
             assert_ne!(make_tun(mask), before);
-            let held = File::open(DEFAULT_MASK).unwrap();
-            lock_file(&held).unwrap();
+            let _held = lock_mask().unwrap();
             let start = Instant::now();
             assert_eq!(make_tun(mask), before);
             assert!((PATIENCE..2 * PATIENCE).contains(&start.elapsed()));
@@ -290,6 +292,44 @@ mod tests {
             let start = Instant::now();
             assert_eq!(make_tun(mask), before);
             assert!(start.elapsed() < PATIENCE);
+        });
+    }
+
+    /// Processes of one network namespace exclude each other also where each
+    /// has a `/proc` of its own, as two containers of a pod do.
+    #[test]
+    #[ignore = "needs root"]
+    fn the_lock_is_that_of_the_network_namespace() {
+        crate::bounded(|| {
+            isolate();
+            let mount = |source: &std::ffi::CStr, target: &std::ffi::CStr, kind, flags| {
+                // SAFETY: the C strings outlive the call.
+                let status = unsafe {
+                    libc::mount(
+                        source.as_ptr(),
+                        target.as_ptr(),
+                        kind,
+                        flags,
+                        std::ptr::null(),
+                    )
+                };
+                assert_eq!(status, 0, "{}", io::Error::last_os_error());
+            };
+            mount(
+                c"/",
+                c"/",
+                std::ptr::null(),
+                libc::MS_REC | libc::MS_PRIVATE,
+            );
+            let _held = lock_mask().unwrap();
+            let refused = std::thread::spawn(move || {
+                // SAFETY: this thread's mounts alone.
+                assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNS) }, 0);
+                mount(c"proc", c"/proc", c"proc".as_ptr(), 0);
+                spread_from_the_start(|| ()).0
+            });
+            let refused = refused.join().unwrap().unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::AddrInUse);
         });
     }
 

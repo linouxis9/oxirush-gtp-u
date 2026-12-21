@@ -269,7 +269,8 @@
 //! `net.core.rps_default_mask` has these CPUs for a moment: the TUNs that
 //! this process makes after `load`, but not one that another program made.
 //! Where Linux refuses both, `load` warns, and the CPU of the first step
-//! does the second one too.
+//! does the second one too. A process that is killed at that moment leaves
+//! `net.core.rps_default_mask` set.
 //!
 //! # The object
 //!
