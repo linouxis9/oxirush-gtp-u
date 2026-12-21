@@ -102,6 +102,7 @@ Test UPF:
 - The downlink of the fast path is spread over the CPUs, also without root and from every receive queue. Before, one CPU took all packets of a peer. If Linux does not allow the spreading, `FastPath::load` logs a warning.
 - The fast path no longer drops these uplink packets: those sent while a shortcut ends, packets longer than about 16 KiB, and packets in a VXLAN or GRE tunnel of the UE.
 - A caller that pings through the endpoint gets every fragment of a fragmented Echo Reply.
+- The fast path no longer loses the first uplink packets after `FastPath::load`, nor uplink packets when the last `FastPath` is dropped.
 - The fast path ignores frames for another host or for a VLAN.
 - The errors of `TunPort` and `Vrf` no longer return the error of Linux from `source()`. Their text has it.
 - `rx-gro-list` on the network interface sent the whole downlink through userspace without a message. A warning now names the command that turns it off.

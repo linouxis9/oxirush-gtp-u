@@ -44,8 +44,9 @@
 //! [`Endpoint::attach_tun`] lists. An End Marker waits up to 100 ms, so that the
 //! endpoint gets it after the G-PDUs that came before it.
 //!
-//! Each TUN and each endpoint use one file descriptor per thread. Raise the limit
-//! of open files if you create many of them.
+//! Each TUN and each endpoint use one file descriptor per thread. Near the limit
+//! of open files, a new endpoint uses a single one, as [`Endpoint::attach_tun`]
+//! describes. Raise the limit if you create many TUNs or endpoints.
 //!
 //! # Examples
 //!
