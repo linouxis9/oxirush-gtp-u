@@ -211,6 +211,15 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   that name that an ended process left, with no device in it. Its table is
   its own: `Vrf::create` refuses a table that another VRF has, and the
   table's two routes go with the VRF.
+  Of several sessions, the one of the lowest metric is the VRF's default of
+  each family. What a program sends from another session's IPv6 address
+  still leaves by that session's TUN, by a default route from each of its
+  prefixes, which needs a kernel with `CONFIG_IPV6_SUBTREES`: without it,
+  the VRF's second session of IPv6 is an `Unsupported` error. What it sends
+  from another session's IPv4 address leaves by the default session's TUN,
+  unless its socket is bound to a TUN. The TUN of a session of IPv4 has the
+  loose `rp_filter` (2), so that the downlink of every session arrives on a
+  host that filters reverse paths strictly.
 - `TunConfig::altname`, an alternative name of the TUN, and
   `TunPort::set_altname`, which gives the TUN another one, or none, after
   its creation.
@@ -386,26 +395,6 @@ All notable changes to `oxirush-gtp-u` are recorded here.
 
 ### Fixed
 
-- What a program in a UE's VRF sends from a session's IPv6 address leaves
-  by that session's TUN, whichever session is the VRF's default of IPv6:
-  it left by the default session's TUN, in whose tunnel a UPF drops it, or
-  takes it for a spoofed packet. While the VRF has more than one session
-  of IPv6, each prefix of IPv6 of each session has a default route from
-  that prefix through its TUN in the VRF's table. These routes need a
-  kernel with `CONFIG_IPV6_SUBTREES`: without it, the VRF's second session
-  of IPv6 is an `Unsupported` error, and a UE with one session of IPv6
-  needs nothing of it. A socket bound to a TUN still leaves by that TUN,
-  whatever address it sends from. What a program in the VRF sends from the
-  IPv4 address of a session that is not the default still leaves by the
-  default session's TUN.
-- The downlink of a UE's session of IPv4 that is not its VRF's default
-  reaches it where the host filters reverse paths strictly: the TUN of a
-  session of IPv4 has the loose `rp_filter` (2), which Linux takes over a
-  strict `all`. A strict filter dropped it, since the VRF routes its
-  source back by the default session.
-- A G-PDU of ECT(1) makes an inner packet of ECT(0) ECT(1), as RFC 6040
-  §4.2 has a tunnel endpoint do, in the endpoint, the data path and
-  `decap`: the inner packet kept ECT(0).
 - `decap` leaves to userspace every fragment of an ICMP message in IPv4,
   as it leaves those of an ICMPv6 message, so that a caller that pings
   through the endpoint gets all the fragments of a reply. It carried a
@@ -445,12 +434,13 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   carry it, on the fast path and in userspace alike: a G-PDU has its inner
   packet's ECN field (§4.1), and the Congestion Experienced mark of a G-PDU
   goes down to an inner packet that is ECT(0) or ECT(1), IPv4 or IPv6
-  (§4.2). A marked G-PDU around an IP packet that is not ECN-capable is
-  dropped and counted in `ReceiveStats::ce_on_not_ect`, and the endpoint
-  logs it once for its tunnel: `decap` leaves it to the endpoint. The
-  G-PDUs had the ECN field 0 and lost the mark. The endpoint and the
-  user-plane test peer read the outer ECN field by ancillary data on Linux,
-  and the feature `endpoint` needs `libc` there.
+  (§4.2), as ECT(1) goes down to one that is ECT(0). A marked G-PDU around
+  an IP packet that is not ECN-capable is dropped and counted in
+  `ReceiveStats::ce_on_not_ect`, and the endpoint logs it once for its
+  tunnel: `decap` leaves it to the endpoint. The G-PDUs had the ECN field 0
+  and lost the mark. The endpoint and the user-plane test peer read the
+  outer ECN field by ancillary data on Linux, and the feature `endpoint`
+  needs `libc` there.
 
 ### Migration from 0.3
 
