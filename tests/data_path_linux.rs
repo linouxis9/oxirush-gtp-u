@@ -290,6 +290,32 @@ async fn a_tun_of_the_data_path_has_the_ip_version_of_its_session_alone() {
     }
 }
 
+/// A packet of a TUN that is neither IPv4 nor IPv6 goes to the TUN's reader,
+/// as the eBPF programs leave it, though the short-cut has a target for a
+/// packet that no filter matches.
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN"]
+async fn the_data_path_leaves_a_packet_that_is_not_ip_to_the_tun_s_reader() {
+    isolate();
+    let (gnb, _received, data_path, peer) = endpoint_and_peer().await;
+    let local = gnb.local_addr().unwrap();
+    let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x3001);
+    let teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
+    let tun = data_path.create_tun(versions::tun("oxu1", 4)).unwrap();
+    data_path
+        .shortcut(tun.index(), &Shortcut::one(local, teid, remote, Some(9)))
+        .unwrap();
+    // An EtherType for local experiments, and a payload of no IP version.
+    let other = [0u8; 60];
+    packet_socket::inject_as(c"oxu1", 0x88b5, &other);
+    let mut packet = vec![0; 2048];
+    let read = timeout(Duration::from_secs(1), tun.recv(&mut packet)).await;
+    let mut datagram = vec![0; 2048];
+    let sent = peer.try_recv(&mut datagram).ok();
+    assert_eq!(sent, None, "a G-PDU carries the packet");
+    assert_eq!(packet[..read.unwrap().unwrap()], other);
+}
+
 /// The End Marker of a tunnel that no TUN short-cuts reaches the endpoint's
 /// receiver after the G-PDUs that came before it, as on one socket.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

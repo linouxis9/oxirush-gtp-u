@@ -386,6 +386,11 @@ impl Versions {
         Self(!(u16::from(!ipv4) << 4 | u16::from(!ipv6) << 6))
     }
 
+    // Without the content that is neither IPv4 nor IPv6.
+    pub(crate) fn ip_only(self) -> Self {
+        Self(self.0 & (1 << 4 | 1 << 6))
+    }
+
     pub(crate) fn has(self, version: u8) -> bool {
         self.0 >> version & 1 != 0
     }

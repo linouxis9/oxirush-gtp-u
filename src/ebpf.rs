@@ -73,6 +73,7 @@
 //! And some uplink packets, such as:
 //!
 //! - All packets of a new TUN, until its program is attached.
+//! - Packets that are neither IPv4 nor IPv6.
 //! - Packets that do not fit the MTU of the network interface.
 //!
 //! The endpoint carries these packets. If the shortcut has several tunnels, give

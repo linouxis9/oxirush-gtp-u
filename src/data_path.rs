@@ -33,7 +33,7 @@
 //! [`ce_on_not_ect`](crate::ReceiveStats::ce_on_not_ect).
 //!
 //! In the uplink, [`TunPort::recv`] returns the packets of a TUN that has no
-//! shortcut.
+//! shortcut, and those that are neither IPv4 nor IPv6.
 //!
 //! # Threads
 //!
@@ -1184,6 +1184,9 @@ struct Queue {
     // Whether the TUN is a TAP.
     frames: bool,
     versions: Versions,
+    // Of `versions`, those that a tunnel may carry. The TUN's reader gets the
+    // others.
+    uplink: Versions,
     // Keeps the descriptor open.
     port: TunPort,
     owner: Owner,
@@ -1456,12 +1459,19 @@ impl Worker {
                         Ok(())
                     };
                     if watched.is_ok() {
+                        // A TAP carries frames, and the TUN of an endpoint has
+                        // no reader.
+                        let uplink = match owner {
+                            Owner::Program(_) if !port.frames() => port.versions().ip_only(),
+                            _ => port.versions(),
+                        };
                         let queue = Queue {
                             fd: queue,
                             vnet: port.offloads().is_some(),
                             uso: port.offloads().unwrap_or(false),
                             frames: port.frames(),
                             versions: port.versions(),
+                            uplink,
                             port,
                             owner,
                         };
@@ -1751,7 +1761,21 @@ impl Worker {
                 break;
             }
             let length = read as usize + vnet - offload::VNET;
-            if !(queue.versions).carry(&self.packets[count][HEADER + offload::VNET..][..length]) {
+            let packet = &self.packets[count][HEADER + offload::VNET..][..length];
+            if !queue.uplink.carry(packet) {
+                if let Owner::Program(left) = &queue.owner
+                    && queue.versions.carry(packet)
+                {
+                    let room = &self.packets[count];
+                    leave(
+                        left,
+                        room,
+                        length,
+                        &mut self.cut,
+                        &mut self.lengths,
+                        &self.counters,
+                    );
+                }
                 continue;
             }
             lengths[count] = length;
@@ -1891,27 +1915,41 @@ impl Worker {
         let Some(Owner::Program(left)) = self.tuns.get(&tun).map(|queue| &queue.owner) else {
             return;
         };
-        let at = HEADER + offload::VNET;
         for (room, length) in self.packets.iter().zip(lengths) {
-            let vnet = offload::Vnet::read(&room[HEADER..at]);
-            self.cut.clear();
-            self.lengths.clear();
-            offload::split(
-                vnet,
-                &room[at..at + length],
-                0,
+            leave(
+                left,
+                room,
+                *length,
                 &mut self.cut,
                 &mut self.lengths,
+                &self.counters,
             );
-            let mut offset = 0;
-            for length in &self.lengths {
-                let packet = self.cut[offset..offset + length].to_vec();
-                offset += length;
-                match left.try_send(packet) {
-                    Ok(()) => add(&self.counters.uplink_left, 1),
-                    Err(_) => add(&self.counters.uplink_drops, 1),
-                }
-            }
+        }
+    }
+}
+
+// Gives the TUN's reader the packet of `length` octets in `room`, cut to
+// packets of normal size.
+fn leave(
+    left: &channel::Sender<Vec<u8>>,
+    room: &[u8],
+    length: usize,
+    cut: &mut Vec<u8>,
+    lengths: &mut Vec<usize>,
+    counters: &Counters,
+) {
+    let at = HEADER + offload::VNET;
+    let vnet = offload::Vnet::read(&room[HEADER..at]);
+    cut.clear();
+    lengths.clear();
+    offload::split(vnet, &room[at..at + length], 0, cut, lengths);
+    let mut offset = 0;
+    for length in lengths.iter() {
+        let packet = cut[offset..offset + length].to_vec();
+        offset += length;
+        match left.try_send(packet) {
+            Ok(()) => add(&counters.uplink_left, 1),
+            Err(_) => add(&counters.uplink_drops, 1),
         }
     }
 }

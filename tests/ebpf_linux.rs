@@ -1378,6 +1378,21 @@ async fn only_plain_g_pdus_of_short_cut_tunnels_leave_userspace() {
     assert_eq!((stats.uplink_oversized, stats.uplink_drops), (0, 0));
 }
 
+/// A packet of a TUN that is neither IPv4 nor IPv6 goes to the TUN's reader.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn a_packet_that_is_not_ip_goes_to_the_tun_s_reader() {
+    isolate();
+    let fast_path = FastPath::load().unwrap();
+    let (_gnb, peer, port, _) = short_cut_tunnel(&fast_path, 0x3001).await;
+    let other = [0u8; 60];
+    packet_socket::inject_as(c"oxu1", 0x88b5, &other);
+    let mut packet = vec![0; 2048];
+    let read = timeout(SECOND, port.recv(&mut packet)).await;
+    assert!(peer.try_recv(&mut [0; 2048]).is_err());
+    assert_eq!(packet[..read.unwrap().unwrap()], other);
+}
+
 /// A UE's tunnel through a TUN on the fast path, to a peer on this host:
 /// the endpoint, the peer's socket and the TUN.
 async fn short_cut_tunnel(fast_path: &FastPath, teid: u32) -> (Endpoint, UdpSocket, TunPort, u32) {
