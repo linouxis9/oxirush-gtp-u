@@ -4,13 +4,16 @@ use std::fmt;
 
 macro_rules! named_numbers {
     (
+        #[doc = $summary:literal]
         $(#[$meta:meta])*
         $name:ident, $number:literal;
         $($(#[$constant_meta:meta])* $constant:ident = $value:literal, $text:literal;)*
     ) => {
-        $(#[$meta])*
+        #[doc = $summary]
+        ///
         /// Every number is valid, also one without a name. `Display` prints the
         /// name or the number, and `Debug` prints both.
+        $(#[$meta])*
         #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct $name(pub u8);
 
@@ -61,6 +64,8 @@ macro_rules! named_numbers {
 
 named_numbers! {
     /// The type of a GTP-U message (TS 29.281 §6.1).
+    ///
+    /// # Examples
     ///
     /// ```
     /// use oxirush_gtp_u::{MessageType, Packet};

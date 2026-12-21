@@ -82,6 +82,11 @@
 //! `endpoint`. On other systems, `tun` and `ebpf` compile and add nothing. `ebpf`
 //! also adds nothing on 32-bit x86 and on big-endian machines.
 //!
+//! # Logs
+//!
+//! The crate logs with [`tracing`](https://docs.rs/tracing). To see its
+//! warnings, install a subscriber, such as `tracing_subscriber::fmt::init()`.
+//!
 //! # Terms
 //!
 //! | Term | Meaning |
@@ -97,18 +102,7 @@
 //! | G-PDU | The GTP-U message that carries one user packet |
 //! | QFI | QoS Flow Identifier: the QoS flow of a packet in a 5G tunnel, 0 to 63 |
 //! | TUN, TAP | A Linux network interface that a program reads and writes: IP packets for a TUN, Ethernet frames for a TAP |
-//!
-//! # The OxiRush family
-//!
-//! - [oxirush-utils](https://docs.rs/oxirush-utils): 3GPP identities and JSON trees.
-//! - [oxirush-aper](https://docs.rs/oxirush-aper): the aligned PER codec of NGAP and S1AP.
-//! - [oxirush-nas](https://docs.rs/oxirush-nas): the NAS messages of 5G and 4G.
-//! - [oxirush-security](https://docs.rs/oxirush-security): NAS security, AKA and key derivation.
-//! - [oxirush-ngap](https://docs.rs/oxirush-ngap): NGAP, between a gNB and an AMF.
-//! - [oxirush-s1ap](https://docs.rs/oxirush-s1ap): S1AP, between an eNB and an MME.
-//! - [oxirush-gtp-u](https://docs.rs/oxirush-gtp-u): GTP-U tunnels and a test UPF.
-//! - [oxirush-pfcp](https://docs.rs/oxirush-pfcp): PFCP, between an SMF and a UPF.
-//! - [oxirush-sctp](https://docs.rs/oxirush-sctp): SCTP sockets for NGAP and S1AP.
+//! | VRF | A Linux device with its own routing table, for the programs that run in it |
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
@@ -174,8 +168,8 @@ pub use types::{Cause, ExtensionHeaderType, InformationElementType, MessageType}
 
 /// JSON trees of messages, re-exported from oxirush-utils.
 ///
-/// [`Packet`] and [`icmp::Icmpv6`] implement [`tree::Tree`]. The members of an
-/// object keep the order in which they were written.
+/// [`Packet`] and [`icmp::Icmpv6`] implement [`tree::Tree`].
+///
 #[cfg(feature = "tree")]
 #[cfg_attr(docsrs, doc(cfg(feature = "tree")))]
 pub use oxirush_utils::tree;
