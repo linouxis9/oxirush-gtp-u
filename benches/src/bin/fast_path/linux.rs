@@ -1277,9 +1277,14 @@ impl Topology {
         let namespace = format!("/proc/{}/task/{}/ns/net", std::process::id(), far.thread);
         ip(&["link", "set", "n3peer", "netns", &namespace]);
         let gnb_mac = std::fs::read_to_string("/sys/class/net/n3/address").unwrap();
-        // The uplink is spread over all CPUs of the far side, by flow.
+        // The uplink is spread over all CPUs of the far side, by flow. A program
+        // that reads a TCP stream has its CPU alone: on the same one, the far side
+        // was the limit, in one run of ten.
         let mut far_cpus = args.far_gen_cpus.clone();
         far_cpus.push(args.far_cpu);
+        if args.tcp && far_cpus.len() > args.streams {
+            far_cpus.drain(..args.streams);
+        }
         let upfs = args.upfs;
         let tcp = args.tcp;
         let peer_mac = far.run(move || {
