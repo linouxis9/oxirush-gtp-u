@@ -565,6 +565,11 @@ impl UpfSimulator {
     /// Stops the test UPF for all clones, and closes the TUNs.
     ///
     /// The UDP port stays in use until the last clone is dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error that stopped the test UPF before this call, for example
+    /// an error of its socket.
     pub async fn shutdown(&self) -> io::Result<()> {
         self.shared.sessions.stop();
         self.shared.worker.abort();

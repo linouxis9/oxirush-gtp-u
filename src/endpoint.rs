@@ -607,8 +607,8 @@ impl Endpoint {
     /// The endpoint works as usual: it still replies, and still writes packets
     /// to a TUN. The tap also gets the G-PDUs of a TUN of
     /// [`attach_tun`](Self::attach_tun), but not those that a
-    /// [`FastPath`](crate::ebpf::FastPath) or your own
-    /// [`DataPath`](crate::data_path::DataPath) carries.
+    /// [`FastPath`](crate::ebpf::FastPath) or a TUN of
+    /// [`DataPath::create_tun`](crate::data_path::DataPath::create_tun) carries.
     ///
     /// A second call closes the first tap. Dropping the receiver closes the
     /// tap.
@@ -653,6 +653,11 @@ impl Endpoint {
     /// sockets. After that, sending returns
     /// [`BrokenPipe`](io::ErrorKind::BrokenPipe). The UDP port stays in use
     /// until the last clone is dropped. Calling this again is safe.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error that stopped the endpoint before this call, for example
+    /// an error of its socket.
     pub async fn shutdown(&self) -> io::Result<()> {
         self.shared.stopped.store(true, Ordering::Relaxed);
         self.shared.worker.abort();
@@ -879,7 +884,8 @@ impl Endpoint {
     /// - `payload` says what the tunnel carries.
     ///
     /// If the tunnel exists, this changes its other settings and keeps its
-    /// TEID.
+    /// TEID. If the tunnel is in a [shortcut](crate::shortcut), set the shortcut
+    /// again. Until then, the uplink still goes to the former peer.
     ///
     /// # Errors
     ///
@@ -887,7 +893,8 @@ impl Endpoint {
     /// nothing in these cases:
     ///
     /// - `qfi` is above 63.
-    /// - The TUN or TAP of the tunnel cannot carry `payload`.
+    /// - The TUN, the TAP or the shortcut that has the tunnel cannot carry
+    ///   `payload`.
     ///
     /// # Examples
     ///
@@ -932,8 +939,9 @@ impl Endpoint {
     ///
     /// Packets that Linux routes into the TUN go into the tunnel. Packets of
     /// the tunnel go to Linux, and no longer to the receiver of
-    /// [`bind`](Self::bind). The receiver still gets the End Markers and Error
-    /// Indications of the tunnel, and G-PDUs without a payload.
+    /// [`bind`](Self::bind). The receiver still gets the End Markers, Error
+    /// Indications and Tunnel Status messages of the tunnel, and G-PDUs without
+    /// a payload.
     ///
     /// Returns the interface index of the TUN. Give it to a
     /// [`FastPath`](crate::ebpf::FastPath) to carry the tunnel in the kernel.
@@ -944,7 +952,8 @@ impl Endpoint {
     ///
     /// The TUN closes when the tunnel is removed, or when the endpoint stops.
     /// If you install the tunnel again, with another peer or QFI, the TUN stays
-    /// and uses them.
+    /// and uses them. A TUN with a shortcut keeps the former ones until you set
+    /// the [`shortcut`](Self::shortcut) again.
     ///
     /// For a session with
     /// [`Ipv6::InterfaceIdentifier`](crate::tun::Ipv6::InterfaceIdentifier),
@@ -955,17 +964,17 @@ impl Endpoint {
     ///
     /// One thread per available CPU, up to eight, carries the packets. The
     /// first TUN starts the threads, and all endpoints of the process share
-    /// them. If you added the endpoint to a
-    /// [`DataPath`](crate::data_path::DataPath), it uses the threads of that
-    /// `DataPath`.
+    /// them. They run on the CPUs that the thread of this first call may use. If
+    /// you added the endpoint to a [`DataPath`](crate::data_path::DataPath), it
+    /// uses the threads of that `DataPath`.
     ///
     /// Packets are spread over the threads by flow. Packets of one flow stay in
     /// order, except in these cases:
     ///
-    /// - Only some packets of the flow are fragmented, or have an IPv6
-    ///   extension header.
-    /// - Only some G-PDUs have a sequence number, or an extension header longer
-    ///   than 4 octets.
+    /// - Only some packets of the flow are fragmented, or have IPv4 options or an
+    ///   IPv6 extension header.
+    /// - Only some G-PDUs have a sequence number, two or more extension headers,
+    ///   or one longer than 4 octets.
     /// - A UDP flow had no downlink for 3 seconds. Its uplink can be reordered
     ///   for a moment when the downlink starts again, because Linux can move
     ///   the flow to another queue of the TUN.
@@ -979,7 +988,8 @@ impl Endpoint {
     /// part of the datagrams.
     ///
     /// If a thread fails, the TUNs close, and the log has an error. Attach them
-    /// again to go on.
+    /// again to go on. If you added the endpoint to a `DataPath`, create a new
+    /// endpoint and a new `DataPath` instead.
     ///
     /// To carry the packets yourself, without threads, create a
     /// [`TunPort`](crate::tun::TunPort) and use [`send`](Self::send) and the
@@ -1104,8 +1114,9 @@ impl Endpoint {
     /// discards the packets for it.
     ///
     /// A shortcut has its own copy of the peer's address, the TEID and the QFI.
-    /// After an [`install`](Self::install) that changes a tunnel, or a change
-    /// of the QoS rules, set the shortcut again.
+    /// After an [`install`](Self::install) that changes a tunnel, such as in a
+    /// handover, set the shortcut again. Otherwise, the uplink still goes to the
+    /// former peer. Do the same after a change of the QoS rules.
     ///
     /// The shortcut ends when the tunnel is removed. To end it earlier, set
     /// [`Shortcut::one`] with the TUN's own tunnel.
@@ -1133,8 +1144,8 @@ impl Endpoint {
     ///
     /// let local = "192.0.2.1:2152".parse().unwrap();
     /// let (enb, _received) = Endpoint::bind(local).await?;
-    /// // The default bearer 5, and a dedicated bearer 6 for UDP to port 5060
-    /// // UE's UDP to port 5060
+    /// // The default bearer 5, and a dedicated bearer 6 for the UE's UDP to
+    /// // port 5060
     /// let sgw = "192.0.2.4:2152".parse().unwrap();
     /// let default = enb.install(1, 5, RemoteTunnel::new(sgw, 0x2001), None, Payload::Ip)?;
     /// let dedicated = enb.install(1, 6, RemoteTunnel::new(sgw, 0x2002), None, Payload::Ip)?;

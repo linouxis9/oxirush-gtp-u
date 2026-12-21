@@ -1,4 +1,5 @@
-//! Tells a [`DataPath`](crate::data_path::DataPath) or a
+//! Tells an [`Endpoint`](crate::Endpoint::shortcut), a
+//! [`DataPath`](crate::data_path::DataPath) or a
 //! [`FastPath`](crate::ebpf::FastPath) which tunnel each packet of a TUN takes.
 //!
 //! A [`Shortcut`] lists the tunnels of a TUN, and the packet filters that pick
