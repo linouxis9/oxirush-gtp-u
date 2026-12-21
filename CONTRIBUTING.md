@@ -41,8 +41,9 @@ cargo test --test wireshark -- --ignored
 
 The compiled programs, `src/ebpf/gtpu.o` and `src/ebpf/sockets.o`, are committed.
 After a change of `src/ebpf/programs.rs` or `src/ebpf/sockets.rs`, run
-`ebpf/build.sh` and commit the new objects too. CI builds them again and
-compares.
+`ebpf/build.sh` and commit the new objects too. It needs `bpf-linker`, and the
+nightly toolchain of `ebpf/rust-toolchain.toml` with `rust-src`. CI builds the
+objects again and compares.
 
 ## Fuzzing
 

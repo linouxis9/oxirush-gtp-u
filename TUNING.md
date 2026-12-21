@@ -13,10 +13,13 @@ that were measured with this crate link to the
 
 ## Start here
 
+The crate logs its warnings with
+[`tracing`](README.md#if-something-does-not-work).
+
 | What you see | What to do |
 | --- | --- |
 | A warning about `rx-gro-list` | `ethtool -K eth0 rx-gro-list off`, then load the fast path again |
-| One CPU is busy with all the downlink | [Queues](#network-card) if there are several peers, a driver with [XDP](#one-peer-one-cpu) if there is one |
+| One CPU is busy with all the downlink | Several peers: [queues](#network-card). One peer: [XDP](#one-peer-one-cpu) |
 | `nstat -az UdpRcvbufErrors` grows | [Raise `rmem_max`](#sysctls), or give the process `CAP_NET_ADMIN` |
 | `ethtool -S eth0` shows drops | [A longer receive ring](#network-card) |
 | The third column of `/proc/net/softnet_stat` grows | [Raise `netdev_budget`](#sysctls) |
@@ -25,7 +28,7 @@ that were measured with this crate link to the
 
 ## What the crate sets
 
-The crate changes only the devices that it creates, with one exception:
+The crate changes only the devices that it creates, except in the last point:
 
 - Each TUN gets the MTU of its `TunConfig`. `Endpoint::tun_mtu` returns the
   MTU that fits one G-PDU. For 5G over an IPv4 network interface of 1,500
@@ -170,6 +173,11 @@ Sources: [net sysctls](https://docs.kernel.org/admin-guide/sysctl/net.html),
 [IP sysctls](https://docs.kernel.org/networking/ip-sysctl.html).
 
 ## Thousands of TUNs
+
+Each TUN of `attach_tun` uses one file descriptor per thread, up to eight. If
+all of them would take more than a quarter of the limit of open files, a new TUN
+uses a single thread. With eight threads and the usual limit of 1,024, only the
+first 32 TUNs use them all. For 1,000 TUNs, set `ulimit -n 65536`.
 
 Creating a TUN on the fast path, and removing a VRF, waits for the kernel (RCU).
 The waits add up, one TUN after another. Expedited RCU shortens them, but

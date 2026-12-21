@@ -13,8 +13,7 @@
 | `ExtensionHeader`, `PduSessionContainer`, `UplinkPduSessionInformation` or `UnknownNewIes` in a struct or a function | `OwnedExtensionHeader`, `OwnedPduSessionContainer`, `OwnedUplinkPduSessionInformation`, `OwnedUnknownNewIes`, or the same name with `<'_>` |
 | `packet.payload` as a `Vec<u8>` | `packet.payload`, an `Octets`: a slice, `into_vec()`, `to_mut()` |
 | `content: vec![..]`, `PduSessionContainer::Other(vec![..])`, `UnknownNewIes { flags: vec![..], .. }` | `vec![..].into()` |
-| `packet.extension_headers = vec![..]` | `vec![..].into()` |
-| `packet.extension_headers[i]` | `packet.extension_headers.get(i)`, and `to_mut()[i]` to change it |
+| `packet.extension_headers` as a `Vec<ExtensionHeader>` | `packet.extension_headers`, an `ExtensionHeaders`: `iter()`, `get(i)`, `to_mut()`, and `vec![..].into()` to set it. `OwnedExtensionHeaders` in a struct |
 | `for header in &packet.extension_headers`, each a `&ExtensionHeader` | The same loop, each an `ExtensionHeader` |
 | `packet.pdu_session_container()`, an `Option<&PduSessionContainer>` | An `Option<PduSessionContainer<'_>>` |
 | `Some(Box::new(UnknownNewIes { .. }))` | `Some(UnknownNewIes { .. })` |
@@ -28,9 +27,9 @@
 
 `Endpoint::attach_tun` starts up to eight threads per process. Each TUN, and each endpoint with a TUN, then uses up to eight file descriptors. The address of the endpoint gets `SO_REUSEPORT`.
 
-The uplink of a UDP flow can be reordered when an answer comes after a pause of more than 3 seconds. The [documentation](https://docs.rs/oxirush-gtp-u/latest/oxirush_gtp_u/struct.Endpoint.html#method.attach_tun) lists the other cases.
+After 3 seconds without downlink, the uplink of a UDP flow can be reordered for a moment. The [documentation](https://docs.rs/oxirush-gtp-u/latest/oxirush_gtp_u/struct.Endpoint.html#method.attach_tun) lists the other cases.
 
-The features `endpoint` and `tun` need tokio 1.39. On Linux, `endpoint` needs `libc`. The fast path also needs `CAP_PERFMON`.
+The features `endpoint` and `tun` need tokio 1.39. The fast path also needs `CAP_PERFMON`.
 
 ### Added
 
@@ -94,6 +93,8 @@ Test UPF:
 - `InformationElementType::TEID_DATA_I` is displayed as "Tunnel Endpoint Identifier Data I".
 - `Error::Truncated` counts `needed` and `available` from the start of the part. For an information element or a field of a PDU Session Container, they counted from the field in which the input ends.
 - The texts of the errors have one form: what is wrong, what was expected and what was found.
+- Without a capability, the error of `FastPath::load` names those that it needs.
+- If a killed process left its routing rule, the error of the new TUN says how to remove it.
 
 ### Fixed
 
@@ -102,7 +103,7 @@ Test UPF:
 - The fast path no longer drops these uplink packets: those sent while a shortcut ends, packets longer than about 16 KiB, and packets in a VXLAN or GRE tunnel of the UE.
 - A caller that pings through the endpoint gets every fragment of a fragmented Echo Reply.
 - The fast path ignores frames for another host or for a VLAN.
-- The error of `TunPort` and `Vrf` no longer prints its cause twice in a report of the whole error chain. Its `source()` no longer has the error of Linux: `kind()` has the kind, and the text has the rest.
+- The errors of `TunPort` and `Vrf` no longer return the error of Linux from `source()`. Their text has it.
 - `rx-gro-list` on the network interface sent the whole downlink through userspace without a message. A warning now names the command that turns it off.
 - A TUN without IPv6 sends no MLD report on a host that forwards IPv6.
 

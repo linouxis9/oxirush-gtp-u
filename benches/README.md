@@ -7,7 +7,7 @@ part of the published crate.
 |---|---|
 | [Codec and endpoint](#codec-and-endpoint) | `cargo bench --bench packets` |
 | [Comparison with go-gtp](#comparison-with-go-gtp) | `./compare.sh` |
-| [Packets per second through TUNs](#packets-per-second) | `sudo target/release/fast_path --backend ebpf` |
+| Packets per second through TUNs | [See below](#packets-per-second) |
 
 ## The machine
 
@@ -32,7 +32,7 @@ other. The round trip varies most, by up to 41 %.
 | Decode, then copy the message out of the datagram (`into_owned`): no extension header | 45 ns | 127 ns |
 | The same, with the PDU Session Container | 97 ns | 175 ns |
 | The same, with three extension headers | 122 ns | 221 ns |
-| From an endpoint to the test peer and its echo back, over the loopback interface | 21.1 µs | 23.2 µs |
+| From an endpoint to the test UPF and its echo back, over the loopback interface | 21.1 µs | 23.2 µs |
 
 - **Build and encode** creates an uplink G-PDU with its PDU Session Container.
 - **Decode** neither copies nor allocates. Without an extension header is usual
