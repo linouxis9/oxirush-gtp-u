@@ -76,6 +76,8 @@ mod device;
 mod error;
 mod retire;
 mod routing;
+#[cfg_attr(not(fast_path), allow(dead_code))]
+pub(crate) mod rps;
 mod vrf;
 mod watcher;
 use device::TunDevice;
@@ -372,8 +374,11 @@ impl TunPort {
         retire::clear(&names, routing::table_of(&config.routing));
         let mut netlink = Netlink::new()?;
         let tap = matches!(config.routing, Routing::UeEthernet { .. });
-        let mut device =
-            TunDevice::create(&config.name, queues, offloads, tap).map_err(error::device)?;
+        let create = || {
+            rps::make_tun(|| TunDevice::create(&config.name, queues, offloads, tap))
+                .map_err(error::device)
+        };
+        let mut device = create()?;
         let mut index = netlink.index_of(&config.name)?;
         // A TUN on a chain that the fast path keeps goes, and Linux gives
         // the next one the next free index.
@@ -385,8 +390,7 @@ impl TunPort {
             // this one starts may hold its descriptor for a while.
             netlink.delete_link(index)?;
             drop(device);
-            device =
-                TunDevice::create(&config.name, queues, offloads, tap).map_err(error::device)?;
+            device = create()?;
             index = netlink.index_of(&config.name)?;
         }
         let routing = RoutingLease::create(config, netlink, index, device.fd())?;

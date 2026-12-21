@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 /// A network namespace: the device and the inode of its file.
-type Namespace = (u64, u64);
+pub(super) type Namespace = (u64, u64);
 
 /// The watcher of each network namespace that has a TUN with IPv6.
 static WATCHERS: Mutex<Vec<(Namespace, Arc<Watcher>)>> = Mutex::new(Vec::new());
@@ -272,7 +272,7 @@ impl Registration {
     }
 }
 
-fn namespace() -> io::Result<Namespace> {
+pub(super) fn namespace() -> io::Result<Namespace> {
     let file = std::fs::metadata("/proc/thread-self/ns/net")?;
     Ok((file.dev(), file.ino()))
 }

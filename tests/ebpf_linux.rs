@@ -526,20 +526,23 @@ async fn tcp_over_a_tap_is_carried_in_the_kernel() {
 /// The downlink of a UPF is one flow of G-PDUs, which one CPU receives, as
 /// a network card's queue has it: the packets that they carry spread over
 /// the CPUs that receive what the TUN receives, by their own flows.
-#[tokio::test]
-#[ignore = "needs root"]
-async fn the_downlink_of_one_upf_spreads_over_the_cpus_of_its_tun_by_its_inner_flows() {
-    isolate();
+///
+/// `make` makes the fast path and the UE's TUN.
+async fn one_upf_spreads(make: impl FnOnce() -> (FastPath, TunPort)) {
     let cpus = std::thread::available_parallelism().unwrap().get();
     assert!(cpus >= 2, "the test needs two CPUs");
-    let fast_path = FastPath::load().unwrap();
+    // Not Linux's own, to see it come back.
+    std::fs::write(RPS_DEFAULT_MASK, "1").unwrap();
+    let before = std::fs::read_to_string(RPS_DEFAULT_MASK).unwrap();
+    let (fast_path, port) = make();
+    let default = std::fs::read_to_string(RPS_DEFAULT_MASK).unwrap();
+    assert_eq!(default, before, "the mask of the devices to come");
     let gnb = bind("127.0.0.1:2152").await;
     let remote = RemoteTunnel {
         address: UPF.parse().unwrap(),
         teid: 0x1001,
     };
     let teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
-    let port = ue_tun(&fast_path, Addresses::ipv4(UE));
     shortcut(&fast_path, &gnb, (1, 1), remote, Some(9), port.index()).unwrap();
     // One UPF: one socket, whose packets carry one hash.
     let upf = UdpSocket::bind(UPF).await.unwrap();
@@ -582,6 +585,98 @@ async fn the_downlink_of_one_upf_spreads_over_the_cpus_of_its_tun_by_its_inner_f
     }
     assert_eq!(fast_path.stats().downlink_packets, 32);
     assert!(cpus.len() > 1, "every inner flow on CPU {cpus:?}");
+}
+
+/// The CPUs that the queues of a new device spread what they receive over.
+const RPS_DEFAULT_MASK: &str = "/proc/sys/net/core/rps_default_mask";
+
+/// The capabilities that a fast path says it needs.
+const RIGHTS_OF_THE_FAST_PATH: [u32; 3] = [CAP_BPF, CAP_PERFMON, CAP_NET_ADMIN];
+const CAP_PERFMON: u32 = 38;
+
+/// The CPUs that this process may use, as a bitmap.
+fn allowed_cpus() -> u128 {
+    // SAFETY: the set is plain data, which sched_getaffinity fills, and
+    // CPU_ISSET reads it within its size.
+    unsafe {
+        let mut cpus: libc::cpu_set_t = std::mem::zeroed();
+        let status = libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &mut cpus);
+        assert_eq!(status, 0);
+        (0..128).fold(0, |mask, cpu| {
+            mask | u128::from(libc::CPU_ISSET(cpu, &cpus)) << cpu
+        })
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs root"]
+async fn the_downlink_of_one_upf_spreads_over_the_cpus_of_its_tun_by_its_inner_flows() {
+    isolate();
+    one_upf_spreads(|| {
+        let fast_path = FastPath::load().unwrap();
+        let port = ue_tun(&fast_path, Addresses::ipv4(UE));
+        (fast_path, port)
+    })
+    .await;
+}
+
+/// It spreads so too for a user other than root, who may not write
+/// `rps_cpus`: the devices of the fast path spread what they receive from
+/// their creation, and no other device does.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn the_downlink_spreads_for_a_user_other_than_root() {
+    isolate();
+    let tun = |name: &str| {
+        let routing = Routing::UePolicy {
+            addresses: Addresses::ipv4(Ipv4Addr::new(10, 46, 0, 2)),
+            table: 29200,
+            priority: 29200,
+        };
+        TunPort::create(TunConfig::new(name, routing)).unwrap()
+    };
+    let user = |make: &dyn Fn() -> TunPort| with_rights(&RIGHTS_OF_THE_FAST_PATH, make);
+    one_upf_spreads(|| {
+        let default = steering("lo");
+        drop(user(&|| tun("oxu8")));
+        with_rights(&RIGHTS_OF_THE_FAST_PATH, || {
+            let refused = std::fs::write("/sys/class/net/lo/queues/rx-0/rps_cpus", "1");
+            let refused = refused.unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+            let fast_path = FastPath::load().unwrap();
+            let port = ue_tun(&fast_path, Addresses::ipv4(UE));
+            let stage = stages();
+            assert_eq!(stage.len(), 2, "one stage: {stage:?}");
+            for device in [&stage[1], "oxu1"] {
+                assert_eq!(steering(device), allowed_cpus(), "{device}");
+            }
+            assert_eq!(steering("lo"), default);
+            (fast_path, port)
+        })
+    })
+    .await;
+    // The fast path is gone: a TUN is as Linux makes it.
+    let port = user(&|| tun("oxu9"));
+    assert_eq!(steering("oxu9"), 1);
+    drop(port);
+}
+
+/// A namespace of `unshare --net` alone, whose devices the caller's `/sys`
+/// does not show: the devices spread what they receive there too.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn the_downlink_spreads_where_sys_shows_another_namespace() {
+    // SAFETY: unshare only changes this thread's namespaces.
+    let status = unsafe { libc::unshare(libc::CLONE_NEWNET | libc::CLONE_NEWNS) };
+    assert_eq!(status, 0, "{}", io::Error::last_os_error());
+    mount(None, c"/", None, libc::MS_REC | libc::MS_PRIVATE);
+    ip(&["link", "set", "lo", "up"]);
+    one_upf_spreads(|| {
+        let fast_path = FastPath::load().unwrap();
+        let port = ue_tun(&fast_path, Addresses::ipv4(UE));
+        (fast_path, port)
+    })
+    .await;
 }
 
 /// The downlink of a UE's session that is not its VRF's default of IPv4

@@ -53,9 +53,7 @@
 //! # }
 //! ```
 //!
-//! It needs Linux 6.6 (TCX), `CAP_BPF`, `CAP_PERFMON` and `CAP_NET_ADMIN`. A
-//! user other than root also needs `CAP_DAC_OVERRIDE` for the downlink to use
-//! several CPUs: Linux gives root alone the files that spread it (`rps_cpus`).
+//! It needs Linux 6.6 (TCX), `CAP_BPF`, `CAP_PERFMON` and `CAP_NET_ADMIN`.
 //! [TUNING.md](https://github.com/linouxis9/oxirush-gtp-u/blob/master/TUNING.md)
 //! says what it sets of the host, and what a user may set for more packets
 //! a second or a lower latency.
@@ -250,10 +248,12 @@
 //! [`FastPath::follows_mtus`] then has the error. From then on the
 //! short-cuts keep the MTU that they have, and `steer` the address.
 //!
-//! `load` and `add_tun` also spread what the stage's far end and the TUN
-//! receive over the CPUs the process may use (RPS), when `/sys` shows the
-//! process's network namespace. After `unshare --net` alone it shows the former
-//! one, and nothing is steered.
+//! What the stage's far end and the TUNs receive is spread over the CPUs
+//! that the process may use (RPS). Where the process may write `rps_cpus`,
+//! as root may, `load` and `add_tun` do so. Otherwise the devices are made
+//! with it, while `net.core.rps_default_mask` has these CPUs for a moment:
+//! the TUNs that this process makes after `load`, but not one that another
+//! program made. `load` warns where Linux refuses both.
 //!
 //! # The object
 //!
@@ -292,6 +292,7 @@ use crate::filter::matcher::{EthernetFilter, Filter};
 use crate::netlink::{Link, LinkEvents, Netlink};
 use crate::path::lock;
 use crate::shortcut::{self, Shortcut};
+use crate::tun::rps;
 
 mod bound;
 pub use bound::BoundSockets;
@@ -857,9 +858,12 @@ struct State {
     waiting: u64,
     /// The TUNs that went while they waited.
     removed_waiting: u64,
-    /// Whether `/sys` shows this network namespace: its devices are then
-    /// ours to steer.
-    steering: bool,
+    /// Whether `/sys` shows this network namespace.
+    in_sysfs: bool,
+    /// Whether the fast path spreads what its TUNs receive ([`rps::spread`]).
+    spreads: bool,
+    /// Whether they do so from the start.
+    _from_the_start: Option<rps::FromTheStart>,
     stage: Stage,
 }
 
@@ -897,6 +901,32 @@ struct Stage {
     index: u32,
 }
 
+impl Stage {
+    /// Create the stage, and give the index of its far end too. On an error
+    /// nothing of it is left.
+    fn create(near: &str, far: &str) -> io::Result<(Self, u32)> {
+        // Before the devices: once they are there, only their removal needs
+        // Linux again.
+        let mut netlink = Netlink::new()?;
+        netlink
+            .add_veth(near, far)
+            .map_err(|error| context(error, "create the stage"))?;
+        let index = netlink.index_of(near).or_else(|error| {
+            // Another way to ask: without an index, the pair would stay.
+            let name = std::ffi::CString::new(near)?;
+            // SAFETY: a C string.
+            match unsafe { libc::if_nametoindex(name.as_ptr()) } {
+                0 => Err(error),
+                index => Ok(index),
+            }
+        })?;
+        // From here on the pair goes with `stage`.
+        let mut stage = Self { netlink, index };
+        let far_index = stage.netlink.index_of(far)?;
+        Ok((stage, far_index))
+    }
+}
+
 impl Drop for Stage {
     fn drop(&mut self) {
         let _ = self.netlink.delete_link(self.index);
@@ -925,22 +955,35 @@ impl FastPath {
 
     /// [`load`](Self::load), with `options`.
     pub fn load_with(options: Options) -> io::Result<Self> {
-        let mut netlink = Netlink::new()?;
         // Before anything is read of the links: a change of an MTU from
         // now on is announced to it.
         let events = LinkEvents::new()?;
-        remove_stale_stages(&mut netlink);
+        remove_stale_stages(&mut Netlink::new()?);
         let id = RandomState::new().build_hasher().finish() as u32;
         let (near, far) = (format!("{STAGE}{id:08x}a"), format!("{STAGE}{id:08x}b"));
-        netlink
-            .add_veth(&near, &far)
-            .map_err(|error| context(error, "create the stage"))?;
-        let index = netlink.index_of(&near)?;
+        let (mut stage, mut far_index) = Stage::create(&near, &far)?;
+        let in_sysfs = rps::in_sysfs(&far, far_index);
+        let refused = rps::spread(&far, far_index).err();
+        let mut from_the_start = None;
+        if let Some(refused) = &refused {
+            // Made again, the stage takes the default. Its near end does
+            // too: the packets of a flow merged there go to the CPU that
+            // their TUN sends them to anyway.
+            drop(stage);
+            let (spread, made) = rps::spread_from_the_start(|| Stage::create(&near, &far));
+            (stage, far_index) = made?;
+            match spread {
+                Ok(()) => from_the_start = Some(rps::FromTheStart::new()?),
+                Err(error) => tracing::warn!(
+                    "the fast path does not spread the downlink over the CPUs: \
+                     rps_cpus of {far}: {refused}, and {error}"
+                ),
+            }
+        }
+        let index = stage.index;
         // `uplink` redirects every packet to the near end by its index: the
         // TUNs and VRFs made from now on keep off its chain.
         crate::netlink::keep_chain(index);
-        let mut stage = Stage { netlink, index };
-        let far_index = stage.netlink.index_of(&far)?;
         stage.netlink.set_alias(far_index, STAGE_ALIAS)?;
         for end in [index, far_index] {
             // Otherwise Linux announces their IPv6 addresses to the programs.
@@ -1020,12 +1063,6 @@ impl FastPath {
         // process's, which the next load removes.
         stage.netlink.set_up(index)?;
         stage.netlink.set_up(far_index)?;
-        // A stage of that name and index is this namespace's only.
-        let steering = std::fs::read_to_string(format!("/sys/class/net/{far}/ifindex"))
-            .is_ok_and(|index| index.trim().parse() == Ok(far_index));
-        if steering {
-            steer(&far);
-        }
         let mut map = |name| {
             ebpf.take_map(name)
                 .ok_or_else(|| io::Error::other(format!("no eBPF map {name}")))
@@ -1083,7 +1120,9 @@ impl FastPath {
             added: 0,
             waiting: 0,
             removed_waiting: 0,
-            steering,
+            in_sysfs,
+            spreads: refused.is_none(),
+            _from_the_start: from_the_start,
             stage,
         };
         let (uplinks, to_attach) = std::sync::mpsc::channel();
@@ -1154,13 +1193,17 @@ impl FastPath {
     /// takes its uplink ([`FastPathStats::uplinks_waiting`]). Call it once,
     /// when the TUN is created.
     ///
+    /// Without root's rights, create the TUN after [`load`](Self::load), with
+    /// this crate: another TUN has its whole downlink on the CPU that
+    /// receives it.
+    ///
     /// # Errors
     ///
     /// No device has the index.
     pub fn add_tun(&self, tun: u32) -> io::Result<()> {
         let name = name_of(tun)?;
         let frames = has_frames(&name)?;
-        let (steering, added) = {
+        let (spreads, added) = {
             let mut state = lock(&self.inner.state);
             if state.tuns.contains_key(&tun) {
                 return Ok(());
@@ -1176,12 +1219,12 @@ impl FastPath {
                     frames,
                 },
             );
-            (state.steering, added)
+            (state.spreads, added)
         };
         // The thread ends only with the last clone, which this is not.
         let _ = self.inner.uplinks.send((tun, added));
-        if steering {
-            steer(&name);
+        if spreads && let Err(error) = rps::spread(&name, tun) {
+            tracing::warn!("TUN {name} does not spread the downlink over the CPUs: {error}");
         }
         Ok(())
     }
@@ -1354,7 +1397,7 @@ impl FastPath {
                     lock(&inner.state).n3s.remove(&n3);
                 }
                 Ok(name) => {
-                    let ours = lock(&inner.state).steering;
+                    let ours = lock(&inner.state).in_sysfs;
                     if let Err(error) = steer_downlink(&inner, &name, ours) {
                         tracing::warn!("the downlink of interface {name} is not steered: {error}");
                     }
@@ -2171,45 +2214,6 @@ fn remove_stale_stages(netlink: &mut Netlink) {
     }
     // SAFETY: allocated by if_nameindex.
     unsafe { libc::if_freenameindex(list) };
-}
-
-/// Spread what device `name` receives over the CPUs this thread may use:
-/// otherwise the CPU of whoever transmits to it, an application or the N3
-/// interface, also does the encapsulation or the reception of the UE's
-/// packets.
-fn steer(name: &str) {
-    // SAFETY: the set is plain data, which sched_getaffinity fills.
-    let cpus = unsafe {
-        let mut cpus: libc::cpu_set_t = std::mem::zeroed();
-        if libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &mut cpus) != 0 {
-            return;
-        }
-        cpus
-    };
-    // SAFETY: CPU_ISSET reads the set within its size.
-    let mask = rps_mask(|cpu| unsafe { libc::CPU_ISSET(cpu, &cpus) });
-    let _ = std::fs::write(format!("/sys/class/net/{name}/queues/rx-0/rps_cpus"), mask);
-}
-
-/// The CPU bitmap as sysfs takes it: in hexadecimal groups of 32 bits, the
-/// highest first.
-fn rps_mask(allowed: impl Fn(usize) -> bool) -> String {
-    let mut groups: Vec<u32> = (0..libc::CPU_SETSIZE as usize / 32)
-        .map(|group| {
-            (0..32).fold(0, |mask, bit| {
-                mask | u32::from(allowed(group * 32 + bit)) << bit
-            })
-        })
-        .collect();
-    while groups.len() > 1 && groups.last() == Some(&0) {
-        groups.pop();
-    }
-    let groups: Vec<String> = groups
-        .iter()
-        .rev()
-        .map(|group| format!("{group:08x}"))
-        .collect();
-    groups.join(",")
 }
 
 fn name_of(index: u32) -> io::Result<String> {
@@ -3148,16 +3152,6 @@ mod tests {
         ] {
             assert!(!is_far_end(name), "{name}");
         }
-    }
-
-    #[test]
-    fn the_rps_bitmap_has_32_bit_groups_with_the_highest_first() {
-        assert_eq!(rps_mask(|cpu| [0, 1, 3].contains(&cpu)), "0000000b");
-        assert_eq!(
-            rps_mask(|cpu| [0, 1, 3, 33].contains(&cpu)),
-            "00000002,0000000b"
-        );
-        assert_eq!(rps_mask(|_| false), "00000000");
     }
 
     #[test]
