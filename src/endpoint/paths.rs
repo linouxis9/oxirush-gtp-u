@@ -11,7 +11,7 @@ use tokio::sync::{broadcast, oneshot};
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
-use crate::datagram::DatagramSocket;
+use crate::datagram::{DatagramSocket, Lent};
 use crate::path::lock;
 use crate::{ExtensionHeaderType, InformationElement, OwnedPacket, Packet};
 
@@ -382,7 +382,7 @@ pub(super) async fn exchange(
 }
 
 // Runs until the task is aborted.
-pub(super) async fn supervise(socket: Arc<DatagramSocket>, paths: Arc<Paths>, peer: SocketAddr) {
+pub(super) async fn supervise(socket: Lent, paths: Arc<Paths>, peer: SocketAddr) {
     loop {
         let start = Instant::now();
         let _ = exchange(&socket, &paths, peer, false).await;

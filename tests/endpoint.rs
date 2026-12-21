@@ -158,6 +158,69 @@ async fn shutdown_is_shared_and_awaits_receiver_completion() {
     );
 }
 
+/// Binds, shuts down and drops an endpoint 3,000 times on one address. Returns
+/// the number of binds that find the address in use.
+fn refused_binds(threads: usize, supervise: bool) -> usize {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(threads)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut address = "127.0.0.1:0".parse().unwrap();
+        let mut refused = 0;
+        for round in 0..3000 {
+            let (endpoint, _received) = loop {
+                match Endpoint::bind(address).await {
+                    Ok(bound) => break bound,
+                    Err(error) if error.kind() == io::ErrorKind::AddrInUse => refused += 1,
+                    Err(error) => panic!("{error}"),
+                }
+            };
+            address = endpoint.local_addr().unwrap();
+            if supervise {
+                let peer = silent.local_addr().unwrap();
+                endpoint.supervise(peer).unwrap();
+                if round % 2 == 0 {
+                    endpoint.end_supervision(peer);
+                }
+            }
+            endpoint.shutdown().await.unwrap();
+        }
+        refused
+    })
+}
+
+#[test]
+fn an_address_is_free_once_an_endpoint_was_shut_down_and_dropped() {
+    for threads in [1, 4] {
+        for supervise in [false, true] {
+            let refused = refused_binds(threads, supervise);
+            assert_eq!(refused, 0, "{threads} threads, supervise: {supervise}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_does_not_wait_for_ever_for_a_runtime_that_does_not_run() {
+    let idle = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let bound = std::thread::scope(|scope| {
+        let bind = || idle.block_on(Endpoint::bind("127.0.0.1:0".parse().unwrap()));
+        scope.spawn(bind).join().unwrap()
+    });
+    let (endpoint, _received) = bound.unwrap();
+    let error = endpoint.shutdown().await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(!endpoint.is_running());
+    // Its tasks go with the runtime.
+    std::thread::spawn(move || drop(idle)).join().unwrap();
+    endpoint.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn counters_distinguish_malformed_closed_and_path_messages() {
     let (endpoint, received, peer, teid) = setup().await;

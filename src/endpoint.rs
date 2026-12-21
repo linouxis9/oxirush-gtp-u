@@ -18,7 +18,7 @@ use tracing::{debug, trace, warn};
 use crate::ReceiveStats;
 #[cfg(all(target_os = "linux", feature = "tun"))]
 use crate::data_path::{Core, Released};
-use crate::datagram::{Batch, DatagramSocket, Outcome, Taken};
+use crate::datagram::{Batch, DatagramSocket, Lent, Outcome, Taken};
 #[cfg(all(target_os = "linux", feature = "tun"))]
 use crate::path::lock;
 #[cfg(all(target_os = "linux", feature = "tun"))]
@@ -466,7 +466,7 @@ impl Endpoint {
         let tap = Arc::new(Tap::new());
         let (tx, rx) = mpsc::channel(QUEUE);
         let receiving = Receiving {
-            socket: socket.clone(),
+            socket: socket.lend(),
             routes: routes.clone(),
             paths: paths.clone(),
             tap: tap.clone(),
@@ -645,19 +645,27 @@ impl Endpoint {
 
     /// Stops the endpoint for all clones, and closes the TUNs.
     ///
-    /// It returns once the threads that carried the TUNs have closed their
-    /// sockets. After that, sending returns
+    /// It waits for the endpoint's tasks, and for the threads that carried the
+    /// TUNs to close their sockets. After that, sending returns
     /// [`BrokenPipe`](io::ErrorKind::BrokenPipe). Calling this again is safe.
     ///
-    /// The UDP port stays in use until the last clone is dropped. With a
-    /// multi-threaded runtime, it can stay in use for a moment more. If a new
-    /// [`bind`](Self::bind) then returns
-    /// [`AddrInUse`](io::ErrorKind::AddrInUse), try again.
+    /// The UDP port is free as soon as the last clone is dropped. If you drop it
+    /// without calling this, the endpoint stops too, but the port can stay in
+    /// use for a moment. A new [`bind`](Self::bind) then returns
+    /// [`AddrInUse`](io::ErrorKind::AddrInUse).
     ///
     /// # Errors
     ///
-    /// Returns the error that stopped the endpoint before this call, for example
-    /// an error of its socket.
+    /// - The error that stopped the endpoint before this call, for example an
+    ///   error of its socket.
+    /// - [`TimedOut`](io::ErrorKind::TimedOut): a task did not stop within 5
+    ///   seconds, because its Tokio runtime is blocked or no longer runs. The
+    ///   port can still be in use.
+    ///
+    /// # Panics
+    ///
+    /// Panics in a Tokio runtime without timers. Create it with `enable_all` or
+    /// `enable_time`.
     pub async fn shutdown(&self) -> io::Result<()> {
         self.shared.stopped.store(true, Ordering::Relaxed);
         self.shared.worker.abort();
@@ -667,6 +675,7 @@ impl Endpoint {
         self.shared.routes.close_tuns();
         #[cfg(all(target_os = "linux", feature = "tun"))]
         let released = leave(&self.shared.joined, &self.shared.socket);
+        self.shared.socket.returned().await?;
         let mut completion = self.shared.completion.lock().await;
         let result = match completion.as_mut() {
             Some(worker) => match worker.await {
@@ -807,10 +816,15 @@ impl Endpoint {
         if !self.is_running() {
             return Err(stopped());
         }
-        let (socket, paths) = (self.shared.socket.clone(), self.shared.paths.clone());
+        let (socket, paths) = (self.shared.socket.lend(), self.shared.paths.clone());
         self.shared.paths.supervise(peer, || {
             tokio::spawn(paths::supervise(socket, paths, peer)).abort_handle()
         });
+        // The endpoint can be shut down meanwhile.
+        if !self.is_running() {
+            self.shared.paths.end_supervisions();
+            return Err(stopped());
+        }
         Ok(())
     }
 
@@ -1091,7 +1105,7 @@ impl Endpoint {
                 joined.fault.clone(),
                 routes.clone(),
                 self.shared.joined.clone(),
-                self.shared.socket.clone(),
+                self.shared.socket.lend(),
             );
             // The caller's runtime may end before the endpoint.
             joined.watch = Some(self.shared.runtime.spawn(watch).abort_handle());
@@ -1318,7 +1332,7 @@ impl fmt::Debug for Endpoint {
 // Shared by the two receive tasks of an endpoint.
 #[derive(Clone)]
 struct Receiving {
-    socket: Arc<DatagramSocket>,
+    socket: Lent,
     routes: Arc<RouteTable>,
     paths: Arc<Paths>,
     tap: Arc<Tap<LocalTunnel>>,
@@ -1505,7 +1519,7 @@ async fn watch_threads(
     fault: Arc<Notify>,
     routes: Arc<RouteTable>,
     joined: Arc<Mutex<Option<Joined>>>,
-    socket: Arc<DatagramSocket>,
+    socket: Lent,
 ) {
     fault.notified().await;
     error!("closing the TUNs of an endpoint: a thread that carried them ended");

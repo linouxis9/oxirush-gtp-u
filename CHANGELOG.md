@@ -79,7 +79,7 @@ Test UPF:
 
 ### Changed
 
-- `Endpoint::shutdown` waits until the threads have closed their sockets.
+- `Endpoint::shutdown` and `UpfSimulator::shutdown` wait until no task or thread uses the UDP port, for 5 seconds at most. The Tokio runtime needs its timers for that.
 - The socket of an endpoint asks for a receive buffer of 8 MiB. The default of Linux lost packets in bursts. If Linux gives less, a warning is logged.
 - The socket reads up to 32 datagrams with one system call on Linux.
 - An endpoint's round trip over loopback takes longer: 23.7 µs, before 18.0 µs. The [benchmark](benches/results/round-trip-0.4.0.md) explains why.

@@ -29,7 +29,7 @@ use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinHandle};
 use tracing::{debug, warn};
 
-use crate::datagram::{DatagramSocket, Outcome, Taken};
+use crate::datagram::{DatagramSocket, Lent, Outcome, Taken};
 use crate::ethernet::{self, Frame};
 use crate::icmp::{Icmpv6, Icmpv6Message, NeighborAdvertisement};
 use crate::icmp::{PrefixInformation, RouterAdvertisement};
@@ -463,7 +463,7 @@ impl UpfSimulator {
         let sessions = Arc::new(Sessions::default());
         let tap = Arc::new(Tap::new());
         let (tx, rx) = mpsc::channel(256);
-        let task = tokio::spawn(receive(socket.clone(), sessions.clone(), tap.clone(), tx));
+        let task = tokio::spawn(receive(socket.lend(), sessions.clone(), tap.clone(), tx));
         let shared = Shared {
             socket,
             sessions,
@@ -564,15 +564,26 @@ impl UpfSimulator {
 
     /// Stops the test UPF for all clones, and closes the TUNs.
     ///
-    /// The UDP port stays in use until the last clone is dropped.
+    /// It waits for the tasks of the test UPF. The UDP port is free as soon as
+    /// the last clone is dropped. If you drop it without calling this, the port
+    /// can stay in use for a moment.
     ///
     /// # Errors
     ///
-    /// Returns the error that stopped the test UPF before this call, for example
-    /// an error of its socket.
+    /// - The error that stopped the test UPF before this call, for example an
+    ///   error of its socket.
+    /// - [`TimedOut`](io::ErrorKind::TimedOut): a task did not stop within 5
+    ///   seconds, because its Tokio runtime is blocked or no longer runs. The
+    ///   port can still be in use.
+    ///
+    /// # Panics
+    ///
+    /// Panics in a Tokio runtime without timers. Create it with `enable_all` or
+    /// `enable_time`.
     pub async fn shutdown(&self) -> io::Result<()> {
         self.shared.sessions.stop();
         self.shared.worker.abort();
+        self.shared.socket.returned().await?;
         let Some(task) = self.shared.receiver.lock().await.take() else {
             return Ok(());
         };
@@ -763,7 +774,7 @@ impl UpfSimulator {
         let port = TunPort::create(config)?;
         let task = tokio::spawn(forward_tun_downlink(
             port.clone(),
-            self.shared.socket.clone(),
+            self.shared.socket.lend(),
             sessions.clone(),
             uplink_teid,
         ));
@@ -847,7 +858,7 @@ fn echo_service(packet: &[u8]) -> Option<Vec<u8>> {
 }
 
 async fn receive(
-    socket: Arc<DatagramSocket>,
+    socket: Lent,
     sessions: Arc<Sessions>,
     tap: Arc<Tap<Session>>,
     tx: mpsc::Sender<UplinkPacket>,
@@ -1174,7 +1185,7 @@ async fn write_to_tun(
 #[cfg(all(target_os = "linux", feature = "tun"))]
 async fn forward_tun_downlink(
     port: TunPort,
-    socket: Arc<DatagramSocket>,
+    socket: Lent,
     sessions: Arc<Sessions>,
     uplink_teid: u32,
 ) {

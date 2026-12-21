@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::net::UdpSocket;
+use tokio::sync::Notify;
 use tokio::sync::mpsc::{Sender, error::TrySendError};
 use tracing::debug;
 
@@ -110,7 +111,37 @@ pub(crate) struct DatagramSocket {
     ipv6: bool,
     counters: Arc<Counters>,
     replies: Replies,
+    returned: Arc<Notify>,
 }
+
+// The socket, for a task of its owner. See [`DatagramSocket::returned`].
+#[derive(Clone)]
+pub(crate) struct Lent {
+    // Dropped before the signal.
+    socket: Arc<DatagramSocket>,
+    _returned: Returned,
+}
+
+impl std::ops::Deref for Lent {
+    type Target = DatagramSocket;
+
+    fn deref(&self) -> &DatagramSocket {
+        &self.socket
+    }
+}
+
+#[derive(Clone)]
+struct Returned(Arc<Notify>);
+
+impl Drop for Returned {
+    fn drop(&mut self) {
+        self.0.notify_waiters();
+    }
+}
+
+// How long a stopped endpoint or test UPF waits for its tasks. They end at once,
+// unless the runtime is blocked or no longer runs.
+const RETURNED: Duration = Duration::from_secs(5);
 
 // The most replies per second to messages without a tunnel (Error Indication,
 // Supported Extension Headers Notification, Echo Response), after a burst of as
@@ -194,6 +225,37 @@ impl DatagramSocket {
             ipv6,
             counters: Arc::default(),
             replies: Replies::new(),
+            returned: Arc::default(),
+        })
+    }
+
+    pub(crate) fn lend(self: &Arc<Self>) -> Lent {
+        Lent {
+            socket: self.clone(),
+            _returned: Returned(self.returned.clone()),
+        }
+    }
+
+    // Waits until no task has the socket. When the caller then drops it, the
+    // address is free.
+    pub(crate) async fn returned(self: &Arc<Self>) -> io::Result<()> {
+        let returned = async {
+            loop {
+                let next = self.returned.notified();
+                if Arc::strong_count(self) == 1 {
+                    return;
+                }
+                next.await;
+            }
+        };
+        (tokio::time::timeout(RETURNED, returned).await).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "a task did not stop within {RETURNED:?}: its Tokio runtime is blocked or no \
+                     longer runs"
+                ),
+            )
         })
     }
 

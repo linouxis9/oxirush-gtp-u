@@ -10,6 +10,7 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::Duration;
 
 use oxirush_gtp_u::tun::{self, Addresses, Routing, TunConfig};
+use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
 use oxirush_gtp_u::{Endpoint, Packet, Payload, RemoteTunnel, ip};
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
@@ -222,6 +223,34 @@ async fn many_endpoints_with_a_tun_each_fit_in_the_limit_of_files() {
     }
     drop(endpoints);
     tun::retired(3 * SECOND);
+}
+
+/// Also with a TUN, whose tasks and threads use the socket too. A process that
+/// another test starts would hold the socket for a moment, before its `exec`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs root"]
+async fn an_address_is_free_once_its_owner_was_shut_down_and_dropped() {
+    let _turn = turn().await;
+    isolate();
+    let address = "127.0.0.1:2152".parse().unwrap();
+    let peer = "127.0.0.8:2152".parse().unwrap();
+    for round in 0..20 {
+        let bound = Endpoint::bind(address).await;
+        let (gnb, _received) = bound.unwrap_or_else(|error| panic!("round {round}: {error}"));
+        let remote = RemoteTunnel::new(peer, 0x1001);
+        gnb.install(1, 1, remote, None, Payload::Ip).unwrap();
+        gnb.attach_tun(1, 1, ue_tun(1)).unwrap();
+        gnb.shutdown().await.unwrap();
+        drop(gnb);
+
+        let bound = UpfSimulator::bind(address).await;
+        let (upf, _observed) = bound.unwrap_or_else(|error| panic!("round {round}: {error}"));
+        upf.set_session(Session::new(1, 2, peer, 9)).unwrap();
+        let ue_address = ue(1);
+        let tun = TunConfig::new("oxupf", Routing::Upf { ue_address });
+        upf.attach_tun(1, tun).unwrap();
+        upf.shutdown().await.unwrap();
+    }
 }
 
 /// The times that the threads which carry TUNs woke up.

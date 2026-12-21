@@ -321,6 +321,17 @@ async fn observer_drops_are_counted_without_delaying_path_management() {
     assert_eq!(upf.stats(), stats);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_address_is_free_once_a_test_upf_was_shut_down_and_dropped() {
+    let mut address = "127.0.0.1:0".parse().unwrap();
+    for round in 0..3000 {
+        let bound = UpfSimulator::bind(address).await;
+        let (upf, _observed) = bound.unwrap_or_else(|error| panic!("round {round}: {error}"));
+        address = upf.local_addr().unwrap();
+        upf.shutdown().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn shutdown_stops_all_clones() {
     let (upf, mut observed) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap())
