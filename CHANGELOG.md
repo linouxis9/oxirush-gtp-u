@@ -287,6 +287,10 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   `ExtensionHeader`, `PduSessionContainer`, `UplinkPduSessionInformation`
   and `UnknownNewIes` borrow their octets in the same way. The type
   parameter of the payload and `Packet::decode_borrowed` are gone.
+- The extension headers of a G-PDU of N3 are most often one PDU Session
+  Container without an optional field: the decoder now checks such a chain
+  at once, and `Packet::qfi` reads the QFI of a container that comes first
+  without walking the chain.
 - `Packet::pdu_session_container` returns the container, decoded from the
   datagram, where it returned a reference to it.
 - `UplinkPduSessionInformation::unknown_new_ies` is an

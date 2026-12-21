@@ -484,6 +484,26 @@ impl<'a> ExtensionHeaders<'a> {
 
     /// [`decode`](Self::decode) of a chain of one header at least.
     fn read(first: u8, octets: &'a [u8]) -> Result<(Self, &'a [u8]), Error> {
+        // The chain of most G-PDUs of N3: a container of one unit, whose two
+        // octets of flags announce nothing more to check, and no other header
+        if first == PDU_SESSION_CONTAINER
+            && let Some((header @ &[1, ref flags @ .., 0], payload)) =
+                octets.split_first_chunk::<4>()
+            && PduSessionContainer::has_no_optional_field(flags)
+        {
+            let chain = Chain::Read {
+                first,
+                count: 1,
+                octets: Octets::borrowed(header),
+            };
+            return Ok((Self(chain), payload));
+        }
+        Self::read_each(first, octets)
+    }
+
+    /// [`read`](Self::read), a header at a time.
+    #[inline(never)]
+    fn read_each(first: u8, octets: &'a [u8]) -> Result<(Self, &'a [u8]), Error> {
         let (mut next, mut rest, mut count) = (first, octets, 0);
         while next != 0 {
             if usize::from(count) == MAX_EXTENSION_HEADERS {
@@ -611,7 +631,11 @@ impl<'a> ExtensionHeaders<'a> {
     pub(crate) fn qfi(&self) -> Option<u8> {
         match &self.0 {
             Chain::Read { first, octets, .. } => {
-                let content = container_octets(*first, octets)?;
+                // Behind the length of the first header, if that is the one
+                let content = match *first {
+                    PDU_SESSION_CONTAINER => &octets[1..],
+                    first => container_octets(first, octets)?,
+                };
                 // PDU Type 0 or 1, whose two octets the decoder read
                 (content[0] >> 4 <= 1).then(|| content[1] & 0x3f)
             }
@@ -1002,13 +1026,30 @@ impl PduSessionContainer<'_> {
 }
 
 impl<'a> PduSessionContainer<'a> {
+    /// Whether `content` is PDU session information without an optional
+    /// field, as its two octets of flags say. [`decode`](Self::decode) then
+    /// reads these two octets alone, and takes any value of them.
+    #[inline]
+    fn has_no_optional_field(content: &[u8]) -> bool {
+        match *content {
+            [flags, octet, ..] => match flags >> 4 {
+                DOWNLINK => flags & 0x0e == 0 && octet & 0x80 == 0,
+                UPLINK => flags & 0x0f == 0 && octet & 0xc0 == 0,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     pub(crate) fn decode(content: &'a [u8]) -> Result<Self, Error> {
         let Some(first) = content.first() else {
             return Err(truncated(Part::PduSessionContainer, 2, content));
         };
         match first >> 4 {
-            0 => DownlinkPduSessionInformation::decode(content).map(PduSessionContainer::Downlink),
-            1 => UplinkPduSessionInformation::decode(content).map(PduSessionContainer::Uplink),
+            DOWNLINK => {
+                DownlinkPduSessionInformation::decode(content).map(PduSessionContainer::Downlink)
+            }
+            UPLINK => UplinkPduSessionInformation::decode(content).map(PduSessionContainer::Uplink),
             _ => Ok(PduSessionContainer::Other(content.into())),
         }
     }
@@ -1502,8 +1543,36 @@ impl Reader<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Chain, DownlinkPduSessionInformation, PduSessionContainer};
+    use super::{
+        Chain, DownlinkPduSessionInformation, ExtensionHeaders, PDU_SESSION_CONTAINER,
+        PduSessionContainer,
+    };
     use crate::Packet;
+
+    /// The chain of a container without an optional field is read at once.
+    /// For each value of the container's two octets of flags, that gives what
+    /// reading the chain a header at a time gives, headers, payload and
+    /// errors: alone, before another header, longer than one unit, and cut
+    /// short.
+    #[test]
+    fn a_chain_is_read_at_once_as_it_is_a_header_at_a_time() {
+        for flags in 0..=u16::MAX {
+            let [first, second] = flags.to_be_bytes();
+            for chain in [
+                &[1, first, second, 0, 0x45, 0, 0, 0][..],
+                &[1, first, second, 0x40, 1, 0x08, 0x68, 0],
+                &[2, first, second, 0, 0, 0, 0, 0, 0x45],
+                &[1, first, second, 0],
+                &[1, first, second],
+            ] {
+                assert_eq!(
+                    ExtensionHeaders::read(PDU_SESSION_CONTAINER, chain),
+                    ExtensionHeaders::read_each(PDU_SESSION_CONTAINER, chain),
+                    "{chain:02x?}"
+                );
+            }
+        }
+    }
 
     /// A message made owned keeps a container of the table borrowed from
     /// it: a G-PDU built for a QFI, and a decoded one whose container is the
