@@ -572,6 +572,10 @@ impl<T> FilterList<T> {
     /// filter without a component, and an IP packet no filter with an
     /// Ethernet component.
     pub fn uplink(&self, packet: &[u8]) -> Option<&T> {
+        // Most tunnels have no filter: their packets need no key.
+        if self.entries.is_empty() {
+            return self.unmatched();
+        }
         self.first(key(packet).as_ref(), None)
     }
 
@@ -595,6 +599,9 @@ impl<T> FilterList<T> {
     /// assert_eq!(rules.uplink_frame(&frame), Some(&9));
     /// ```
     pub fn uplink_frame(&self, frame: &[u8]) -> Option<&T> {
+        if self.entries.is_empty() {
+            return self.unmatched();
+        }
         match frame_keys(frame) {
             Some((ip, ethernet)) => self.first(Some(&ip), Some(&ethernet)),
             None => self.first(None, None),
@@ -984,6 +991,31 @@ mod tests {
         assert_eq!(list.uplink(&packet), None);
         assert_eq!(list.clone().otherwise(7).uplink(&packet), Some(&7));
         assert_eq!(list.otherwise(7).unmatched(), Some(&7));
+    }
+
+    /// A list without a filter does not read the packet, and gives what the
+    /// walk over its filters gives.
+    #[test]
+    fn a_list_without_a_filter_gives_what_its_walk_gives() {
+        let packet = ip::udp(
+            SocketAddrV4::new(UE, 9),
+            SocketAddrV4::new(SERVER, 53),
+            b"query",
+        );
+        let packet = packet.unwrap();
+        let mut frame = vec![0x02; 12];
+        frame.extend_from_slice(&[0x08, 0x00]);
+        frame.extend_from_slice(&packet);
+        for list in [FilterList::new(), FilterList::new().otherwise(7)] {
+            for octets in [&packet[..], &packet[..9], &frame, &frame[..9], &[0xff], &[]] {
+                assert_eq!(list.uplink(octets), list.first(key(octets).as_ref(), None));
+                let walked = match frame_keys(octets) {
+                    Some((ip, ethernet)) => list.first(Some(&ip), Some(&ethernet)),
+                    None => list.first(None, None),
+                };
+                assert_eq!(list.uplink_frame(octets), walked);
+            }
+        }
     }
 
     #[test]
