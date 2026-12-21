@@ -941,10 +941,14 @@ impl Endpoint {
     /// endpoint in a [`DataPath`](crate::data_path::DataPath) uses the threads
     /// of that `DataPath`.
     ///
-    /// Packets of one flow stay in order, with two exceptions. A UDP flow that
-    /// mixes whole and fragmented datagrams can be reordered. So can a flow
-    /// where only some G-PDUs have a sequence number, or an extension header
-    /// longer than 4 octets.
+    /// Packets of one flow stay in order, with three exceptions:
+    ///
+    /// - A UDP flow that mixes whole and fragmented datagrams.
+    /// - A flow where only some G-PDUs have a sequence number, or an extension
+    ///   header longer than 4 octets.
+    /// - The uplink of a UDP flow, for a moment, when a packet of its downlink
+    ///   comes after 3 seconds without one: Linux can then move the flow to
+    ///   another queue of the TUN.
     ///
     /// A TUN uses one file descriptor per thread. It uses a single one when
     /// the process is close to its limit of open files.
