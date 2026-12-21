@@ -126,7 +126,7 @@ const LEFT: usize = 1024;
 // Packets that a thread reads from a queue in a row.
 const BURST: usize = 32;
 
-// The longest wait of `create_tun` for the threads.
+// The longest wait of a call for the threads.
 const TAKEN: std::time::Duration = std::time::Duration::from_secs(1);
 
 // The longest wait of a round of End Markers for the other threads. A marker
@@ -289,10 +289,14 @@ struct Tables {
     after_lookup: std::time::Duration,
 }
 
+type Taken = mpsc::Sender<io::Result<()>>;
+
 enum Command {
     Socket {
         endpoint: usize,
         member: Member,
+        // Gets the result once the thread has the socket.
+        taken: Taken,
     },
     // Drops the socket of an endpoint, then the sender.
     Leave(usize, channel::Sender<std::convert::Infallible>),
@@ -304,7 +308,7 @@ enum Command {
         port: TunPort,
         owner: Owner,
         // Gets the result once the thread has the queue.
-        taken: mpsc::Sender<io::Result<()>>,
+        taken: Taken,
     },
     RemoveTun(u32),
     // Carry what the socket of `endpoint` holds, then decrease `waits` and wake
@@ -321,6 +325,9 @@ enum Command {
     // Makes the thread wait.
     #[cfg(test)]
     Pause(std::time::Duration),
+    // Makes the next descriptor that the thread is to read fail.
+    #[cfg(test)]
+    RefuseWatch,
 }
 
 struct Thread {
@@ -459,8 +466,8 @@ impl Core {
         self.tables.write().unwrap_or_else(|e| e.into_inner())
     }
 
-    // Lets the threads read the address of `endpoint`. Returns the endpoint's
-    // number here. A thread that fails notifies `fault`.
+    // Lets the threads read the address of `endpoint`, and returns the endpoint's
+    // number here once they do. A thread that fails notifies `fault`.
     pub(crate) fn join(&self, endpoint: &Endpoint, fault: &Arc<Notify>) -> io::Result<usize> {
         let local = endpoint.local_addr()?;
         endpoint.share(true)?;
@@ -474,13 +481,14 @@ impl Core {
             endpoint.steer(sockets.len() as u32)?;
             Ok(sockets)
         });
-        // The sockets of the threads are closed, so no other socket shares the
-        // address.
-        let sockets = joined.inspect_err(|_| {
+        let alone = || {
             if let Err(error) = endpoint.share(false) {
                 warn!("cannot clear SO_REUSEPORT of endpoint {local}: {error}");
             }
-        })?;
+        };
+        // The sockets of the threads are closed, so no other socket shares the
+        // address.
+        let sockets = joined.inspect_err(|_| alone())?;
         let mut addresses = lock(&self.addresses);
         let free = addresses.iter().position(Option::is_none);
         let index = free.unwrap_or_else(|| {
@@ -489,6 +497,7 @@ impl Core {
         });
         self.descriptors.fetch_add(count, Ordering::Relaxed);
         let delivery = endpoint.delivery();
+        let (taken, has) = mpsc::channel();
         for (at, thread) in self.threads.iter().enumerate() {
             let turn = self.turn(at, index);
             thread.send(Command::Socket {
@@ -502,15 +511,37 @@ impl Core {
                     steering: endpoint.steering(),
                     fault: fault.clone(),
                 },
+                taken: taken.clone(),
             });
         }
+        drop(taken);
         addresses[index] = Some(Address {
             local,
             ipv6: local.is_ipv6(),
             members: sockets.iter().map(Arc::downgrade).collect(),
             steering: endpoint.steering(),
         });
+        drop(addresses);
+        // Nobody reads the socket of a thread that has an error.
+        self.taken(&has).inspect_err(|_| {
+            self.leave(index);
+            alone();
+        })?;
         Ok(index)
+    }
+
+    // Waits until the threads have what a command gives them, or for an error.
+    fn taken(&self, has: &mpsc::Receiver<io::Result<()>>) -> io::Result<()> {
+        let until = std::time::Instant::now() + TAKEN;
+        for _ in &self.threads {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            match has.recv_timeout(left) {
+                Ok(taken) => taken?,
+                // A thread that failed drops its commands, with their senders.
+                Err(_) => break,
+            }
+        }
+        Ok(())
     }
 
     // Stops the threads from reading an endpoint, without waiting for them. The
@@ -609,17 +640,8 @@ impl Core {
                 taken: taken.clone(),
             });
         }
-        // A thread that failed drops its commands, with their senders.
         drop(taken);
-        let until = std::time::Instant::now() + TAKEN;
-        for _ in &self.threads {
-            let left = until.saturating_duration_since(std::time::Instant::now());
-            match has.recv_timeout(left) {
-                Ok(taken) => taken?,
-                Err(_) => break,
-            }
-        }
-        Ok(())
+        self.taken(&has)
     }
 
     fn take_back(&self, id: u32) {
@@ -746,6 +768,8 @@ impl DataPath {
     /// The threads open sockets with the endpoint's address, so its socket gets
     /// `SO_REUSEPORT`. Another process of the same user can then bind the same
     /// address and receive a part of the datagrams.
+    ///
+    /// It returns once all threads read the address, after one second at most.
     ///
     /// # Errors
     ///
@@ -1001,6 +1025,8 @@ fn forget(tables: &mut Tables, tun: u32) {
 thread_local! {
     // Refuses TUNs of several queues.
     static REFUSE_QUEUES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // Refuses the next descriptor that this thread is to read.
+    static REFUSE_WATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     // Refuses the sockets of the threads.
     static REFUSE_SOCKETS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     // The thread that cannot start.
@@ -1226,6 +1252,10 @@ impl Worker {
     }
 
     fn watch(&self, fd: RawFd, token: u64) -> io::Result<()> {
+        #[cfg(test)]
+        if REFUSE_WATCH.take() {
+            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+        }
         let mut event = libc::epoll_event {
             events: libc::EPOLLIN as u32,
             u64: token,
@@ -1387,17 +1417,23 @@ impl Worker {
     fn commands(&mut self) -> bool {
         while let Ok(command) = self.commands.try_recv() {
             match command {
-                Command::Socket { endpoint, member } => {
-                    if member.read
-                        && let Err(error) = self.watch(member.socket.as_raw_fd(), endpoint as u64)
-                    {
-                        warn!("cannot read a socket of an endpoint on the data path: {error}");
-                        continue;
+                Command::Socket {
+                    endpoint,
+                    member,
+                    taken,
+                } => {
+                    let watched = if member.read {
+                        self.watch(member.socket.as_raw_fd(), endpoint as u64)
+                    } else {
+                        Ok(())
+                    };
+                    if watched.is_ok() {
+                        if self.sockets.len() <= endpoint {
+                            self.sockets.resize_with(endpoint + 1, || None);
+                        }
+                        self.sockets[endpoint] = Some(member);
                     }
-                    if self.sockets.len() <= endpoint {
-                        self.sockets.resize_with(endpoint + 1, || None);
-                    }
-                    self.sockets[endpoint] = Some(member);
+                    let _ = taken.send(watched);
                 }
                 Command::Leave(endpoint, _held) => {
                     self.rounds.retain(|round| round.endpoint != endpoint);
@@ -1456,6 +1492,8 @@ impl Worker {
                 Command::Fail => panic!("a fault that a test makes"),
                 #[cfg(test)]
                 Command::Pause(pause) => std::thread::sleep(pause),
+                #[cfg(test)]
+                Command::RefuseWatch => REFUSE_WATCH.set(true),
             }
         }
         true
@@ -3688,6 +3726,26 @@ mod tests {
             assert_eq!(stats.threads_ended, 1);
             // The endpoint's socket took them, and no thread left them.
             assert_eq!(stats.downlink_left, 0, "{stats:?}");
+        });
+    }
+
+    // Without an error, the datagrams of this socket would wait there for ever.
+    #[test]
+    fn an_endpoint_whose_socket_a_thread_cannot_read_is_refused() {
+        crate::bounded(|| {
+            runtime().block_on(async {
+                let address = "127.0.0.1:0".parse().unwrap();
+                let (gnb, _received) = Endpoint::bind(address).await.unwrap();
+                let (upf, _observed) = Endpoint::bind(address).await.unwrap();
+                let data_path = DataPath::new().unwrap();
+                data_path.core.threads[0].send(Command::RefuseWatch);
+                let error = data_path.add_endpoint(&gnb).unwrap_err();
+                assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+                // The endpoint gets its datagrams again, and can join later.
+                upf.echo(gnb.local_addr().unwrap()).await.unwrap();
+                data_path.add_endpoint(&gnb).unwrap();
+                upf.echo(gnb.local_addr().unwrap()).await.unwrap();
+            });
         });
     }
 
