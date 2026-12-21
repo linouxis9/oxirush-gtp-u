@@ -1949,18 +1949,27 @@ fn generate(
     })
 }
 
-/// The busy and the stolen nanoseconds of each CPU, from `/proc/stat`.
+/// The busy and the stolen nanoseconds of each CPU, from `/proc/stat`. Only
+/// their differences mean something.
+///
+/// Linux counts the idle time exactly, but the busy time by the tick, which
+/// stops on an idle CPU. So the busy time is the rest of the clock.
 fn cpu_times() -> HashMap<usize, (f64, f64)> {
-    stat_times(false)
+    let clock = CLOCK.get_or_init(Instant::now).elapsed().as_nanos() as f64;
+    stat_times(|[_, _, _, idle, iowait, _, _, steal]| clock - idle - iowait - steal)
 }
+
+static CLOCK: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
 /// The nanoseconds of each CPU in the kernel, and the stolen ones: the
 /// work of generators that wait in a loop between their sends.
 fn kernel_times() -> HashMap<usize, (f64, f64)> {
-    stat_times(true)
+    stat_times(|[_, _, system, _, _, irq, softirq, _]| system + irq + softirq)
 }
 
-fn stat_times(kernel: bool) -> HashMap<usize, (f64, f64)> {
+// `busy` takes the user, nice, system, idle, iowait, irq, softirq and steal
+// times of a CPU, in nanoseconds.
+fn stat_times(busy: impl Fn([f64; 8]) -> f64) -> HashMap<usize, (f64, f64)> {
     // SAFETY: sysconf has no preconditions.
     let tick = 1e9 / unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
     let stat = std::fs::read_to_string("/proc/stat").unwrap();
@@ -1974,11 +1983,9 @@ fn stat_times(kernel: bool) -> HashMap<usize, (f64, f64)> {
         else {
             continue;
         };
-        let values: Vec<u64> = fields.map(|value| value.parse().unwrap()).collect();
-        // user nice system idle iowait irq softirq steal
-        let user = if kernel { 0 } else { values[0] + values[1] };
-        let busy = user + values[2] + values[5] + values[6];
-        times.insert(cpu, (busy as f64 * tick, values[7] as f64 * tick));
+        let times_of_cpu: [f64; 8] =
+            std::array::from_fn(|_| fields.next().unwrap().parse::<f64>().unwrap() * tick);
+        times.insert(cpu, (busy(times_of_cpu), times_of_cpu[7]));
     }
     times
 }
