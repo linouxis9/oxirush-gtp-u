@@ -57,7 +57,7 @@ pub enum Error {
     OutOfRange {
         /// The field, or the part whose length does not fit.
         what: Part,
-        /// The value.
+        /// The value, or the length in octets.
         value: u64,
         /// The largest valid value.
         max: u64,
@@ -292,6 +292,20 @@ impl fmt::Display for Error {
                     "invalid GTP-U header: expected a first octet of 0x30 to 0x3f, found {flags:#04x}"
                 )
             }
+            Error::OutOfRange {
+                what:
+                    what @ (Part::ExtensionHeader
+                    | Part::InformationElement
+                    | Part::ExtensionHeaderTypeList
+                    | Part::Ipv4Packet
+                    | Part::Ipv6Packet
+                    | Part::NdOption),
+                value,
+                max,
+            } => write!(
+                f,
+                "invalid {what} length: expected at most {max} octets, found {value}"
+            ),
             Error::OutOfRange { what, value, max } => {
                 write!(f, "invalid {what}: expected at most {max}, found {value}")
             }
@@ -419,6 +433,23 @@ mod tests {
                     max: 63,
                 },
                 "invalid QFI: expected at most 63, found 64",
+            ),
+            (
+                crate::icmp::echo_request(
+                    std::net::Ipv4Addr::LOCALHOST,
+                    std::net::Ipv4Addr::LOCALHOST,
+                    0,
+                    0,
+                    &[0; 70_000],
+                )
+                .unwrap_err(),
+                "invalid IPv4 packet length: expected at most 65535 octets, found 70028",
+            ),
+            (
+                crate::Packet::g_pdu(1, vec![0; 65_536])
+                    .encode()
+                    .unwrap_err(),
+                "invalid GTP-U Length: expected at most 65535, found 65536",
             ),
             (
                 Error::InvalidType {

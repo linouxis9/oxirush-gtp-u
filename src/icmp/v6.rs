@@ -534,8 +534,8 @@ impl Icmpv6 {
         let length = bytes.len() - IPV6_HEADER_LEN;
         let payload_length = u16::try_from(length).map_err(|_| Error::OutOfRange {
             what: Part::Ipv6Packet,
-            value: length as u64,
-            max: u64::from(u16::MAX),
+            value: bytes.len() as u64,
+            max: IPV6_HEADER_LEN as u64 + u64::from(u16::MAX),
         })?;
         bytes[4..6].copy_from_slice(&payload_length.to_be_bytes());
         let message = &bytes[IPV6_HEADER_LEN..];
@@ -1433,8 +1433,8 @@ mod tests {
                 encode(Icmpv6Message::EchoRequest(long)),
                 Err(Error::OutOfRange {
                     what: Part::Ipv6Packet,
-                    value: 65_536,
-                    max: 65_535,
+                    value: 65_576,
+                    max: 65_575,
                 })
             );
             assert!(
