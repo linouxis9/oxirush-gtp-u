@@ -1,6 +1,6 @@
 //! Signals to the threads that follow Linux's announcements. The tests need
-//! root and Linux 6.6. They run apart from others, because they stop the
-//! process: `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test
+//! root and Linux 6.6. They run apart from others, because their signals go to
+//! threads of the process: `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test
 //! --features ebpf --test signals_linux -- --ignored`.
 
 #![cfg(fast_path)]
@@ -94,10 +94,24 @@ async fn two_signals_do_not_end_the_thread_that_follows_the_addresses() {
 }
 
 // As a debugger does. No handler runs, but the wait of the thread ends too.
+// This test runs again in a process of its own: `sudo` stops for good when the
+// process that it started stops.
 #[tokio::test]
 #[ignore = "needs root"]
 async fn two_stops_do_not_end_the_thread_that_follows_the_addresses() {
-    let _one = ONE.lock().await;
+    const CHILD: &str = "OXIRUSH_GTP_U_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let test = "two_stops_do_not_end_the_thread_that_follows_the_addresses";
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--include-ignored", "--exact", test])
+            .env(CHILD, "")
+            .output()
+            .await
+            .unwrap();
+        let report = String::from_utf8_lossy(&output.stdout);
+        assert!(report.contains("1 passed"), "{report}");
+        return;
+    }
     let tun = session().await;
     let own = std::process::id();
     let stop = format!("kill -STOP {own}; sleep 0.1; kill -CONT {own}; sleep 0.2");

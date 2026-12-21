@@ -214,9 +214,9 @@ async fn the_endpoint_keeps_what_is_not_the_tun_s() {
         let seen = timeout(3 * SECOND, received.recv()).await.unwrap().unwrap();
         assert_eq!(seen.packet, packet);
     }
+    // TS 29.281 has the answer go to port 2152 of the peer.
+    let answers = UdpSocket::bind("127.0.0.9:2152").await.unwrap();
     let answer = async |datagram: &[u8], kind: MessageType| {
-        // TS 29.281 has the answer go to port 2152 of the peer.
-        let answers = UdpSocket::bind("127.0.0.9:2152").await.unwrap();
         let to = gnb.local_addr().unwrap();
         peer.send_to(datagram, to).await.unwrap();
         assert_eq!(uplink(&answers).await.message_type, kind);
