@@ -123,7 +123,10 @@ use std::thread::JoinHandle;
 use tokio::sync::{Notify, mpsc as channel};
 use tracing::{debug, error, warn};
 
+mod numbers;
 mod offload;
+
+use numbers::Numbers;
 
 use crate::datagram::{Batch, reuse};
 use crate::endpoint::{Delivery, Left};
@@ -302,9 +305,9 @@ impl Carried {
 #[derive(Default)]
 struct Tables {
     /// The TUN of each endpoint's TEID.
-    downlinks: HashMap<(usize, u32), u32>,
+    downlinks: Numbers<(usize, u32), u32>,
     /// What each short-cut TUN carries.
-    uplinks: HashMap<u32, Arc<Carried>>,
+    uplinks: Numbers<u32, Arc<Carried>>,
     /// How long a thread waits between its lookups of a read and its
     /// writes, which a test makes.
     #[cfg(test)]
@@ -1050,7 +1053,7 @@ struct Worker {
     tables: Arc<RwLock<Tables>>,
     counters: Arc<Counters>,
     sockets: Vec<Option<Member>>,
-    tuns: HashMap<u32, Queue>,
+    tuns: Numbers<u32, Queue>,
     batch: Batch,
     /// The packets of a TUN that a thread read in a row, each after room
     /// for its GTP-U header.
@@ -1159,7 +1162,7 @@ impl Worker {
             tables,
             counters,
             sockets: Vec::new(),
-            tuns: HashMap::new(),
+            tuns: Numbers::default(),
             batch: Batch::new(),
             packets: (0..BURST)
                 .map(|_| vec![0; HEADER + offload::VNET + ROOM])
@@ -1498,11 +1501,11 @@ impl Worker {
                 std::thread::sleep(pause);
             }
             for ((datagram, from, outer), found) in self.batch.datagrams().zip(&self.found) {
-                let queue = found.and_then(|(tun, start)| {
-                    let queue = self.tuns.get(&tun)?;
-                    Some((queue.fd, queue.vnet, queue.uso, queue.frames, start))
+                let found = found.and_then(|(tun, start)| Some((tun, self.tuns.get(&tun)?, start)));
+                let queue = found.map(|(_, queue, start)| {
+                    (queue.fd, queue.vnet, queue.uso, queue.frames, start)
                 });
-                let owner = found.and_then(|(tun, _)| Some((tun, &self.tuns.get(&tun)?.owner)));
+                let owner = found.map(|(tun, queue, _)| (tun, &queue.owner));
                 if let (Some((tun, Owner::Endpoint(delivery))), Some(queue)) = (owner, queue) {
                     (received, attached) = (received + 1, Some(tun));
                     let (queue, vnet, uso, frames, start) = queue;
