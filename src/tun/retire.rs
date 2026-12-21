@@ -10,12 +10,12 @@
 //! lock, so `TUNS` and `VRFS` limit its size. The thread ends when no device is
 //! left, and the next one starts another thread.
 
-use super::vrf::remove_routes;
+use super::vrf::{Owner, remove_routes};
 use crate::netlink::Netlink;
 use crate::path::lock;
 use std::collections::HashSet;
 use std::fs::File;
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 // How long the thread collects devices after the first one.
@@ -41,8 +41,9 @@ pub(super) enum Kind {
     // The descriptor keeps the TUN until its group is removed. Linux removes a
     // TUN when its last descriptor closes.
     Tun { _kept: File },
-    // The unreachable routes of its table are removed after it.
-    Vrf,
+    // The unreachable routes of its table are removed after it. The VRF belongs
+    // to this process until then.
+    Vrf { _owner: Arc<Owner> },
 }
 
 struct Item {
@@ -178,7 +179,7 @@ fn run() {
             let (_, tuns, vrfs) = &mut namespaces[index];
             match item.device.kind {
                 Kind::Tun { .. } => tuns.push(item),
-                Kind::Vrf => vrfs.push(item),
+                Kind::Vrf { .. } => vrfs.push(item),
             }
         }
         for (_, tuns, vrfs) in namespaces {
@@ -238,7 +239,7 @@ fn remove(mut chunk: Vec<Item>, group: u32) {
             let Device { index, name, .. } = &item.device;
             match item.device.kind {
                 Kind::Tun { .. } => (*index, name.clone(), None),
-                Kind::Vrf => (*index, name.clone(), item.device.table),
+                Kind::Vrf { .. } => (*index, name.clone(), item.device.table),
             }
         })
         .collect();

@@ -7,14 +7,13 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 use aya::maps::{Array, CgroupArray, MapData};
 use aya::programs::{CgroupSock, CgroupSockAddr, ProgramFd, SchedClassifier};
 use aya::{Ebpf, EbpfLoader};
 
 use super::{BPF_LINK_CREATE, BPF_TCX_EGRESS, CAP_BPF, CAP_NET_ADMIN, Rights, bpf, loading};
-use crate::tun::TAG;
+use crate::tun::{TAG, is_random_name, random_name};
 
 // Built from `src/ebpf/sockets.rs`.
 static OBJECT: &[u8] = aya::include_bytes_aligned!("sockets.o");
@@ -31,7 +30,7 @@ static OBJECT: &[u8] = aya::include_bytes_aligned!("sockets.o");
 /// Dropping the value removes the cgroup. If a process is still in the cgroup,
 /// the cgroup stays, and the new sockets of this process are bound as before.
 /// The same holds if your process is killed. A later `BoundSockets` under the
-/// same cgroup removes it, when it is empty and your process has ended.
+/// same cgroup removes it, when it is empty.
 ///
 /// A process of a `BoundSockets` cannot create another one: a socket has one
 /// device.
@@ -55,6 +54,8 @@ static OBJECT: &[u8] = aya::include_bytes_aligned!("sockets.o");
 /// ```
 pub struct BoundSockets {
     cgroup: PathBuf,
+    // Locked. The lock ends with this process, however it ends.
+    directory: File,
     procs: File,
     tag: Option<Tag>,
 }
@@ -80,14 +81,15 @@ struct Tag {
     counts: Array<MapData, u64>,
 }
 
-// The names of the cgroups: this, the process ID, `-` and a number.
+// The names of the cgroups: this and a random name. A process ID would not do,
+// because the process of a container can have the same one each time.
 const PREFIX: &str = "oxirush-gtp-u-";
 
-// The process that created the cgroup `name`. `None` for another cgroup.
-fn creator(name: &OsStr) -> Option<libc::pid_t> {
-    let (process, number) = name.to_str()?.strip_prefix(PREFIX)?.split_once('-')?;
-    number.parse::<u32>().ok()?;
-    process.parse().ok().filter(|&process| process > 0)
+// Whether a `BoundSockets` created the cgroup `name`.
+fn is_ours(name: &OsStr) -> bool {
+    name.to_str()
+        .and_then(|name| name.strip_prefix(PREFIX))
+        .is_some_and(is_random_name)
 }
 
 impl BoundSockets {
@@ -245,15 +247,9 @@ impl BoundSockets {
     }
 
     fn make(devices: &[u32], tag: Option<[u8; TAG]>) -> io::Result<Self> {
-        static MADE: AtomicU32 = AtomicU32::new(0);
         RIGHTS.check("load the socket programs")?;
-        let name = format!(
-            "{PREFIX}{}-{}",
-            std::process::id(),
-            MADE.fetch_add(1, Ordering::Relaxed)
-        );
         let own = own_cgroup()?;
-        if let Some(outer) = own.iter().find(|name| creator(name).is_some()) {
+        if let Some(outer) = own.iter().find(|name| is_ours(name)) {
             let outer = outer.display();
             return Err(io::Error::new(
                 io::ErrorKind::ResourceBusy,
@@ -261,9 +257,7 @@ impl BoundSockets {
             ));
         }
         remove_former(&own);
-        let cgroup = own.join(name);
-        std::fs::create_dir(&cgroup)
-            .map_err(|error| context(error, format_args!("create cgroup {}", cgroup.display())))?;
+        let (cgroup, directory) = create(&own)?;
         let procs = File::options()
             .write(true)
             .open(cgroup.join("cgroup.procs"));
@@ -276,6 +270,7 @@ impl BoundSockets {
         };
         let mut bound = Self {
             cgroup,
+            directory,
             procs,
             tag: None,
         };
@@ -295,11 +290,11 @@ impl BoundSockets {
         for (index, device) in (0..).zip(devices) {
             table.set(index, device, 0).map_err(load)?;
         }
-        let directory = File::open(&bound.cgroup)?;
         // The programs stay for as long as the cgroup.
         let attach = |program: &ProgramFd, kind: u32| {
             const BPF_PROG_ATTACH: libc::c_long = 8;
-            let (cgroup, program) = (directory.as_raw_fd(), program.as_fd().as_raw_fd());
+            let cgroup = bound.directory.as_raw_fd();
+            let program = program.as_fd().as_raw_fd();
             // Without a flag, no cgroup below can replace the program.
             bpf(BPF_PROG_ATTACH, &[cgroup as u32, program as u32, kind, 0]).map_err(|error| {
                 let cgroup = bound.cgroup.display();
@@ -328,7 +323,7 @@ impl BoundSockets {
             }
         }
         if tag.is_some() {
-            bound.tag = Some(Tag::attach(&mut ebpf, &directory, devices[0])?);
+            bound.tag = Some(Tag::attach(&mut ebpf, &bound.directory, devices[0])?);
         }
         Ok(bound)
     }
@@ -415,15 +410,58 @@ impl Drop for BoundSockets {
     }
 }
 
+// Creates a cgroup in `parent` and locks it.
+fn create(parent: &Path) -> io::Result<(PathBuf, File)> {
+    loop {
+        let cgroup = parent.join(format!("{PREFIX}{}", random_name()));
+        let created = std::fs::create_dir(&cgroup)
+            .and_then(|()| File::open(&cgroup))
+            .and_then(|directory| Ok((lock(&directory)?, directory)));
+        match created {
+            // Before the lock, `remove_former` of another process can remove it.
+            Ok((true, directory)) if cgroup.exists() => return Ok((cgroup, directory)),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound && parent.exists() => {}
+            Err(error) => {
+                let _ = std::fs::remove_dir(&cgroup);
+                return Err(context(
+                    error,
+                    format_args!("create cgroup {}", cgroup.display()),
+                ));
+            }
+        }
+    }
+}
+
+// `false` if another process, or another `File` of this one, has the lock.
+fn lock(directory: &File) -> io::Result<bool> {
+    // SAFETY: a system call on an open descriptor.
+    if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(true);
+    }
+    match io::Error::last_os_error() {
+        error if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
+        error => Err(error),
+    }
+}
+
 // Removes the empty cgroups in `parent` whose `BoundSockets` could not: a
 // process was in them, or its own process was killed.
 fn remove_former(parent: &Path) {
     let Ok(entries) = std::fs::read_dir(parent) else {
         return;
     };
-    for entry in entries.flatten() {
-        if creator(&entry.file_name()).is_some_and(crate::tun::gone) {
-            // Fails while a process is in it.
+    for entry in entries
+        .flatten()
+        .filter(|entry| is_ours(&entry.file_name()))
+    {
+        let free = File::open(entry.path())
+            .and_then(|directory| Ok((lock(&directory)?, directory)))
+            .ok()
+            .filter(|(free, _)| *free);
+        // The lock is kept until the cgroup is removed. This fails while a
+        // process is in it.
+        if let Some((_, _locked)) = free {
             let _ = std::fs::remove_dir(entry.path());
         }
     }
@@ -484,16 +522,16 @@ mod tests {
     }
 
     #[test]
-    fn the_name_of_a_cgroup_has_the_process_that_created_it() {
-        let creator = |name: &str| creator(OsStr::new(name));
-        assert_eq!(creator("oxirush-gtp-u-4242-0"), Some(4242));
+    fn a_cgroup_of_another_program_is_not_ours() {
+        let is_ours = |name: &str| is_ours(OsStr::new(name));
+        assert!(is_ours(&format!("{PREFIX}{}", random_name())));
         for other in [
             "user.slice",
-            "oxirush-gtp-u-4242",
-            "oxirush-gtp-u-a-0",
-            "oxirush-gtp-u-0-0",
+            "oxirush-gtp-u-",
+            "oxirush-gtp-u-0123456789abcde",
+            "oxirush-gtp-u-0123456789abcdeg",
         ] {
-            assert_eq!(creator(other), None, "{other}");
+            assert!(!is_ours(other), "{other}");
         }
     }
 

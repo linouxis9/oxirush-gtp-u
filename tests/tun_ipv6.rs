@@ -8,7 +8,7 @@
 #![cfg(target_os = "linux")]
 
 use std::fs;
-use std::io;
+use std::io::{self, BufRead, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant};
@@ -633,8 +633,7 @@ async fn a_ue_s_sessions_share_its_vrf_which_goes_with_the_last() {
 
     let vrf = Vrf::create("208930000000001", 100).unwrap();
     let details = ip(&["-d", "link", "show", "208930000000001"]);
-    let alias = format!("alias oxirush-gtp-u UE {}", std::process::id());
-    assert!(details.contains(&alias), "{details}");
+    assert!(details.contains("alias oxirush-gtp-u UE "), "{details}");
     for family in ["-4", "-6"] {
         let routes = ip(&[family, "route", "show", "table", "100"]);
         assert!(
@@ -915,9 +914,15 @@ async fn a_datagram_from_a_session_s_ipv6_address_leaves_by_that_session_s_tun()
 #[ignore = "needs CAP_NET_ADMIN and the vrf module"]
 async fn a_vrf_that_an_ended_process_left_is_removed_first() {
     isolate();
-    // PID_MAX_LIMIT: no process has this ID.
-    let ended = "oxirush-gtp-u UE 4194304";
-    let running = format!("oxirush-gtp-u UE {}", std::process::id());
+    let ended = "oxirush-gtp-u UE 0123456789abcdef process 1";
+    let own = Vrf::create("208930000000005", 104).unwrap();
+    let alias = |name: &str| {
+        let details = ip(&["link", "show", name]);
+        let alias = details.split_once("alias ").unwrap().1;
+        alias.trim_end().to_owned()
+    };
+    let running = alias(own.name());
+    assert_ne!(running, ended);
     for (name, table, alias) in [
         ("208930000000001", "100", Some(ended)),
         ("208930000000002", "101", None),
@@ -928,9 +933,7 @@ async fn a_vrf_that_an_ended_process_left_is_removed_first() {
             ip(&["link", "set", name, "alias", alias]);
         }
     }
-    // A VRF of an ended process that a TUN is in: the VRF of a process that
-    // this one does not see, in another PID namespace, since the TUNs of a
-    // process go with it.
+    // A VRF of an ended process that a TUN of another one is in.
     ip(&[
         "link",
         "add",
@@ -944,8 +947,8 @@ async fn a_vrf_that_an_ended_process_left_is_removed_first() {
     let _tun = host_tun("oxu0000000401");
     ip(&["link", "set", "oxu0000000401", "master", "208930000000004"]);
     let vrf = Vrf::create("208930000000001", 100).unwrap();
-    let details = ip(&["-d", "link", "show", "208930000000001"]);
-    assert!(details.contains(&format!("alias {running}")), "{details}");
+    // One name for all VRFs of a process.
+    assert_eq!(alias("208930000000001"), running);
     // Another program's device, the VRF of a process that runs, and one
     // that a TUN is in.
     for (name, table) in [
@@ -959,6 +962,94 @@ async fn a_vrf_that_an_ended_process_left_is_removed_first() {
     }
     drop(vrf);
     assert!(gone("208930000000001"));
+}
+
+/// Process 1 of a PID namespace of its own, as in a container. It creates VRF
+/// `ue-vrf` and has it until it is killed.
+struct Container {
+    process: std::process::Child,
+    /// `made`, or the error.
+    said: String,
+}
+
+impl Container {
+    fn start() -> Self {
+        let mut process = std::process::Command::new("unshare")
+            .args(["--pid", "--fork", "--kill-child", "--"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "a_vrf_is_left_when_its_process_ends",
+            ])
+            .env("IN_A_CONTAINER", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = io::BufReader::new(process.stdout.as_mut().unwrap());
+        let said = (output.lines().map(Result::unwrap))
+            .find_map(|line| Some(line.split_once("process 1 says: ")?.1.to_owned()))
+            .expect("the process ended first");
+        Self { process, said }
+    }
+
+    fn kill(mut self) {
+        self.process.kill().unwrap();
+        self.process.wait().unwrap();
+    }
+}
+
+/// Two containers on one network can both have a process 1, and a container
+/// that starts again has the same one. Only the end of a process leaves its VRF.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and the vrf module"]
+fn a_vrf_is_left_when_its_process_ends() {
+    if std::env::var_os("IN_A_CONTAINER").is_some() {
+        let vrf = Vrf::create("ue-vrf", 100);
+        let said = match &vrf {
+            Ok(_) => "made".to_owned(),
+            Err(error) => error.to_string(),
+        };
+        // The test harness only keeps what `println!` writes.
+        let process = std::process::id();
+        writeln!(io::stdout(), "process {process} says: {said}").unwrap();
+        let _ = io::stdin().read(&mut [0]);
+        return;
+    }
+    isolate();
+    let index = || {
+        ip(&["-o", "link", "show", "ue-vrf"])
+            .split_once(':')
+            .unwrap()
+            .0
+            .to_owned()
+    };
+    let first = Container::start();
+    assert_eq!(first.said, "made");
+    let made = index();
+    let second = Container::start();
+    assert_eq!(
+        second.said,
+        "cannot add VRF ue-vrf: a running process has a VRF with this name (process 1, on this \
+         host or in a container)"
+    );
+    second.kill();
+    assert_eq!(index(), made);
+
+    // `kill` returns before the end of process 1.
+    first.kill();
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        let again = Container::start();
+        let made = again.said == "made";
+        assert!(made || Instant::now() < end, "{}", again.said);
+        again.kill();
+        if made {
+            break;
+        }
+    }
+    assert!(exists("ue-vrf"));
 }
 
 /// The routes of `table`, of both families, one a line.
@@ -1011,7 +1102,7 @@ async fn a_vrf_s_table_is_its_own_and_goes_with_it() {
     drop(vrf);
 
     // A VRF that an ended process left, with the routes of its table.
-    let ended = "oxirush-gtp-u UE 4194304";
+    let ended = "oxirush-gtp-u UE 0123456789abcdef process 1";
     ip(&[
         "link",
         "add",

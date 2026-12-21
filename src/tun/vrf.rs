@@ -1,16 +1,77 @@
 use super::error::context;
 use super::retire::{self, Device, Kind};
 use super::routing::{remove_link, validate_name, validate_table, write_setting};
-use super::watcher::{self, BySource};
+use super::watcher::{self, BySource, Namespace};
 use crate::netlink::{LAST_METRIC, Netlink, SourceRoute};
 use crate::path::lock;
 use std::fmt;
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io;
 use std::net::Ipv6Addr;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixDatagram};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-// The alias of a VRF starts with this, and ends with the ID of the process.
+// The alias of a VRF starts with this. The name of its `Owner` follows, and then
+// `process` and the process ID, which only help a reader.
 const ALIAS: &str = "oxirush-gtp-u UE";
+
+// This process in a network namespace. It has a random name, which no other
+// socket of the namespace can have until the process ends.
+//
+// The process ID would not do: two containers on one network can both have a
+// process 1, and so can a container that starts again.
+pub(super) struct Owner {
+    name: String,
+    _socket: UnixDatagram,
+}
+
+impl Owner {
+    // One for all VRFs of the process in this namespace.
+    fn get() -> io::Result<Arc<Self>> {
+        static OWNERS: Mutex<Vec<(Namespace, Weak<Owner>)>> = Mutex::new(Vec::new());
+        let namespace = watcher::namespace()?;
+        let mut owners = lock(&OWNERS);
+        owners.retain(|(_, owner)| owner.strong_count() > 0);
+        let known = owners.iter().find(|(of, _)| *of == namespace);
+        if let Some(owner) = known.and_then(|(_, owner)| owner.upgrade()) {
+            return Ok(owner);
+        }
+        let owner = loop {
+            let name = random_name();
+            match Self::bind(&name) {
+                Ok(socket) => {
+                    break Arc::new(Self {
+                        name,
+                        _socket: socket,
+                    });
+                }
+                Err(error) if error.kind() == io::ErrorKind::AddrInUse => {}
+                Err(error) => return Err(error),
+            }
+        };
+        owners.push((namespace, Arc::downgrade(&owner)));
+        Ok(owner)
+    }
+
+    // An abstract Unix socket. Its name is free again when the process ends,
+    // however it ends.
+    fn bind(name: &str) -> io::Result<UnixDatagram> {
+        UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(format!(
+            "oxirush-gtp-u {name}"
+        ))?)
+    }
+}
+
+// 16 hexadecimal digits.
+pub(crate) fn random_name() -> String {
+    format!("{:016x}", RandomState::new().build_hasher().finish())
+}
+
+// Whether `name` can be from `random_name`.
+pub(crate) fn is_random_name(name: &str) -> bool {
+    name.len() == 16 && name.bytes().all(|octet| octet.is_ascii_hexdigit())
+}
 
 /// A Linux VRF for the sessions of one UE.
 ///
@@ -57,6 +118,7 @@ struct Inner {
     name: String,
     index: u32,
     table: u32,
+    owner: Arc<Owner>,
     // A netlink socket stays in the namespace of its creation.
     netlink: Mutex<Netlink>,
     ipv6: Mutex<Vec<Ipv6Session>>,
@@ -78,8 +140,7 @@ impl Vrf {
     ///   to 255.
     ///
     /// If a former process of this crate left a VRF of the same name, this
-    /// replaces it. A process in another PID namespace can look like a former
-    /// one: its VRF is replaced too, if it has no TUN yet.
+    /// replaces it.
     ///
     /// It blocks until Linux answers, and needs `CAP_NET_ADMIN`. If a dropped
     /// VRF of the same name or table is not removed yet, it waits for that too.
@@ -100,6 +161,8 @@ impl Vrf {
         validate_table(table)?;
         retire::clear(&[&name], Some(table));
         let mut netlink = Netlink::new()?;
+        let owner = Owner::get()
+            .map_err(|e| context(e, format_args!("bind a Unix socket for VRF {name}")))?;
         // Another device can have the chosen index. Linux gives the same error as
         // for a name in use.
         let add = |netlink: &mut Netlink| loop {
@@ -130,6 +193,7 @@ impl Vrf {
                 name,
                 index,
                 table,
+                owner,
                 netlink: Mutex::new(netlink),
                 ipv6: Mutex::new(Vec::new()),
             }),
@@ -142,11 +206,12 @@ impl Vrf {
         let Inner {
             name,
             index,
+            owner,
             netlink,
             ..
         } = &*self.inner;
         let mut netlink = lock(netlink);
-        let alias = format!("{ALIAS} {}", std::process::id());
+        let alias = format!("{ALIAS} {} process {}", owner.name, std::process::id());
         netlink
             .set_alias(*index, &alias)
             .map_err(|e| context(e, format_args!("set the alias of VRF {name}")))?;
@@ -322,22 +387,33 @@ fn remove_stale(netlink: &mut Netlink, name: &str) -> io::Result<()> {
         // Gone since: the name is free.
         return Ok(());
     };
-    let process = alias
+    let owner = alias
         .as_deref()
         .and_then(|alias| alias.strip_prefix(ALIAS))
-        .and_then(|process| process.strip_prefix(' '))
-        .and_then(|process| process.parse::<libc::pid_t>().ok())
-        .filter(|&process| process > 0);
-    let Some(process) = process else {
+        .and_then(|owner| owner.strip_prefix(' '))
+        .and_then(|owner| owner.split_once(" process "))
+        .filter(|(owner, _)| is_random_name(owner));
+    let Some((owner, process)) = owner else {
         return Err(in_use(foreign(alias.as_deref())));
     };
-    if !gone(process) {
-        return Err(in_use(format!(
-            "process {process} has a VRF with this name"
-        )));
-    }
-    // The TUNs of a process go with it. A VRF that still has one belongs to a
-    // process in another PID namespace.
+    // Kept to the end: two processes do not replace the VRF at the same time.
+    let _ended = match Owner::bind(owner) {
+        Ok(socket) => socket,
+        Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+            return Err(in_use(format!(
+                "a running process has a VRF with this name (process {process}, on this host or \
+                 in a container)"
+            )));
+        }
+        Err(error) => {
+            return Err(context(
+                error,
+                format_args!("find out whether the process of VRF {name} runs"),
+            ));
+        }
+    };
+    // The TUNs of a process go with it. Another program put this device in the
+    // VRF.
     if netlink.has_ports(index)? {
         return Err(in_use(format!(
             "the VRF of the ended process {process} still has a device"
@@ -365,13 +441,6 @@ fn remove_stale(netlink: &mut Netlink, name: &str) -> io::Result<()> {
         remove_routes(netlink, table, name);
     }
     Ok(())
-}
-
-// Whether no process has the ID `process`.
-pub(crate) fn gone(process: libc::pid_t) -> bool {
-    // SAFETY: signal 0 sends nothing: it only asks whether the process is.
-    let sent = unsafe { libc::kill(process, 0) };
-    sent != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
 pub(super) fn remove_routes(netlink: &mut Netlink, table: u32, name: &str) {
@@ -402,7 +471,9 @@ impl Drop for Inner {
             name: self.name.clone(),
             altname: None,
             table: Some(self.table),
-            kind: Kind::Vrf,
+            kind: Kind::Vrf {
+                _owner: self.owner.clone(),
+            },
         };
         if retire::retire(netlink, device).is_ok() {
             return;

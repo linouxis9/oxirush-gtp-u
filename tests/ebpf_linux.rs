@@ -3331,22 +3331,60 @@ fn a_process_that_outlives_its_bound_sockets_stays_bound() {
     assert_eq!(status.code(), Some(0), "the socket is not bound");
 }
 
-/// A `BoundSockets` removes the empty cgroups of processes that have ended.
+/// A `BoundSockets` removes the empty cgroups of processes that have ended, and
+/// no other. Two containers can both have a process 1, and a container that
+/// starts again has the same one.
 #[test]
 #[ignore = "needs root"]
 fn the_cgroup_of_a_process_that_was_killed_is_removed_later() {
+    if std::env::var_os("IN_A_CONTAINER").is_some() {
+        let bound = BoundSockets::new(1).unwrap();
+        // The test harness only keeps what `println!` writes.
+        let (process, cgroup) = (std::process::id(), bound.cgroup().display());
+        writeln!(io::stdout(), "process {process} has: {cgroup}").unwrap();
+        let _ = io::Read::read(&mut io::stdin(), &mut [0]);
+        return;
+    }
     isolate();
     // The `/sys` of `isolate` hides the cgroups.
     mount(Some(c"cgroup2"), c"/sys/fs/cgroup", Some(c"cgroup2"), 0);
-    let bound = BoundSockets::new(1).unwrap();
-    let parent = bound.cgroup().parent().unwrap().to_owned();
-    let mut ended = std::process::Command::new("true").spawn().unwrap();
-    ended.wait().unwrap();
-    let left = parent.join(format!("oxirush-gtp-u-{}-0", ended.id()));
-    std::fs::create_dir(&left).unwrap();
-    let other = BoundSockets::new(1).unwrap();
-    assert!(!left.exists(), "{left:?}");
-    assert!(bound.cgroup().exists() && other.cgroup().exists());
+    let start = || {
+        let mut process = std::process::Command::new("unshare")
+            .args(["--pid", "--fork", "--kill-child", "--"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "the_cgroup_of_a_process_that_was_killed_is_removed_later",
+            ])
+            .env("IN_A_CONTAINER", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = io::BufReader::new(process.stdout.as_mut().unwrap());
+        let cgroup = (io::BufRead::lines(output).map(Result::unwrap))
+            .find_map(|line| Some(line.split_once("process 1 has: ")?.1.to_owned()))
+            .expect("the process ended first");
+        (process, std::path::PathBuf::from(cgroup))
+    };
+    let (mut first, left) = start();
+    let (mut second, kept) = start();
+    assert!(left.exists() && kept.exists());
+    first.kill().unwrap();
+    first.wait().unwrap();
+    // `kill` returns before the end of process 1.
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    while left.exists() {
+        assert!(std::time::Instant::now() < end, "{left:?}");
+        drop(BoundSockets::new(1).unwrap());
+    }
+    assert!(kept.exists());
+    second.kill().unwrap();
+    second.wait().unwrap();
+    while kept.exists() {
+        drop(BoundSockets::new(1).unwrap());
+    }
 }
 
 /// A process of a `BoundSockets` cannot create another: the sockets would
