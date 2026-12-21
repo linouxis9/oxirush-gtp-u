@@ -15,10 +15,9 @@ cp programs.toml build/Cargo.toml
 cp programs.lock build/Cargo.lock
 cp config.toml build/.cargo/config.toml
 cp rust-toolchain.toml build/rust-toolchain.toml
-(cd build && cargo build --release --locked --bin gtpu)
-# The atomic add of `sockets` takes the instructions of version 3 of the
-# eBPF machine (Linux 5.12).
-(cd build && cargo rustc --release --locked --bin sockets -- -C target-cpu=v3)
 for program in gtpu sockets; do
+    # Version 3 of the eBPF instructions (Linux 5.12) has the atomic add of
+    # `sockets`, and 32-bit operations, which make `gtpu` shorter.
+    (cd build && cargo rustc --release --locked --bin "$program" -- -C target-cpu=v3)
     cp "${CARGO_TARGET_DIR:-build/target}/bpfel-unknown-none/release/$program" "../src/ebpf/$program.o"
 done
