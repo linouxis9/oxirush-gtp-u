@@ -106,8 +106,7 @@ pub enum Reason {
     /// The G-PDU was marked Congestion Experienced around an IP packet that
     /// is not ECN-capable, which a tunnel endpoint drops (RFC 6040 §4.2).
     NotEcnCapable,
-    /// The T-PDU is of an IP version that the test peer's session does not
-    /// have.
+    /// The T-PDU is of an IP version that its session does not have.
     OtherFamily,
 }
 

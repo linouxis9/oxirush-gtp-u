@@ -136,20 +136,21 @@ pub(super) fn write_setting(name: &str, key: &str, value: &str) -> io::Result<()
     }
 }
 
-/// Turn IPv6 off on device `name` of index `index`, which is down: whether
-/// it is off. Where the kernel has no IPv6, there is nothing to do.
+/// Turn IPv6 off on device `name` of index `index`, which is down. Where the
+/// kernel has no IPv6, there is nothing to do.
 ///
 /// Where /proc/sys is read-only, the device gets no IPv6 address instead.
 /// Linux then sends no Router Solicitation through it, but still sends MLD
 /// reports from `::`: for the all-routers group on a host that forwards
-/// IPv6, and for each group that a program joins on the device.
-fn disable_ipv6(name: &str, index: u32, netlink: &mut Netlink) -> io::Result<bool> {
+/// IPv6, and for each group that a program joins on the device. The TUN's
+/// [`Versions`](super::Versions) drop them.
+fn disable_ipv6(name: &str, index: u32, netlink: &mut Netlink) -> io::Result<()> {
     match write_setting(name, "disable_ipv6", "1") {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::ReadOnlyFilesystem => {
-            netlink.disable_ipv6_addresses(index).map(|()| false)
+            netlink.disable_ipv6_addresses(index)
         }
-        result => result.map(|()| true),
+        result => result,
     }
 }
 
@@ -232,8 +233,6 @@ pub(super) struct RoutingLease {
     /// `add_link_local` adds.
     identifier: Option<u64>,
     addresses: watch::Receiver<Vec<Ipv6Addr>>,
-    /// Whether the TUN has no IPv6, but Linux may send IPv6 packets into it.
-    ignores_ipv6: bool,
     cleanup: Mutex<Cleanup>,
 }
 
@@ -304,7 +303,6 @@ impl RoutingLease {
             name,
             identifier,
             addresses,
-            ignores_ipv6: false,
             cleanup: Mutex::new(Cleanup {
                 netlink,
                 index: Some(index),
@@ -326,10 +324,6 @@ impl RoutingLease {
 
     pub(super) fn name(&self) -> &str {
         &self.name
-    }
-
-    pub(super) fn ignores_ipv6(&self) -> bool {
-        self.ignores_ipv6
     }
 
     pub(super) fn ipv6_addresses(&self) -> watch::Receiver<Vec<Ipv6Addr>> {
@@ -394,9 +388,8 @@ impl RoutingLease {
             // The TUN has no IPv6: Linux sends no Router Solicitation through
             // it, and no MLD report, which a host that forwards IPv6 sends
             // for a new device as it comes up.
-            let disabled = disable_ipv6(name, index, netlink)
+            disable_ipv6(name, index, netlink)
                 .map_err(|e| context(e, format_args!("disable IPv6 on {name}")))?;
-            self.ignores_ipv6 = !disabled;
         }
         // A UE session's addresses, and the table and the metric of its
         // default routes; or the UE address of the test peer's session, and

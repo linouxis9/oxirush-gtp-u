@@ -270,20 +270,28 @@ fn at<const N: usize>(ctx: &impl Linear, offset: usize) -> Option<&[u8; N]> {
 
 /// Egress of a UE TUN: hand the IPv4 and IPv6 packets of a short-cut tunnel
 /// over to the stage, as Ethernet frames of their type. Anything else goes
-/// to the TUN's reader.
+/// to the TUN's reader, which drops a packet of an IP version that the TUN
+/// does not carry.
 #[classifier]
 pub fn uplink(ctx: TcContext) -> i32 {
     let skb = ctx.skb.skb;
     // SAFETY: the context is this program's packet.
     let (tun, mark, protocol) = unsafe { ((*skb).ifindex, (*skb).mark, (*skb).protocol) };
-    let ethertype = if protocol == u32::from(ETH_P_IP.to_be()) {
-        ETH_P_IP
+    let not_carried = if protocol == u32::from(ETH_P_IP.to_be()) {
+        NO_IPV4
     } else if protocol == u32::from(ETH_P_IPV6.to_be()) {
-        ETH_P_IPV6
+        NO_IPV6
     } else {
         return NEXT;
     };
-    if mark == TO_READER || UPLINKS.get_ptr(&tun).is_none() {
+    if mark == TO_READER {
+        return NEXT;
+    }
+    let Some(number) = UPLINKS.get_ptr(&tun) else {
+        return NEXT;
+    };
+    // SAFETY: a map value, valid for this run of the program.
+    if unsafe { *number } & not_carried != 0 {
         return NEXT;
     }
     // SAFETY: helpers on this program's packet. The helper zeroes the
@@ -294,7 +302,8 @@ pub fn uplink(ctx: TcContext) -> i32 {
         if bpf_skb_change_head(skb, ETH as u32, 0) != 0 {
             return NEXT;
         }
-        if ctx.store(ETH - 2, &ethertype.to_be_bytes(), 0).is_err() {
+        // The EtherType, in network order.
+        if ctx.store(ETH - 2, &((*skb).protocol as u16), 0).is_err() {
             count(UPLINK_DROPS);
             return TC_ACT_SHOT as i32;
         }
@@ -640,7 +649,7 @@ pub fn decap(ctx: TcContext) -> i32 {
     if ctx.data() + want as usize > ctx.data_end() && ctx.pull_data(want).is_err() {
         return pass;
     }
-    let Some((gtp, tun)) = short_cut(&ctx, ETH) else {
+    let Some((gtp, tun, number)) = short_cut(&ctx, ETH) else {
         return pass;
     };
     let Some((total, outer)) = outer_rules(&ctx, ctx.len()) else {
@@ -650,7 +659,7 @@ pub fn decap(ctx: TcContext) -> i32 {
         return decap_frame(&ctx, IP + UDP + gtp, total, tun & !FRAMES);
     }
     let size = IP + UDP + gtp;
-    let Some((ipv4, tcp, marked)) = inner_rules(&ctx, ETH + size, outer) else {
+    let Some((ipv4, tcp, marked)) = inner_rules(&ctx, ETH + size, outer, number) else {
         return pass;
     };
     // The hash of the inner packet's flow, for the RPS of the TUN: Linux
@@ -831,6 +840,8 @@ fn outer_rules(ctx: &impl Linear, length: u32) -> Option<(u32, u8)> {
 /// ECT(0). `None` for a packet that stays in
 /// userspace, which hands it to the TUN and to the callers of the endpoint
 /// that wait for it:
+/// - a packet of an IP version that the TUN of state `number` does not
+///   carry, which userspace drops and counts;
 /// - an ICMP or ICMPv6 Echo Reply, for a caller that pings through the
 ///   endpoint, and every fragment of an ICMP or ICMPv6 message, which
 ///   userspace reassembles to read;
@@ -846,6 +857,7 @@ fn inner_rules(
     ctx: &impl Linear,
     offset: usize,
     outer: u8,
+    number: u32,
 ) -> Option<(bool, bool, Option<([u8; 2], u8)>)> {
     let inner = at::<IP>(ctx, offset)?;
     let congested = outer == 0b11;
@@ -856,7 +868,7 @@ fn inner_rules(
         _ => ecn,
     };
     match inner[0] >> 4 {
-        4 => {
+        4 if number & NO_IPV4 == 0 => {
             let header = usize::from(inner[0] & 0x0f) * 4;
             let protocol = inner[9];
             let fragment = (u16::from(inner[6]) << 8 | u16::from(inner[7])) & 0x3fff;
@@ -880,7 +892,7 @@ fn inner_rules(
             let marked = (left != ecn).then_some(([inner[0], inner[1]], inner[1] & !0b11 | left));
             Some((true, tcp, marked))
         }
-        6 => {
+        6 if number & NO_IPV6 == 0 => {
             let protocol = inner[6];
             // Hop-by-Hop Options, Routing, Fragment, Destination Options
             // (RFC 8200 §4).
@@ -966,13 +978,14 @@ fn g_pdu(ctx: &impl Linear, ip: usize) -> Option<(usize, DownlinkKey)> {
 }
 
 /// The G-PDU of a short-cut tunnel whose IPv4 header starts at `ip`: the
-/// length of its GTP-U header, and the TUN of the tunnel.
+/// length of its GTP-U header, the TUN of the tunnel, and the number of the
+/// TUN's state.
 #[inline(always)]
-fn short_cut(ctx: &impl Linear, ip: usize) -> Option<(usize, u32)> {
+fn short_cut(ctx: &impl Linear, ip: usize) -> Option<(usize, u32, u32)> {
     let (gtp, key) = g_pdu(ctx, ip)?;
-    let number = DOWNLINKS.get_ptr(&key)?;
     // SAFETY: a map value, valid for this run of the program.
-    let state = state(unsafe { *number })?;
+    let number = unsafe { *DOWNLINKS.get_ptr(&key)? };
+    let state = state(number)?;
     // The state must list the tunnel: the element of `DOWNLINKS` may be
     // another key's since it was found.
     if state.local != key.local {
@@ -984,7 +997,7 @@ fn short_cut(ctx: &impl Linear, ip: usize) -> Option<(usize, u32)> {
             return None;
         }
         if state.tunnel[index].local_teid == key.teid {
-            return Some((gtp, state.tun));
+            return Some((gtp, state.tun, number));
         }
         index += 1;
     }
@@ -1396,7 +1409,7 @@ fn find(ctx: &XdpContext) -> Option<Found> {
     if ethernet[..6] != address[..6] {
         return None;
     }
-    let (gtp, tun) = short_cut(ctx, ETH)?;
+    let (gtp, tun, number) = short_cut(ctx, ETH)?;
     let length = (ctx.data_end() - ctx.data()) as u32;
     let (_, outer) = outer_rules(ctx, length)?;
     let size = IP + UDP + gtp;
@@ -1410,7 +1423,7 @@ fn find(ctx: &XdpContext) -> Option<Found> {
             marked: None,
         });
     }
-    let (ipv4, _, marked) = inner_rules(ctx, ETH + size, outer)?;
+    let (ipv4, _, marked) = inner_rules(ctx, ETH + size, outer, number)?;
     let hash = flow_hash(ctx, ETH + size)?;
     Some(Found {
         hash,

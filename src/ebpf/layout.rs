@@ -20,8 +20,14 @@ pub const FILTERS: usize = 32;
 /// Ethernet session, a TUN IP packets. The key of a TAP in `UPLINKS`, the
 /// mark of its frames at the stage and [`TunState::tun`] are its interface
 /// with this bit, and so are the numbers of its states. An interface's
-/// index and a state's number are below it.
+/// index is below it.
 pub const FRAMES: u32 = 1 << 31;
+/// The bits of a state's number whose TUN does not carry IPv4, or IPv6: a
+/// session of one IP version has a TUN of that version alone. The programs
+/// leave a packet of the other version to userspace, which drops it. They
+/// are in the number, which the programs read before they need the state.
+pub const NO_IPV4: u32 = 1 << 30;
+pub const NO_IPV6: u32 = 1 << 29;
 /// The tunnel of a [`Target`] that discards the packet.
 pub const DISCARD: u8 = 0xff;
 /// The QFI of a G-PDU without a PDU Session Container (S1-U).

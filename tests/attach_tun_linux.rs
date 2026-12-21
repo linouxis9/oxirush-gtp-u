@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime};
 
 use oxirush_gtp_u::data_path::DataPath;
 use oxirush_gtp_u::tap::{Disposition, Reason};
-use oxirush_gtp_u::tun::{Addresses, Ipv6, Routing, TunConfig};
+use oxirush_gtp_u::tun::{Addresses, Ipv6, Routing, TunConfig, TunPort};
 use oxirush_gtp_u::{Endpoint, MessageType, OwnedPacket, Packet, Payload, RemoteTunnel, ip};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc::Receiver;
@@ -20,9 +20,11 @@ use tokio::time::timeout;
 
 mod downlink;
 mod packet_socket;
+mod versions;
 
 use downlink::{N6, SERVER6, UE, UE6, enter, fragments, fragments4, ipv6, n3_veth, udp6};
 use packet_socket::{capture, captured, inject_as};
+use versions::read_only_settings;
 
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -653,31 +655,6 @@ fn stamp(socket: &std::net::UdpSocket) {
     assert_eq!(status, 0, "{}", io::Error::last_os_error());
 }
 
-/// Mounts /proc/sys read-only for this thread, as a container has it.
-fn read_only_settings() {
-    // SAFETY: unshare only changes this thread's namespaces, and each mount
-    // gets C strings.
-    unsafe {
-        assert_eq!(libc::unshare(libc::CLONE_NEWNS), 0);
-        let settings = c"/proc/sys".as_ptr();
-        let mount = |from, to, flags| {
-            let status = libc::mount(from, to, std::ptr::null(), flags, std::ptr::null());
-            assert_eq!(status, 0, "{}", io::Error::last_os_error());
-        };
-        mount(
-            std::ptr::null(),
-            c"/".as_ptr(),
-            libc::MS_REC | libc::MS_PRIVATE,
-        );
-        mount(settings, settings, libc::MS_BIND | libc::MS_REC);
-        mount(
-            settings,
-            settings,
-            libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY,
-        );
-    }
-}
-
 /// In a container with a read-only /proc/sys a session of IPv4 has its TUN,
 /// and none of the IPv6 packets of Linux goes into the tunnel. A session of
 /// IPv6 has none, and the error says why.
@@ -709,7 +686,7 @@ async fn a_read_only_proc_sys_leaves_ipv4() {
     let index = gnb.attach_tun(1, 1, ipv4("oxu2", UE)).unwrap();
     // A program's own TUN too.
     let ue = std::net::Ipv4Addr::new(198, 18, 0, 3);
-    let port = oxirush_gtp_u::tun::TunPort::create(ipv4("oxu3", ue)).unwrap();
+    let port = TunPort::create(ipv4("oxu3", ue)).unwrap();
     let tun = capture("oxu2");
     let program = std::net::UdpSocket::bind("[::]:0").unwrap();
     let group = "ff02::fb".parse().unwrap();
@@ -743,4 +720,42 @@ async fn a_read_only_proc_sys_leaves_ipv4() {
     captured(&tun);
     send(&peer, &gnb, &Packet::g_pdu(teid, packet.clone())).await;
     assert!(packets(&tun, 1).await.contains(&packet));
+}
+
+/// The TUNs of `attach_tun` carry the packets of their session's own IP
+/// version alone.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn a_tun_carries_the_ip_version_of_its_session_alone() {
+    isolate();
+    let (gnb, _received) = Endpoint::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    versions::each_session_has_its_own_alone(&gnb, |_, _| {}).await;
+}
+
+/// A program's own TUN reads and writes the packets of its session's own IP
+/// version alone.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn a_tun_port_has_the_ip_version_of_its_session_alone() {
+    isolate();
+    for version in versions::before_and_in_a_container() {
+        let port = TunPort::create(versions::tun("oxu1", version)).unwrap();
+        let tun = capture("oxu1");
+        let [own, other] = [version, version ^ 2];
+        for packet in [versions::up(other), versions::up(own)] {
+            inject_as(c"oxu1", versions::protocol(&packet), &packet);
+        }
+        let mut packet = vec![0; 2048];
+        let received = timeout(3 * SECOND, port.recv(&mut packet)).await;
+        packet.truncate(received.expect("no packet").unwrap());
+        assert_eq!(packet, versions::up(own), "IPv{version}");
+        captured(&tun);
+        for packet in [versions::down(other), versions::down(own)] {
+            port.send(&packet).await.unwrap();
+        }
+        let seen = versions::downs(&tun);
+        assert_eq!(seen, [versions::down(own)], "IPv{version}");
+    }
 }

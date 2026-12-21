@@ -335,10 +335,88 @@ pub struct TunPort {
     inner: Arc<Inner>,
 }
 
+/// The IP versions of the packets that a TUN carries, both ways: those of
+/// its session, a bit for each number that the first four bits of a packet
+/// can have. What is no IP packet is left to whoever takes the packet, and
+/// so is a TAP's frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Versions(u16);
+
+impl Versions {
+    /// Those of a TAP, and of a TUN that this crate did not make.
+    pub(crate) const ALL: Self = Self(!0);
+
+    pub(crate) fn of(routing: &Routing) -> Self {
+        let (ipv4, ipv6) = match routing {
+            Routing::UePolicy { addresses, .. } | Routing::UeVrf { addresses, .. } => {
+                (addresses.ipv4.is_some(), addresses.ipv6.is_some())
+            }
+            Routing::Upf { .. } => (true, false),
+            Routing::UeEthernet { .. } => return Self::ALL,
+        };
+        Self(!(u16::from(!ipv4) << 4 | u16::from(!ipv6) << 6))
+    }
+
+    /// Whether the TUN carries packets of IP version `version`.
+    pub(crate) fn has(self, version: u8) -> bool {
+        self.0 >> version & 1 != 0
+    }
+
+    /// Whether the TUN carries `packet`.
+    pub(crate) fn carry(self, packet: &[u8]) -> bool {
+        packet.first().is_none_or(|first| self.has(first >> 4))
+    }
+}
+
+/// The TUNs of this process that do not carry every IP version, by the cookie
+/// of their network namespace and their index: the fast path knows a TUN by
+/// its index alone.
+#[cfg(fast_path)]
+static LIMITED: std::sync::Mutex<std::collections::BTreeMap<(u64, u32), Versions>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The IP versions that TUN `index` of network namespace `namespace` carries.
+#[cfg(fast_path)]
+pub(crate) fn versions_of(namespace: u64, index: u32) -> Versions {
+    let limited = crate::path::lock(&LIMITED);
+    (limited.get(&(namespace, index)).copied()).unwrap_or(Versions::ALL)
+}
+
+/// A TUN's entry in [`LIMITED`], which goes with it.
+#[cfg(fast_path)]
+struct Limited(Option<(u64, u32)>);
+
+#[cfg(fast_path)]
+impl Limited {
+    /// Linux without the cookie (before 5.14) has no fast path either.
+    fn new(netlink: &Netlink, index: u32, versions: Versions) -> Self {
+        let key = (versions != Versions::ALL)
+            .then(|| netlink.namespace().ok())
+            .flatten()
+            .map(|namespace| (namespace, index));
+        if let Some(key) = key {
+            crate::path::lock(&LIMITED).insert(key, versions);
+        }
+        Self(key)
+    }
+}
+
+#[cfg(fast_path)]
+impl Drop for Limited {
+    fn drop(&mut self) {
+        if let Some(key) = self.0 {
+            crate::path::lock(&LIMITED).remove(&key);
+        }
+    }
+}
+
 struct Inner {
+    #[cfg(fast_path)]
+    _limited: Limited,
     routing: RoutingLease,
     device: TunDevice,
     index: u32,
+    versions: Versions,
     /// What a [`DataPath`](crate::data_path::DataPath) that reads the TUN
     /// leaves to the port's reader.
     left: Option<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Vec<u8>>>>,
@@ -406,12 +484,18 @@ impl TunPort {
             device = create()?;
             index = netlink.index_of(&config.name)?;
         }
+        let versions = Versions::of(&config.routing);
+        #[cfg(fast_path)]
+        let limited = Limited::new(&netlink, index, versions);
         let routing = RoutingLease::create(config, netlink, index, device.fd())?;
         Ok(Self {
             inner: Arc::new(Inner {
+                #[cfg(fast_path)]
+                _limited: limited,
                 routing,
                 device,
                 index,
+                versions,
                 left: left.map(tokio::sync::Mutex::new),
             }),
         })
@@ -423,10 +507,9 @@ impl TunPort {
         self.inner.device.offloads()
     }
 
-    /// Whether `packet`, which Linux sent into the TUN, is dropped: an IPv6
-    /// packet, where the TUN has no IPv6 but Linux could not turn it off.
-    pub(crate) fn ignores(&self, packet: &[u8]) -> bool {
-        self.inner.routing.ignores_ipv6() && packet.first().is_some_and(|first| first >> 4 == 6)
+    /// The IP versions of the packets that the TUN carries.
+    pub(crate) fn versions(&self) -> Versions {
+        self.inner.versions
     }
 
     /// Whether the device is a TAP, whose packets are Ethernet frames.
@@ -468,12 +551,13 @@ impl TunPort {
     /// Read a raw IPv4 or IPv6 packet that Linux routed to the TUN, or a
     /// frame that Linux sent out of the TAP. A packet longer than `buffer`
     /// is cut to it: 65,535 bytes hold any, and 1,500 those of a TUN whose
-    /// MTU was not changed.
+    /// MTU was not changed. A packet of an IP version that the session does
+    /// not have is dropped.
     pub async fn recv(&self, buffer: &mut [u8]) -> io::Result<usize> {
         let Some(left) = &self.inner.left else {
             loop {
                 let length = self.inner.device.recv(buffer).await?;
-                if !self.ignores(&buffer[..length]) {
+                if self.versions().carry(&buffer[..length]) {
                     return Ok(length);
                 }
             }
@@ -485,8 +569,12 @@ impl TunPort {
     }
 
     /// Hand a raw IPv4 or IPv6 packet to Linux, as if the TUN received it,
-    /// or a frame, as if the TAP received it.
+    /// or a frame, as if the TAP received it. A packet of an IP version that
+    /// the session does not have is dropped.
     pub async fn send(&self, packet: &[u8]) -> io::Result<()> {
+        if !self.versions().carry(packet) {
+            return Ok(());
+        }
         self.inner.device.send(packet).await
     }
 

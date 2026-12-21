@@ -31,9 +31,9 @@ pub struct ReceiveStats {
     /// around an IP packet that is not ECN-capable, which a tunnel endpoint
     /// drops (RFC 6040 §4.2): the network's marking, not a local drop.
     pub ce_on_not_ect: u64,
-    /// T-PDUs of the test peer's sessions in an IP version that their
-    /// session does not have, which it drops: an IPv6 packet of an IPv4
-    /// session, for one.
+    /// T-PDUs of an IP version that their session does not have, such as an
+    /// IPv6 packet of an IPv4 session. The endpoint does not write them into
+    /// the session's TUN, and the test peer drops them.
     pub other_family_drops: u64,
     /// Packets that a UE sent into its TUN and that the TUN's short-cut
     /// gives no tunnel ([`Endpoint::shortcut`](crate::Endpoint::shortcut)).

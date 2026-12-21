@@ -309,15 +309,15 @@ use crate::filter::matcher::{EthernetFilter, Filter};
 use crate::netlink::{Link, LinkEvents, Netlink};
 use crate::path::lock;
 use crate::shortcut::{self, Shortcut};
-use crate::tun::rps;
+use crate::tun::{Versions, rps, versions_of};
 
 mod bound;
 pub use bound::BoundSockets;
 mod layout;
 use layout::{
     Carried, DISCARD, DOWNLINK_PACKETS, DownlinkKey, Entry, FILTERS, FRAMES, FrameFilters,
-    NO_CONTAINER, STATE_NUMBERS, TUNNELS, Target, TunState, UPLINK_DISCARDS, UPLINK_DROPS,
-    UPLINK_OVERSIZED, UPLINK_PACKETS,
+    NO_CONTAINER, NO_IPV4, NO_IPV6, STATE_NUMBERS, TUNNELS, Target, TunState, UPLINK_DISCARDS,
+    UPLINK_DROPS, UPLINK_OVERSIZED, UPLINK_PACKETS,
 };
 
 /// Built from `ebpf/programs.rs` by the crate in `ebpf/` (`ebpf/build.sh`).
@@ -455,6 +455,10 @@ impl Drop for Inner {
     }
 }
 
+/// The bits of a state's number without those of its TUN.
+const NUMBER: u32 = NO_IPV6 - 1;
+const _: () = assert!(STATE_NUMBERS <= NUMBER);
+
 /// The maps of the short-cuts, and what they hold in memory: the thread
 /// that follows the MTU of the N3 interfaces looks at them for each link
 /// that Linux announces, which a creation of a TUN is too, and a read of a
@@ -485,7 +489,7 @@ struct Shortcuts {
     /// The N3 interfaces for which `steer` decapsulates, with the address
     /// that `n3_addresses` has.
     steered: HashMap<u32, [u8; 6]>,
-    /// The numbers below `next` that no state has, without [`FRAMES`].
+    /// The numbers below `next` that no state has, without the bits of a TUN.
     free: Vec<u32>,
     next: u32,
     /// The states that no map names any longer, which [`reclaim`] deletes
@@ -498,10 +502,12 @@ struct Shortcuts {
 /// The state of a short-cut TUN, and its number in `STATES`.
 #[derive(Clone)]
 struct Resolved {
-    /// With [`FRAMES`] for a TAP.
+    /// With the bits of its TUN ([`bits`](Self::bits)).
     number: u32,
     /// Whether the TUN is a TAP, whose packets are Ethernet frames.
     frames: bool,
+    /// The IP versions of the packets that the TUN carries.
+    versions: Versions,
     /// The N3 address of the RAN node, in network order.
     local: [u8; 4],
     tunnels: Vec<Carried>,
@@ -520,6 +526,13 @@ impl Resolved {
                 teid: tunnel.local_teid,
             })
             .collect()
+    }
+
+    /// The bits that the TUN adds to the number of its state.
+    fn bits(&self) -> u32 {
+        let lacks = |version: u8, bit| if self.versions.has(version) { 0 } else { bit };
+        let frames = if self.frames { FRAMES } else { 0 };
+        frames | lacks(4, NO_IPV4) | lacks(6, NO_IPV6)
     }
 
     /// The key of TUN `tun` in `UPLINKS`, and the mark of its packets at
@@ -572,11 +585,7 @@ impl Shortcuts {
                 ));
             }
         };
-        let number = if resolved.frames {
-            number | FRAMES
-        } else {
-            number
-        };
+        let number = number | resolved.bits();
         let former = self.tuns.remove(&tun);
         if let Some(former) = &former {
             // A TAP's former key, where the index was a TUN's.
@@ -795,7 +804,7 @@ fn reclaim(shortcuts: &Mutex<Shortcuts>, retiring: &std::sync::Condvar, stop: &A
                 if number & FRAMES != 0 {
                     let _ = guard.frame_filters.remove(&number);
                 }
-                guard.free.push(number & !FRAMES);
+                guard.free.push(number & NUMBER);
             }
         }
         std::thread::sleep(RECLAIM_EVERY);
@@ -891,6 +900,8 @@ struct Tun {
     added: u64,
     /// Whether it is a TAP, whose packets are Ethernet frames.
     frames: bool,
+    /// The IP versions of the packets that it carries.
+    versions: Versions,
 }
 
 impl Tun {
@@ -1225,6 +1236,8 @@ impl FastPath {
             if state.tuns.contains_key(&tun) {
                 return Ok(());
             }
+            let namespace = state.stage.netlink.namespace();
+            let versions = namespace.map_or(Versions::ALL, |space| versions_of(space, tun));
             state.added += 1;
             state.waiting += 1;
             let added = state.added;
@@ -1234,6 +1247,7 @@ impl FastPath {
                     uplink: UplinkProgram::Waiting,
                     added,
                     frames,
+                    versions,
                 },
             );
             (state.spreads, added)
@@ -1460,7 +1474,8 @@ impl State {
                 );
             }
         };
-        let Some(frames) = self.tuns.get(&tun).map(|tun| tun.frames) else {
+        let Some((frames, versions)) = self.tuns.get(&tun).map(|tun| (tun.frames, tun.versions))
+        else {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("interface {tun} is not on the fast path"),
@@ -1530,6 +1545,7 @@ impl State {
         let resolved = Resolved {
             number: 0,
             frames,
+            versions,
             local: local.ip().octets(),
             tunnels,
             entries,
@@ -2385,6 +2401,7 @@ fn merge_at(near: &str, far: &str) -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::Payload;
+    use crate::tun::{Addresses, Ipv6, Routing};
 
     mod classes;
     mod rights;
@@ -3088,6 +3105,7 @@ mod tests {
         Resolved {
             number: 0,
             frames: false,
+            versions: Versions::ALL,
             local: [127, 0, 0, 1],
             tunnels,
             entries: Vec::new(),
@@ -3314,7 +3332,8 @@ mod tests {
     /// an ECN-capable inner packet takes the mark, and under ECT(1) an
     /// ECT(0) packet becomes ECT(1) (RFC 6040 §4.2). Any other frame passes as
     /// it came: a G-PDU of another TEID, in a fragment, of a VLAN, to
-    /// another port or to another host's address.
+    /// another port or to another host's address, or around a packet of an IP
+    /// version that the session does not have.
     #[test]
     #[ignore = "needs root"]
     fn steer_decapsulates_the_g_pdus_of_the_short_cut_tunnels() {
@@ -3323,11 +3342,15 @@ mod tests {
             let fast_path = FastPath::load().unwrap();
             let shortcuts = lock(&fast_path.inner.state).shortcuts.clone();
             let tunnel = carried(0x1001, 1, 1500);
-            let state = Resolved {
-                local: [192, 0, 2, 1],
-                ..resolved(vec![tunnel])
+            let write = |versions| {
+                let state = Resolved {
+                    versions,
+                    local: [192, 0, 2, 1],
+                    ..resolved(vec![tunnel])
+                };
+                lock(&shortcuts).write(9, state).unwrap();
             };
-            lock(&shortcuts).write(9, state).unwrap();
+            write(Versions::ALL);
             let mut ebpf = lock(&fast_path.inner.programs);
             {
                 let cpus = ebpf.map_mut("CPUS").unwrap();
@@ -3391,6 +3414,15 @@ mod tests {
                 left[1] = 0b01;
                 set_checksum(&mut left[..20]);
                 decapsulated(&ect_1, &left, verdict);
+
+                // An IPv4 packet for a session of IPv6 alone.
+                write(Versions::of(&Routing::UePolicy {
+                    addresses: Addresses::ipv6(Ipv6::InterfaceIdentifier(1)),
+                    table: 1,
+                    priority: 1,
+                }));
+                passes(&g_pdu(0x1001, 53, false));
+                write(Versions::ALL);
 
                 passes(&g_pdu(0x1002, 53, false));
                 passes(&g_pdu(0x1001, 53, true));

@@ -133,7 +133,7 @@ use crate::endpoint::{Delivery, Left};
 use crate::path::lock;
 use crate::shortcut::{Shortcut, Target};
 use crate::tap::{Disposition, Reason};
-use crate::tun::{TunConfig, TunPort};
+use crate::tun::{TunConfig, TunPort, Versions};
 use crate::{Endpoint, Packet};
 
 /// The threads of a data path at most.
@@ -1126,8 +1126,10 @@ struct Queue {
     uso: bool,
     /// Whether the TUN is a TAP, whose packets are Ethernet frames.
     frames: bool,
+    /// The IP versions of the packets that the TUN carries.
+    versions: Versions,
     /// Holds the queue's descriptor open.
-    port: TunPort,
+    _port: TunPort,
     owner: Owner,
 }
 
@@ -1382,7 +1384,8 @@ impl Worker {
                             vnet: port.offloads().is_some(),
                             uso: port.offloads().unwrap_or(false),
                             frames: port.frames(),
-                            port,
+                            versions: port.versions(),
+                            _port: port,
                             owner,
                         };
                         self.tuns.insert(id, queue);
@@ -1490,7 +1493,8 @@ impl Worker {
                             return Some((tun, payload(datagram)?));
                         }
                         let (_, start) = g_pdu(datagram)?;
-                        carried_inner(&datagram[start..], outer, queue.frames)
+                        let inner = &datagram[start..];
+                        (queue.versions.carry(inner) && carried_inner(inner, outer, queue.frames))
                             .then_some((tun, start))
                     }));
                 }
@@ -1506,29 +1510,37 @@ impl Worker {
                 let queue = found.map(|(_, queue, start)| {
                     (queue.fd, queue.vnet, queue.uso, queue.frames, start)
                 });
-                let owner = found.map(|(tun, queue, _)| (tun, &queue.owner));
-                if let (Some((tun, Owner::Endpoint(delivery))), Some(queue)) = (owner, queue) {
+                let owner = found.map(|(tun, queue, _)| (tun, queue.versions, &queue.owner));
+                if let (Some((tun, versions, Owner::Endpoint(delivery))), Some(queue)) =
+                    (owner, queue)
+                {
                     (received, attached) = (received + 1, Some(tun));
                     let (queue, vnet, uso, frames, start) = queue;
                     let teid = teid(datagram).unwrap_or_default();
                     // The datagram as it came, where the tap has the tunnel.
                     let tapped = delivery.taps(teid).then(|| datagram.to_vec());
-                    let marked = frames || mark(datagram, outer);
-                    let packet = &datagram[start..];
-                    if !marked {
+                    let dropped = if !versions.carry(&datagram[start..]) {
+                        add(&delivery.counters().other_family_drops, 1);
+                        Some(Reason::OtherFamily)
+                    } else if !frames && !mark(datagram, outer) {
                         delivery.congested_not_ect(teid, from);
-                    } else if !vnet {
-                        write(queue, packet, 1);
-                    } else if tapped.is_some() {
-                        self.coalescer.alone(queue, packet, &mut write);
+                        Some(Reason::NotEcnCapable)
                     } else {
-                        self.coalescer.push(queue, packet, uso, &mut write);
-                    }
+                        let packet = &datagram[start..];
+                        if !vnet {
+                            write(queue, packet, 1);
+                        } else if tapped.is_some() {
+                            self.coalescer.alone(queue, packet, &mut write);
+                        } else {
+                            self.coalescer.push(queue, packet, uso, &mut write);
+                        }
+                        None
+                    };
                     if let Some(tapped) = tapped {
-                        let disposition = match (marked, took.get()) {
-                            (false, _) => Disposition::Discarded(Reason::NotEcnCapable),
-                            (_, false) => Disposition::Discarded(Reason::TunWrite),
-                            _ => Disposition::Tunnel,
+                        let disposition = match dropped {
+                            Some(reason) => Disposition::Discarded(reason),
+                            None if !took.get() => Disposition::Discarded(Reason::TunWrite),
+                            None => Disposition::Tunnel,
                         };
                         delivery.give(teid, tapped, from, disposition);
                     }
@@ -1646,10 +1658,7 @@ impl Worker {
                 break;
             }
             let length = read as usize + vnet - offload::VNET;
-            if queue
-                .port
-                .ignores(&self.packets[count][HEADER + offload::VNET..][..length])
-            {
+            if !(queue.versions).carry(&self.packets[count][HEADER + offload::VNET..][..length]) {
                 continue;
             }
             lengths[count] = length;

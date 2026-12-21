@@ -30,6 +30,7 @@ mod downlink;
 mod packet_socket;
 #[path = "../src/ebpf/tests/rights.rs"]
 mod rights;
+mod versions;
 use downlink::{N6, SERVER6, UE, UE6, checksummed, fragments, ipv6, udp6};
 use packet_socket::{capture, captured, inject_as};
 use rights::{CAP_BPF, CAP_NET_ADMIN, with_rights};
@@ -1305,7 +1306,7 @@ async fn only_plain_g_pdus_of_short_cut_tunnels_leave_userspace() {
     let teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
     let other = gnb.install(2, 1, remote, Some(9), Payload::Ip).unwrap();
     let routing = Routing::UePolicy {
-        addresses: Addresses::ipv4(UE),
+        addresses: Addresses::ipv4v6(UE, Ipv6::Address(UE6)),
         table: 29100,
         priority: 15100,
     };
@@ -1400,7 +1401,7 @@ async fn short_cut_tunnel_with(
     };
     let local_teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
     let routing = Routing::UePolicy {
-        addresses: Addresses::ipv4(UE),
+        addresses: Addresses::ipv4v6(UE, Ipv6::Address(UE6)),
         table: 29100,
         priority: 15100,
     };
@@ -2099,7 +2100,7 @@ async fn the_tcp_segments_of_a_tunnel_reach_its_tun_merged() {
             .unwrap();
         let routing = Routing::UeVrf {
             vrf: Vrf::create(format!("oxr{ue}"), 29100 + u32::from(ue)).unwrap(),
-            addresses: Addresses::ipv4(UE),
+            addresses: Addresses::ipv4v6(UE, Ipv6::Address(UE6)),
             metric: 1,
         };
         let port = TunPort::create(TunConfig::new(format!("oxu{ue}"), routing)).unwrap();
@@ -3434,7 +3435,7 @@ async fn what_the_programs_leave_to_the_endpoint_s_tun_goes_by_its_short_cut() {
         upf.set_session(session).unwrap();
     }
     let routing = Routing::UePolicy {
-        addresses: Addresses::ipv4(UE),
+        addresses: Addresses::ipv4v6(UE, Ipv6::Address(UE6)),
         table: 29100,
         priority: 15100,
     };
@@ -3874,4 +3875,26 @@ async fn udp_leaves_with_its_checksums(fast_path: &FastPath, peer: &UdpSocket) {
     }
     let stats = fast_path.stats();
     assert_eq!(stats.uplink_packets, packets);
+}
+
+/// The programs carry the packets of a session's own IP version alone.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn a_tun_on_the_fast_path_carries_the_ip_version_of_its_session_alone() {
+    isolate();
+    let fast_path = FastPath::load().unwrap();
+    let gnb = bind("127.0.0.1:2152").await;
+    let mut carried = 0;
+    versions::each_session_has_its_own_alone(&gnb, |tun, remote| {
+        let Some(remote) = remote else {
+            let stats = fast_path.stats();
+            carried += 1;
+            assert_eq!(stats.downlink_packets, carried);
+            assert!(stats.uplink_packets >= carried);
+            return fast_path.remove_tun(tun);
+        };
+        add_tun(&fast_path, tun);
+        shortcut(&fast_path, &gnb, (1, 1), remote, Some(9), tun).unwrap();
+    })
+    .await;
 }

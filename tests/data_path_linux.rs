@@ -13,7 +13,7 @@ use std::time::Duration;
 use oxirush_gtp_u::data_path::DataPath;
 use oxirush_gtp_u::filter::{Direction, FilterList, PacketFilter};
 use oxirush_gtp_u::shortcut::{Shortcut, Target, Tunnel};
-use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig, Vrf};
+use oxirush_gtp_u::tun::{Addresses, Ipv6, Routing, TunConfig, Vrf};
 use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
 use oxirush_gtp_u::{Endpoint, Packet, Payload, RemoteTunnel, ip};
 use tokio::net::UdpSocket;
@@ -22,6 +22,7 @@ use tokio::time::timeout;
 mod downlink;
 mod outer_ecn;
 mod packet_socket;
+mod versions;
 
 fn isolate() {
     // SAFETY: unshare only changes this thread's namespaces.
@@ -194,7 +195,7 @@ async fn the_data_path_leaves_and_carries_what_the_programs_do() {
     let teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
     let other = gnb.install(2, 1, remote, Some(9), Payload::Ip).unwrap();
     let routing = Routing::UePolicy {
-        addresses: Addresses::ipv4(downlink::UE),
+        addresses: Addresses::ipv4v6(downlink::UE, Ipv6::Address(downlink::UE6)),
         table: 29100,
         priority: 15100,
     };
@@ -241,6 +242,51 @@ async fn the_data_path_leaves_and_carries_what_the_programs_do() {
         );
         let expected = if carried { (1, 0) } else { (0, 1) };
         assert_eq!((after.0 - before.0, after.1 - before.1), expected, "{what}");
+    }
+}
+
+/// The data path leaves to the endpoint a G-PDU of an IP version that the
+/// TUN's session does not have, and carries no such packet of the TUN.
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN"]
+async fn a_tun_of_the_data_path_has_the_ip_version_of_its_session_alone() {
+    isolate();
+    let (gnb, mut received, data_path, peer) = endpoint_and_peer().await;
+    let local = gnb.local_addr().unwrap();
+    for version in [4, 6] {
+        let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x3001);
+        let teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
+        let tun = data_path
+            .create_tun(versions::tun("oxu1", version))
+            .unwrap();
+        data_path
+            .shortcut(tun.index(), &Shortcut::one(local, teid, remote, Some(9)))
+            .unwrap();
+        let seen = packet_socket::capture("oxu1");
+        for version in [version ^ 2, version] {
+            let g_pdu = Packet::downlink(teid, 9, versions::down(version));
+            peer.send_to(&g_pdu.encode().unwrap(), local).await.unwrap();
+        }
+        let left = timeout(Duration::from_secs(3), received.recv()).await;
+        assert_eq!(
+            left.unwrap().unwrap().packet.payload,
+            versions::down(version ^ 2)
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(received.try_recv().is_err());
+        assert_eq!(versions::downs(&seen), [versions::down(version)]);
+
+        let mut datagram = vec![0; 2048];
+        while peer.try_recv(&mut datagram).is_ok() {}
+        for version in [version ^ 2, version] {
+            let up = versions::up(version);
+            packet_socket::inject_as(c"oxu1", versions::protocol(&up), &up);
+        }
+        let size = timeout(Duration::from_secs(3), peer.recv(&mut datagram)).await;
+        let g_pdu = Packet::decode(&datagram[..size.unwrap().unwrap()]).unwrap();
+        assert_eq!(g_pdu.payload, versions::up(version));
+        data_path.remove_tun(tun.index());
+        tun.close().unwrap();
     }
 }
 
@@ -714,6 +760,8 @@ async fn the_data_path_carries_a_tap_s_frames_both_ways() {
         .await
         .unwrap();
     assert_eq!(Packet::decode(&datagram).unwrap().payload, frame(0));
+    // The thread counts a G-PDU after it sent it.
+    wait(&|stats| stats.uplink_packets == 2);
     let stats = data_path.stats();
     assert_eq!(
         (
