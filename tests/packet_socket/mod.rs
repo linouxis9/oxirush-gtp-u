@@ -10,9 +10,11 @@ use std::io;
 pub fn capture(name: &str) -> std::os::fd::OwnedFd {
     use std::os::fd::FromRawFd;
     let all = (libc::ETH_P_ALL as u16).to_be();
+    // It takes nothing before `bind`, which gives it its protocol: it would
+    // keep the packets of other interfaces.
     // SAFETY: a new descriptor, owned from here on.
     let socket = unsafe {
-        let socket = libc::socket(libc::AF_PACKET, libc::SOCK_RAW, i32::from(all));
+        let socket = libc::socket(libc::AF_PACKET, libc::SOCK_RAW, 0);
         assert!(socket >= 0, "packet socket: {}", io::Error::last_os_error());
         std::os::fd::OwnedFd::from_raw_fd(socket)
     };
