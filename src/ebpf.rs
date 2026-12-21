@@ -1978,8 +1978,8 @@ fn driver_of(name: &str) -> Option<String> {
 
 /// The CPUs that `steer` spreads the downlink over: few, so that each
 /// takes many packets a wake-up (a CPU of a cpumap wakes for each batch).
-/// Two cost about what one CPU costs per packet near its limit, and carry
-/// two to three times as much; four carry 10 to 25 % more, at more CPU.
+/// Two carry much more than one, at about the CPU per packet that one costs
+/// near its limit; four carry little more than two, at more CPU.
 const STEER_CPUS: usize = 2;
 
 /// The [`STEER_CPUS`] CPUs that this thread may run on after the first that

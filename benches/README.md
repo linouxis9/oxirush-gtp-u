@@ -357,15 +357,13 @@ ratios are not exact:
 
 At 150 kpps, below the limit of one CPU, a downlink that was steered under
 a heavier load stays steered where 150 kpps is more than 0.85 of what one
-CPU carried, as with 1,000 UEs here; with 1 UE at 64 B it is not. Two
-minutes at 160 kpps with 1,000 UEs, 0.9 of one CPU's limit, lost nothing:
-`steer` steered throughout one of them, and in the other it stopped and
-began again once, when the load dropped to 160 kpps.
+CPU carried, as with 1,000 UEs here; with 1 UE at 64 B it is not. A downlink
+held just under what one CPU carries lost nothing, whether `steer` kept
+steering it or stopped and began again.
 
 The figures come from the command above, with `--tuns 1` or `--tuns 1000`,
 and with `--no-steer` and without `--search-high` for the column without
-`steer`; the two minutes with `--sizes 64 --hold-rate 160000
---hold-seconds 60`.
+`steer`.
 
 Other ways to spread the downlink of one UPF were tried with prototypes
 that this crate does not ship, against `decap` on the CPU of N3's queue,

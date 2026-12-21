@@ -215,12 +215,9 @@ net.ipv4.tcp_wmem = 4096 16384 33554432
 - `netdev_max_backlog` (1,000 by default) bounds each CPU's input queue:
   RPS, the TUNs and the stage put the fast path's packets there, and the
   second column of `/proc/net/softnet_stat` counts what it drops. Keep the
-  default unless a measurement shows a gain. On the KVM guest of
-  [the figures of the fast path](benches/README.md#figures-of-the-fast-path), one
-  flow of the downlink through one TUN carried, without loss, 717 and 863
-  kpps of 64 octets with 1,000, and 439 and 708 kpps with 16,384; of 1,400
-  octets, 704 and 635 kpps against 390 and 589 (two runs). The drops of
-  the CPU that the TUN's RPS feeds remained with the longer queue.
+  default unless a measurement shows a gain. On a KVM guest, one flow of the
+  downlink through one TUN carried less without loss with 16,384 than with
+  1,000, and the CPU that the TUN's RPS feeds still dropped packets.
 - `netdev_budget` and `netdev_budget_usecs` bound one NAPI cycle; raise them
   when the third column (`time_squeeze`) grows.
 - `rmem_default` is the receive buffer of the endpoint's socket, which sets

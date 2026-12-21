@@ -343,19 +343,16 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   device first: they were last in chains that grew with the UEs. A TUN
   that Linux gives an index of such a chain goes, and the next one takes the
   next free index. A VRF is made once, at an index of its own off those
-  chains, far above the indexes that Linux gives. With 10,000 UEs, each a TUN in its own VRF,
-  the uplink of 64 B on one host went from 0.73 Mpps to the 1.9 Mpps that
-  the generators sent, at 2.5 to 2.7 µs of CPU a packet against 9.0 to 9.1,
-  by the tick's count of `/proc/stat`, which misses part of the softirqs of
-  a CPU that idles between packets.
+  chains, far above the indexes that Linux gives. With 10,000 UEs, each a
+  TUN in its own VRF, those walks took most of the CPU time of an uplink
+  packet.
 - A TUN that closes and a VRF that goes are removed by a thread of the
   process, in batches: each batch puts its devices in a device group of the
-  process and deletes the group, which Linux does in one pass. 1,000 UEs,
-  each with a TUN in its own VRF, took 60 s to remove one device at a time,
-  and take 27 s, most of it the VRFs' own waits for RCU readers; 34 s and
-  6 s where the host expedites RCU. A TUN or a VRF made with
-  the name, the alternative name or the table of one that waits comes
-  after it. The minimum `libc` is 0.2.171, and Linux before 5.14 removes
+  process and deletes the group, which Linux does in one pass. Most of the
+  time that is left is the VRFs' own waits for RCU readers, which a host
+  that expedites RCU shortens: `TUNING.md` has the times. A TUN or a VRF
+  made with the name, the alternative name or the table of one that waits
+  comes after it. The minimum `libc` is 0.2.171, and Linux before 5.14 removes
   each device at once, as before.
 - The fast path carries the IPv6 packets of a TUN both ways, in G-PDUs over
   IPv4, as it carries its IPv4 packets. `decap` leaves to userspace an
