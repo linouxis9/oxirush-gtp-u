@@ -2366,6 +2366,14 @@ mod tests {
     use crate::Payload;
 
     mod classes;
+    mod rights;
+
+    use rights::{CAP_BPF, CAP_NET_ADMIN, with_rights};
+
+    const CAP_PERFMON: u32 = 38;
+
+    /// What [`RIGHTS`] names.
+    const RIGHTS_OF_THE_FAST_PATH: [u32; 3] = [CAP_BPF, CAP_PERFMON, CAP_NET_ADMIN];
 
     /// The links give the MTU of a link, as the thread that follows them asks
     /// for it once announcements were lost.
@@ -3619,31 +3627,6 @@ mod tests {
         );
     }
 
-    /// Call `f` with [`RIGHTS`] alone, as a process has them that a service
-    /// manager starts with these: the threads that `f` starts keep them.
-    fn with_the_rights<T>(f: impl FnOnce() -> T) -> T {
-        const NET_ADMIN: u64 = 1 << 12;
-        const PERFMON: u64 = 1 << 38;
-        const BPF: u64 = 1 << 39;
-        // Version 3 of the header, this thread, and the effective, permitted
-        // and inheritable sets, the low halves first (capset(2)).
-        let header = [0x2008_0522_u32, 0];
-        let mut sets = [0_u32; 6];
-        let call = |number, sets: &mut [u32; 6]| {
-            // SAFETY: the header and the sets have the layout of version 3.
-            let status = unsafe { libc::syscall(number, header.as_ptr(), sets.as_mut_ptr()) };
-            assert_eq!(status, 0, "{}", io::Error::last_os_error());
-        };
-        call(libc::SYS_capget, &mut sets);
-        let all = sets;
-        let rights = NET_ADMIN | PERFMON | BPF;
-        (sets[0], sets[3]) = (rights as u32, (rights >> 32) as u32);
-        call(libc::SYS_capset, &mut sets);
-        let result = f();
-        call(libc::SYS_capset, &mut { all });
-        result
-    }
-
     /// A G-PDU of a short-cut tunnel to the address of an N3 interface that
     /// runs `steer` reaches its UE, where the fast path, its TUN and the
     /// programs were made with [`RIGHTS`] alone. `decap` hands the packet that `steer`
@@ -3674,24 +3657,33 @@ mod tests {
                 .enable_all()
                 .build()
                 .unwrap();
-            let fast_path = with_the_rights(FastPath::load).unwrap();
+            let fast_path = with_rights(&RIGHTS_OF_THE_FAST_PATH, FastPath::load).unwrap();
             let ue = Ipv4Addr::new(198, 18, 0, 2);
             let routing = crate::tun::Routing::UeVrf {
-                vrf: with_the_rights(|| crate::tun::Vrf::create("oxr5", 29105)).unwrap(),
+                vrf: with_rights(&RIGHTS_OF_THE_FAST_PATH, || {
+                    crate::tun::Vrf::create("oxr5", 29105)
+                })
+                .unwrap(),
                 addresses: crate::tun::Addresses::ipv4(ue),
                 metric: 1,
             };
             let port = {
                 let _runtime = runtime.enter();
                 let config = crate::tun::TunConfig::new("oxu5", routing);
-                with_the_rights(|| crate::tun::TunPort::create(config)).unwrap()
+                with_rights(&RIGHTS_OF_THE_FAST_PATH, || {
+                    crate::tun::TunPort::create(config)
+                })
+                .unwrap()
             };
-            with_the_rights(|| fast_path.add_tun(port.index())).unwrap();
+            with_rights(&RIGHTS_OF_THE_FAST_PATH, || fast_path.add_tun(port.index())).unwrap();
             let teid = 0x1001;
             let remote = RemoteTunnel::new("192.0.2.8:2152".parse().unwrap(), 0x2001);
             let local = "192.0.2.1:2152".parse().unwrap();
             let shortcut = Shortcut::one(local, teid, remote, Some(9));
-            with_the_rights(|| fast_path.shortcut(port.index(), &shortcut)).unwrap();
+            with_rights(&RIGHTS_OF_THE_FAST_PATH, || {
+                fast_path.shortcut(port.index(), &shortcut)
+            })
+            .unwrap();
             until("decap is not on n3x", || decap_on("n3x") == 1);
             let (index, own) = address_of("n3x").unwrap();
             let shortcuts = lock(&fast_path.inner.state).shortcuts.clone();
@@ -3699,7 +3691,10 @@ mod tests {
             {
                 let mut ebpf = lock(&fast_path.inner.programs);
                 let steer = xdp(&mut ebpf, "steer").unwrap();
-                with_the_rights(|| steer.attach("n3x", XdpMode::Driver)).unwrap();
+                with_rights(&RIGHTS_OF_THE_FAST_PATH, || {
+                    steer.attach("n3x", XdpMode::Driver)
+                })
+                .unwrap();
             }
             let server = std::net::SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 9);
             let frame = |destination: [u8; 6], payload: &[u8]| {

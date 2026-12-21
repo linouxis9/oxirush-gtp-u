@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use aya::programs::{SchedClassifier, TcAttachType};
-use oxirush_gtp_u::ebpf::FastPath;
+use oxirush_gtp_u::ebpf::{BoundSockets, FastPath};
 use oxirush_gtp_u::filter::{Direction, FilterList, PacketFilter};
 use oxirush_gtp_u::shortcut::{Shortcut, Target, Tunnel};
 use oxirush_gtp_u::tun::{Addresses, Ipv6, Routing, TunConfig, TunPort, Vrf};
@@ -28,8 +28,11 @@ use tokio::time::timeout;
 
 mod downlink;
 mod packet_socket;
+#[path = "../src/ebpf/tests/rights.rs"]
+mod rights;
 use downlink::{N6, SERVER6, UE, UE6, checksummed, fragments, ipv6, udp6};
 use packet_socket::{capture, captured, inject_as};
+use rights::{CAP_BPF, CAP_NET_ADMIN, with_rights};
 
 const SECOND: Duration = Duration::from_secs(3);
 const UPF: &str = "127.0.0.8:2152";
@@ -2671,6 +2674,12 @@ fn bound_to(name: &[u8]) -> bool {
     }
 }
 
+/// The right to make a cgroup, whoever has the directory of the caller's own.
+const CAP_DAC_OVERRIDE: u32 = 1;
+
+/// The capabilities that `BoundSockets` says it needs.
+const RIGHTS_OF_BOUND_SOCKETS: [u32; 3] = [CAP_BPF, CAP_NET_ADMIN, CAP_DAC_OVERRIDE];
+
 /// A process that enters a `BoundSockets` has each socket that it makes
 /// bound to the device; the caller's sockets are not, and the cgroup goes
 /// with the value.
@@ -2682,7 +2691,8 @@ fn the_sockets_of_a_bound_cgroup_go_through_its_device() {
     mount(Some(c"cgroup2"), c"/sys/fs/cgroup", Some(c"cgroup2"), 0);
     ip(&["link", "add", "oxv1", "type", "vrf", "table", "100"]);
     let index = std::fs::read_to_string("/sys/class/net/oxv1/ifindex").unwrap();
-    let bound = oxirush_gtp_u::ebpf::BoundSockets::new(index.trim().parse().unwrap()).unwrap();
+    let index = index.trim().parse().unwrap();
+    let bound = with_rights(&RIGHTS_OF_BOUND_SOCKETS, || BoundSockets::new(index)).unwrap();
     let cgroup = bound.cgroup().to_owned();
     assert!(cgroup.join("cgroup.procs").exists(), "{cgroup:?}");
     let mut command = std::process::Command::new("true");
@@ -2773,7 +2783,7 @@ fn the_sockets_of_a_spreading_cgroup_take_its_devices_in_turn() {
         let index = std::fs::read_to_string(format!("/sys/class/net/{name}/ifindex")).unwrap();
         devices.push(index.trim().parse().unwrap());
     }
-    let bound = oxirush_gtp_u::ebpf::BoundSockets::spread(&devices).unwrap();
+    let bound = with_rights(&RIGHTS_OF_BOUND_SOCKETS, || BoundSockets::spread(&devices)).unwrap();
     let mut command = std::process::Command::new("true");
     bound.enter(&mut command);
     // SAFETY: the checks allocate nothing, and _exit is safe to call between

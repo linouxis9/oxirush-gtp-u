@@ -1,0 +1,29 @@
+//! A call with some capabilities alone, for the tests that hold what the
+//! documentation says of them. `tests/ebpf_linux.rs` has it too.
+
+use std::io;
+
+pub(crate) const CAP_NET_ADMIN: u32 = 12;
+pub(crate) const CAP_BPF: u32 = 39;
+
+/// Call `f` with the capabilities `rights` alone, which the threads that it
+/// starts keep.
+pub(crate) fn with_rights<T>(rights: &[u32], f: impl FnOnce() -> T) -> T {
+    // Version 3 of the header and this thread, then the effective, the
+    // permitted and the inheritable set, the lower halves first (capset(2)).
+    let header = [0x2008_0522_u32, 0];
+    let mut sets = [0_u32; 6];
+    let call = |number, sets: &mut [u32; 6]| {
+        // SAFETY: the header and the sets have the layout of version 3.
+        let status = unsafe { libc::syscall(number, header.as_ptr(), sets.as_mut_ptr()) };
+        assert_eq!(status, 0, "{}", io::Error::last_os_error());
+    };
+    call(libc::SYS_capget, &mut sets);
+    let mut all = sets;
+    let rights = rights.iter().fold(0_u64, |set, right| set | 1 << right);
+    (sets[0], sets[3]) = (rights as u32, (rights >> 32) as u32);
+    call(libc::SYS_capset, &mut sets);
+    let result = f();
+    call(libc::SYS_capset, &mut all);
+    result
+}
