@@ -28,8 +28,26 @@ fn threads() -> usize {
         .count()
 }
 
-/// One test at a time: they count what the process has.
-static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Wait until the threads that carry TUNs and the TUNs are gone.
+async fn gone() {
+    for _ in 0..100 {
+        if threads() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(threads(), 0);
+    assert_eq!(tun::retired(3 * SECOND), 0);
+}
+
+/// Take the turn of one test, once what the test before had is gone: they
+/// count what the process has.
+async fn turn() -> tokio::sync::MutexGuard<'static, ()> {
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let turn = ONE.lock().await;
+    gone().await;
+    turn
+}
 
 fn isolate() {
     // SAFETY: unshare only changes this thread's namespaces.
@@ -50,10 +68,6 @@ fn most_files(files: libc::rlim_t) {
     // SAFETY: a limit that outlives the call.
     let status = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) };
     assert_eq!(status, 0, "{}", io::Error::last_os_error());
-}
-
-fn descriptors() -> usize {
-    std::fs::read_dir("/proc/self/fd").unwrap().count()
 }
 
 /// Whether another socket of this user can share `address` (`SO_REUSEPORT`).
@@ -120,7 +134,7 @@ async fn both_ways(gnb: &Endpoint, peer: &UdpSocket, number: u16) {
 #[tokio::test]
 #[ignore = "needs root"]
 async fn the_tuns_take_no_more_of_the_process_than_they_need() {
-    let _one = ONE.lock().await;
+    let _turn = turn().await;
     isolate();
     let peer = UdpSocket::bind("127.0.0.9:0").await.unwrap();
     let to = peer.local_addr().unwrap();
@@ -157,23 +171,14 @@ async fn the_tuns_take_no_more_of_the_process_than_they_need() {
     both_ways(&other, &peer, 2).await;
     assert_eq!(threads(), started);
     drop(other);
-    for _ in 0..100 {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        if threads() == 0 {
-            break;
-        }
-    }
-    assert_eq!(threads(), 0);
-    tun::retired(SECOND);
+    gone().await;
 
     // 200 TUNs fit in the limit of open files that most processes have.
     most_files(1024);
     let gnb = bind("127.0.0.3:0").await;
-    let before = descriptors();
     for number in 1..=200 {
         attach(&gnb, number);
     }
-    println!("{} descriptors for 200 TUNs", descriptors() - before);
     for number in [1, 100, 200] {
         both_ways(&gnb, &peer, number).await;
     }
@@ -182,7 +187,6 @@ async fn the_tuns_take_no_more_of_the_process_than_they_need() {
         gnb.remove(number, 1);
     }
     tun::retired(3 * SECOND);
-    println!("{} descriptors once they are gone", descriptors() - before);
     for number in 1..=200 {
         attach(&gnb, number);
     }
@@ -195,12 +199,11 @@ async fn the_tuns_take_no_more_of_the_process_than_they_need() {
 #[tokio::test]
 #[ignore = "needs root"]
 async fn many_endpoints_with_a_tun_each_fit_in_the_limit_of_files() {
-    let _one = ONE.lock().await;
+    let _turn = turn().await;
     isolate();
     most_files(1024);
     let peer = UdpSocket::bind("127.0.0.9:0").await.unwrap();
     let to = peer.local_addr().unwrap();
-    let before = descriptors();
     let mut endpoints = Vec::new();
     for number in 1..=150u16 {
         let address = SocketAddr::from((Ipv4Addr::new(127, 1, 0, number as u8), 0));
@@ -213,7 +216,6 @@ async fn many_endpoints_with_a_tun_each_fit_in_the_limit_of_files() {
         }
         endpoints.push((gnb, received));
     }
-    println!("{} descriptors for 150 endpoints", descriptors() - before);
     // Eight in a row, so that each thread is the one that reads.
     for number in (1..=2).chain(143..=150) {
         both_ways(&endpoints[usize::from(number) - 1].0, &peer, number).await;
@@ -247,7 +249,7 @@ async fn the_threads_sleep_while_a_fast_path_carries_their_tun() {
     use oxirush_gtp_u::ebpf::FastPath;
     use oxirush_gtp_u::shortcut::Shortcut;
     const PACKETS: u64 = 2000;
-    let _one = ONE.lock().await;
+    let _turn = turn().await;
     isolate();
     let peer = UdpSocket::bind("127.0.0.9:2152").await.unwrap();
     let (gnb, _received) = Endpoint::bind("127.0.0.1:2152".parse().unwrap())
