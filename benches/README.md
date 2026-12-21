@@ -220,8 +220,8 @@ To measure it, with a network card of each host and SSH access to the other:
 sudo numactl --cpunodebind=0 --membind=0 target/release/fast_path \
   --backend ebpf --tuns 1000 --directions downlink --sizes 64,1400 \
   --n3 ens19 --far root@HOST --far-n3 ens19 --n3-net 10.33.0 \
-  --far-gen-cpus 1,2 --far-cpu 3 --trial 10 --trial-warmup 6 --iterations 6 \
-  --search-high 900000 --cpu-rate 150000 --cpu-rate-warmup 8
+  --far-gen-cpus 1,2 --far-cpu 3 --trial 10 --iterations 6 \
+  --search-high 900000 --cpu-rate 150000
 ```
 
 It copies itself to the other host and takes both network cards while it runs.
