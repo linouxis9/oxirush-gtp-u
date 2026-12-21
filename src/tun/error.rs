@@ -54,7 +54,8 @@ impl fmt::Display for OperationError {
 
 impl std::error::Error for OperationError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.source)
+        // `Display` already prints the source itself.
+        std::error::Error::source(&self.source)
     }
 }
 
@@ -69,7 +70,7 @@ impl fmt::Display for DeviceError {
 
 impl std::error::Error for DeviceError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        // Skips the marked error itself, whose message is already printed.
+        // `Display` already prints the marked error itself.
         std::error::Error::source(&self.0)
     }
 }
@@ -90,17 +91,13 @@ mod tests {
     }
 
     #[test]
-    fn a_device_error_reads_once_and_keeps_its_code() {
+    fn an_error_reads_once_and_a_device_error_keeps_its_code() {
         let einval = || io::Error::from_raw_os_error(libc::EINVAL);
         let marked = device(context(einval(), "create TUN oxu1"));
         assert!(refused(&marked));
-        assert_eq!(
-            chain(&marked),
-            [
-                format!("cannot create TUN oxu1: {}", einval()),
-                einval().to_string()
-            ]
-        );
+        let line = format!("cannot create TUN oxu1: {}", einval());
+        assert_eq!(chain(&marked), [line.as_str()]);
+        assert_eq!(chain(&context(einval(), "create TUN oxu1")), [line]);
         // TUNSETOFFLOAD's refusal comes as it is.
         assert!(refused(&device(einval())));
         let eperm = device(io::Error::from_raw_os_error(libc::EPERM));

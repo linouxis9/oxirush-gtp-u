@@ -459,7 +459,7 @@ impl Core {
         // The threads' sockets closed: no other socket joins the endpoint's.
         let sockets = joined.inspect_err(|_| {
             if let Err(error) = endpoint.share(false) {
-                warn!("endpoint {local}: {error}");
+                warn!("cannot clear SO_REUSEPORT of endpoint {local}: {error}");
             }
         })?;
         let mut addresses = lock(&self.addresses);
@@ -556,8 +556,8 @@ impl Core {
             Err(error) if crate::tun::refused(&error) => {
                 if !self.plain.swap(true, Ordering::Relaxed) {
                     warn!(
-                        "TUNs of the data path: {error}; a TUN has one queue and no offloads, \
-                         which one thread reads"
+                        "each TUN of the data path uses one queue and no offloads, because Linux \
+                         refused more: {error}"
                     );
                 }
                 create(config, 1, false)
@@ -694,7 +694,7 @@ impl Core {
                     carried.attached = true;
                     *old = Arc::new(carried);
                 }
-                Err(error) => warn!("TUN of the data path: {error}"),
+                Err(error) => warn!("cannot change the tunnels of a TUN: {error}"),
             }
         }
         for (teid, tun) in downlinks {
@@ -742,7 +742,7 @@ impl DataPath {
         if known {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                format!("the data path reads {local} already"),
+                format!("the data path already has endpoint {local}"),
             ));
         }
         endpoint.join(&self.core)
@@ -842,7 +842,7 @@ impl DataPath {
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
-                    format!("the data path does not read {}", shortcut.local),
+                    format!("the data path has no endpoint {}", shortcut.local),
                 )
             })?;
         Carried::new(endpoint, ipv6, shortcut, frames)
@@ -889,7 +889,10 @@ impl Address {
         if let Some(member) = self.members.iter().find_map(Weak::upgrade)
             && let Err(error) = self.steering.stop(&*member)
         {
-            warn!("data path of {}: {error}", self.local);
+            warn!(
+                "cannot give all datagrams back to endpoint {}: {error}",
+                self.local
+            );
         }
     }
 
@@ -1084,13 +1087,13 @@ impl Drop for Worker {
         // The program of a group is any socket's of it to set.
         for member in self.sockets.iter().flatten() {
             if let Err(error) = member.steering.stop(&*member.socket) {
-                warn!("data path thread: {error}");
+                warn!("cannot give all datagrams back to an endpoint: {error}");
             }
             member.fault.notify_one();
         }
         error!(
-            "a thread of the data path ended: the endpoints get every datagram, and the TUN \
-             queues that it read are no longer read (threads_ended)"
+            "a thread of the data path ended: the endpoints get all datagrams, and the thread's \
+             queues of the TUNs stop (threads_ended)"
         );
     }
 }
@@ -1240,7 +1243,7 @@ impl Worker {
                 if error.kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
-                warn!("data path thread: {error}");
+                warn!("cannot wait for packets on the data path: {error}");
                 return;
             }
             self.waits.until = None;
@@ -1288,8 +1291,8 @@ impl Worker {
         for round in ended {
             if round.waits.load(Ordering::Acquire) != 0 {
                 warn!(
-                    "data path thread: an End Marker went after {DRAIN:?} without the \
-                     answer of every other thread: it may overtake G-PDUs of its tunnel"
+                    "an End Marker can overtake G-PDUs of its tunnel: a thread of the data path \
+                     did not answer within {DRAIN:?}"
                 );
             }
             if let Some(Some(member)) = self.sockets.get(round.endpoint) {
@@ -1361,7 +1364,7 @@ impl Worker {
                     if member.read
                         && let Err(error) = self.watch(member.socket.as_raw_fd(), endpoint as u64)
                     {
-                        warn!("data path thread: {error}");
+                        warn!("cannot read a socket of an endpoint on the data path: {error}");
                         continue;
                     }
                     if self.sockets.len() <= endpoint {

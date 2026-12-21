@@ -79,7 +79,7 @@ pub(super) fn make_tun<T>(make: impl FnOnce() -> T) -> T {
     let (spread, made) = spread_from_the_start(make);
     if let Err(error) = spread {
         FromTheStart::end();
-        tracing::warn!("the TUNs from now on do not spread the downlink over the CPUs: {error}");
+        tracing::warn!("new TUNs do not spread the downlink over the CPUs: {error}");
     }
     made
 }
@@ -150,7 +150,7 @@ impl Drop for DefaultMask {
     fn drop(&mut self) {
         if let Err(error) = std::fs::write(DEFAULT_MASK, &self.before) {
             let before = self.before.trim();
-            tracing::warn!("net.core.rps_default_mask is not {before} again: {error}");
+            tracing::warn!("cannot set net.core.rps_default_mask back to {before}: {error}");
         }
     }
 }

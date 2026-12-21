@@ -69,7 +69,7 @@ pub(crate) fn beside<T: Send>(
         return make();
     };
     let home = namespace(socket).map_err(|error| {
-        let what = format!("find the network namespace of the endpoint: {error}");
+        let what = format!("cannot find the network namespace of the endpoint: {error}");
         io::Error::new(error.kind(), what)
     })?;
     let id = |namespace: &std::fs::File| {
@@ -86,8 +86,8 @@ pub(crate) fn beside<T: Send>(
             return Err(io::Error::new(
                 error.kind(),
                 format!(
-                    "enter the network namespace that the endpoint was bound in: {error} (it \
-                     needs CAP_SYS_ADMIN, or the first attach_tun in that namespace)"
+                    "cannot enter the network namespace of the endpoint: {error} (CAP_SYS_ADMIN is \
+                     needed, or a first attach_tun in that namespace)"
                 ),
             ));
         }
@@ -95,7 +95,7 @@ pub(crate) fn beside<T: Send>(
     };
     std::thread::scope(|scope| scope.spawn(entered).join()).unwrap_or_else(|_| {
         Err(io::Error::other(
-            "the thread that enters a namespace failed",
+            "cannot enter the network namespace of the endpoint: a thread panicked",
         ))
     })
 }

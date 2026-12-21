@@ -298,9 +298,10 @@ impl Routes {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
-                    "RAN UE {ran_id} session {session_id} carries {}, and {device} carries {}",
-                    route.payload.describe(),
-                    wanted.describe()
+                    "cannot attach {device} to RAN UE {ran_id} session {session_id}: expected a \
+                     tunnel of {}, found {}",
+                    wanted.describe(),
+                    route.payload.describe()
                 ),
             ));
         }
@@ -308,7 +309,7 @@ impl Routes {
         if self.has_device(key) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                format!("RAN UE {ran_id} session {session_id} has a TUN"),
+                format!("RAN UE {ran_id} session {session_id} already has a TUN"),
             ));
         }
         if let Some(&(owner_ran, owner_session)) =
@@ -317,8 +318,8 @@ impl Routes {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!(
-                    "the short-cut of RAN UE {owner_ran} session {owner_session} carries RAN UE \
-                     {ran_id} session {session_id}"
+                    "the shortcut of RAN UE {owner_ran} session {owner_session} already carries \
+                     RAN UE {ran_id} session {session_id}"
                 ),
             ));
         }
@@ -373,18 +374,17 @@ impl Routes {
             let (ran_id, session_id) = key;
             let device = match self.carried.get(&route.local_teid) {
                 Some(&(owner_ran, owner_session)) if (owner_ran, owner_session) != key => {
-                    format!(
-                        "the short-cut of RAN UE {owner_ran} session {owner_session} that carries it"
-                    )
+                    format!("the shortcut of RAN UE {owner_ran} session {owner_session}")
                 }
                 _ if self.has_device(key) => "its device".to_owned(),
-                Some(_) => "its short-cut".to_owned(),
+                Some(_) => "its shortcut".to_owned(),
                 None => return Ok(()),
             };
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
-                    "RAN UE {ran_id} session {session_id} carries {}, and {device} cannot carry {}",
+                    "cannot change the payload of RAN UE {ran_id} session {session_id}: {device} \
+                     carries {}, not {}",
                     route.payload.describe(),
                     payload.describe()
                 ),
@@ -440,8 +440,7 @@ impl RouteTable {
         if local_teid == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "local TEID 0: a GTP-U entity does not give TEID 0 to its own end of a \
-                 tunnel (TS 29.281 §5.1)",
+                "invalid local TEID: 0 is not allowed (TS 29.281 §5.1)",
             ));
         }
         if let Some(qfi) = qfi {
@@ -455,7 +454,7 @@ impl RouteTable {
         {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                "local TEID belongs to another session",
+                format!("local TEID {local_teid:#010x} is already used by another tunnel"),
             ));
         }
         routes.keeps_its_device(key, payload)?;
@@ -705,17 +704,17 @@ impl RouteTable {
             let Some(carried) = carried else {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
-                    format!("no tunnel of local TEID {teid:#010x}"),
+                    format!("no tunnel with local TEID {teid:#010x}"),
                 ));
             };
             if carried.payload != owner.payload {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!(
-                        "the tunnel of local TEID {teid:#010x} carries {}, and the TUN of RAN UE \
-                         {ran_id} session {session_id} carries {}",
-                        carried.payload.describe(),
-                        owner.payload.describe()
+                        "invalid tunnel in the shortcut of RAN UE {ran_id} session {session_id}: \
+                         expected {}, found {} (local TEID {teid:#010x})",
+                        owner.payload.describe(),
+                        carried.payload.describe()
                     ),
                 ));
             }

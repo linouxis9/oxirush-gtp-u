@@ -198,7 +198,10 @@ fn write_ipv6_settings(name: &str) -> io::Result<()> {
     })?;
     std::fs::write(&path, "1").map_err(|error| {
         if error.kind() == io::ErrorKind::ReadOnlyFilesystem {
-            context(error, "IPv6 and TAPs need a writable /proc/sys")
+            io::Error::new(
+                error.kind(),
+                format!("IPv6 and TAPs need a writable /proc/sys: {error}"),
+            )
         } else {
             error
         }

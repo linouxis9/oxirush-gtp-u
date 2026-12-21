@@ -344,7 +344,7 @@ fn leave(joined: &Mutex<Option<Joined>>, socket: &DatagramSocket) -> Option<Rele
         watch.abort();
     }
     if let Err(error) = socket.share(false) {
-        debug!("endpoint: {error}");
+        debug!("cannot clear SO_REUSEPORT of an endpoint: {error}");
     }
     released
 }
@@ -412,10 +412,9 @@ fn say_congested_not_ect(routes: &RouteTable, key: SessionKey, from: SocketAddr)
     if routes.first_congested_not_ect(key) {
         let (ran_id, session_id) = key;
         warn!(
-            "N3 tunnel of RAN UE {ran_id} session {session_id}: {from} marked a G-PDU \
-             Congestion Experienced around a packet that is not ECN-capable, which the \
-             endpoint drops (RFC 6040 §4.2); the next ones of the tunnel are counted \
-             (ce_on_not_ect)"
+            "dropped a G-PDU from {from} for RAN UE {ran_id} session {session_id}: it is marked \
+             Congestion Experienced, but its packet does not support ECN (RFC 6040 §4.2); further \
+             ones of the tunnel are only counted (ce_on_not_ect)"
         );
     }
 }
@@ -542,7 +541,7 @@ impl Endpoint {
             }
             let steering = &self.shared.steering;
             if let Err(error) = steering.update(&*self.shared.socket, || routes.not_ip()) {
-                tracing::warn!("endpoint: {error}");
+                tracing::warn!("cannot update how the threads share the datagrams: {error}");
             }
         }
     }
@@ -578,7 +577,7 @@ impl Endpoint {
         if (joined.as_ref()).is_some_and(|joined| joined.core.strong_count() > 0) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                "another data path reads the endpoint: add it before its first attach_tun",
+                "another data path has the endpoint: add the endpoint before its first attach_tun",
             ));
         }
         let fault = Arc::default();
@@ -1177,7 +1176,7 @@ impl Endpoint {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
-                    "a short-cut of the endpoint at {}, not {local}",
+                    "invalid address of the shortcut: expected {local}, found {}",
                     shortcut.local
                 ),
             ));
@@ -1505,7 +1504,7 @@ async fn watch_threads(
     socket: Arc<DatagramSocket>,
 ) {
     fault.notified().await;
-    error!("a thread that carried the endpoint's TUNs ended: the TUNs close");
+    error!("closing the TUNs of an endpoint: a thread that carried them ended");
     routes.close_devices();
     // The next TUN goes to new threads, unless the program made these.
     let program = (lock(&joined).as_ref()).is_some_and(|joined| joined.program);

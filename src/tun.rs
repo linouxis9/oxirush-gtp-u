@@ -714,18 +714,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn context_preserves_the_original_io_error() {
+    fn an_error_with_context_keeps_its_kind_and_names_the_right() {
         let error = context(io::Error::from_raw_os_error(libc::EPERM), "remove TUN");
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(
             error.to_string(),
             "cannot remove TUN: Operation not permitted (os error 1) \
              (CAP_NET_ADMIN is needed)"
-        );
-        let source = error.get_ref().unwrap().source().unwrap();
-        assert_eq!(
-            source.downcast_ref::<io::Error>().unwrap().raw_os_error(),
-            Some(libc::EPERM)
         );
     }
 

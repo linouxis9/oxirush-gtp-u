@@ -93,10 +93,10 @@ pub(crate) fn receive_options(socket: &impl std::os::fd::AsRawFd, ipv6: bool) ->
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::warn!(
-                "the GTP-U sockets have receive buffers of {} octets, not {}, which a burst of \
-                 G-PDUs may overflow: allow more by CAP_NET_ADMIN or net.core.rmem_max",
-                size / 2,
-                batch::RECEIVE_BUFFER
+                "a burst of G-PDUs can overflow the receive buffers: expected {} octets, found \
+                 {}; raise net.core.rmem_max or add CAP_NET_ADMIN",
+                batch::RECEIVE_BUFFER,
+                size / 2
             );
         });
     }
