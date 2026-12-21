@@ -248,12 +248,28 @@
 //! [`FastPath::follows_mtus`] then has the error. From then on the
 //! short-cuts keep the MTU that they have, and `steer` the address.
 //!
-//! What the stage's far end and the TUNs receive is spread over the CPUs
-//! that the process may use (RPS). Where the process may write `rps_cpus`,
-//! as root may, `load` and `add_tun` do so. Otherwise the devices are made
-//! with it, while `net.core.rps_default_mask` has these CPUs for a moment:
-//! the TUNs that this process makes after `load`, but not one that another
-//! program made. `load` warns where Linux refuses both.
+//! # The CPUs of the downlink
+//!
+//! Two steps carry a downlink packet, each on a CPU of its own:
+//!
+//! 1. Decapsulation runs on the CPU that takes the interrupts of the
+//!    receive queue of N3 on which the G-PDU arrived. A card with several
+//!    queues picks one by the outer addresses and ports, so all G-PDUs from
+//!    one port of a peer use one queue and one CPU. `steer` can give this
+//!    step two CPUs more ([`Options::steer_downlink`]).
+//! 2. The receive path of the UE's IP packet, up to the program's socket,
+//!    runs on a CPU that Linux picks by the packet's own flow (RPS). A flow
+//!    keeps its CPU, and so its order. The flows of a TUN use every CPU
+//!    that the thread which called `load` and `add_tun` may use, without
+//!    another limit. The number of queues of N3 or of the TUN does not
+//!    change this.
+//!
+//! RPS is on where the process may write `rps_cpus`, as root may: `load`
+//! and `add_tun` do so. Otherwise the devices are made with it, while
+//! `net.core.rps_default_mask` has these CPUs for a moment: the TUNs that
+//! this process makes after `load`, but not one that another program made.
+//! Where Linux refuses both, `load` warns, and the CPU of the first step
+//! does the second one too.
 //!
 //! # The object
 //!
