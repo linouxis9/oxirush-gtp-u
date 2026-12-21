@@ -464,6 +464,8 @@ impl TunPort {
     /// - [`AlreadyExists`](io::ErrorKind::AlreadyExists): the name, the
     ///   alternative name, the table, the metric or the address is in use, or a
     ///   routing rule of a former process is still there.
+    /// - [`NotFound`](io::ErrorKind::NotFound): the host or the container does
+    ///   not have `/dev/net/tun`.
     /// - [`PermissionDenied`](io::ErrorKind::PermissionDenied): the process
     ///   does not have `CAP_NET_ADMIN`.
     /// - Any other error of Linux.

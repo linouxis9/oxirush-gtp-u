@@ -301,13 +301,21 @@ fn own_table(netlink: &mut Netlink, index: u32, name: &str, table: u32) -> io::R
     result
 }
 
+// Why a device that has none of the crate's aliases stays.
+fn foreign(alias: Option<&str>) -> String {
+    match alias {
+        Some(alias) => format!("another program has a device with this name (alias {alias:?})"),
+        None => "another program has a device with this name".to_owned(),
+    }
+}
+
 // Fails with `AlreadyExists` if the device is not a VRF that a former process
 // left.
 fn remove_stale(netlink: &mut Netlink, name: &str) -> io::Result<()> {
-    let in_use = |whose: String| {
+    let in_use = |why: String| {
         io::Error::new(
             io::ErrorKind::AlreadyExists,
-            format!("cannot add VRF {name}: a device with this name already exists, {whose}"),
+            format!("cannot add VRF {name}: {why}"),
         )
     };
     let Some((index, alias)) = netlink.alias_of(name)? else {
@@ -321,21 +329,21 @@ fn remove_stale(netlink: &mut Netlink, name: &str) -> io::Result<()> {
         .and_then(|process| process.parse::<libc::pid_t>().ok())
         .filter(|&process| process > 0);
     let Some(process) = process else {
-        return Err(in_use(format!(
-            "which another program made (its alias is {alias:?})"
-        )));
+        return Err(in_use(foreign(alias.as_deref())));
     };
     // SAFETY: signal 0 sends nothing: it only asks whether the process is.
     let gone = unsafe { libc::kill(process, 0) } != 0
         && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
     if !gone {
-        return Err(in_use(format!("the VRF of process {process}, which runs")));
+        return Err(in_use(format!(
+            "process {process} has a VRF with this name"
+        )));
     }
     // The TUNs of a process go with it. A VRF that still has one belongs to a
     // process in another PID namespace.
     if netlink.has_ports(index)? {
         return Err(in_use(format!(
-            "the VRF of process {process}, which still has a device"
+            "the VRF of the ended process {process} still has a device"
         )));
     }
     let vrfs = netlink.vrfs()?;
@@ -425,6 +433,15 @@ impl fmt::Debug for Vrf {
 mod tests {
     use super::*;
     use crate::tun::{Addresses, Ipv6, Routing, TunConfig, TunPort};
+
+    #[test]
+    fn a_device_of_another_program_is_named_with_its_alias() {
+        assert_eq!(
+            foreign(Some("uplink")),
+            "another program has a device with this name (alias \"uplink\")"
+        );
+        assert_eq!(foreign(None), "another program has a device with this name");
+    }
 
     #[test]
     #[ignore = "needs CAP_NET_ADMIN"]

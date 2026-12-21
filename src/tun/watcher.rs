@@ -12,12 +12,12 @@ use super::error::context;
 use crate::netlink::{AddressEvents, Ipv6Address, Netlink, Rule, SourceRoute};
 use crate::path::lock;
 use std::collections::{BTreeMap, HashMap};
-use std::io;
 use std::net::{IpAddr, Ipv6Addr};
 use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use std::{fmt, io};
 use tokio::sync::watch;
 
 // The device and the inode of the namespace's file.
@@ -44,6 +44,25 @@ pub(super) enum BySource {
 enum Entry {
     Rule(Rule),
     Route(SourceRoute),
+}
+
+impl fmt::Display for Entry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Entry::Rule(Rule {
+                source,
+                prefix,
+                table,
+                priority,
+            }) => write!(f, "rule {priority} from {source}/{prefix} to table {table}"),
+            Entry::Route(SourceRoute {
+                source,
+                prefix,
+                table,
+                ..
+            }) => write!(f, "default route from {source}/{prefix} to table {table}"),
+        }
+    }
 }
 
 impl Entry {
@@ -124,7 +143,7 @@ impl Watched {
         if let Some(entry) = entry.filter(|&entry| !self.has_entry(entry)) {
             match entry.add(netlink) {
                 Err(error) if error.raw_os_error() != Some(libc::EEXIST) => {
-                    return Err(context(error, format_args!("add {entry:?}")));
+                    return Err(context(error, format_args!("add {entry}")));
                 }
                 _ => {}
             }
@@ -207,7 +226,7 @@ pub(super) fn route_by_source(
     for entry in entries {
         match entry.add(netlink) {
             Err(error) if error.raw_os_error() != Some(libc::EEXIST) => {
-                return Err(context(error, format_args!("add {entry:?}")));
+                return Err(context(error, format_args!("add {entry}")));
             }
             _ => {}
         }
@@ -350,7 +369,7 @@ fn change(
         if let Some(entry) = entry.filter(|&entry| !watched.has_entry(entry)) {
             match entry.delete(requests) {
                 Err(error) if !matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {
-                    tracing::warn!("cannot remove {entry:?}: {error}");
+                    tracing::warn!("cannot remove {entry}: {error}");
                 }
                 _ => {}
             }
@@ -440,11 +459,32 @@ mod tests {
             if heard_first {
                 watcher.apply(&mut netlink, vec![(announced, true)]);
             }
-            registration
+            let error = registration
                 .written(announced.address, &mut netlink)
-                .expect_err("no route by source, and no error");
+                .expect_err("no route by source, and no error")
+                .to_string();
+            assert!(
+                error.starts_with(
+                    "cannot add default route from 2001:db8:46::2/128 to table 32013: "
+                ),
+                "{error}"
+            );
             assert_eq!(*addresses.borrow(), Vec::<Ipv6Addr>::new());
         }
+    }
+
+    #[test]
+    fn a_rule_is_written_as_a_person_reads_it() {
+        let rule = Entry::Rule(Rule {
+            source: "2001:db8:46::".parse().unwrap(),
+            prefix: 64,
+            table: 7,
+            priority: 100,
+        });
+        assert_eq!(
+            rule.to_string(),
+            "rule 100 from 2001:db8:46::/64 to table 7"
+        );
     }
 
     #[test]

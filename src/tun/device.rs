@@ -20,13 +20,15 @@ pub(super) struct TunDevice {
 // The size of a `virtio_net_hdr`.
 const VNET: usize = 10;
 
+fn open(path: &str) -> io::Result<File> {
+    (OpenOptions::new().read(true).write(true).open(path))
+        .map_err(|error| io::Error::new(error.kind(), format!("cannot open {path}: {error}")))
+}
+
 // Opens the device, or another queue of it. `flags` holds `IFF_TUN` or
 // `IFF_TAP`.
 fn open_queue(name: &str, flags: libc::c_int) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/net/tun")?;
+    let file = open("/dev/net/tun")?;
     // SAFETY: ifreq is plain data, for which all zeros is valid.
     let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
     // The name is at most 15 bytes, so the last byte stays NUL.
@@ -43,6 +45,7 @@ fn open_queue(name: &str, flags: libc::c_int) -> io::Result<File> {
                 io::ErrorKind::AlreadyExists,
                 format!("network interface {name} already exists"),
             ),
+            _ if flags & libc::IFF_TAP != 0 => context(error, format_args!("create TAP {name}")),
             _ => context(error, format_args!("create TUN {name}")),
         });
     }
@@ -168,6 +171,16 @@ fn set_nonblocking(file: &File) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_error_of_the_tun_file_has_its_path() {
+        let error = open("/dev/net/oxirush").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            error.to_string(),
+            "cannot open /dev/net/oxirush: No such file or directory (os error 2)"
+        );
+    }
 
     // A blocking read would hold the thread of the runtime. Needs root.
     #[tokio::test]
