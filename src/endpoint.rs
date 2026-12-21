@@ -16,6 +16,7 @@ use tracing::error;
 use tracing::{debug, trace, warn};
 
 use crate::ReceiveStats;
+use crate::capture::{Capture, CaptureStats, CapturedDatagram, Class, Disposition, Reason};
 #[cfg(all(target_os = "linux", feature = "tun"))]
 use crate::data_path::{Core, Released};
 use crate::datagram::{Batch, DatagramSocket, Lent, Outcome, Taken};
@@ -25,7 +26,6 @@ use crate::path::lock;
 use crate::shortcut::Shortcut;
 #[cfg(all(target_os = "linux", feature = "tun"))]
 use crate::stats::Counters;
-use crate::tap::{Class, Disposition, Reason, Tap, TapStats, TappedDatagram};
 #[cfg(all(target_os = "linux", feature = "tun"))]
 use crate::tun::{Routing, TunConfig};
 use crate::types::Teid;
@@ -297,7 +297,7 @@ struct Shared {
     runtime: tokio::runtime::Handle,
     routes: Arc<RouteTable>,
     paths: Arc<Paths>,
-    tap: Arc<Tap<LocalTunnel>>,
+    capture: Arc<Capture<LocalTunnel>>,
     worker: AbortHandle,
     completion: tokio::sync::Mutex<Option<JoinHandle<io::Result<()>>>>,
     stopped: AtomicBool,
@@ -356,7 +356,7 @@ fn leave(joined: &Mutex<Option<Joined>>, socket: &DatagramSocket) -> Option<Rele
 #[cfg(all(target_os = "linux", feature = "tun"))]
 pub(crate) struct Delivery {
     routes: Arc<RouteTable>,
-    tap: Arc<Tap<LocalTunnel>>,
+    capture: Arc<Capture<LocalTunnel>>,
     counters: Arc<Counters>,
 }
 
@@ -371,12 +371,13 @@ impl Delivery {
         self.routes.session(teid).is_some()
     }
 
-    // Whether the tap gets the G-PDUs of a tunnel.
-    pub(crate) fn taps(&self, teid: u32) -> bool {
-        self.tap.is_open() && (self.routes.session(teid)).is_some_and(|key| self.routes.tapped(key))
+    // Whether the capture gets the G-PDUs of a tunnel.
+    pub(crate) fn captures(&self, teid: u32) -> bool {
+        self.capture.is_open()
+            && (self.routes.session(teid)).is_some_and(|key| self.routes.captured(key))
     }
 
-    // Gives the tap a G-PDU, as it was received.
+    // Gives the capture a G-PDU, as it was received.
     pub(crate) fn give(
         &self,
         teid: u32,
@@ -387,15 +388,15 @@ impl Delivery {
         let Some(key) = self.routes.session(teid) else {
             return;
         };
-        let datagram = || TappedDatagram {
+        let datagram = || CapturedDatagram {
             octets,
             from: crate::path::canonical(from),
             tunnel: self.routes.local_tunnel(key),
             disposition,
             reply: None,
         };
-        if !self.tap.give(Class::TunnelGPdu, datagram) {
-            self.routes.tap_drop(key);
+        if !self.capture.give(Class::TunnelGPdu, datagram) {
+            self.routes.capture_drop(key);
         }
     }
 
@@ -463,13 +464,13 @@ impl Endpoint {
         let socket = Arc::new(DatagramSocket::bind(address).await?);
         let routes = Arc::new(RouteTable::default());
         let paths = Arc::new(Paths::new());
-        let tap = Arc::new(Tap::new());
+        let capture = Arc::new(Capture::new());
         let (tx, rx) = mpsc::channel(QUEUE);
         let receiving = Receiving {
             socket: socket.lend(),
             routes: routes.clone(),
             paths: paths.clone(),
-            tap: tap.clone(),
+            capture: capture.clone(),
             tx,
         };
         #[cfg(all(target_os = "linux", feature = "tun"))]
@@ -492,7 +493,7 @@ impl Endpoint {
             runtime: tokio::runtime::Handle::current(),
             routes,
             paths,
-            tap,
+            capture,
             worker,
             completion: tokio::sync::Mutex::new(Some(completion)),
             stopped: AtomicBool::new(false),
@@ -1135,25 +1136,27 @@ impl Endpoint {
         self.shared.paths.set_timers(timers)
     }
 
-    /// Opens a tap, which gets received datagrams instead of the receiver of
-    /// [`bind`](Self::bind).
+    /// Opens a capture, which gets received datagrams instead of the receiver
+    /// of [`bind`](Self::bind).
     ///
-    /// The [`tap`](crate::tap) module lists the datagrams that it gets. Call
-    /// [`tap_tunnel`](Self::tap_tunnel) to add the G-PDUs of a tunnel.
+    /// The [`capture`](crate::capture) module lists the datagrams that it gets.
+    /// Call [`capture_tunnel`](Self::capture_tunnel) to add the G-PDUs of a
+    /// tunnel.
     ///
     /// The endpoint works as usual: it still replies, and still writes packets
-    /// to a TUN. The tap also gets the G-PDUs of a TUN of
+    /// to a TUN. The capture also gets the G-PDUs of a TUN of
     /// [`attach_tun`](Self::attach_tun), but not those that a
     /// [`FastPath`](crate::ebpf::FastPath) or a TUN of
-    /// [`DataPath::create_tun`](crate::data_path::DataPath::create_tun) carries.
+    /// [`DataPath::create_tun`](crate::data_path::DataPath::create_tun)
+    /// carries.
     ///
-    /// A second call closes the first tap. Dropping the receiver closes the
-    /// tap.
-    pub fn tap(&self) -> mpsc::Receiver<TappedDatagram<LocalTunnel>> {
-        self.shared.tap.open()
+    /// A second call closes the first capture. Dropping the receiver closes the
+    /// capture.
+    pub fn capture(&self) -> mpsc::Receiver<CapturedDatagram<LocalTunnel>> {
+        self.shared.capture.open()
     }
 
-    /// Adds the G-PDUs of a tunnel to the tap, or removes them.
+    /// Adds the G-PDUs of a tunnel to the capture, or removes them.
     ///
     /// The choice stays when the tunnel is installed again, and ends when the
     /// tunnel is removed.
@@ -1162,21 +1165,23 @@ impl Endpoint {
     ///
     /// Returns [`NotFound`](io::ErrorKind::NotFound) if there is no such
     /// tunnel.
-    pub fn tap_tunnel(&self, ran_id: u32, session_id: u8, on: bool) -> io::Result<()> {
-        self.shared.routes.tap_tunnel((ran_id, session_id), on)
+    pub fn capture_tunnel(&self, ran_id: u32, session_id: u8, on: bool) -> io::Result<()> {
+        self.shared.routes.capture_tunnel((ran_id, session_id), on)
     }
 
     /// Returns the number of G-PDUs of a tunnel that were dropped because the
-    /// tap was full.
+    /// capture was full.
     ///
-    /// Returns `None` if the tunnel is not tapped.
-    pub fn tap_tunnel_drops(&self, ran_id: u32, session_id: u8) -> Option<u64> {
-        self.shared.routes.tap_tunnel_drops((ran_id, session_id))
+    /// Returns `None` if the tunnel is not captured.
+    pub fn capture_tunnel_drops(&self, ran_id: u32, session_id: u8) -> Option<u64> {
+        self.shared
+            .routes
+            .capture_tunnel_drops((ran_id, session_id))
     }
 
-    /// Returns the counters of datagrams that the tap dropped.
-    pub fn tap_stats(&self) -> TapStats {
-        self.shared.tap.stats()
+    /// Returns the counters of datagrams that the capture dropped.
+    pub fn capture_stats(&self) -> CaptureStats {
+        self.shared.capture.stats()
     }
 
     /// Returns the receive counters. Clones share them.
@@ -1314,7 +1319,7 @@ impl Endpoint {
     pub(crate) fn delivery(&self) -> Arc<Delivery> {
         Arc::new(Delivery {
             routes: self.shared.routes.clone(),
-            tap: self.shared.tap.clone(),
+            capture: self.shared.capture.clone(),
             counters: self.shared.socket.counters().clone(),
         })
     }
@@ -1335,7 +1340,7 @@ struct Receiving {
     socket: Lent,
     routes: Arc<RouteTable>,
     paths: Arc<Paths>,
-    tap: Arc<Tap<LocalTunnel>>,
+    capture: Arc<Capture<LocalTunnel>>,
     tx: mpsc::Sender<ReceivedPacket>,
 }
 
@@ -1357,19 +1362,19 @@ async fn take_left(receiving: Receiving, mut left: mpsc::Receiver<Left>) {
     }
 }
 
-// Handles a received datagram. A message of a tunnel goes to the tap or to the
-// receiver.
+// Handles a received datagram. A message of a tunnel goes to the capture or to
+// the receiver.
 async fn take(receiving: &Receiving, datagram: &mut [u8], from: SocketAddr, outer: u8) {
     let Receiving {
         socket,
         routes,
         paths,
-        tap,
+        capture,
         tx,
     } = receiving;
-    let tapping = tap.is_open();
+    let capturing = capture.is_open();
     let ip = |teid| routes.carries_ip(teid);
-    let Taken { whole, outcome } = socket.take(datagram, from, outer, tapping, ip).await;
+    let Taken { whole, outcome } = socket.take(datagram, from, outer, capturing, ip).await;
     let (packet, congested_not_ect) = match outcome {
         Outcome::Role {
             packet,
@@ -1380,10 +1385,10 @@ async fn take(receiving: &Receiving, datagram: &mut [u8], from: SocketAddr, oute
             disposition,
             reply,
         } => {
-            if tapping {
+            if capturing {
                 let tunnel = packet.as_ref().and_then(|packet| named(routes, packet));
                 let g_pdu = packet.is_some_and(|packet| packet.message_type == MessageType::G_PDU);
-                tap.give_whole(g_pdu, &whole, tunnel, disposition, reply);
+                capture.give_whole(g_pdu, &whole, tunnel, disposition, reply);
             }
             return;
         }
@@ -1398,9 +1403,9 @@ async fn take(receiving: &Receiving, datagram: &mut [u8], from: SocketAddr, oute
     let counters = socket.counters();
     // What the socket does with a message of no tunnel.
     let none = |disposition, reply| {
-        if tapping {
+        if capturing {
             let g_pdu = packet.message_type == MessageType::G_PDU;
-            tap.give_whole(g_pdu, &whole, None, disposition, reply);
+            capture.give_whole(g_pdu, &whole, None, disposition, reply);
         }
     };
     let key = match packet.message_type {
@@ -1464,29 +1469,29 @@ async fn take(receiving: &Receiving, datagram: &mut [u8], from: SocketAddr, oute
         }
     };
     let g_pdu = packet.message_type == MessageType::G_PDU;
-    // An open tap gets the messages of the tunnels, but the G-PDUs only of
-    // tapped ones.
-    let tapped = tapping && (!g_pdu || routes.tapped(key));
-    let tunnel = tapped.then(|| routes.local_tunnel(key)).flatten();
+    // An open capture gets the messages of the tunnels, but the G-PDUs only of
+    // captured ones.
+    let captured = capturing && (!g_pdu || routes.captured(key));
+    let tunnel = captured.then(|| routes.local_tunnel(key)).flatten();
     let give = |disposition| {
         let class = if g_pdu {
             Class::TunnelGPdu
         } else {
             Class::Other
         };
-        if !tap.give(class, || whole.tapped(tunnel, disposition, None)) && g_pdu {
-            routes.tap_drop(key);
+        if !capture.give(class, || whole.captured(tunnel, disposition, None)) && g_pdu {
+            routes.capture_drop(key);
         }
     };
     if congested_not_ect {
         socket.congested_not_ect();
         say_congested_not_ect(routes, key, from);
-        if tapped {
+        if captured {
             give(Disposition::Discarded(Reason::NotEcnCapable));
         }
         return;
     }
-    if tapped {
+    if captured {
         give(Disposition::Tunnel);
         return;
     }

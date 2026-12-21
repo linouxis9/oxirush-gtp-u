@@ -56,7 +56,7 @@
 //! | Open tunnels and send packets | [`Endpoint`], [`RemoteTunnel`] |
 //! | Test without a real UPF | [`upf_sim::UpfSimulator`], [`upf_sim::Session`] |
 //! | Watch the path to a peer | [`Endpoint::echo`], [`Endpoint::supervise`], [`PathEvent`] |
-//! | Capture received datagrams | [`Endpoint::tap`], [`tap::TappedDatagram`] |
+//! | Capture received datagrams | [`Endpoint::capture`], [`capture::CapturedDatagram`] |
 //! | Pick the QoS flow or bearer of a packet | [`filter::FilterList`], [`filter::PacketFilter`] |
 //! | Build UDP and ICMP packets | [`ip::udp`], [`icmp::echo_request`], [`icmp::Icmpv6`] |
 //! | Connect a tunnel to a TUN device | [`Endpoint::attach_tun`], [`tun::TunConfig`] |
@@ -74,7 +74,7 @@
 //! |---------|------|-------|
 //! | none | The codec, [`ip`], [`icmp`] and [`filter`] | Nothing, on any system |
 //! | `tree` | Messages as JSON trees ([`tree`](mod@tree)) | oxirush-utils |
-//! | `endpoint` (default) | [`Endpoint`], [`upf_sim`] and [`tap`] | A Tokio runtime |
+//! | `endpoint` (default) | [`Endpoint`], [`upf_sim`] and [`capture`] | A Tokio runtime |
 //! | `tun` | [`tun`], [`data_path`] and [`shortcut`] | Linux, `CAP_NET_ADMIN` |
 //! | `ebpf` | [`ebpf`] | Linux 6.6, `CAP_BPF`, `CAP_PERFMON` and `CAP_NET_ADMIN` |
 //!
@@ -117,6 +117,8 @@ mod octets;
 mod packet;
 mod types;
 
+#[cfg(feature = "endpoint")]
+pub mod capture;
 #[cfg(all(target_os = "linux", feature = "tun"))]
 #[allow(unsafe_code)]
 pub mod data_path;
@@ -140,8 +142,6 @@ mod netlink;
 mod path;
 #[cfg(feature = "endpoint")]
 mod stats;
-#[cfg(feature = "endpoint")]
-pub mod tap;
 #[cfg(all(target_os = "linux", feature = "tun"))]
 #[allow(unsafe_code)]
 pub mod tun;

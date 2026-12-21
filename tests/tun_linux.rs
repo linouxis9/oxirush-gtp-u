@@ -1072,18 +1072,18 @@ async fn close_wakes_a_reader() {
     assert!(gone("oxw0"));
 }
 
-/// The T-PDU of a G-PDU that a tap has still goes to its TUN, on an
-/// endpoint and on the test peer, and the tap says when the TUN refused it:
+/// The T-PDU of a G-PDU that a capture has still goes to its TUN, on an
+/// endpoint and on the test peer, and the capture says when the TUN refused it:
 /// Linux refuses a write to a TUN whose link is down.
 #[tokio::test]
 #[ignore = "needs CAP_NET_ADMIN"]
-async fn a_tapped_g_pdu_goes_to_its_tun() {
-    use oxirush_gtp_u::tap::{Disposition, Reason};
+async fn a_captured_g_pdu_goes_to_its_tun() {
+    use oxirush_gtp_u::capture::{Disposition, Reason};
     isolate();
     let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let wait = Duration::from_secs(3);
     let addresses = (Ipv4Addr::new(203, 0, 113, 1), Ipv4Addr::new(198, 19, 0, 7));
-    let request = icmp::echo(addresses, icmp::REQUEST, 0x1234, 1, b"tapped");
+    let request = icmp::echo(addresses, icmp::REQUEST, 0x1234, 1, b"captured");
 
     let (gnb, mut received) = Endpoint::bind("127.0.0.1:0".parse().unwrap())
         .await
@@ -1097,8 +1097,8 @@ async fn a_tapped_g_pdu_goes_to_its_tun() {
     };
     gnb.attach_tun(1, 1, TunConfig::new("oxt0", routing))
         .unwrap();
-    let mut tap = gnb.tap();
-    gnb.tap_tunnel(1, 1, true).unwrap();
+    let mut capture = gnb.capture();
+    gnb.capture_tunnel(1, 1, true).unwrap();
     let g_pdu = Packet::g_pdu(teid, request.clone()).encode().unwrap();
     for (link, disposition) in [
         ("up", Disposition::Tunnel),
@@ -1107,12 +1107,12 @@ async fn a_tapped_g_pdu_goes_to_its_tun() {
         ip(&["link", "set", "oxt0", link]);
         let to = gnb.local_addr().unwrap();
         peer.send_to(&g_pdu, to).await.unwrap();
-        let tapped = tokio::time::timeout(wait, tap.recv())
+        let captured = tokio::time::timeout(wait, capture.recv())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(
-            (tapped.octets, tapped.disposition),
+            (captured.octets, captured.disposition),
             (g_pdu.clone(), disposition)
         );
     }
@@ -1126,8 +1126,8 @@ async fn a_tapped_g_pdu_goes_to_its_tun() {
     let ue_address = addresses.0;
     upf.attach_tun(0x2001, TunConfig::new("oxt1", Routing::Upf { ue_address }))
         .unwrap();
-    let mut tap = upf.tap();
-    upf.tap_session(0x2001, true).unwrap();
+    let mut capture = upf.capture();
+    upf.capture_session(0x2001, true).unwrap();
     let g_pdu = Packet::uplink(0x2001, 9, request).encode().unwrap();
     for (link, disposition) in [
         ("up", Disposition::Tunnel),
@@ -1136,16 +1136,16 @@ async fn a_tapped_g_pdu_goes_to_its_tun() {
         ip(&["link", "set", "oxt1", link]);
         let to = upf.local_addr().unwrap();
         peer.send_to(&g_pdu, to).await.unwrap();
-        let tapped = tokio::time::timeout(wait, tap.recv())
+        let captured = tokio::time::timeout(wait, capture.recv())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(
-            (tapped.octets, tapped.disposition),
+            (captured.octets, captured.disposition),
             (g_pdu.clone(), disposition)
         );
         assert_eq!(
-            tapped.tunnel.map(|session| session.uplink_teid),
+            captured.tunnel.map(|session| session.uplink_teid),
             Some(0x2001)
         );
     }

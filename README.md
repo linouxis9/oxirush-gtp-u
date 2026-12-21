@@ -249,11 +249,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Capture received datagrams
 
-A tap gets the received datagrams as they came, also invalid ones. The receiver of `bind`
-does not get them. `tap_tunnel` adds the G-PDUs of a tunnel.
+A capture gets the received datagrams as they came, also invalid ones. The receiver of
+`bind` does not get them. `capture_tunnel` adds the G-PDUs of a tunnel.
 
 ```rust
-use oxirush_gtp_u::tap::{Disposition, Reason};
+use oxirush_gtp_u::capture::{Disposition, Reason};
 use oxirush_gtp_u::{Endpoint, Packet, Payload, RemoteTunnel};
 
 #[tokio::main(flavor = "current_thread")]
@@ -262,18 +262,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let upf = RemoteTunnel::new("127.0.0.1:2152".parse()?, 0x1001);
     let teid = gnb.install(1, 5, upf, Some(9), Payload::Ip)?;
 
-    let mut tap = gnb.tap();
-    gnb.tap_tunnel(1, 5, true)?;
+    let mut capture = gnb.capture();
+    gnb.capture_tunnel(1, 5, true)?;
     let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
     let g_pdu = Packet::g_pdu(teid, b"an IP packet").encode()?;
     peer.send_to(&g_pdu, gnb.local_addr()?).await?;
     // This datagram ends too early
     peer.send_to(&[0x30, 0xff], gnb.local_addr()?).await?;
 
-    let tapped = tap.recv().await.expect("the tap is open");
-    assert_eq!((tapped.octets, tapped.disposition), (g_pdu, Disposition::Tunnel));
-    let tapped = tap.recv().await.expect("the tap is open");
-    assert_eq!(tapped.disposition, Disposition::Discarded(Reason::Undecodable));
+    let captured = capture.recv().await.expect("the capture is open");
+    assert_eq!((captured.octets, captured.disposition), (g_pdu, Disposition::Tunnel));
+    let captured = capture.recv().await.expect("the capture is open");
+    assert_eq!(captured.disposition, Disposition::Discarded(Reason::Undecodable));
     Ok(())
 }
 ```

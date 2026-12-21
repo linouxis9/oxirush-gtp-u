@@ -1,4 +1,4 @@
-//! The tap of an endpoint and of the test peer: each line of the table of
+//! The capture of an endpoint and of the test peer: each line of the table of
 //! what a socket does with a datagram, and the rules of its queue.
 // Tests that need a second loopback address are left out on macOS.
 #![cfg(not(target_os = "macos"))]
@@ -6,7 +6,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-use oxirush_gtp_u::tap::{Disposition, Reason, Reply, TappedDatagram};
+use oxirush_gtp_u::capture::{CapturedDatagram, Disposition, Reason, Reply};
 use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
 use oxirush_gtp_u::{
     Endpoint, ExtensionHeader, ExtensionHeaderType, InformationElement, LocalTunnel, MessageType,
@@ -18,10 +18,10 @@ use tokio::time::timeout;
 
 const WAIT: Duration = Duration::from_secs(2);
 
-async fn tapped<T>(tap: &mut Receiver<TappedDatagram<T>>) -> TappedDatagram<T> {
-    let next = timeout(WAIT, tap.recv()).await;
-    next.expect("a datagram in the tap")
-        .expect("the tap is open")
+async fn captured<T>(capture: &mut Receiver<CapturedDatagram<T>>) -> CapturedDatagram<T> {
+    let next = timeout(WAIT, capture.recv()).await;
+    next.expect("a datagram in the capture")
+        .expect("the capture is open")
 }
 
 /// Whether `receiver` has nothing for a while.
@@ -59,11 +59,11 @@ fn out_of_order(message_type: MessageType) -> Vec<u8> {
 }
 
 /// An endpoint with the tunnel of RAN UE 1, session 5, to a peer at
-/// 127.0.0.`host`, and its tap open.
+/// 127.0.0.`host`, and its capture open.
 struct Gnb {
     endpoint: Endpoint,
     received: Receiver<ReceivedPacket>,
-    tap: Receiver<TappedDatagram<LocalTunnel>>,
+    capture: Receiver<CapturedDatagram<LocalTunnel>>,
     peer: UdpSocket,
     remote: RemoteTunnel,
     teid: u32,
@@ -81,11 +81,11 @@ impl Gnb {
         let teid = endpoint
             .install(1, 5, remote, Some(9), Payload::Ip)
             .unwrap();
-        let tap = endpoint.tap();
+        let capture = endpoint.capture();
         Self {
             endpoint,
             received,
-            tap,
+            capture,
             peer,
             remote,
             teid,
@@ -113,16 +113,19 @@ impl Gnb {
         }
     }
 
-    /// The tunnel of RAN UE 1, session 5, as the tap names it.
+    /// The tunnel of RAN UE 1, session 5, as the capture names it.
     fn tunnel(&self) -> Option<(u32, u8, u32)> {
         Some((1, 5, self.teid))
     }
 
-    /// What the tap has for `octets`: their tunnel, the disposition and
-    /// the reply; the octets and where they came from are checked.
-    async fn tap(&mut self, octets: &[u8]) -> (Option<(u32, u8, u32)>, Disposition, Option<Reply>) {
+    /// What the capture has for `octets`: their tunnel, the disposition and the
+    /// reply; the octets and where they came from are checked.
+    async fn capture(
+        &mut self,
+        octets: &[u8],
+    ) -> (Option<(u32, u8, u32)>, Disposition, Option<Reply>) {
         self.send(octets).await;
-        let datagram = tapped(&mut self.tap).await;
+        let datagram = captured(&mut self.capture).await;
         assert_eq!(datagram.octets, octets);
         assert_eq!(datagram.from, self.peer.local_addr().unwrap());
         let tunnel =
@@ -134,7 +137,7 @@ impl Gnb {
 /// Each line of the table, on an endpoint: the tunnel that a datagram
 /// names, what the socket did with it, and the reply that it drew.
 #[tokio::test]
-async fn an_endpoint_s_tap_has_what_the_socket_did_with_each_datagram() {
+async fn an_endpoint_s_capture_has_what_the_socket_did_with_each_datagram() {
     let mut gnb = Gnb::new(71).await;
     let peer = gnb.peer.local_addr().unwrap();
     let user_plane_port = SocketAddr::new(peer.ip(), oxirush_gtp_u::PORT);
@@ -142,12 +145,12 @@ async fn an_endpoint_s_tap_has_what_the_socket_did_with_each_datagram() {
 
     // Octets that do not decode, and an Echo Request whose Length is wrong
     assert_eq!(
-        gnb.tap(&[0x30, 0xff]).await,
+        gnb.capture(&[0x30, 0xff]).await,
         (None, discarded(Reason::Undecodable), None)
     );
     let mut wrong_length = Packet::echo_request(4).encode().unwrap();
     wrong_length[3] += 1;
-    let (tunnel, disposition, reply) = gnb.tap(&wrong_length).await;
+    let (tunnel, disposition, reply) = gnb.capture(&wrong_length).await;
     assert_eq!(
         (tunnel, disposition),
         (None, discarded(Reason::Undecodable))
@@ -165,17 +168,21 @@ async fn an_endpoint_s_tap_has_what_the_socket_did_with_each_datagram() {
 
     // An Echo Request, one whose IEs are out of their order, one with an
     // extension header that the socket must comprehend
-    let (tunnel, disposition, reply) = gnb.tap(&Packet::echo_request(5).encode().unwrap()).await;
+    let (tunnel, disposition, reply) = gnb
+        .capture(&Packet::echo_request(5).encode().unwrap())
+        .await;
     assert_eq!((tunnel, disposition), (None, Disposition::Path));
     assert_eq!(sent(&reply).1, Packet::echo_response(5));
-    let (tunnel, disposition, reply) = gnb.tap(&out_of_order(MessageType::ECHO_REQUEST)).await;
+    let (tunnel, disposition, reply) = gnb.capture(&out_of_order(MessageType::ECHO_REQUEST)).await;
     assert_eq!(
         (tunnel, disposition),
         (None, discarded(Reason::IesOutOfOrder))
     );
     assert_eq!(sent(&reply).0, MessageType::ECHO_RESPONSE);
     let notification = MessageType::SUPPORTED_EXTENSION_HEADERS_NOTIFICATION;
-    let (tunnel, disposition, reply) = gnb.tap(&with_unknown_header(Packet::echo_request(6))).await;
+    let (tunnel, disposition, reply) = gnb
+        .capture(&with_unknown_header(Packet::echo_request(6)))
+        .await;
     assert_eq!(
         (tunnel, disposition),
         (None, discarded(Reason::ExtensionHeader))
@@ -187,7 +194,7 @@ async fn an_endpoint_s_tap_has_what_the_socket_did_with_each_datagram() {
 
     // A G-PDU of the tunnel with such a header, and another message
     let (tunnel, disposition, reply) = gnb
-        .tap(&with_unknown_header(Packet::g_pdu(gnb.teid, vec![0x45])))
+        .capture(&with_unknown_header(Packet::g_pdu(gnb.teid, vec![0x45])))
         .await;
     assert_eq!(
         (tunnel, disposition),
@@ -196,7 +203,7 @@ async fn an_endpoint_s_tap_has_what_the_socket_did_with_each_datagram() {
     assert_eq!(sent(&reply).0, notification);
     let marker = with_unknown_header(Packet::end_marker(gnb.teid));
     assert_eq!(
-        gnb.tap(&marker).await,
+        gnb.capture(&marker).await,
         (gnb.tunnel(), discarded(Reason::ExtensionHeader), None)
     );
     // An Error Indication with its GTP-U Peer Address before its TEID Data I
@@ -205,26 +212,26 @@ async fn an_endpoint_s_tap_has_what_the_socket_did_with_each_datagram() {
     let mut indication = Packet::new(MessageType::ERROR_INDICATION, 0, elements);
     indication.sequence = Some(1);
     assert_eq!(
-        gnb.tap(&indication.encode().unwrap()).await,
+        gnb.capture(&indication.encode().unwrap()).await,
         (gnb.tunnel(), discarded(Reason::IesOutOfOrder), None)
     );
 
-    // An End Marker and a Tunnel Status of the tunnel, which the receiver
-    // of `bind` does not have while the tap is open
+    // An End Marker and a Tunnel Status of the tunnel, which the receiver of
+    // `bind` does not have while the capture is open
     assert_eq!(
-        gnb.tap(&Packet::end_marker(gnb.teid).encode().unwrap())
+        gnb.capture(&Packet::end_marker(gnb.teid).encode().unwrap())
             .await,
         (gnb.tunnel(), Disposition::Tunnel, None)
     );
     let status = Packet::new(MessageType::TUNNEL_STATUS, gnb.teid, Vec::new());
     assert_eq!(
-        gnb.tap(&status.encode().unwrap()).await,
+        gnb.capture(&status.encode().unwrap()).await,
         (gnb.tunnel(), Disposition::Tunnel, None)
     );
     // A G-PDU of no tunnel, and one on TEID 0, which draws no answer; an
     // End Marker of no tunnel
     let (tunnel, disposition, reply) = gnb
-        .tap(&Packet::g_pdu(77, vec![0x45]).encode().unwrap())
+        .capture(&Packet::g_pdu(77, vec![0x45]).encode().unwrap())
         .await;
     assert_eq!((tunnel, disposition), (None, discarded(Reason::NoTunnel)));
     assert_eq!(
@@ -233,24 +240,24 @@ async fn an_endpoint_s_tap_has_what_the_socket_did_with_each_datagram() {
     );
     let zero = Packet::g_pdu(0, vec![0x45]).encode().unwrap();
     assert_eq!(
-        gnb.tap(&zero).await,
+        gnb.capture(&zero).await,
         (None, discarded(Reason::NoTunnel), None)
     );
     let marker = Packet::end_marker(77).encode().unwrap();
     assert_eq!(
-        gnb.tap(&marker).await,
+        gnb.capture(&marker).await,
         (None, discarded(Reason::NoTunnel), None)
     );
 
     // An Error Indication of the far end of the tunnel, and of no tunnel
     let indication = Packet::error_indication(gnb.remote.teid, peer.ip());
     assert_eq!(
-        gnb.tap(&indication.encode().unwrap()).await,
+        gnb.capture(&indication.encode().unwrap()).await,
         (gnb.tunnel(), Disposition::Tunnel, None)
     );
     let indication = Packet::error_indication(gnb.remote.teid + 1, peer.ip());
     assert_eq!(
-        gnb.tap(&indication.encode().unwrap()).await,
+        gnb.capture(&indication.encode().unwrap()).await,
         (None, discarded(Reason::NamesNoTunnel), None)
     );
 
@@ -258,21 +265,21 @@ async fn an_endpoint_s_tap_has_what_the_socket_did_with_each_datagram() {
     // their list, and a message of another type
     let response = Packet::echo_response(9).encode().unwrap();
     assert_eq!(
-        gnb.tap(&response).await,
+        gnb.capture(&response).await,
         (None, discarded(Reason::NoRequest), None)
     );
     let listed = Packet::supported_extension_headers_notification(&[ExtensionHeaderType::UDP_PORT])
         .encode()
         .unwrap();
-    assert_eq!(gnb.tap(&listed).await, (None, Disposition::Path, None));
+    assert_eq!(gnb.capture(&listed).await, (None, Disposition::Path, None));
     let unlisted = Packet::new(notification, 0, Vec::new()).encode().unwrap();
     assert_eq!(
-        gnb.tap(&unlisted).await,
+        gnb.capture(&unlisted).await,
         (None, discarded(Reason::MissingIe), None)
     );
     let other = Packet::new(MessageType(3), 0, Vec::new()).encode().unwrap();
     assert_eq!(
-        gnb.tap(&other).await,
+        gnb.capture(&other).await,
         (None, discarded(Reason::UnknownType), None)
     );
 
@@ -291,9 +298,9 @@ async fn an_echo_response_to_a_request_is_path_management() {
     let (upf, _observed) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap())
         .await
         .unwrap();
-    let mut tap = gnb.tap();
+    let mut capture = gnb.capture();
     gnb.echo(upf.local_addr().unwrap()).await.unwrap();
-    let response = tapped(&mut tap).await;
+    let response = captured(&mut capture).await;
     assert_eq!(
         response.packet().unwrap().message_type,
         MessageType::ECHO_RESPONSE
@@ -305,84 +312,84 @@ async fn an_echo_response_to_a_request_is_path_management() {
     assert_eq!(response.from, upf.local_addr().unwrap());
 }
 
-/// The tap has the G-PDUs of the tunnels that were asked for, and the
+/// The capture has the G-PDUs of the tunnels that were asked for, and the
 /// receiver of `bind` those of the others; the mark is the tunnel's.
 #[tokio::test]
-async fn the_tap_has_the_g_pdus_of_the_tunnels_asked_for() {
+async fn the_capture_has_the_g_pdus_of_the_tunnels_asked_for() {
     let mut gnb = Gnb::new(1).await;
     let other = gnb
         .endpoint
         .install(2, 1, gnb.remote, None, Payload::Ip)
         .unwrap();
-    assert_eq!(gnb.endpoint.tap_tunnel_drops(1, 5), None);
-    let error = gnb.endpoint.tap_tunnel(3, 1, true).unwrap_err();
+    assert_eq!(gnb.endpoint.capture_tunnel_drops(1, 5), None);
+    let error = gnb.endpoint.capture_tunnel(3, 1, true).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
-    gnb.endpoint.tap_tunnel(1, 5, true).unwrap();
-    assert_eq!(gnb.endpoint.tap_tunnel_drops(1, 5), Some(0));
+    gnb.endpoint.capture_tunnel(1, 5, true).unwrap();
+    assert_eq!(gnb.endpoint.capture_tunnel_drops(1, 5), Some(0));
     let asked = Packet::downlink(gnb.teid, 9, vec![0x45, 1])
         .encode()
         .unwrap();
     assert_eq!(
-        gnb.tap(&asked).await,
+        gnb.capture(&asked).await,
         (gnb.tunnel(), Disposition::Tunnel, None)
     );
     let not_asked = Packet::g_pdu(other, vec![0x45, 2]);
     gnb.send(&not_asked.encode().unwrap()).await;
     let received = timeout(WAIT, gnb.received.recv()).await.unwrap().unwrap();
     assert_eq!((received.ran_id, received.packet), (2, not_asked));
-    assert!(quiet(&mut gnb.tap).await);
+    assert!(quiet(&mut gnb.capture).await);
     assert!(quiet(&mut gnb.received).await);
 
     // Installed again, the tunnel keeps its mark; removed, it loses it
     gnb.endpoint
         .install(1, 5, gnb.remote, Some(9), Payload::Ip)
         .unwrap();
-    assert_eq!(gnb.endpoint.tap_tunnel_drops(1, 5), Some(0));
+    assert_eq!(gnb.endpoint.capture_tunnel_drops(1, 5), Some(0));
     gnb.endpoint.remove(1, 5);
     gnb.endpoint
         .install(1, 5, gnb.remote, Some(9), Payload::Ip)
         .unwrap();
-    assert_eq!(gnb.endpoint.tap_tunnel_drops(1, 5), None);
-    gnb.endpoint.tap_tunnel(1, 5, true).unwrap();
-    gnb.endpoint.tap_tunnel(1, 5, false).unwrap();
-    assert_eq!(gnb.endpoint.tap_tunnel_drops(1, 5), None);
+    assert_eq!(gnb.endpoint.capture_tunnel_drops(1, 5), None);
+    gnb.endpoint.capture_tunnel(1, 5, true).unwrap();
+    gnb.endpoint.capture_tunnel(1, 5, false).unwrap();
+    assert_eq!(gnb.endpoint.capture_tunnel_drops(1, 5), None);
 }
 
-/// A second tap ends the first; a tap whose receiver was dropped loses no
-/// datagram: the next one goes as on a socket without a tap.
+/// A second capture ends the first; a capture whose receiver was dropped loses
+/// no datagram: the next one goes as on a socket without a capture.
 #[tokio::test]
-async fn a_dropped_tap_loses_no_datagram() {
+async fn a_dropped_capture_loses_no_datagram() {
     let mut gnb = Gnb::new(1).await;
-    let mut second = gnb.endpoint.tap();
-    assert!(timeout(WAIT, gnb.tap.recv()).await.unwrap().is_none());
+    let mut second = gnb.endpoint.capture();
+    assert!(timeout(WAIT, gnb.capture.recv()).await.unwrap().is_none());
     let marker = Packet::end_marker(gnb.teid);
     gnb.send(&marker.encode().unwrap()).await;
-    assert_eq!(tapped(&mut second).await.disposition, Disposition::Tunnel);
+    assert_eq!(captured(&mut second).await.disposition, Disposition::Tunnel);
     drop(second);
     gnb.send(&marker.encode().unwrap()).await;
     let received = timeout(WAIT, gnb.received.recv()).await.unwrap().unwrap();
     assert_eq!(received.packet, marker);
 }
 
-/// The G-PDUs of a tunnel that find the tap with its last 256 places, and
+/// The G-PDUs of a tunnel that find the capture with its last 256 places, and
 /// no more, free are counted for the tunnel and in their class; the other
 /// datagrams take those places.
 #[tokio::test]
-async fn a_full_tap_counts_its_drops_by_class_and_tunnel() {
+async fn a_full_capture_counts_its_drops_by_class_and_tunnel() {
     let mut gnb = Gnb::new(1).await;
-    gnb.endpoint.tap_tunnel(1, 5, true).unwrap();
+    gnb.endpoint.capture_tunnel(1, 5, true).unwrap();
     let g_pdu = Packet::g_pdu(gnb.teid, vec![0x45]).encode().unwrap();
     gnb.flood(&g_pdu, 800).await;
     let marker = Packet::end_marker(gnb.teid).encode().unwrap();
     gnb.flood(&marker, 300).await;
-    let stats = gnb.endpoint.tap_stats();
+    let stats = gnb.endpoint.capture_stats();
     assert_eq!(
         (stats.tunnel_g_pdu_drops, stats.other_drops),
         (800 - 768, 300 - 256)
     );
-    assert_eq!(gnb.endpoint.tap_tunnel_drops(1, 5), Some(800 - 768));
+    assert_eq!(gnb.endpoint.capture_tunnel_drops(1, 5), Some(800 - 768));
     let mut kinds = Vec::new();
-    while let Ok(datagram) = gnb.tap.try_recv() {
+    while let Ok(datagram) = gnb.capture.try_recv() {
         kinds.push(datagram.packet().unwrap().message_type);
     }
     assert_eq!(kinds.len(), 1024);
@@ -397,17 +404,17 @@ async fn a_full_tap_counts_its_drops_by_class_and_tunnel() {
 }
 
 /// A G-PDU of no tunnel that the socket did not answer, past its limit of
-/// replies, is not in the tap: it is counted.
+/// replies, is not in the capture: it is counted.
 #[tokio::test]
 async fn an_unanswered_g_pdu_of_no_tunnel_is_left_out() {
     let mut gnb = Gnb::new(73).await;
     let g_pdu = Packet::g_pdu(77, vec![0x45]).encode().unwrap();
     gnb.flood(&g_pdu, 1500).await;
-    let stats = gnb.endpoint.tap_stats();
+    let stats = gnb.endpoint.capture_stats();
     assert!(gnb.endpoint.stats().suppressed_replies > 0);
     assert!(stats.undelivered_g_pdus_left_out >= gnb.endpoint.stats().suppressed_replies);
     let mut answered = 0;
-    while let Ok(datagram) = gnb.tap.try_recv() {
+    while let Ok(datagram) = gnb.capture.try_recv() {
         assert_eq!(sent(&datagram.reply).0, MessageType::ERROR_INDICATION);
         answered += 1;
     }
@@ -417,11 +424,11 @@ async fn an_unanswered_g_pdu_of_no_tunnel_is_left_out() {
 }
 
 /// A test peer with sessions 0x1001, of IPv4, and 0x1002 from a gNB at
-/// 127.0.0.72, and its tap open.
+/// 127.0.0.72, and its capture open.
 struct Peer {
     upf: UpfSimulator,
     observed: Receiver<oxirush_gtp_u::upf_sim::UplinkPacket>,
-    tap: Receiver<TappedDatagram<Session>>,
+    capture: Receiver<CapturedDatagram<Session>>,
     gnb: UdpSocket,
     session: Session,
 }
@@ -437,20 +444,20 @@ impl Peer {
         let other = Session::new(0x1002, 0x2002, gnb.local_addr().unwrap(), 9);
         upf.set_session(other).unwrap();
         upf.set_echo_service(false);
-        let tap = upf.tap();
+        let capture = upf.capture();
         Self {
             upf,
             observed,
-            tap,
+            capture,
             gnb,
             session,
         }
     }
 
-    async fn tap(&mut self, octets: &[u8]) -> (Option<u32>, Disposition, Option<Reply>) {
+    async fn capture(&mut self, octets: &[u8]) -> (Option<u32>, Disposition, Option<Reply>) {
         let to = self.upf.local_addr().unwrap();
         self.gnb.send_to(octets, to).await.unwrap();
-        let datagram = tapped(&mut self.tap).await;
+        let datagram = captured(&mut self.capture).await;
         assert_eq!(datagram.octets, octets);
         let tunnel = datagram.tunnel.map(|session| session.uplink_teid);
         (tunnel, datagram.disposition, datagram.reply)
@@ -460,44 +467,44 @@ impl Peer {
 /// Each line of the table, on the test peer, which names a session by its
 /// uplink TEID, or by its downlink end for an Error Indication.
 #[tokio::test]
-async fn the_test_peer_s_tap_has_what_the_socket_did_with_each_datagram() {
+async fn the_test_peer_s_capture_has_what_the_socket_did_with_each_datagram() {
     let mut peer = Peer::new().await;
     let gnb = peer.gnb.local_addr().unwrap();
     let discarded = Disposition::Discarded;
     let uplink = |teid| Packet::uplink(teid, 9, vec![0x45, 0]).encode().unwrap();
 
     // A G-PDU of a session asked for, and of one that was not
-    peer.upf.tap_session(0x1001, true).unwrap();
-    assert_eq!(peer.upf.tap_session_drops(0x1001), Some(0));
+    peer.upf.capture_session(0x1001, true).unwrap();
+    assert_eq!(peer.upf.capture_session_drops(0x1001), Some(0));
     assert_eq!(
-        peer.tap(&uplink(0x1001)).await,
+        peer.capture(&uplink(0x1001)).await,
         (Some(0x1001), Disposition::Tunnel, None)
     );
     let to = peer.upf.local_addr().unwrap();
     peer.gnb.send_to(&uplink(0x1002), to).await.unwrap();
     let observed = timeout(WAIT, peer.observed.recv()).await.unwrap().unwrap();
     assert_eq!(observed.uplink_teid, 0x1002);
-    assert!(quiet(&mut peer.tap).await);
+    assert!(quiet(&mut peer.capture).await);
     // An IPv6 packet of an IPv4 session
     let ipv6 = Packet::uplink(0x1001, 9, vec![0x60, 0]).encode().unwrap();
     assert_eq!(
-        peer.tap(&ipv6).await,
+        peer.capture(&ipv6).await,
         (Some(0x1001), discarded(Reason::OtherFamily), None)
     );
     assert!(quiet(&mut peer.observed).await);
 
     // A G-PDU of no session; End Markers of a session and of none
-    let (tunnel, disposition, reply) = peer.tap(&uplink(0x1003)).await;
+    let (tunnel, disposition, reply) = peer.capture(&uplink(0x1003)).await;
     assert_eq!((tunnel, disposition), (None, discarded(Reason::NoTunnel)));
     assert_eq!(sent(&reply).0, MessageType::ERROR_INDICATION);
     let marker = Packet::end_marker(0x1002).encode().unwrap();
     assert_eq!(
-        peer.tap(&marker).await,
+        peer.capture(&marker).await,
         (Some(0x1002), Disposition::Tunnel, None)
     );
     let marker = Packet::end_marker(0x1003).encode().unwrap();
     assert_eq!(
-        peer.tap(&marker).await,
+        peer.capture(&marker).await,
         (None, discarded(Reason::NoTunnel), None)
     );
 
@@ -505,12 +512,12 @@ async fn the_test_peer_s_tap_has_what_the_socket_did_with_each_datagram() {
     // session's, and of no session's
     let indication = Packet::error_indication(0x2001, gnb.ip()).encode().unwrap();
     assert_eq!(
-        peer.tap(&indication).await,
+        peer.capture(&indication).await,
         (Some(0x1001), Disposition::Tunnel, None)
     );
     peer.upf.suspend_downlink(0x1001).unwrap();
     assert_eq!(
-        peer.tap(&indication).await,
+        peer.capture(&indication).await,
         (None, discarded(Reason::NamesNoTunnel), None)
     );
     let elsewhere = IpAddr::from(Ipv4Addr::new(127, 0, 0, 99));
@@ -518,54 +525,56 @@ async fn the_test_peer_s_tap_has_what_the_socket_did_with_each_datagram() {
         .encode()
         .unwrap();
     assert_eq!(
-        peer.tap(&indication).await,
+        peer.capture(&indication).await,
         (None, discarded(Reason::NamesNoTunnel), None)
     );
     // The session as it was when the datagram came
     peer.upf.remove_session(0x1002);
     let indication = Packet::error_indication(0x2002, gnb.ip()).encode().unwrap();
     assert_eq!(
-        peer.tap(&indication).await,
+        peer.capture(&indication).await,
         (None, discarded(Reason::NamesNoTunnel), None)
     );
 
     // Path management and the others
-    let (tunnel, disposition, reply) = peer.tap(&Packet::echo_request(1).encode().unwrap()).await;
+    let (tunnel, disposition, reply) = peer
+        .capture(&Packet::echo_request(1).encode().unwrap())
+        .await;
     assert_eq!((tunnel, disposition), (None, Disposition::Path));
     assert_eq!(sent(&reply).1, Packet::echo_response(1));
     let response = Packet::echo_response(1).encode().unwrap();
     assert_eq!(
-        peer.tap(&response).await,
+        peer.capture(&response).await,
         (None, discarded(Reason::NoRequest), None)
     );
     let notification = MessageType::SUPPORTED_EXTENSION_HEADERS_NOTIFICATION;
     let listed = Packet::supported_extension_headers_notification(&[ExtensionHeaderType::UDP_PORT])
         .encode()
         .unwrap();
-    assert_eq!(peer.tap(&listed).await, (None, Disposition::Path, None));
+    assert_eq!(peer.capture(&listed).await, (None, Disposition::Path, None));
     let unlisted = Packet::new(notification, 0, Vec::new()).encode().unwrap();
     assert_eq!(
-        peer.tap(&unlisted).await,
+        peer.capture(&unlisted).await,
         (None, discarded(Reason::MissingIe), None)
     );
     let other = Packet::new(MessageType(3), 0, Vec::new()).encode().unwrap();
     assert_eq!(
-        peer.tap(&other).await,
+        peer.capture(&other).await,
         (None, discarded(Reason::UnknownType), None)
     );
     assert_eq!(
-        peer.tap(&[1, 2, 3]).await,
+        peer.capture(&[1, 2, 3]).await,
         (None, discarded(Reason::Undecodable), None)
     );
     let (tunnel, disposition, reply) = peer
-        .tap(&with_unknown_header(Packet::g_pdu(0x1001, vec![0x45])))
+        .capture(&with_unknown_header(Packet::g_pdu(0x1001, vec![0x45])))
         .await;
     assert_eq!(
         (tunnel, disposition),
         (Some(0x1001), discarded(Reason::ExtensionHeader))
     );
     assert_eq!(sent(&reply).0, notification);
-    let (tunnel, disposition, reply) = peer.tap(&out_of_order(MessageType::ECHO_REQUEST)).await;
+    let (tunnel, disposition, reply) = peer.capture(&out_of_order(MessageType::ECHO_REQUEST)).await;
     assert_eq!(
         (tunnel, disposition),
         (None, discarded(Reason::IesOutOfOrder))
@@ -575,10 +584,10 @@ async fn the_test_peer_s_tap_has_what_the_socket_did_with_each_datagram() {
 
     // The mark stays when the session is set again, and goes with it
     peer.upf.set_session(peer.session).unwrap();
-    assert_eq!(peer.upf.tap_session_drops(0x1001), Some(0));
+    assert_eq!(peer.upf.capture_session_drops(0x1001), Some(0));
     peer.upf.remove_session(0x1001);
-    assert_eq!(peer.upf.tap_session_drops(0x1001), None);
-    let error = peer.upf.tap_session(0x1001, true).unwrap_err();
+    assert_eq!(peer.upf.capture_session_drops(0x1001), None);
+    let error = peer.upf.capture_session(0x1001, true).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
 }
 
@@ -599,12 +608,12 @@ fn ipv4(ecn: u8) -> Vec<u8> {
     packet
 }
 
-/// A G-PDU marked Congestion Experienced is in the tap as it was received:
+/// A G-PDU marked Congestion Experienced is in the capture as it was received:
 /// an ECN-capable packet took the mark and went to its tunnel, another was
 /// dropped.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn a_congested_g_pdu_is_in_the_tap_as_it_was_received() {
+async fn a_congested_g_pdu_is_in_the_capture_as_it_was_received() {
     use std::os::fd::AsRawFd;
     let mut gnb = Gnb::new(74).await;
     let congestion_experienced: libc::c_int = 0b11;
@@ -619,15 +628,15 @@ async fn a_congested_g_pdu_is_in_the_tap_as_it_was_received() {
         )
     };
     assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
-    gnb.endpoint.tap_tunnel(1, 5, true).unwrap();
+    gnb.endpoint.capture_tunnel(1, 5, true).unwrap();
     let capable = Packet::g_pdu(gnb.teid, ipv4(0b10)).encode().unwrap();
     assert_eq!(
-        gnb.tap(&capable).await,
+        gnb.capture(&capable).await,
         (gnb.tunnel(), Disposition::Tunnel, None)
     );
     let not_capable = Packet::g_pdu(gnb.teid, ipv4(0)).encode().unwrap();
     assert_eq!(
-        gnb.tap(&not_capable).await,
+        gnb.capture(&not_capable).await,
         (
             gnb.tunnel(),
             Disposition::Discarded(Reason::NotEcnCapable),
@@ -635,11 +644,11 @@ async fn a_congested_g_pdu_is_in_the_tap_as_it_was_received() {
         )
     );
     assert_eq!(gnb.endpoint.stats().ce_on_not_ect, 1);
-    // A tunnel whose G-PDUs the tap does not have gives the receiver the
+    // A tunnel whose G-PDUs the capture does not have gives the receiver the
     // packet with its mark.
-    gnb.endpoint.tap_tunnel(1, 5, false).unwrap();
+    gnb.endpoint.capture_tunnel(1, 5, false).unwrap();
     gnb.send(&capable).await;
     let received = timeout(WAIT, gnb.received.recv()).await.unwrap().unwrap();
     assert_eq!(received.packet.payload, ipv4(0b11));
-    assert!(quiet(&mut gnb.tap).await);
+    assert!(quiet(&mut gnb.capture).await);
 }

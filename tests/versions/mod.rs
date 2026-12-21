@@ -7,7 +7,7 @@ use std::io;
 use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::time::Duration;
 
-use oxirush_gtp_u::tap::{Disposition, Reason};
+use oxirush_gtp_u::capture::{Disposition, Reason};
 use oxirush_gtp_u::tun::{Addresses, Ipv6, Routing, TunConfig};
 use oxirush_gtp_u::{Endpoint, Packet, Payload, RemoteTunnel, ip};
 use tokio::net::UdpSocket;
@@ -144,7 +144,7 @@ pub async fn each_session_has_its_own_alone(
         oxirush_gtp_u::PORT => oxirush_gtp_u::PORT,
         _ => 0,
     };
-    let mut tap = gnb.tap();
+    let mut datagrams = gnb.capture();
     let mut drops = 0;
     for version in before_and_in_a_container() {
         // An address of its own: a TUN that goes still reports the groups
@@ -153,7 +153,7 @@ pub async fn each_session_has_its_own_alone(
         let peer = UdpSocket::bind(address).await.unwrap();
         let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x7000 + u32::from(version));
         let teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
-        gnb.tap_tunnel(1, 1, true).unwrap();
+        gnb.capture_tunnel(1, 1, true).unwrap();
         let index = gnb.attach_tun(1, 1, tun("oxu1", version)).unwrap();
         change(index, Some(remote));
         let _groups = join_groups(index);
@@ -182,10 +182,10 @@ pub async fn each_session_has_its_own_alone(
         assert_eq!(downs(&seen), [down(version)], "to Linux, IPv{version}");
         drops += 1;
         assert_eq!(gnb.stats().other_family_drops, drops);
-        let copy = timeout(SECOND, tap.recv()).await.unwrap().unwrap();
+        let copy = timeout(SECOND, datagrams.recv()).await.unwrap().unwrap();
         let dropped = Disposition::Discarded(Reason::OtherFamily);
         assert_eq!(copy.disposition, dropped);
-        while tap.try_recv().is_ok() {}
+        while datagrams.try_recv().is_ok() {}
         change(index, None);
         gnb.remove(1, 1);
     }

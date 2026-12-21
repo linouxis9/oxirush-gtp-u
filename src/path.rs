@@ -6,8 +6,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use tokio::net::UdpSocket;
 use tracing::debug;
 
+use crate::capture::{Disposition, Reason, Reply};
 use crate::datagram::DatagramSocket;
-use crate::tap::{Disposition, Reason, Reply};
 use crate::{Cause, ExtensionHeader, InformationElement, MessageType, OwnedPacket, Packet};
 
 #[derive(Debug)]

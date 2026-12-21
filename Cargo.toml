@@ -81,7 +81,7 @@ name = "paths"
 required-features = ["endpoint"]
 
 [[test]]
-name = "tap"
+name = "capture"
 required-features = ["endpoint"]
 
 [[test]]

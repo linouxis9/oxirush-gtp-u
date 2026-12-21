@@ -11,9 +11,9 @@ use tokio::sync::Notify;
 use tokio::sync::mpsc::{Sender, error::TrySendError};
 use tracing::debug;
 
+use crate::capture::{CapturedDatagram, Disposition, Reason, Reply};
 use crate::path::{self, lock};
 use crate::stats::Counters;
-use crate::tap::{Disposition, Reason, Reply, TappedDatagram};
 use crate::{MessageType, PORT, Packet, ReceiveStats};
 
 mod batch;
@@ -37,8 +37,8 @@ pub(crate) struct Taken<'a> {
 pub(crate) struct Whole<'a> {
     // After the ECN field of the inner packet was updated (RFC 6040 §4.2).
     pub(crate) datagram: &'a [u8],
-    // The datagram before that update, if a tap is open and the update could
-    // change it.
+    // The datagram before that update, if a capture is open and the update
+    // could change it.
     pub(crate) received: Option<Vec<u8>>,
     // IPv4, not IPv4-mapped.
     pub(crate) from: SocketAddr,
@@ -50,13 +50,13 @@ impl Whole<'_> {
         (self.received.clone()).unwrap_or_else(|| self.datagram.to_vec())
     }
 
-    pub(crate) fn tapped<T>(
+    pub(crate) fn captured<T>(
         &self,
         tunnel: Option<T>,
         disposition: Disposition,
         reply: Option<Reply>,
-    ) -> TappedDatagram<T> {
-        TappedDatagram {
+    ) -> CapturedDatagram<T> {
+        CapturedDatagram {
             octets: self.octets(),
             from: self.from,
             tunnel,
@@ -284,7 +284,7 @@ impl DatagramSocket {
     pub(crate) async fn receive<'a>(
         &self,
         buffer: &'a mut [u8],
-        tapping: bool,
+        capturing: bool,
         ip: impl Fn(u32) -> bool,
     ) -> io::Result<Taken<'a>> {
         let (size, from, outer) = loop {
@@ -294,7 +294,7 @@ impl DatagramSocket {
                 Err(error) => return Err(error),
             }
         };
-        Ok((self.take(&mut buffer[..size], from, outer, tapping, ip)).await)
+        Ok((self.take(&mut buffer[..size], from, outer, capturing, ip)).await)
     }
 
     // Reads the waiting datagrams, at least one. Pass each to
@@ -309,15 +309,16 @@ impl DatagramSocket {
         }
     }
 
-    // Handles a datagram that was read. `tapping` keeps the datagram as
-    // received for the tap. `ip` says whether a local TEID carries IP packets,
-    // and is only asked if the ECN field of the inner packet might change.
+    // Handles a datagram that was read. `capturing` keeps the datagram as
+    // received for the capture. `ip` says whether a local TEID carries IP
+    // packets, and is only asked if the ECN field of the inner packet might
+    // change.
     pub(crate) async fn take<'a>(
         &self,
         datagram: &'a mut [u8],
         from: SocketAddr,
         outer: u8,
-        tapping: bool,
+        capturing: bool,
         ip: impl Fn(u32) -> bool,
     ) -> Taken<'a> {
         self.counters
@@ -325,7 +326,7 @@ impl DatagramSocket {
             .fetch_add(1, Ordering::Relaxed);
         // The fields under which the endpoint changes an inner packet.
         let changes = outer == ecn::CE || outer == ecn::ECT_1;
-        let received = (tapping && changes).then(|| datagram.to_vec());
+        let received = (capturing && changes).then(|| datagram.to_vec());
         let congested_not_ect = ecn::decapsulate(datagram, outer, ip);
         let datagram: &'a [u8] = datagram;
         let taken = |outcome| Taken {

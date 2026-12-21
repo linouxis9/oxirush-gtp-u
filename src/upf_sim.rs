@@ -29,12 +29,12 @@ use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinHandle};
 use tracing::{debug, warn};
 
+use crate::capture::{Capture, CaptureStats, CapturedDatagram, Class, Disposition, Reason};
 use crate::datagram::{DatagramSocket, Lent, Outcome, Taken};
 use crate::ethernet::{self, Frame};
 use crate::icmp::{Icmpv6, Icmpv6Message, NeighborAdvertisement};
 use crate::icmp::{PrefixInformation, RouterAdvertisement};
 use crate::path::{self, lock};
-use crate::tap::{Class, Disposition, Reason, Tap, TapStats, TappedDatagram};
 #[cfg(all(target_os = "linux", feature = "tun"))]
 use crate::tun::{TunConfig, TunPort};
 use crate::types::Teid;
@@ -279,7 +279,7 @@ pub struct UpfSimulator {
 struct Shared {
     socket: Arc<DatagramSocket>,
     sessions: Arc<Sessions>,
-    tap: Arc<Tap<Session>>,
+    capture: Arc<Capture<Session>>,
     worker: AbortHandle,
     receiver: tokio::sync::Mutex<Option<JoinHandle<io::Result<()>>>>,
 }
@@ -303,8 +303,8 @@ struct Entry {
     session: Session,
     // Downlink packets dropped so far, if the session is suspended.
     suspended: Option<u64>,
-    // G-PDUs that found the tap full, if the session is tapped.
-    tapped: Option<u64>,
+    // G-PDUs that found the capture full, if the session is captured.
+    captured: Option<u64>,
     #[cfg(all(target_os = "linux", feature = "tun"))]
     tun: Option<TunAttachment>,
 }
@@ -375,15 +375,15 @@ impl Sessions {
         }
     }
 
-    fn tapped(&self, uplink_teid: u32) -> bool {
+    fn captured(&self, uplink_teid: u32) -> bool {
         lock(&self.entries)
             .get(&uplink_teid)
-            .is_some_and(|entry| entry.tapped.is_some())
+            .is_some_and(|entry| entry.captured.is_some())
     }
 
-    fn tap_drop(&self, uplink_teid: u32) {
+    fn capture_drop(&self, uplink_teid: u32) {
         if let Some(entry) = lock(&self.entries).get_mut(&uplink_teid)
-            && let Some(drops) = &mut entry.tapped
+            && let Some(drops) = &mut entry.captured
         {
             *drops += 1;
         }
@@ -461,13 +461,18 @@ impl UpfSimulator {
     pub async fn bind(address: SocketAddr) -> io::Result<(Self, mpsc::Receiver<UplinkPacket>)> {
         let socket = Arc::new(DatagramSocket::bind(address).await?);
         let sessions = Arc::new(Sessions::default());
-        let tap = Arc::new(Tap::new());
+        let capture = Arc::new(Capture::new());
         let (tx, rx) = mpsc::channel(256);
-        let task = tokio::spawn(receive(socket.lend(), sessions.clone(), tap.clone(), tx));
+        let task = tokio::spawn(receive(
+            socket.lend(),
+            sessions.clone(),
+            capture.clone(),
+            tx,
+        ));
         let shared = Shared {
             socket,
             sessions,
-            tap,
+            capture,
             worker: task.abort_handle(),
             receiver: tokio::sync::Mutex::new(Some(task)),
         };
@@ -516,16 +521,17 @@ impl UpfSimulator {
         self.shared.socket.stats()
     }
 
-    /// Opens a tap, which gets received datagrams instead of the receiver of
-    /// [`bind`](Self::bind).
+    /// Opens a capture, which gets received datagrams instead of the receiver
+    /// of [`bind`](Self::bind).
     ///
-    /// It works like [`Endpoint::tap`](crate::Endpoint::tap). Call
-    /// [`tap_session`](Self::tap_session) to add the G-PDUs of a session.
-    pub fn tap(&self) -> mpsc::Receiver<TappedDatagram<Session>> {
-        self.shared.tap.open()
+    /// It works like [`Endpoint::capture`](crate::Endpoint::capture). Call
+    /// [`capture_session`](Self::capture_session) to add the G-PDUs of a
+    /// session.
+    pub fn capture(&self) -> mpsc::Receiver<CapturedDatagram<Session>> {
+        self.shared.capture.open()
     }
 
-    /// Adds the G-PDUs of a session to the tap, or removes them.
+    /// Adds the G-PDUs of a session to the capture, or removes them.
     ///
     /// The choice stays when [`set_session`](Self::set_session) replaces the
     /// session, and ends when the session is removed.
@@ -534,32 +540,32 @@ impl UpfSimulator {
     ///
     /// Returns [`NotFound`](io::ErrorKind::NotFound) if there is no such
     /// session.
-    pub fn tap_session(&self, uplink_teid: u32, on: bool) -> io::Result<()> {
+    pub fn capture_session(&self, uplink_teid: u32, on: bool) -> io::Result<()> {
         let mut entries = lock(&self.shared.sessions.entries);
         let entry = entries
             .get_mut(&uplink_teid)
             .ok_or_else(|| unknown_session(uplink_teid))?;
         if on {
-            entry.tapped.get_or_insert(0);
+            entry.captured.get_or_insert(0);
         } else {
-            entry.tapped = None;
+            entry.captured = None;
         }
         Ok(())
     }
 
     /// Returns the number of G-PDUs of a session that were dropped because the
-    /// tap was full.
+    /// capture was full.
     ///
-    /// Returns `None` if the session is not tapped.
-    pub fn tap_session_drops(&self, uplink_teid: u32) -> Option<u64> {
+    /// Returns `None` if the session is not captured.
+    pub fn capture_session_drops(&self, uplink_teid: u32) -> Option<u64> {
         lock(&self.shared.sessions.entries)
             .get(&uplink_teid)?
-            .tapped
+            .captured
     }
 
-    /// Returns the counters of datagrams that the tap dropped.
-    pub fn tap_stats(&self) -> TapStats {
-        self.shared.tap.stats()
+    /// Returns the counters of datagrams that the capture dropped.
+    pub fn capture_stats(&self) -> CaptureStats {
+        self.shared.capture.stats()
     }
 
     /// Stops the test UPF for all clones, and closes the TUNs.
@@ -634,11 +640,11 @@ impl UpfSimulator {
             _ => {}
         }
         let mut entries = lock(&self.shared.sessions.entries);
-        let tapped = (entries.get(&session.uplink_teid)).and_then(|entry| entry.tapped);
+        let captured = (entries.get(&session.uplink_teid)).and_then(|entry| entry.captured);
         let entry = Entry {
             session,
             suspended: None,
-            tapped,
+            captured,
             #[cfg(all(target_os = "linux", feature = "tun"))]
             tun: None,
         };
@@ -860,14 +866,14 @@ fn echo_service(packet: &[u8]) -> Option<Vec<u8>> {
 async fn receive(
     socket: Lent,
     sessions: Arc<Sessions>,
-    tap: Arc<Tap<Session>>,
+    capture: Arc<Capture<Session>>,
     tx: mpsc::Sender<UplinkPacket>,
 ) -> io::Result<()> {
     let mut buffer = vec![0; 65536];
     loop {
-        let tapping = tap.is_open();
+        let capturing = capture.is_open();
         let ip = |teid| sessions.carries_ip(teid);
-        let Taken { whole, outcome } = match socket.receive(&mut buffer, tapping, ip).await {
+        let Taken { whole, outcome } = match socket.receive(&mut buffer, capturing, ip).await {
             Ok(taken) => taken,
             Err(error) => {
                 sessions.stop();
@@ -885,21 +891,21 @@ async fn receive(
                 disposition,
                 reply,
             } => {
-                if tapping {
+                if capturing {
                     let tunnel = packet.as_ref().and_then(|packet| sessions.named(packet));
                     let g_pdu =
                         packet.is_some_and(|packet| packet.message_type == MessageType::G_PDU);
-                    tap.give_whole(g_pdu, &whole, tunnel, disposition, reply);
+                    capture.give_whole(g_pdu, &whole, tunnel, disposition, reply);
                 }
                 continue;
             }
         };
         let from = whole.from;
         let counters = socket.counters();
-        // The tap has every message that is no G-PDU.
+        // The capture has every message that is no G-PDU.
         let give = |tunnel, disposition| {
-            if tapping {
-                tap.give(Class::Other, || whole.tapped(tunnel, disposition, None));
+            if capturing {
+                capture.give(Class::Other, || whole.captured(tunnel, disposition, None));
             }
         };
         let discarded = |reason| Disposition::Discarded(reason);
@@ -911,7 +917,7 @@ async fn receive(
                     "UPF got an Error Indication from {from}: {:?}",
                     packet.information_elements()
                 );
-                match tapping.then(|| sessions.indicated(&packet)).flatten() {
+                match capturing.then(|| sessions.indicated(&packet)).flatten() {
                     Some(session) => give(Some(session), Disposition::Tunnel),
                     None => give(None, discarded(Reason::NamesNoTunnel)),
                 }
@@ -920,7 +926,7 @@ async fn receive(
             message_type => {
                 counters.ignored_messages.fetch_add(1, Ordering::Relaxed);
                 debug!("UPF ignored message type {message_type} from {from}");
-                if tapping {
+                if capturing {
                     let (tunnel, disposition) = match message_type {
                         MessageType::END_MARKER | MessageType::TUNNEL_STATUS => {
                             match sessions.get(packet.teid) {
@@ -956,16 +962,16 @@ async fn receive(
                 packet.teid
             );
             let reply = socket.unknown_teid(packet.teid, from).await;
-            if tapping {
-                tap.give_whole(true, &whole, None, discarded(Reason::NoTunnel), reply);
+            if capturing {
+                capture.give_whole(true, &whole, None, discarded(Reason::NoTunnel), reply);
             }
             continue;
         };
-        let tapped = tapping && sessions.tapped(packet.teid);
+        let captured = capturing && sessions.captured(packet.teid);
         let give = |disposition| {
-            let datagram = || whole.tapped(Some(session), disposition, None);
-            if !tap.give(Class::TunnelGPdu, datagram) {
-                sessions.tap_drop(packet.teid);
+            let datagram = || whole.captured(Some(session), disposition, None);
+            if !capture.give(Class::TunnelGPdu, datagram) {
+                sessions.capture_drop(packet.teid);
             }
         };
         if congested_not_ect {
@@ -975,7 +981,7 @@ async fn receive(
                  around a packet that is not ECN-capable (RFC 6040 §4.2)",
                 packet.teid
             );
-            if tapped {
+            if captured {
                 give(discarded(Reason::NotEcnCapable));
             }
             continue;
@@ -1028,7 +1034,7 @@ async fn receive(
                 );
             }
         }
-        if tapped {
+        if captured {
             give(disposition);
             continue;
         }

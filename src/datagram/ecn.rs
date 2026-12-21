@@ -415,15 +415,15 @@ mod tests {
             socket.send(&Packet::echo_request(1), to).await.unwrap();
             assert_eq!(receive(&peer, &mut buffer).await.unwrap().2, 0);
             // A G-PDU with Congestion Experienced: the ECT(0) packet takes the
-            // mark, the Not-ECT packet is to drop. The tap gets the datagram as
-            // received.
+            // mark, the Not-ECT packet is to drop. The capture gets the
+            // datagram as received.
             let at = socket.local_addr().unwrap();
             for (inner, not_ect, payload) in [(0b10, false, ipv4(CE)), (0, true, ipv4(0))] {
-                for tapping in [false, true] {
+                for capturing in [false, true] {
                     let sent = g_pdu(ipv4(inner));
                     send(&peer, &sent, at, CE).await.unwrap();
                     let Taken { whole, outcome } = socket
-                        .receive(&mut buffer, tapping, |_| true)
+                        .receive(&mut buffer, capturing, |_| true)
                         .await
                         .unwrap();
                     let Outcome::Role {
@@ -437,8 +437,8 @@ mod tests {
                         (&packet.payload[..], congested_not_ect),
                         (&payload[..], not_ect)
                     );
-                    assert_eq!(whole.received.is_some(), tapping);
-                    if tapping {
+                    assert_eq!(whole.received.is_some(), capturing);
+                    if capturing {
                         assert_eq!(whole.octets(), sent);
                     }
                 }

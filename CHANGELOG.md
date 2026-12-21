@@ -47,7 +47,7 @@ Codec:
 Endpoint:
 
 - `Payload` is what a tunnel carries: `Ip`, `Ethernet` or `Unstructured`.
-- `Endpoint::tap` and `UpfSimulator::tap` return the received datagrams as they came, for a log or a capture.
+- `Endpoint::capture` and `UpfSimulator::capture` return the received datagrams as they came, for a log or a pcap file.
 - `Endpoint::send_octets` and `UpfSimulator::send_octets` send a datagram of any content.
 - `Endpoint::shortcut` sends the packets of one TUN to several tunnels, by the filters of a `Shortcut`.
 - `ReceiveStats::tun_drops` counts the packets that were lost between a tunnel and its TUN.

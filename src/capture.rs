@@ -1,22 +1,22 @@
-//! A tap, which gives you the datagrams that a socket receives.
+//! Captures the datagrams that a socket receives.
 //!
-//! [`Endpoint::tap`](crate::Endpoint::tap) and
-//! [`UpfSimulator::tap`](crate::upf_sim::UpfSimulator::tap) open one. Each
-//! [`TappedDatagram`] holds the octets, the tunnel, what the socket did with
-//! the datagram, and the reply.
+//! [`Endpoint::capture`](crate::Endpoint::capture) and
+//! [`UpfSimulator::capture`](crate::upf_sim::UpfSimulator::capture) open a
+//! capture. Each [`CapturedDatagram`] holds the octets, the tunnel, what the
+//! socket did with the datagram, and the reply.
 //!
-//! A tap gets these datagrams:
+//! A capture gets these datagrams:
 //!
 //! - Every datagram except G-PDUs, also if it does not decode.
-//! - The G-PDUs of the tunnels that you add with `tap_tunnel`.
+//! - The G-PDUs of the tunnels that you add with `capture_tunnel`.
 //! - The G-PDUs that the socket refuses, for example those of unknown tunnels:
 //!   at most 1,000 per second.
 //!
-//! A tapped datagram no longer goes to the receiver of `bind`.
+//! A captured datagram no longer goes to the receiver of `bind`.
 //!
-//! A tap is a queue of 1,024 datagrams, and drops new ones when it is full. The
-//! last 256 places are not for G-PDUs, so user traffic cannot push out the
-//! other messages. [`TapStats`] counts the drops.
+//! A capture is a queue of 1,024 datagrams, and drops new ones when it is full.
+//! The last 256 places are not for G-PDUs, so user traffic cannot push out the
+//! other messages. [`CaptureStats`] counts the drops.
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -31,13 +31,13 @@ use crate::{Error, Packet};
 
 const PLACES: usize = 1024;
 
-/// Places that G-PDUs cannot take.
+// Places that G-PDUs cannot take.
 const KEPT: usize = 256;
 
 /// A received datagram, and what the socket did with it.
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct TappedDatagram<T> {
+pub struct CapturedDatagram<T> {
     /// The octets as received.
     pub octets: Vec<u8>,
     /// The address of the sender.
@@ -50,7 +50,7 @@ pub struct TappedDatagram<T> {
     pub reply: Option<Reply>,
 }
 
-impl<T> TappedDatagram<T> {
+impl<T> CapturedDatagram<T> {
     /// Decodes the message.
     ///
     /// # Errors
@@ -61,9 +61,9 @@ impl<T> TappedDatagram<T> {
     }
 }
 
-impl<T: fmt::Debug> fmt::Debug for TappedDatagram<T> {
+impl<T: fmt::Debug> fmt::Debug for CapturedDatagram<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TappedDatagram")
+        f.debug_struct("CapturedDatagram")
             .field("octets", &crate::Octets::borrowed(&self.octets))
             .field("from", &self.from)
             .field("tunnel", &self.tunnel)
@@ -166,18 +166,20 @@ impl fmt::Debug for Reply {
     }
 }
 
-/// Counters of the datagrams that a tap dropped, since the socket was bound.
+/// Counters of the datagrams that a capture dropped, since the socket was
+/// bound.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct TapStats {
-    /// G-PDUs of tapped tunnels that were dropped because the tap was full.
+pub struct CaptureStats {
+    /// G-PDUs of captured tunnels that were dropped because the capture was
+    /// full.
     pub tunnel_g_pdu_drops: u64,
-    /// Refused G-PDUs that were dropped because the tap was full.
+    /// Refused G-PDUs that were dropped because the capture was full.
     pub undelivered_g_pdu_drops: u64,
-    /// Other messages that were dropped because the tap was full.
+    /// Other messages that were dropped because the capture was full.
     pub other_drops: u64,
-    /// Refused G-PDUs that the tap left out because of the limit of 1,000 per
-    /// second.
+    /// Refused G-PDUs that the capture left out because of the limit of 1,000
+    /// per second.
     pub undelivered_g_pdus_left_out: u64,
 }
 
@@ -189,10 +191,11 @@ pub(crate) enum Class {
     Other,
 }
 
-pub(crate) struct Tap<T> {
-    // Checked for each datagram, so that a closed tap costs one atomic read.
+pub(crate) struct Capture<T> {
+    // Checked for each datagram, so that a closed capture costs one atomic
+    // read.
     open: AtomicBool,
-    sender: Mutex<Option<mpsc::Sender<TappedDatagram<T>>>>,
+    sender: Mutex<Option<mpsc::Sender<CapturedDatagram<T>>>>,
     tunnel_g_pdu_drops: AtomicU64,
     undelivered_g_pdu_drops: AtomicU64,
     other_drops: AtomicU64,
@@ -202,7 +205,7 @@ pub(crate) struct Tap<T> {
     unanswered: Bucket,
 }
 
-impl<T> Tap<T> {
+impl<T> Capture<T> {
     pub(crate) fn new() -> Self {
         Self {
             open: AtomicBool::new(false),
@@ -215,8 +218,8 @@ impl<T> Tap<T> {
         }
     }
 
-    // Ends the tap that was open.
-    pub(crate) fn open(&self) -> mpsc::Receiver<TappedDatagram<T>> {
+    // Ends the capture that was open.
+    pub(crate) fn open(&self) -> mpsc::Receiver<CapturedDatagram<T>> {
         let (sender, receiver) = mpsc::channel(PLACES);
         let mut open = lock(&self.sender);
         *open = Some(sender);
@@ -224,7 +227,7 @@ impl<T> Tap<T> {
         receiver
     }
 
-    // Also ends a tap whose receiver was dropped.
+    // Also ends a capture whose receiver was dropped.
     pub(crate) fn is_open(&self) -> bool {
         if !self.open.load(Ordering::Relaxed) {
             return false;
@@ -239,7 +242,7 @@ impl<T> Tap<T> {
     }
 
     // Returns `false` and counts the datagram if there is no place for it.
-    pub(crate) fn give(&self, class: Class, build: impl FnOnce() -> TappedDatagram<T>) -> bool {
+    pub(crate) fn give(&self, class: Class, build: impl FnOnce() -> CapturedDatagram<T>) -> bool {
         let Some(sender) = lock(&self.sender).clone() else {
             return false;
         };
@@ -267,7 +270,7 @@ impl<T> Tap<T> {
     pub(crate) fn give_undelivered(
         &self,
         reply: &Option<Reply>,
-        build: impl FnOnce() -> TappedDatagram<T>,
+        build: impl FnOnce() -> CapturedDatagram<T>,
     ) {
         let kept = match reply {
             Some(Reply::Sent { .. }) => true,
@@ -293,16 +296,16 @@ impl<T> Tap<T> {
         match g_pdu {
             true => {
                 let kept = reply.clone();
-                self.give_undelivered(&kept, || whole.tapped(tunnel, disposition, reply));
+                self.give_undelivered(&kept, || whole.captured(tunnel, disposition, reply));
             }
             false => {
-                self.give(Class::Other, || whole.tapped(tunnel, disposition, reply));
+                self.give(Class::Other, || whole.captured(tunnel, disposition, reply));
             }
         }
     }
 
-    pub(crate) fn stats(&self) -> TapStats {
-        TapStats {
+    pub(crate) fn stats(&self) -> CaptureStats {
+        CaptureStats {
             tunnel_g_pdu_drops: self.tunnel_g_pdu_drops.load(Ordering::Relaxed),
             undelivered_g_pdu_drops: self.undelivered_g_pdu_drops.load(Ordering::Relaxed),
             other_drops: self.other_drops.load(Ordering::Relaxed),
@@ -315,8 +318,8 @@ impl<T> Tap<T> {
 mod tests {
     use super::*;
 
-    fn datagram(octets: &[u8]) -> TappedDatagram<u32> {
-        TappedDatagram {
+    fn datagram(octets: &[u8]) -> CapturedDatagram<u32> {
+        CapturedDatagram {
             octets: octets.to_vec(),
             from: "192.0.2.1:2152".parse().unwrap(),
             tunnel: None,
@@ -327,20 +330,20 @@ mod tests {
 
     #[tokio::test]
     async fn a_g_pdu_leaves_the_last_places_to_the_other_datagrams() {
-        let tap = Tap::new();
-        assert!(!tap.is_open());
-        let mut receiver = tap.open();
-        assert!(tap.is_open());
+        let capture = Capture::new();
+        assert!(!capture.is_open());
+        let mut receiver = capture.open();
+        assert!(capture.is_open());
         let given = (0..PLACES)
-            .filter(|_| tap.give(Class::TunnelGPdu, || datagram(&[1])))
+            .filter(|_| capture.give(Class::TunnelGPdu, || datagram(&[1])))
             .count();
         assert_eq!(given, PLACES - KEPT);
-        assert!(!tap.give(Class::UndeliveredGPdu, || datagram(&[2])));
+        assert!(!capture.give(Class::UndeliveredGPdu, || datagram(&[2])));
         let given = (0..PLACES)
-            .filter(|_| tap.give(Class::Other, || datagram(&[3])))
+            .filter(|_| capture.give(Class::Other, || datagram(&[3])))
             .count();
         assert_eq!(given, KEPT);
-        let stats = tap.stats();
+        let stats = capture.stats();
         assert_eq!(
             (
                 stats.tunnel_g_pdu_drops,
@@ -351,50 +354,50 @@ mod tests {
         );
         // Until more than 256 places are free.
         receiver.recv().await.unwrap();
-        assert!(!tap.give(Class::TunnelGPdu, || datagram(&[4])));
-        assert!(tap.give(Class::Other, || datagram(&[5])));
+        assert!(!capture.give(Class::TunnelGPdu, || datagram(&[4])));
+        assert!(capture.give(Class::Other, || datagram(&[5])));
     }
 
     #[tokio::test]
-    async fn a_second_tap_ends_the_first() {
-        let tap = Tap::new();
-        let mut first = tap.open();
-        let mut second = tap.open();
+    async fn a_second_capture_ends_the_first() {
+        let capture = Capture::new();
+        let mut first = capture.open();
+        let mut second = capture.open();
         assert!(first.recv().await.is_none());
-        assert!(tap.give(Class::Other, || datagram(&[1])));
+        assert!(capture.give(Class::Other, || datagram(&[1])));
         assert_eq!(second.recv().await.unwrap().octets, [1]);
         drop(second);
-        assert!(!tap.is_open());
-        assert!(!tap.is_open());
-        let mut third = tap.open();
-        assert!(tap.is_open());
-        assert!(tap.give(Class::Other, || datagram(&[2])));
+        assert!(!capture.is_open());
+        assert!(!capture.is_open());
+        let mut third = capture.open();
+        assert!(capture.is_open());
+        assert!(capture.give(Class::Other, || datagram(&[2])));
         assert_eq!(third.recv().await.unwrap().octets, [2]);
     }
 
     #[tokio::test]
-    async fn an_undelivered_g_pdu_is_in_the_tap_when_it_was_answered() {
-        let tap = Tap::new();
-        let _receiver = tap.open();
+    async fn an_undelivered_g_pdu_is_in_the_capture_when_it_was_answered() {
+        let capture = Capture::new();
+        let _receiver = capture.open();
         let sent = Some(Reply::Sent {
             octets: vec![0x32],
             to: "192.0.2.1:2152".parse().unwrap(),
         });
-        tap.give_undelivered(&sent, || datagram(&[1]));
-        tap.give_undelivered(&Some(Reply::Suppressed), || datagram(&[2]));
-        tap.give_undelivered(&Some(Reply::Failed), || datagram(&[3]));
-        assert_eq!(tap.stats().undelivered_g_pdus_left_out, 2);
+        capture.give_undelivered(&sent, || datagram(&[1]));
+        capture.give_undelivered(&Some(Reply::Suppressed), || datagram(&[2]));
+        capture.give_undelivered(&Some(Reply::Failed), || datagram(&[3]));
+        assert_eq!(capture.stats().undelivered_g_pdus_left_out, 2);
         // The burst, then no more than the rate
         for _ in 0..crate::datagram::REPLIES_PER_SECOND {
-            tap.give_undelivered(&None, || datagram(&[4]));
+            capture.give_undelivered(&None, || datagram(&[4]));
         }
-        assert_eq!(tap.stats().undelivered_g_pdus_left_out, 2);
+        assert_eq!(capture.stats().undelivered_g_pdus_left_out, 2);
         let more = (0..100_000)
             .position(|_| {
-                tap.give_undelivered(&None, || datagram(&[4]));
-                tap.stats().undelivered_g_pdus_left_out == 3
+                capture.give_undelivered(&None, || datagram(&[4]));
+                capture.stats().undelivered_g_pdus_left_out == 3
             })
             .expect("a G-PDU of TEID 0 left out past the rate");
-        assert!(more < 1000, "{more} G-PDUs of TEID 0 more in the tap");
+        assert!(more < 1000, "{more} G-PDUs of TEID 0 more in the capture");
     }
 }

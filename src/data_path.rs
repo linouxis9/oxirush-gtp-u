@@ -111,11 +111,11 @@ mod offload;
 
 use numbers::Numbers;
 
+use crate::capture::{Disposition, Reason};
 use crate::datagram::{Batch, reuse};
 use crate::endpoint::{Delivery, Left};
 use crate::path::lock;
 use crate::shortcut::{Shortcut, Target};
-use crate::tap::{Disposition, Reason};
 use crate::tun::{TunConfig, TunPort, Versions};
 use crate::{Endpoint, Packet};
 
@@ -1546,8 +1546,9 @@ impl Worker {
                     (received, attached) = (received + 1, Some(tun));
                     let (queue, vnet, uso, frames, start) = queue;
                     let teid = teid(datagram).unwrap_or_default();
-                    // The datagram as it came, where the tap has the tunnel.
-                    let tapped = delivery.taps(teid).then(|| datagram.to_vec());
+                    // The datagram as it came, where the capture has the
+                    // tunnel.
+                    let captured = delivery.captures(teid).then(|| datagram.to_vec());
                     let dropped = if !versions.carry(&datagram[start..]) {
                         add(&delivery.counters().other_family_drops, 1);
                         Some(Reason::OtherFamily)
@@ -1558,20 +1559,20 @@ impl Worker {
                         let packet = &datagram[start..];
                         if !vnet {
                             write(queue, packet, 1);
-                        } else if tapped.is_some() {
+                        } else if captured.is_some() {
                             self.coalescer.alone(queue, packet, &mut write);
                         } else {
                             self.coalescer.push(queue, packet, uso, &mut write);
                         }
                         None
                     };
-                    if let Some(tapped) = tapped {
+                    if let Some(captured) = captured {
                         let disposition = match dropped {
                             Some(reason) => Disposition::Discarded(reason),
                             None if !took.get() => Disposition::Discarded(Reason::TunWrite),
                             None => Disposition::Tunnel,
                         };
-                        delivery.give(teid, tapped, from, disposition);
+                        delivery.give(teid, captured, from, disposition);
                     }
                     continue;
                 }
@@ -2530,7 +2531,7 @@ mod tests {
                     .await
                     .unwrap();
                 let local = gnb.local_addr().unwrap();
-                let mut tap = gnb.tap();
+                let mut capture = gnb.capture();
                 let data_path = DataPath::new().unwrap();
                 assert!(data_path.threads() > 1);
                 data_path.add_endpoint(&gnb).unwrap();
@@ -2545,13 +2546,13 @@ mod tests {
                 let teid = gnb.install(1, 1, remote, None, Payload::Ip).unwrap();
                 for unknown in (1..=100).map(|index| teid ^ index) {
                     send(unknown);
-                    let tapped = tokio::time::timeout(3 * second, tap.recv()).await;
-                    let tapped = tapped.unwrap().unwrap();
+                    let captured = tokio::time::timeout(3 * second, capture.recv()).await;
+                    let captured = captured.unwrap().unwrap();
                     let reason = Disposition::Discarded(Reason::NoTunnel);
-                    assert_eq!(tapped.disposition, reason);
+                    assert_eq!(captured.disposition, reason);
                 }
                 assert_eq!(rounds(), 0);
-                drop(tap);
+                drop(capture);
 
                 // One thread answers late, but before `DRAIN` ends.
                 data_path.core.threads[0].send(Command::Pause(Duration::from_millis(50)));

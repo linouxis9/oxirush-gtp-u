@@ -98,8 +98,8 @@ struct Routes {
     tuns: HashMap<SessionKey, TunAttachment>,
     // The tunnels that have logged a drop because of a congestion mark.
     congested_not_ect: HashSet<SessionKey>,
-    // The tapped tunnels, with their drops at a full tap.
-    tapped: HashMap<SessionKey, u64>,
+    // The captured tunnels, with their drops at a full capture.
+    captured: HashMap<SessionKey, u64>,
     // By the tunnel of the TUN, also before the TUN exists.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     shortcuts: HashMap<SessionKey, Arc<Shortcut>>,
@@ -467,30 +467,30 @@ impl RouteTable {
     }
 
     // The choice stays when the tunnel is installed again.
-    pub(super) fn tap_tunnel(&self, key: SessionKey, on: bool) -> io::Result<()> {
+    pub(super) fn capture_tunnel(&self, key: SessionKey, on: bool) -> io::Result<()> {
         let mut routes = lock(&self.routes);
         if !routes.by_session.contains_key(&key) {
             return Err(no_tunnel(key));
         }
         if on {
-            routes.tapped.entry(key).or_insert(0);
+            routes.captured.entry(key).or_insert(0);
         } else {
-            routes.tapped.remove(&key);
+            routes.captured.remove(&key);
         }
         Ok(())
     }
 
-    // `None` if the tunnel is not tapped.
-    pub(super) fn tap_tunnel_drops(&self, key: SessionKey) -> Option<u64> {
-        lock(&self.routes).tapped.get(&key).copied()
+    // `None` if the tunnel is not captured.
+    pub(super) fn capture_tunnel_drops(&self, key: SessionKey) -> Option<u64> {
+        lock(&self.routes).captured.get(&key).copied()
     }
 
-    pub(super) fn tapped(&self, key: SessionKey) -> bool {
-        lock(&self.routes).tapped.contains_key(&key)
+    pub(super) fn captured(&self, key: SessionKey) -> bool {
+        lock(&self.routes).captured.contains_key(&key)
     }
 
-    pub(super) fn tap_drop(&self, key: SessionKey) {
-        if let Some(drops) = lock(&self.routes).tapped.get_mut(&key) {
+    pub(super) fn capture_drop(&self, key: SessionKey) {
+        if let Some(drops) = lock(&self.routes).captured.get_mut(&key) {
             *drops += 1;
         }
     }
@@ -538,7 +538,7 @@ impl RouteTable {
         let (route, _tun) = {
             let mut routes = lock(&self.routes);
             routes.congested_not_ect.remove(&key);
-            routes.tapped.remove(&key);
+            routes.captured.remove(&key);
             #[cfg(all(target_os = "linux", feature = "tun"))]
             let teids = routes.teids(key);
             #[cfg(all(target_os = "linux", feature = "tun"))]
@@ -571,7 +571,7 @@ impl RouteTable {
             .collect();
         for key in &keys {
             routes.congested_not_ect.remove(key);
-            routes.tapped.remove(key);
+            routes.captured.remove(key);
             #[cfg(all(target_os = "linux", feature = "tun"))]
             routes.end_shortcut(*key);
         }

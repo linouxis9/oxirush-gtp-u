@@ -10,8 +10,8 @@ use std::io;
 use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::time::{Duration, SystemTime};
 
+use oxirush_gtp_u::capture::{Disposition, Reason};
 use oxirush_gtp_u::data_path::DataPath;
-use oxirush_gtp_u::tap::{Disposition, Reason};
 use oxirush_gtp_u::tun::{Addresses, Ipv6, Routing, TunConfig, TunPort};
 use oxirush_gtp_u::{Endpoint, MessageType, OwnedPacket, Packet, Payload, RemoteTunnel, ip};
 use tokio::net::UdpSocket;
@@ -279,23 +279,23 @@ async fn a_congested_packet_that_is_not_ecn_capable_is_dropped_and_counted() {
     }
 }
 
-/// A tap that asked for the tunnel has a copy of each of its G-PDUs, as it
+/// A capture that asked for the tunnel has a copy of each of its G-PDUs, as it
 /// was received, with what became of it, and the TUN has the packets.
 #[tokio::test]
 #[ignore = "needs root"]
-async fn a_tap_has_a_copy_of_each_g_pdu_of_the_tun() {
+async fn a_capture_has_a_copy_of_each_g_pdu_of_the_tun() {
     isolate();
     let (gnb, mut received, peer, teid) = attached().await;
     let tun = capture("oxu1");
-    let mut tap = gnb.tap();
-    gnb.tap_tunnel(1, 1, true).unwrap();
-    let next = async |tap: &mut Receiver<_>| -> oxirush_gtp_u::tap::TappedDatagram<_> {
-        timeout(3 * SECOND, tap.recv()).await.unwrap().unwrap()
+    let mut capture = gnb.capture();
+    gnb.capture_tunnel(1, 1, true).unwrap();
+    let next = async |capture: &mut Receiver<_>| -> oxirush_gtp_u::capture::CapturedDatagram<_> {
+        timeout(3 * SECOND, capture.recv()).await.unwrap().unwrap()
     };
     for (what, packet) in every_kind(teid) {
         captured(&tun);
         send(&peer, &gnb, &packet).await;
-        let copy = next(&mut tap).await;
+        let copy = next(&mut capture).await;
         assert_eq!(copy.octets, packet.encode().unwrap(), "{what}");
         assert_eq!(copy.disposition, Disposition::Tunnel, "{what}");
         assert_eq!(copy.from, peer.local_addr().unwrap());
@@ -308,7 +308,7 @@ async fn a_tap_has_a_copy_of_each_g_pdu_of_the_tun() {
     downlink::mark_ce(&peer, true);
     for (what, carried, packet) in downlink::congested(teid) {
         send(&peer, &gnb, &packet).await;
-        let copy = next(&mut tap).await;
+        let copy = next(&mut capture).await;
         assert_eq!(copy.octets, packet.encode().unwrap(), "{what}");
         let expected = match carried {
             true => Disposition::Tunnel,
@@ -322,7 +322,7 @@ async fn a_tap_has_a_copy_of_each_g_pdu_of_the_tun() {
     let (_, packet) = &every_kind(teid)[0];
     send(&peer, &gnb, packet).await;
     let refused = Disposition::Discarded(Reason::TunWrite);
-    assert_eq!(next(&mut tap).await.disposition, refused);
+    assert_eq!(next(&mut capture).await.disposition, refused);
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(gnb.stats().tun_drops, 1);
     assert!(received.try_recv().is_err());
