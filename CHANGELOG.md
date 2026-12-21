@@ -312,7 +312,9 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   that the data path's threads can join it; an endpoint without a data
   path has none, and an address that a socket holds is still refused.
 - An endpoint reads the datagrams that wait on its socket 32 at a time, with
-  one `recvmmsg` on Linux, where it read one a system call.
+  one `recvmmsg` on Linux, where it read one a system call. After a read of
+  fewer it waits at once, without a system call that finds nothing. The
+  features `endpoint` and `tun` need tokio 1.39.
 - An endpoint's round trip is slower: from an endpoint to the test peer
   and back over loopback took 23.7 µs, where it took 18.0 µs with 0.3.0
   (the medians of the README's table). The endpoint asks Linux for the

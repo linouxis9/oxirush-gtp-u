@@ -123,11 +123,48 @@ mod linux {
         buffer: &mut [u8],
         received: &mut Vec<(usize, SocketAddr, u8)>,
     ) -> io::Result<()> {
-        socket
-            .async_io(Interest::READABLE, || {
-                read_now(socket.as_raw_fd(), buffer, received)
-            })
-            .await
+        once_readable(socket, || {
+            read_now(socket.as_raw_fd(), buffer, received)?;
+            Ok(received.len())
+        })
+        .await
+    }
+
+    /// `read` once the socket is readable, which returns how many datagrams
+    /// it took.
+    ///
+    /// One that took fewer than `DATAGRAMS` has emptied the socket: Linux has
+    /// no other reason to end `recvmmsg` early on a socket that is not
+    /// connected. tokio then learns that the socket is not readable, as from
+    /// a read that finds nothing, and the next read waits without such a
+    /// call. A datagram that comes meanwhile is not missed: tokio takes back
+    /// only the readiness that it had before the call.
+    pub(super) async fn once_readable(
+        socket: &UdpSocket,
+        mut read: impl FnMut() -> io::Result<usize>,
+    ) -> io::Result<()> {
+        // As a read of tokio's own does, so that a flood leaves the other
+        // tasks their turn.
+        tokio::task::consume_budget().await;
+        let mut count = 0;
+        loop {
+            socket.readable().await?;
+            let done = socket.try_io(Interest::READABLE, || {
+                count = read()?;
+                if count < DATAGRAMS {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                Ok(())
+            });
+            match done {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if count > 0 {
+                        return Ok(());
+                    }
+                }
+                done => return done,
+            }
+        }
     }
 
     /// `recvmmsg` into the rooms of `buffer` what descriptor `fd` has now:
@@ -241,13 +278,42 @@ mod tests {
                 peer.send_to(&[index as u8], to).await.unwrap();
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let readable = || socket.try_io(tokio::io::Interest::READABLE, || Ok(()));
             assert_eq!(batch.read(&socket).await.unwrap(), DATAGRAMS);
+            assert!(readable().is_ok(), "the socket has more");
             let first: Vec<u8> = batch
                 .datagrams()
                 .map(|(datagram, _, _)| datagram[0])
                 .collect();
             assert_eq!(first, (0..DATAGRAMS as u8).collect::<Vec<_>>());
             assert_eq!(batch.read(&socket).await.unwrap(), 3);
+            // The next read waits, without a system call that finds nothing.
+            assert!(readable().is_err(), "the read emptied the socket");
         }
+    }
+
+    /// A datagram that comes after a read has emptied the socket, before
+    /// tokio learns that, is read next.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_datagram_that_comes_as_a_read_ends_is_read_next() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let to = socket.local_addr().unwrap();
+        let mut datagram = [0; 1];
+        peer.send_to(&[1], to).unwrap();
+        let read = linux::once_readable(&socket, || {
+            let (size, _) = socket.try_recv_from(&mut datagram)?;
+            peer.send_to(&[2], to).unwrap();
+            // The runtime's other thread learns that the socket is readable.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            Ok(size)
+        });
+        read.await.unwrap();
+        assert_eq!(datagram, [1]);
+        let mut batch = Batch::new();
+        let next = tokio::time::timeout(std::time::Duration::from_secs(5), batch.read(&socket));
+        assert_eq!(next.await.expect("the datagram is read").unwrap(), 1);
+        assert_eq!(batch.datagrams().next().unwrap().0, [2]);
     }
 }
