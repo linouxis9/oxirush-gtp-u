@@ -399,14 +399,7 @@ impl Coalescer {
         write: &mut impl FnMut(RawFd, &[u8], u64),
     ) {
         let Some(read) = read(queue, packet, udp) else {
-            // What another flow of the queue joined may come before it.
-            self.flush_queue(queue, write);
-            let mut alone = self.free.pop().unwrap_or_default();
-            alone.clear();
-            alone.resize(VNET, 0);
-            alone.extend_from_slice(packet);
-            write(queue, &alone, 1);
-            self.free.push(alone);
+            self.alone(queue, packet, write);
             return;
         };
         if let Some(index) = self.open.iter().position(|open| open.flow == read.flow) {
@@ -437,6 +430,23 @@ impl Coalescer {
             next: read.sequence.wrapping_add(payload as u32),
             closed: push,
         });
+    }
+
+    /// Write `packet` to `queue` at once and alone, after what the coalescer
+    /// holds for the queue.
+    pub(super) fn alone(
+        &mut self,
+        queue: RawFd,
+        packet: &[u8],
+        write: &mut impl FnMut(RawFd, &[u8], u64),
+    ) {
+        self.flush_queue(queue, write);
+        let mut alone = self.free.pop().unwrap_or_default();
+        alone.clear();
+        alone.resize(VNET, 0);
+        alone.extend_from_slice(packet);
+        write(queue, &alone, 1);
+        self.free.push(alone);
     }
 
     fn flush_queue(&mut self, queue: RawFd, write: &mut impl FnMut(RawFd, &[u8], u64)) {

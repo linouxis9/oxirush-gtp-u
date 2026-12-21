@@ -2,8 +2,8 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::net::UdpSocket;
@@ -102,7 +102,7 @@ pub(crate) fn receive_options(socket: &impl std::os::fd::AsRawFd, ipv6: bool) ->
 pub(crate) struct DatagramSocket {
     socket: UdpSocket,
     ipv6: bool,
-    counters: Counters,
+    counters: Arc<Counters>,
     replies: Replies,
 }
 
@@ -188,7 +188,7 @@ impl DatagramSocket {
         Ok(Self {
             socket,
             ipv6,
-            counters: Counters::default(),
+            counters: Arc::default(),
             replies: Replies::new(),
         })
     }
@@ -202,7 +202,7 @@ impl DatagramSocket {
         reuse::set_int(&self.socket, libc::SOL_SOCKET, libc::SO_REUSEPORT, value)
     }
 
-    pub(crate) fn counters(&self) -> &Counters {
+    pub(crate) fn counters(&self) -> &Arc<Counters> {
         &self.counters
     }
 

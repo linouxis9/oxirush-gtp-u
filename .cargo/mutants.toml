@@ -14,20 +14,21 @@
 # without it and pass.
 all_features = true
 
-# The TUN device, its routes, netlink and the loader of the eBPF fast path: the tests
-# that see what they do run as root, in network namespaces, which `cargo test` does
-# not. The job `privileged` of .github/workflows/mutants.yml runs these mutants with
-# them, as .cargo/mutants-privileged.toml says.
-exclude_globs = ["src/tun.rs", "src/tun/*.rs", "src/netlink.rs", "src/ebpf.rs"]
+# The TUN device, its routes, the threads that carry it, netlink and the loader of
+# the eBPF fast path: the tests that see what they do run as root, in network
+# namespaces, which `cargo test` does not. The job `privileged` of
+# .github/workflows/mutants.yml runs these mutants with them, as
+# .cargo/mutants-privileged.toml says.
+exclude_globs = ["src/tun.rs", "src/tun/*.rs", "src/data_path.rs", "src/netlink.rs", "src/ebpf.rs"]
 
 exclude_re = [
     # The code of TUNs in the files that the shards mutate: the job `privileged`
     # runs these mutants, as root, by the same regexes in
     # .cargo/mutants-privileged.toml. (What the UPF does without a TUN is built
     # without the feature `tun`: the job `without-tun` runs it.)
-    'src/endpoint\.rs:.*(: replace (Endpoint::attach_tun|forward_tun) | in (Endpoint::attach_tun|forward_tun)$)',
+    'src/endpoint\.rs:.*(: replace (Endpoint::(attach_tun|attach|join)|Delivery::[a-z_]+|leave|watch_threads|say_congested_not_ect) | in (Endpoint::(attach_tun|attach|join)|Delivery::[a-z_]+|leave|watch_threads|say_congested_not_ect)$)',
     'src/endpoint\.rs:.*: (replace match guard !packet\.payload\.is_empty\(\) with (true|false)|delete !) in receive$',
-    'src/endpoint/routes\.rs:.*(TunAttachment>::drop|RouteTable::(close_tuns|tun_slot|attach_tun|tun) |Routes::tun_slot)',
+    'src/endpoint/routes\.rs:.*(TunAttachment>::drop|RouteTable::(close_tuns|close_devices|tun_slot|attach_tun|tun) |Routes::(tun_slot|tell|uplink|downlink_tun|teids|take_device))',
     'src/upf_sim\.rs:.*(TunAttachment>::drop|Sessions::tun |UpfSimulator::attach_tun|: replace (tun_slot|forward_tun_downlink) | in (write_to_tun|forward_tun_downlink|tun_slot)$|replace write_to_tun -> bool with false$)',
 
     # Mutants that no test can tell from the code, each with why.

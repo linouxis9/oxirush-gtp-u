@@ -39,6 +39,69 @@ pub(crate) fn member(address: SocketAddr) -> io::Result<OwnedFd> {
     Ok(socket)
 }
 
+/// The network namespace of `socket`. It needs `CAP_NET_ADMIN` there.
+fn namespace(socket: &impl AsRawFd) -> io::Result<std::fs::File> {
+    // SAFETY: a call without an argument, whose descriptor is checked.
+    let fd = unsafe { libc::ioctl(socket.as_raw_fd(), libc::SIOCGSKNS as _) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a new descriptor, which nothing else owns.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+/// Run `make` in the network namespace of `socket`: on this thread where it
+/// is in that namespace, else on a thread that enters it, for which the
+/// process needs `CAP_SYS_ADMIN`.
+pub(crate) fn beside<T: Send>(
+    socket: &(impl AsRawFd + Sync),
+    make: impl FnOnce() -> io::Result<T> + Send,
+) -> io::Result<T> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: a call that makes a descriptor, which is checked.
+    let here = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if here < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a new descriptor, which nothing else owns.
+    let here = unsafe { OwnedFd::from_raw_fd(here) };
+    // Without CAP_NET_ADMIN, the thread's namespace is not known. Such a
+    // process makes no TUN, in this namespace or another.
+    let Ok(here) = namespace(&here) else {
+        return make();
+    };
+    let home = namespace(socket).map_err(|error| {
+        let what = format!("find the network namespace of the endpoint: {error}");
+        io::Error::new(error.kind(), what)
+    })?;
+    let id = |namespace: &std::fs::File| {
+        (namespace.metadata()).map(|metadata| (metadata.dev(), metadata.ino()))
+    };
+    if id(&here)? == id(&home)? {
+        return make();
+    }
+    let entered = move || {
+        // SAFETY: a descriptor of a network namespace, for this thread
+        // alone.
+        if unsafe { libc::setns(home.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+            let error = io::Error::last_os_error();
+            return Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "enter the network namespace that the endpoint was bound in: {error} (it \
+                     needs CAP_SYS_ADMIN, or the first attach_tun in that namespace)"
+                ),
+            ));
+        }
+        make()
+    };
+    std::thread::scope(|scope| scope.spawn(entered).join()).unwrap_or_else(|_| {
+        Err(io::Error::other(
+            "the thread that enters a namespace failed",
+        ))
+    })
+}
+
 pub(crate) fn set_int(
     socket: &impl AsRawFd,
     level: libc::c_int,

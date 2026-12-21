@@ -12,14 +12,15 @@
 all_features = true
 
 examine_re = [
-    # The TUN device, its routes, netlink and the loader of the eBPF fast path.
-    '^src/(tun|netlink|ebpf)\.rs:',
+    # The TUN device, its routes, the threads that carry it, netlink and the loader of
+    # the eBPF fast path.
+    '^src/(tun|data_path|netlink|ebpf)\.rs:',
     '^src/tun/[a-z_]+\.rs:',
     # The code of TUNs in the files that the shards mutate: the regexes by which
     # .cargo/mutants.toml leaves them out.
-    'src/endpoint\.rs:.*(: replace (Endpoint::attach_tun|forward_tun) | in (Endpoint::attach_tun|forward_tun)$)',
+    'src/endpoint\.rs:.*(: replace (Endpoint::(attach_tun|attach|join)|Delivery::[a-z_]+|leave|watch_threads|say_congested_not_ect) | in (Endpoint::(attach_tun|attach|join)|Delivery::[a-z_]+|leave|watch_threads|say_congested_not_ect)$)',
     'src/endpoint\.rs:.*: (replace match guard !packet\.payload\.is_empty\(\) with (true|false)|delete !) in receive$',
-    'src/endpoint/routes\.rs:.*(TunAttachment>::drop|RouteTable::(close_tuns|tun_slot|attach_tun|tun) |Routes::tun_slot)',
+    'src/endpoint/routes\.rs:.*(TunAttachment>::drop|RouteTable::(close_tuns|close_devices|tun_slot|attach_tun|tun) |Routes::(tun_slot|tell|uplink|downlink_tun|teids|take_device))',
     'src/upf_sim\.rs:.*(TunAttachment>::drop|Sessions::tun |UpfSimulator::attach_tun|: replace (tun_slot|forward_tun_downlink) | in (write_to_tun|forward_tun_downlink|tun_slot)$|replace write_to_tun -> bool with false$)',
 ]
 

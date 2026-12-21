@@ -286,9 +286,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Give a tunnel a TUN, and carry it in the kernel
 
-With the `tun` feature a tunnel gets a TUN, whose packets the endpoint carries, or the
-threads of a `DataPath`. With `ebpf`, the programs of a `FastPath` carry them in the
-kernel, and leave the endpoint what they cannot carry.
+With the `tun` feature a tunnel gets a TUN. Threads carry its packets, up to eight per
+process. With `ebpf`, the programs of a `FastPath` carry them in the kernel, and the
+threads carry the rest.
 
 ```rust,no_run
 #[tokio::main(flavor = "current_thread")]

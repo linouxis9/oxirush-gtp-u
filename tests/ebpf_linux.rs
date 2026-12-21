@@ -1356,11 +1356,19 @@ async fn a_tcp_stream_crosses_a_jumbo_n3(fast: bool) {
         if outer[9] != 17 || outer[22..24] != [0x08, 0x68] {
             continue;
         }
-        let packet = Packet::decode(&outer[28..total]).unwrap();
-        let inner = &packet.payload;
-        let length = usize::from(u16::from_be_bytes([inner[2], inner[3]]));
-        assert_eq!(length, inner.len(), "a G-PDU without its whole packet");
-        (g_pdus, largest) = (g_pdus + 1, largest.max(total));
+        // The threads send several G-PDUs at once, which the veth does not
+        // cut (UDP_SEGMENT).
+        let mut datagrams = &outer[28..total];
+        while !datagrams.is_empty() {
+            let size = 8 + usize::from(u16::from_be_bytes([datagrams[2], datagrams[3]]));
+            let (datagram, rest) = datagrams.split_at(size);
+            datagrams = rest;
+            let packet = Packet::decode(datagram).unwrap();
+            let inner = &packet.payload;
+            let length = usize::from(u16::from_be_bytes([inner[2], inner[3]]));
+            assert_eq!(length, inner.len(), "a G-PDU without its whole packet");
+            (g_pdus, largest) = (g_pdus + 1, largest.max(28 + size));
+        }
     }
     assert!(g_pdus > 200, "{g_pdus} G-PDUs");
     assert_eq!(largest, 9000);
@@ -3341,8 +3349,10 @@ async fn what_the_programs_leave_to_the_endpoint_s_tun_goes_by_its_short_cut() {
 }
 
 /// A packet that left the TUN for the stage while the TUN's short-cut ended
-/// goes to the reader that the endpoint attached, which sends it as the
+/// goes to the threads that carry the endpoint's TUN, which send it as the
 /// short-cut does: here every packet in the second tunnel, of QoS flow 5.
+/// No packet is lost, however often the tunnel goes on and off the fast
+/// path.
 #[tokio::test]
 #[ignore = "needs root"]
 async fn a_packet_whose_short_cut_ends_on_its_way_goes_by_the_endpoint_s_short_cut() {
@@ -3398,12 +3408,14 @@ async fn a_packet_whose_short_cut_ends_on_its_way_goes_by_the_endpoint_s_short_c
             application.send_to(&[5; 64], server).await.unwrap();
             sent += 1;
         }
-        tokio::task::yield_now().await;
-        read(&mut tunnels);
+        // Each burst arrives whole: more at once would fill the TUN's queue.
+        let deadline = std::time::Instant::now() + SECOND;
+        while tunnels.values().sum::<u64>() < sent && std::time::Instant::now() < deadline {
+            read(&mut tunnels);
+        }
+        assert_eq!(tunnels.values().sum::<u64>(), sent, "{tunnels:?}");
     }
     toggling.join().unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    read(&mut tunnels);
     assert_eq!(fast_path.stats().uplink_drops, 0);
     assert_eq!(
         tunnels.into_iter().collect::<Vec<_>>(),
@@ -3558,4 +3570,115 @@ async fn what_the_programs_leave_to_the_endpoint_s_tap_goes_by_its_short_cut() {
         frame[12..20],
         [0x81, 0x00, 0x00, 100, 0x81, 0x00, 0x00, 200]
     );
+}
+
+/// A UE's UDP datagrams over IPv4 and IPv6, alone and as one message of
+/// UDP_SEGMENT, leave on N3 whole, each with its checksum complete: from a
+/// TUN of the program and from one of `attach_tun`, which has Linux leave
+/// the checksum and the cuts to its reader.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn a_ues_udp_datagrams_leave_with_their_checksums_complete() {
+    isolate();
+    let config = |name: &str| {
+        let routing = Routing::UePolicy {
+            addresses: Addresses::ipv4v6(UE, Ipv6::Address(UE6)),
+            table: 29100,
+            priority: 15100,
+        };
+        TunConfig::new(name, routing)
+    };
+    {
+        let fast_path = FastPath::load().unwrap();
+        let (_gnb, peer, _port, _teid) =
+            short_cut_tunnel_with(&fast_path, 0x7302, |_| config("oxu1")).await;
+        udp_leaves_with_its_checksums(&fast_path, &peer).await;
+    }
+    isolate();
+    let fast_path = FastPath::load().unwrap();
+    let (gnb, _received) = Endpoint::bind("127.0.0.1:2152".parse().unwrap())
+        .await
+        .unwrap();
+    let peer = UdpSocket::bind("127.0.0.9:2152").await.unwrap();
+    let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x7302);
+    gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
+    let index = gnb.attach_tun(1, 1, config("oxu2")).unwrap();
+    add_tun(&fast_path, index);
+    shortcut(&fast_path, &gnb, (1, 1), remote, Some(9), index).unwrap();
+    udp_leaves_with_its_checksums(&fast_path, &peer).await;
+}
+
+async fn udp_leaves_with_its_checksums(fast_path: &FastPath, peer: &UdpSocket) {
+    let mut packets = 0;
+    let mut datagram = [0; 65536];
+    for (from, server) in [
+        (
+            SocketAddr::from((UE, 0)),
+            SocketAddr::from((Ipv4Addr::new(203, 0, 113, 9), 9)),
+        ),
+        (
+            SocketAddr::from((UE6, 0)),
+            "[2001:db8:113::9]:9".parse().unwrap(),
+        ),
+    ] {
+        for (segment, length) in [
+            (0, 1),
+            (0, 64),
+            (0, 777),
+            (0, 1400),
+            (0, 1401),
+            (100, 1050),
+            (1400, 14000),
+            (1399, 13991),
+        ] {
+            let application = UdpSocket::bind(from).await.unwrap();
+            let segment: libc::c_int = segment;
+            // SAFETY: an int and its length.
+            let status = unsafe {
+                libc::setsockopt(
+                    std::os::fd::AsRawFd::as_raw_fd(&application),
+                    libc::SOL_UDP,
+                    libc::UDP_SEGMENT,
+                    (&raw const segment).cast(),
+                    size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            assert_eq!(status, 0, "{}", io::Error::last_os_error());
+            let payload: Vec<u8> = (0..length as u32)
+                .map(|octet| (octet.wrapping_mul(2654435761) >> 24) as u8)
+                .collect();
+            application.send_to(&payload, server).await.unwrap();
+            let size = if segment == 0 {
+                length
+            } else {
+                segment as usize
+            };
+            for (index, expected) in payload.chunks(size).enumerate() {
+                let what = format!("{server}, {length} octets by {segment}, G-PDU {index}");
+                let received = timeout(SECOND, peer.recv(&mut datagram))
+                    .await
+                    .unwrap_or_else(|_| panic!("{what} did not come"))
+                    .unwrap();
+                packets += 1;
+                let inner = &datagram[16..received];
+                let (addresses, udp) = if from.is_ipv4() {
+                    assert_eq!(internet_checksum(&inner[..20]), 0, "{what}: IPv4 checksum");
+                    (&inner[12..20], &inner[20..])
+                } else {
+                    (&inner[8..40], &inner[40..])
+                };
+                assert_eq!(
+                    usize::from(u16::from_be_bytes([udp[4], udp[5]])),
+                    udp.len(),
+                    "{what}"
+                );
+                assert_ne!(udp[6..8], [0, 0], "{what}: no checksum");
+                assert_eq!(&udp[8..], expected, "{what}");
+                let pseudo = [addresses, &[0, 17], &(udp.len() as u16).to_be_bytes(), udp].concat();
+                assert_eq!(internet_checksum(&pseudo), 0, "{what}: UDP checksum");
+            }
+        }
+    }
+    let stats = fast_path.stats();
+    assert_eq!(stats.uplink_packets, packets);
 }

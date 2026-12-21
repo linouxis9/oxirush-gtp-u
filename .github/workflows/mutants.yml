@@ -89,7 +89,8 @@ jobs:
             --shard ${{ matrix.shard }}/2 --sharding round-robin \
             -- --lib --bins --test codec_properties --test endpoint --test paths \
             --test peer_limits --test upf_sim --test tun_linux --test tun_cleanup \
-            --test tun_ipv6 --test ebpf_linux \
+            --test tun_ipv6 --test data_path_linux --test attach_tun_linux \
+            --test attach_tun_process_linux --test ebpf_linux \
             -- --include-ignored ${{ steps.vrf.outputs.skip }} || [ $? -eq 3 ]
           test ! -s mutants.out/missed.txt
         env:

@@ -120,7 +120,7 @@ jobs:
             echo "lib=$(skip tun::vrf::tests::an_index_or_a_name_that_another_device_has \
               tun::vrf::tests::one_session_of_ipv6_needs_no_routes_by_source)" >> "$GITHUB_OUTPUT"
           fi
-      - run: cargo test --locked --features tun --test tun_linux --test tun_cleanup --test tun_ipv6 --test data_path_linux -- --ignored ${{ steps.vrf.outputs.tun }}
+      - run: cargo test --locked --features tun --test tun_linux --test tun_cleanup --test tun_ipv6 --test data_path_linux --test attach_tun_linux --test attach_tun_process_linux -- --ignored ${{ steps.vrf.outputs.tun }}
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
       # The fast path loads eBPF programs.

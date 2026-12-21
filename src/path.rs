@@ -81,13 +81,18 @@ pub(crate) fn reply(
     }
 }
 
+/// Whether `packet` has an extension header that the receiver must
+/// understand but does not.
+pub(crate) fn not_understood(packet: &Packet<'_>) -> bool {
+    packet.extension_headers.iter().any(|header| {
+        matches!(header, ExtensionHeader::Other { .. }) && header.comprehension_required()
+    })
+}
+
 /// What `packet` from `from` draws, with `port` the port that a
 /// Notification goes to.
 fn classify(packet: &Packet<'_>, from: SocketAddr, port: u16) -> PathAction {
-    let unsupported = packet.extension_headers.iter().any(|header| {
-        matches!(header, ExtensionHeader::Other { .. }) && header.comprehension_required()
-    });
-    if unsupported {
+    if not_understood(packet) {
         let reason = Reason::ExtensionHeader;
         if matches!(
             packet.message_type,

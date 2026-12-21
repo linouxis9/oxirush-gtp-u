@@ -750,6 +750,7 @@ fn a_short_cut_beyond_the_programs_limits_is_unsupported() {
 #[test]
 #[ignore = "needs root"]
 fn a_tun_whose_short_cut_finds_no_state_left_goes_to_its_reader_which_classes() {
+    let _one = lock(&crate::data_path::SHARED);
     crate::bounded(|| {
         isolate();
         Netlink::new().unwrap().set_up(1).unwrap();

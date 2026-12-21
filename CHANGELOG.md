@@ -6,6 +6,8 @@ All notable changes to `oxirush-gtp-u` are recorded here.
 
 ### Added
 
+- `ReceiveStats::tun_drops` counts the packets lost between a tunnel and its
+  TUN.
 - `Packet::encode_header`: the header of a message written in front of its
   payload, where the payload lies, from a message built once for a tunnel:
   the payload is neither read nor copied. `Error::NoRoom` is a room in
@@ -274,6 +276,11 @@ All notable changes to `oxirush-gtp-u` are recorded here.
 
 ### Changed
 
+- `Endpoint::attach_tun` carries its TUNs with threads, up to eight per
+  process, instead of the endpoint's task. The endpoint's address then has
+  `SO_REUSEPORT`, and a TUN uses one file descriptor per thread. A UDP flow
+  that mixes whole and fragmented datagrams can be reordered.
+- `Endpoint::shutdown` returns once the threads closed their sockets.
 - `Endpoint::install` and `install_with_teid` take the tunnel's `Payload`
   last. A data path spreads the downlink of a tunnel of IP alone over its
   threads.
@@ -464,6 +471,7 @@ All notable changes to `oxirush-gtp-u` are recorded here.
 | `Some(Box::new(UnknownNewIes { .. }))` | `Some(UnknownNewIes { .. })` |
 | `endpoint.install(ran_id, session_id, remote, qfi)` | `endpoint.install(ran_id, session_id, remote, qfi, Payload::Ip)`, or the session's other `Payload` |
 | `endpoint.install_with_teid(ran_id, session_id, teid, remote, qfi)` | `endpoint.install_with_teid(ran_id, session_id, teid, remote, qfi, Payload::Ip)` |
+| `endpoint.attach_tun(..)`, without threads | a `TunPort`, `Endpoint::send` and the receiver of `Endpoint::bind` |
 | `fast_path.shortcut(tun, local, teid, remote, qfi)` | `fast_path.shortcut(tun, &Shortcut::one(local.into(), teid, remote, qfi))` |
 
 ## 0.3.1 - 2026-12-05
