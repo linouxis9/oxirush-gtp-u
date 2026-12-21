@@ -4076,6 +4076,34 @@ mod tests {
         });
     }
 
+    // The program drops the data path whose thread failed, and adds the endpoint
+    // to another one.
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN"]
+    fn an_endpoint_with_a_tun_joins_the_next_data_path_after_a_fault() {
+        let _one = lock(&SHARED);
+        crate::bounded(|| {
+            namespace("link set lo up");
+            runtime().block_on(async {
+                let remote = RemoteTunnel::new("127.0.0.9:2152".parse().unwrap(), 0x3001);
+                let address = "127.0.0.1:0".parse().unwrap();
+                let (gnb, _received) = Endpoint::bind(address).await.unwrap();
+                gnb.install(1, 1, remote, None, Payload::Ip).unwrap();
+                let first = DataPath::new().unwrap();
+                first.add_endpoint(&gnb).unwrap();
+                gnb.attach_tun(1, 1, ue_tun(1)).unwrap();
+                first.core.threads[0].send(Command::Fail);
+                while has_tun(1) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                drop(first);
+                let next = DataPath::new().unwrap();
+                next.add_endpoint(&gnb).unwrap();
+                gnb.attach_tun(1, 1, ue_tun(1)).unwrap();
+            });
+        });
+    }
+
     // The failed thread still closes its TUNs, and the next `attach_tun` works.
     #[test]
     #[ignore = "needs CAP_NET_ADMIN"]

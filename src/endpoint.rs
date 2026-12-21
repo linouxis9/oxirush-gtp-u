@@ -1528,10 +1528,18 @@ async fn watch_threads(
 ) {
     fault.notified().await;
     error!("closing the TUNs of an endpoint: a thread that carried them ended");
-    routes.close_devices();
-    // The next TUN starts new threads, except in a data path of the program.
-    let program = (lock(&joined).as_ref()).is_some_and(|joined| joined.program);
-    if !program {
+    let (program, held) = match lock(&joined).as_mut() {
+        Some(joined) => (joined.program, joined.held.take()),
+        None => (false, None),
+    };
+    if program {
+        // The data path of the program keeps the threads. Once the program drops
+        // it, the endpoint can join another one.
+        drop(held);
+        routes.close_devices();
+    } else {
+        // The next TUN starts new threads.
+        routes.close_devices();
         leave(&joined, &socket);
     }
 }
