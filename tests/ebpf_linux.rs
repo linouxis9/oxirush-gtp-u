@@ -17,10 +17,11 @@ use std::time::Duration;
 use aya::programs::{SchedClassifier, TcAttachType};
 use oxirush_gtp_u::ebpf::{BoundSockets, FastPath};
 use oxirush_gtp_u::filter::{Direction, FilterList, PacketFilter};
+use oxirush_gtp_u::icmp::{self, Icmpv6, Icmpv6Message, PrefixInformation, RouterAdvertisement};
 use oxirush_gtp_u::shortcut::{Shortcut, Target, Tunnel};
 use oxirush_gtp_u::tun::{Addresses, Ipv6, Routing, TunConfig, TunPort, Vrf};
 use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
-use oxirush_gtp_u::{Endpoint, Packet, Payload, RemoteTunnel, ip};
+use oxirush_gtp_u::{Endpoint, MessageType, Packet, Payload, RemoteTunnel, ip};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, UdpSocket};
 use tokio::process::Command;
@@ -31,7 +32,7 @@ mod packet_socket;
 #[path = "../src/ebpf/tests/rights.rs"]
 mod rights;
 mod versions;
-use downlink::{N6, SERVER6, UE, UE6, checksummed, fragments, ipv6, udp6};
+use downlink::{N6, SERVER6, UE, UE6, checksummed, fragments, fragments4, ipv6, udp6};
 use packet_socket::{capture, captured, inject_as};
 use rights::with_rights;
 
@@ -3726,6 +3727,177 @@ async fn what_the_programs_leave_to_the_endpoint_s_tun_goes_by_its_short_cut() {
     );
     let stats = fast_path.stats();
     assert_eq!((stats.uplink_packets, stats.uplink_drops), (carried, 0));
+}
+
+/// A TUN of one tunnel needs a short-cut of the fast path alone. The endpoint
+/// carries what the programs leave: Echo Replies of `ping`, G-PDUs in
+/// fragments, router messages and End Markers. Uplink packets have the TEID and
+/// the QFI of the tunnel, also after an `install` with another peer.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn a_tun_of_one_tunnel_needs_no_short_cut_of_the_endpoint() {
+    isolate();
+    let fast_path = FastPath::load().unwrap();
+    let (gnb, mut received) = Endpoint::bind("127.0.0.1:2152".parse().unwrap())
+        .await
+        .unwrap();
+    let local = gnb.local_addr().unwrap();
+    let (kept, mut uplinks) = tokio::sync::mpsc::unbounded_channel();
+    // Each peer answers pings and Router Solicitations.
+    let mut peers = Vec::new();
+    for address in ["127.0.0.8:2152", UPF_2] {
+        let peer = Arc::new(UdpSocket::bind(address).await.unwrap());
+        peers.push(peer.clone());
+        let kept = kept.clone();
+        tokio::spawn(async move {
+            let mut datagram = vec![0; 65535];
+            let mut reassembly = ip::Reassembly::default();
+            loop {
+                let (size, from) = peer.recv_from(&mut datagram).await.unwrap();
+                let packet = Packet::decode(&datagram[..size]).unwrap().into_owned();
+                let whole = reassembly.push(&packet.payload, std::time::Instant::now());
+                if let Some(answer) = whole.and_then(|packet| answer(&packet)) {
+                    // Fragments of an ICMP message, which the programs leave.
+                    let answers = match answer.len() {
+                        ..=1500 => vec![answer],
+                        _ => fragments4(&answer, 1480).to_vec(),
+                    };
+                    for answer in answers {
+                        let downlink = Packet::downlink(DOWNLINK, 9, answer).encode().unwrap();
+                        peer.send_to(&downlink, from).await.unwrap();
+                    }
+                }
+                let _ = kept.send((peer.local_addr().unwrap(), packet));
+            }
+        });
+    }
+    let remote = |peer: usize, teid| RemoteTunnel::new(peers[peer].local_addr().unwrap(), teid);
+    let first = remote(0, 0x7001);
+    gnb.install_with_teid(1, 5, DOWNLINK, first, Some(9), Payload::Ip)
+        .unwrap();
+    let routing = Routing::UePolicy {
+        addresses: Addresses::ipv4v6(UE, Ipv6::InterfaceIdentifier(2)),
+        table: 29100,
+        priority: 15100,
+    };
+    let config = TunConfig::new("oxu1", routing).with_mtu(1500);
+    let tun = gnb.attach_tun(1, 5, config).unwrap();
+    add_tun(&fast_path, tun);
+    fast_path
+        .shortcut(tun, &Shortcut::one(local, DOWNLINK, first, Some(9)))
+        .unwrap();
+    decap_on("lo", 1);
+
+    // The address of the Router Advertisement.
+    let start = std::time::Instant::now();
+    loop {
+        let shown = std::process::Command::new("ip")
+            .args(["-6", "address", "show", "dev", "oxu1"])
+            .output()
+            .unwrap();
+        if String::from_utf8_lossy(&shown.stdout).contains(&UE6.to_string()) {
+            break;
+        }
+        assert!(start.elapsed() < 2 * SECOND, "no Router Advertisement");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (ue, n6) = (UE.to_string(), N6.to_string());
+    let (ue6, n6_6) = (UE6.to_string(), SERVER6.ip().to_string());
+    let expect = |uplinks: &mut tokio::sync::mpsc::UnboundedReceiver<(SocketAddr, _)>,
+                  remote: RemoteTunnel,
+                  qfi: u8| {
+        let mut count = 0;
+        while let Ok((peer, packet)) = uplinks.try_recv() {
+            let packet: oxirush_gtp_u::OwnedPacket = packet;
+            assert_eq!(
+                (peer, packet.teid, packet.qfi()),
+                (remote.address, remote.teid, Some(qfi))
+            );
+            assert!(packet.pdu_session_container().is_some());
+            count += 1;
+        }
+        assert!(count > 0, "no uplink");
+    };
+    ping(&["-I", &ue, &n6]).await;
+    ping(&["-6", "-I", &ue6, &n6_6]).await;
+    expect(&mut uplinks, first, 9);
+
+    // Packets that the programs leave in both directions: they no longer fit
+    // N3, so Linux also sends the G-PDUs in fragments.
+    ip(&["link", "set", "lo", "mtu", "1400"]);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let oversized = fast_path.stats().uplink_oversized;
+    ping(&["-s", "1400", "-I", &ue, &n6]).await;
+    assert_eq!(fast_path.stats().uplink_oversized, oversized + 1);
+    expect(&mut uplinks, first, 9);
+    // The packets of the UE in fragments: a `ping` that is longer than the TUN.
+    ping(&["-s", "3000", "-I", &ue, &n6]).await;
+    expect(&mut uplinks, first, 9);
+    ip(&["link", "set", "lo", "mtu", "65536"]);
+    // The fragments of a UDP datagram.
+    let application = UdpSocket::bind((UE, 4000)).await.unwrap();
+    let long = [7; 2400];
+    let datagram = ip::udp(SocketAddrV4::new(N6, 9), SocketAddrV4::new(UE, 4000), &long);
+    for fragment in fragments4(&datagram.unwrap(), 1200) {
+        let downlink = Packet::downlink(DOWNLINK, 9, fragment).encode().unwrap();
+        peers[0].send_to(&downlink, local).await.unwrap();
+    }
+    let mut buffer = vec![0; 4096];
+    let size = timeout(SECOND, application.recv(&mut buffer))
+        .await
+        .expect("the fragments did not reach the UE")
+        .unwrap();
+    assert_eq!(&buffer[..size], &long[..]);
+
+    // Only an End Marker reaches the receiver.
+    let marker = Packet::end_marker(DOWNLINK).encode().unwrap();
+    peers[0].send_to(&marker, local).await.unwrap();
+    let marker = timeout(SECOND, received.recv()).await.unwrap().unwrap();
+    assert_eq!(marker.packet.message_type, MessageType::END_MARKER);
+    assert_eq!((marker.ran_id, marker.session_id), (1, 5));
+    assert!(received.try_recv().is_err());
+
+    // Another peer and another QFI: the endpoint has them from `install`, the
+    // programs from the new short-cut.
+    let second = remote(1, 0x7002);
+    gnb.install(1, 5, second, Some(5), Payload::Ip).unwrap();
+    fast_path
+        .shortcut(tun, &Shortcut::one(local, DOWNLINK, second, Some(5)))
+        .unwrap();
+    while uplinks.try_recv().is_ok() {}
+    ping(&["-I", &ue, &n6]).await;
+    expect(&mut uplinks, second, 5);
+    ip(&["link", "set", "lo", "mtu", "1400"]);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let before = fast_path.stats().uplink_oversized;
+    ping(&["-s", "1400", "-I", &ue, &n6]).await;
+    expect(&mut uplinks, second, 5);
+    assert_eq!(fast_path.stats().uplink_oversized, before + 1);
+}
+
+/// The local TEID of the tunnel of
+/// `a_tun_of_one_tunnel_needs_no_short_cut_of_the_endpoint`.
+const DOWNLINK: u32 = 0x2001;
+const UPF_2: &str = "127.0.0.9:2152";
+
+/// What a UPF and its data network answer to an Echo Request or a Router
+/// Solicitation.
+fn answer(packet: &[u8]) -> Option<Vec<u8>> {
+    if let Some(reply) = icmp::reply_to(packet) {
+        return Some(reply);
+    }
+    let solicitation = Icmpv6::decode(packet).ok()?;
+    if !matches!(solicitation.message, Icmpv6Message::RouterSolicitation(_)) {
+        return None;
+    }
+    let mut advertisement = RouterAdvertisement::default();
+    advertisement.router_lifetime = 1800;
+    let prefix = Ipv6Addr::from(u128::from(UE6) >> 64 << 64);
+    (advertisement.prefixes).push(PrefixInformation::new(prefix, 64));
+    let router = "fe80::1".parse().unwrap();
+    Icmpv6::new(router, icmp::ALL_NODES, advertisement)
+        .encode()
+        .ok()
 }
 
 /// A packet that left the TUN for the stage while the TUN's short-cut ended
