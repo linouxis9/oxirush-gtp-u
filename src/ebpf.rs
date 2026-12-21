@@ -726,8 +726,8 @@ struct Stage {
 }
 
 impl Stage {
-    /// Create the stage, and give the index of its far end too. On an error
-    /// nothing of it is left.
+    // Creates the stage, and also returns the index of its far end. After an
+    // error, nothing of it stays.
     fn create(near: &str, far: &str) -> io::Result<(Self, u32)> {
         // Before the devices: once they are there, only their removal needs
         // Linux again.
@@ -761,7 +761,7 @@ impl Stage {
             while !self.netlink.sends(end)? {
                 if start.elapsed() > STAGE_WAIT {
                     tracing::warn!(
-                        "the stage of the fast path does not send after {STAGE_WAIT:?}: \
+                        "the veth pair of the fast path does not send after {STAGE_WAIT:?}: \
                          the first packets may be lost"
                     );
                     return Ok(());
