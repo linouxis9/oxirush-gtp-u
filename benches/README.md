@@ -107,56 +107,55 @@ of packets per second. Each figure is the median of three rounds, with the lowes
 and the highest. With a *, the sending programs were the limit: the path carries
 at least this rate.
 
-With a TUN for each UE:
+Userspace is `Endpoint::attach_tun`. With a TUN for each UE:
 
-| 1 tunnel | eBPF | `DataPath` | `Endpoint` | go-gtp |
-|---|---|---|---|---|
-| Uplink, 64 octets | 1.83 (1.80 to 2.00)* | 0.70 (0.60 to 0.94) | 0.15 (0.09 to 0.17) | 0.07 (0.07 to 0.08) |
-| Uplink, 512 octets | 1.79 (1.71 to 1.96)* | 0.59 (0.54 to 0.63) | 0.16 (0.09 to 0.17) | 0.06 (0.06 to 0.07) |
-| Uplink, 1,400 octets | 1.61 (1.48 to 1.66)* | 0.67 (0.53 to 0.72) | 0.12 (0.12 to 0.15) | 0.06 (0.05 to 0.06) |
-| Downlink, 64 octets | 1.09 (0.63 to 1.28) | 0.37 (0.28 to 0.38) | 0.18 (0.16 to 0.20) | 0.14 (0.13 to 0.14) |
-| Downlink, 512 octets | 1.07 (1.05 to 1.37) | 0.31 (0.29 to 0.34) | 0.17 (0.16 to 0.18) | 0.13 (0.13 to 0.13) |
-| Downlink, 1,400 octets | 1.14 (0.71 to 1.31) | 0.29 (0.28 to 0.29) | 0.16 (0.15 to 0.16) | 0.00 (0.00 to 0.00) |
-| Round trip of 64 octets, median (µs) | 55 (50 to 74) | 87 (82 to 88) | 89 (85 to 94) | 117 (108 to 133) |
-| Round trip of 512 octets, median (µs) | 60 (55 to 68) | 87 (86 to 88) | 97 (86 to 98) | 118 (106 to 128) |
-| Round trip of 1,400 octets, median (µs) | 52 (47 to 74) | 84 (83 to 87) | 92 (83 to 95) | 124 (119 to 126) |
-| Setup of the tunnels (s) | 0.021 (0.017 to 0.024) | 0.003 (0.003 to 0.003) | 0.002 (0.002 to 0.002) | 0.007 (0.007 to 0.027) |
+| 1 tunnel | eBPF | Userspace | go-gtp |
+|---|---|---|---|
+| Uplink, 64 octets | … | … | … |
+| Uplink, 512 octets | … | … | … |
+| Uplink, 1,400 octets | … | … | … |
+| Downlink, 64 octets | … | … | … |
+| Downlink, 512 octets | … | … | … |
+| Downlink, 1,400 octets | … | … | … |
+| Round trip of 64 octets, median (µs) | … | … | … |
+| Round trip of 512 octets, median (µs) | … | … | … |
+| Round trip of 1,400 octets, median (µs) | … | … | … |
+| Setup of the tunnels (s) | … | … | … |
 
-| 1,000 tunnels | eBPF | `DataPath` | `Endpoint` | go-gtp |
-|---|---|---|---|---|
-| Uplink, 64 octets | 2.22 (1.46 to 2.26)* | 1.55 (1.52 to 1.63) | 0.84 (0.84 to 0.88) | 0.09 (0.08 to 0.09) |
-| Uplink, 512 octets | 2.11 (2.06 to 2.21)* | 1.42 (1.31 to 1.49) | 0.81 (0.80 to 0.85) | 0.09 (0.09 to 0.09) |
-| Uplink, 1,400 octets | 1.90 (1.83 to 2.03)* | 1.31 (1.23 to 1.37) | 0.80 (0.79 to 0.82) | 0.08 (0.08 to 0.09) |
-| Downlink, 64 octets | 0.74 (0.57 to 1.03) | 0.49 (0.44 to 0.85) | 0.13 (0.10 to 0.13) | 0.09 (0.08 to 0.11) |
-| Downlink, 512 octets | 0.74 (0.70 to 1.05) | 0.42 (0.41 to 0.81) | 0.11 (0.11 to 0.12) | 0.11 (0.08 to 0.11) |
-| Downlink, 1,400 octets | 0.63 (0.57 to 1.10) | 0.47 (0.43 to 0.49) | 0.11 (0.11 to 0.12) | 0.07 (0.06 to 0.09) |
-| Round trip of 64 octets, median (µs) | 56 (53 to 60) | 81 (80 to 84) | 85 (83 to 96) | 114 (111 to 124) |
-| Round trip of 512 octets, median (µs) | 57 (57 to 65) | 112 (80 to 116) | 89 (84 to 97) | 111 (111 to 120) |
-| Round trip of 1,400 octets, median (µs) | 58 (57 to 61) | 99 (84 to 120) | 92 (85 to 95) | 115 (113 to 126) |
-| Setup of the tunnels (s) | 7.8 (7.7 to 8.2) | 2.1 (2.1 to 2.3) | 1.2 (1.2 to 1.2) | 1.3 (1.3 to 1.4) |
+| 1,000 tunnels | eBPF | Userspace | go-gtp |
+|---|---|---|---|
+| Uplink, 64 octets | … | … | … |
+| Uplink, 512 octets | … | … | … |
+| Uplink, 1,400 octets | … | … | … |
+| Downlink, 64 octets | … | … | … |
+| Downlink, 512 octets | … | … | … |
+| Downlink, 1,400 octets | … | … | … |
+| Round trip of 64 octets, median (µs) | … | … | … |
+| Round trip of 512 octets, median (µs) | … | … | … |
+| Round trip of 1,400 octets, median (µs) | … | … | … |
+| Setup of the tunnels (s) | … | … | … |
 
 With a TAP for each UE, for Ethernet sessions:
 
-| 1 tunnel | eBPF | `DataPath` | `Endpoint` |
+| 1 tunnel | eBPF | Userspace | go-gtp |
 |---|---|---|---|
-| Uplink, 64 octets | 1.67 (1.66 to 1.67)* | 0.86 (0.71 to 0.89) | 0.16 (0.12 to 0.17) |
-| Uplink, 512 octets | 1.52 (1.43 to 1.72)* | 0.75 (0.67 to 0.78) | 0.13 (0.12 to 0.16) |
-| Uplink, 1,400 octets | 1.25 (1.22 to 1.27)* | 0.84 (0.65 to 0.85) | 0.15 (0.13 to 0.16) |
-| Downlink, 64 octets | 1.19 (1.12 to 1.31) | 0.21 (0.20 to 0.22) | 0.19 (0.16 to 0.19) |
-| Downlink, 512 octets | 1.12 (1.00 to 1.47) | 0.21 (0.20 to 0.22) | 0.17 (0.16 to 0.18) |
-| Downlink, 1,400 octets | 1.05 (0.92 to 1.46) | 0.19 (0.17 to 0.19) | 0.17 (0.13 to 0.17) |
-| Setup of the tunnels (s) | 0.032 (0.028 to 0.033) | 0.007 (0.006 to 0.007) | 0.005 (0.005 to 0.005) |
+| Uplink, 64 octets | … | … | … |
+| Uplink, 512 octets | … | … | … |
+| Uplink, 1,400 octets | … | … | … |
+| Downlink, 64 octets | … | … | … |
+| Downlink, 512 octets | … | … | … |
+| Downlink, 1,400 octets | … | … | … |
+| Setup of the tunnels (s) | … | … | … |
 
-| 1,000 tunnels | eBPF | `DataPath` | `Endpoint` |
+| 1,000 tunnels | eBPF | Userspace | go-gtp |
 |---|---|---|---|
-| Uplink, 64 octets | 1.91 (1.88 to 2.15)* | 1.60 (1.44 to 1.67) | 0.86 (0.81 to 0.86) |
-| Uplink, 512 octets | 1.71 (1.65 to 1.73)* | 1.54 (1.46 to 1.57) | 0.84 (0.80 to 0.84) |
-| Uplink, 1,400 octets | 1.33 (1.33 to 1.36)* | 1.39 (1.37 to 1.46) | 0.82 (0.78 to 0.86) |
-| Downlink, 64 octets | 0.94 (0.82 to 0.94) | 0.47 (0.42 to 0.49) | 0.05 (0.04 to 0.11) |
-| Downlink, 512 octets | 0.70 (0.59 to 0.81) | 0.41 (0.41 to 0.70) | 0.13 (0.09 to 0.14) |
-| Downlink, 1,400 octets | 0.70 (0.50 to 0.72) | 0.45 (0.41 to 0.74) | 0.11 (0.11 to 0.13) |
-| Setup of the tunnels (s) | 9.4 (9.1 to 9.4) | 2.5 (2.4 to 2.9) | 1.8 (1.8 to 1.8) |
-
+| Uplink, 64 octets | … | … | … |
+| Uplink, 512 octets | … | … | … |
+| Uplink, 1,400 octets | … | … | … |
+| Downlink, 64 octets | … | … | … |
+| Downlink, 512 octets | … | … | … |
+| Downlink, 1,400 octets | … | … | … |
+| Setup of the tunnels (s) | … | … | … |
 
 To read the tables:
 
@@ -190,7 +189,7 @@ The most useful options:
 
 | Option | Effect |
 |---|---|
-| `--backend` | `ebpf`, `data-path`, `userspace`, `go-gtp`, or `direct` for the limit of the senders without a tunnel |
+| `--backend` | `ebpf`, `userspace`, `go-gtp`, or `direct` for the limit of the senders without a tunnel |
 | `--tuns N` | The number of UEs |
 | `--tap --rtt-samples 0` | A TAP for each UE instead of a TUN |
 | `--sizes 64,1400` | The sizes of the packets |
@@ -205,8 +204,14 @@ The other options, the method and the output are described in
 ### One peer over virtio_net
 
 All G-PDUs of a peer arrive on one CPU. When this CPU is too slow, the XDP
-program `steer` spreads them over two. There are no figures for this version
-yet.
+program `steer` spreads them over two. These are the rates between two hosts,
+with 1,000 tunnels:
+
+| Downlink | 64 octets | 1,400 octets |
+|---|---|---|
+| eBPF, with `steer` | … | … |
+| eBPF, without `steer` | … | … |
+| go-gtp | … | … |
 
 To measure it, with a network card of each host and SSH access to the other:
 
@@ -219,7 +224,8 @@ sudo numactl --cpunodebind=0 --membind=0 target/release/fast_path \
 ```
 
 It copies itself to the other host and takes both network cards while it runs.
-`--no-steer` measures without `steer`.
+`--no-steer` measures without `steer`. `--cpu-rate` measures the CPU time per
+packet at each rate that you give, such as `100000,150000`.
 
 ### Device scale
 

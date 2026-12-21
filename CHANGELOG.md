@@ -19,11 +19,13 @@
 | `Some(Box::new(UnknownNewIes { .. }))` | `Some(UnknownNewIes { .. })` |
 | `endpoint.install(ran_id, session_id, remote, qfi)` | `endpoint.install(ran_id, session_id, remote, qfi, Payload::Ip)`, or another `Payload` |
 | `endpoint.install_with_teid(ran_id, session_id, teid, remote, qfi)` | `endpoint.install_with_teid(ran_id, session_id, teid, remote, qfi, Payload::Ip)` |
-| `endpoint.attach_tun(..)`, without threads | a `TunPort`, `Endpoint::send` and the receiver of `Endpoint::bind` |
+| `endpoint.attach_tun(..)`, carried by the Tokio task of the endpoint | The same call, carried by threads. Without threads: `TunPort::create`, `Endpoint::send` and the receiver of `Endpoint::bind` |
 | `fast_path.shortcut(tun, local, teid, remote, qfi)` | `fast_path.shortcut(tun, &Shortcut::one(local.into(), teid, remote, qfi))` |
 | `Routing::UePolicy { address, .. }` | `Routing::UePolicy { addresses: Addresses::ipv4(address), .. }` |
 | `Routing::UeVrf { address, table, vrf_name }` | `Routing::UeVrf { vrf: Vrf::create(vrf_name, table)?, addresses: Addresses::ipv4(address), metric }` |
 | `echo.source`, `echo.destination`, each an `Ipv4Addr` | Each an `IpAddr` |
+
+`Endpoint::attach_tun` starts up to eight threads per process. A TUN then uses up to eight file descriptors, and the address of the endpoint gets `SO_REUSEPORT`. The [documentation](https://docs.rs/oxirush-gtp-u/latest/oxirush_gtp_u/struct.Endpoint.html#method.attach_tun) lists the packets that can be reordered.
 
 The features `endpoint` and `tun` need tokio 1.39. On Linux, `endpoint` needs `libc`. The fast path also needs `CAP_PERFMON`.
 
@@ -46,6 +48,7 @@ Endpoint:
 - `Endpoint::tap` and `UpfSimulator::tap` return the received datagrams as they came, for a log or a capture.
 - `Endpoint::send_octets` and `UpfSimulator::send_octets` send a datagram of any content.
 - `Endpoint::shortcut` sends the packets of one TUN to several tunnels, by the filters of a `Shortcut`.
+- `ReceiveStats::tun_drops` counts the packets that were lost between a tunnel and its TUN.
 - `Endpoint::tun_mtu` returns the MTU for a TUN, so that a packet fits one G-PDU.
 
 TUN:
@@ -58,7 +61,7 @@ TUN:
 
 Fast path:
 
-- `data_path::DataPath` carries the packets of TUNs on threads of its own, in userspace.
+- `data_path::DataPath` carries the packets of TUNs on threads, and leaves ping replies and router messages to your program.
 - The eBPF fast path carries IPv6 and TAPs. It classifies the uplink with up to 32 filters, for up to 11 tunnels.
 - An XDP program spreads the downlink over two CPUs when one is too slow. `ebpf::Options::steer_downlink` turns it off.
 - `ebpf::BoundSockets` makes another program send through a TUN or a VRF.
@@ -73,9 +76,12 @@ Test UPF:
 
 ### Changed
 
-- The socket of an endpoint asks for a receive buffer of 8 MiB. The default of Linux lost packets in bursts.
+- `Endpoint::shutdown` waits until the threads have closed their sockets.
+- The socket of an endpoint asks for a receive buffer of 8 MiB. The default of Linux lost packets in bursts. If Linux gives less, a warning is logged.
 - The socket reads up to 32 datagrams with one system call on Linux.
 - An endpoint's round trip over loopback takes longer: 23.7 µs, before 18.0 µs. The [benchmark](benches/results/round-trip-0.4.0.md) explains why.
+- `Packet::encode` is faster for a G-PDU without extension headers, or with one PDU Session Container.
+- `ip::checksum` is faster: 480 instructions for 1,400 octets, before 3,300.
 - `FastPath::add_tun` returns before the uplink program is attached. `FastPathStats::uplinks_waiting` counts the TUNs that wait.
 - The fast path merges the TCP segments of the downlink before the TUN (GRO).
 - Closed TUNs and VRFs are removed in the background, in batches.
@@ -87,10 +93,11 @@ Test UPF:
 ### Fixed
 
 - Congestion marks (ECN) now pass through the tunnels, as RFC 6040 requires. `ReceiveStats::ce_on_not_ect` counts the packets that are dropped for this.
-- The downlink of the fast path is spread over the CPUs. All packets from one peer went to one CPU.
+- The downlink of the fast path is spread over the CPUs, also without root and from every receive queue. Before, one CPU took all packets of a peer. If Linux does not allow the spreading, `FastPath::load` logs a warning.
 - The fast path no longer drops these uplink packets: those sent while a shortcut ends, packets longer than about 16 KiB, and packets in a VXLAN or GRE tunnel of the UE.
 - A caller that pings through the endpoint gets every fragment of a fragmented Echo Reply.
 - The fast path ignores frames for another host or for a VLAN.
+- The error of `TunPort` and `Vrf` no longer prints its cause twice in a report of the whole error chain.
 - `rx-gro-list` on the network interface sent the whole downlink through userspace without a message. A warning now names the command that turns it off.
 - A TUN without IPv6 sends no MLD report on a host that forwards IPv6.
 

@@ -5,62 +5,60 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 GTP-U for 5G and 4G networks (3GPP TS 29.281). Encode and decode messages, open the
-tunnels of a base station, and carry their packets through Linux TUN devices, in
-userspace or in the kernel.
+tunnels of a base station, and carry their packets through Linux TUN devices, on threads
+or in the kernel.
 
 ```rust
 use oxirush_gtp_u::{OwnedPacket, Packet};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // An uplink G-PDU of QoS flow 9, as a gNB sends it to a UPF
+    // `Packet` is a GTP-U message. Its payload is the packet of a user
     let datagram = Packet::uplink(0x1234_5678, 9, b"an IP packet").encode()?;
-    assert_eq!(
-        datagram[..16],
-        [
-            0x34, 0xff, 0x00, 0x14, 0x12, 0x34, 0x56, 0x78, // the header, TEID 0x12345678
-            0x00, 0x00, 0x00, 0x85, // sequence number, N-PDU number, next: the container
-            0x01, 0x10, 0x09, 0x00, // PDU Session Container: uplink, QFI 9
-        ],
-    );
 
-    // A decoded message borrows the datagram; `into_owned` copies it
-    let decoded = Packet::decode(&datagram)?;
-    assert_eq!((decoded.teid, decoded.qfi()), (0x1234_5678, Some(9)));
-    let kept: OwnedPacket = decoded.into_owned();
-    assert_eq!(kept.payload, b"an IP packet");
+    // A decoded message borrows the datagram
+    let message = Packet::decode(&datagram)?;
+    assert_eq!((message.teid, message.qfi()), (0x1234_5678, Some(9)));
+    assert_eq!(message.payload, b"an IP packet");
 
-    // Write only the header, in front of a packet that is already in a buffer
-    let mut buffer = [0; 2048];
-    buffer[16..28].copy_from_slice(b"an IP packet");
-    let header = Packet::uplink(0x1234_5678, 9, &[]).encode_header(12, &mut buffer[..16])?;
-    assert_eq!(buffer[16 - header..28], datagram);
+    // Copy it to keep it
+    let kept: OwnedPacket = message.into_owned();
+    assert_eq!(kept.qfi(), Some(9));
     Ok(())
 }
 ```
+
+GTP-U carries the packets of users over UDP, between a base station and the core network:
+
+- The **UE** is the device of the user. **Uplink** goes from the UE to the network,
+  **downlink** the other way.
+- The base station is a **gNB** in 5G, an **eNB** in 4G. Its peer in the 5G core is the
+  **UPF**.
+- A **G-PDU** is a message with a packet. Its **TEID** numbers the tunnel at the receiver.
+- A 5G session has QoS flows, numbered by a **QFI**. A 4G connection has bearers.
 
 ## Installation
 
 ```toml
 [dependencies]
-oxirush-gtp-u = "0.3"
-tokio = { version = "1", features = ["macros", "rt", "net"] } # for the endpoint
+oxirush-gtp-u = { version = "0.4", features = ["tun"] }
+tokio = { version = "1", features = ["macros", "rt", "net"] }
 ```
 
 | Feature | Adds | Needs |
 |---------|------|-------|
-| none | The codec, packet filters, and IP and ICMP helpers | Nothing |
-| `endpoint` (default) | Tunnels over UDP, and a user-plane test peer | A Tokio runtime |
-| `tree` | Messages as JSON trees | oxirush-utils |
-| `tun` | TUN and TAP devices, and a multi-threaded data path | Linux, `CAP_NET_ADMIN` |
-| `ebpf` | The eBPF fast path, prebuilt | Linux 6.6, `CAP_BPF`, `CAP_PERFMON`, `CAP_NET_ADMIN` |
+| `endpoint` (default) | Tunnels over UDP, and a test UPF | A Tokio runtime |
+| `tun` | TUN and TAP devices | Linux, `CAP_NET_ADMIN` |
+| `ebpf` | The eBPF fast path, prebuilt | Linux 6.6 or later, `CAP_BPF`, `CAP_PERFMON`, `CAP_NET_ADMIN` |
+| `tree` | Messages as JSON trees | Nothing |
 
-`ebpf` turns on `tun`, and `tun` turns on `endpoint`. The minimum supported Rust version
-is 1.88.
+`ebpf` turns on `tun`, and `tun` turns on `endpoint`. With `default-features = false`, you
+get the codec, the packet filters, and the IP and ICMP helpers, without Tokio. The minimum
+supported Rust version is 1.88.
 
 ## Send packets through a tunnel
 
-`Endpoint` is the GTP-U socket of a gNB or an eNB. `UpfSimulator` is a peer to test
-against: you add its sessions with a method call.
+`Endpoint` is the GTP-U socket of a gNB or an eNB. `UpfSimulator` is a UPF for tests. It
+answers pings and UDP echo requests, and returns every packet that it receives.
 
 ```rust
 use oxirush_gtp_u::icmp::{self, EchoKind};
@@ -69,19 +67,19 @@ use oxirush_gtp_u::{Endpoint, Payload, RemoteTunnel};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (peer, mut observed) = UpfSimulator::bind("127.0.0.1:0".parse()?).await?;
+    let (test_upf, mut observed) = UpfSimulator::bind("127.0.0.1:0".parse()?).await?;
     let (gnb, mut received) = Endpoint::bind("127.0.0.1:0".parse()?).await?;
 
-    // PDU session 5 of UE 1, QoS flow 9. The peer receives on TEID 0x1001, and the
-    // gNB on the TEID that `install` returns
-    let upf = RemoteTunnel::new(peer.local_addr()?, 0x1001);
+    // UE 1 and session 5 are numbers that you choose. The UPF receives on TEID 0x1001,
+    // and the gNB on the TEID that `install` returns
+    let upf = RemoteTunnel::new(test_upf.local_addr()?, 0x1001);
     let teid = gnb.install(1, 5, upf, Some(9), Payload::Ip)?;
-    peer.set_session(Session::new(0x1001, teid, gnb.local_addr()?, 9))?;
+    test_upf.set_session(Session::new(0x1001, teid, gnb.local_addr()?, 9))?;
 
     // The UE pings 192.0.2.1 through the tunnel
     let (ue, server) = ("10.45.0.2".parse()?, "192.0.2.1".parse()?);
     gnb.send(1, 5, icmp::echo_request(ue, server, 0x4f58, 1, b"ping")?).await?;
-    let uplink = observed.recv().await.expect("the peer is running");
+    let uplink = observed.recv().await.expect("the test UPF is running");
     assert_eq!((uplink.uplink_teid, uplink.packet.qfi()), (0x1001, Some(9)));
 
     // The reply comes back down the same tunnel
@@ -95,66 +93,143 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 A 4G tunnel has no QoS flow: pass `None` to `install`, and use `Session::s1_u`.
 
-## Set up IPv6
+`bind` also returns a receiver of the messages that arrive. If you do not need them, drop
+it.
 
-`icmp::Icmpv6` reads and writes the messages by which a UE gets its IPv6 prefix, and
-ICMPv6 Echo.
+## Connect a tunnel to a TUN device
 
-```rust
-use oxirush_gtp_u::icmp::{Icmpv6, Icmpv6Message, PrefixInformation, RouterAdvertisement};
+With a TUN, the programs of a Linux host send and receive through a tunnel.
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // The router advertises the prefix of the session to the UE
-    let mut advertisement = RouterAdvertisement::default();
-    advertisement.router_lifetime = 1800;
-    advertisement.prefixes.push(PrefixInformation::new("2001:db8:64:1::".parse()?, 64));
-    let ue = "fe80::1111:2222:3333:4444".parse()?;
-    let packet = Icmpv6::new("fe80::1".parse()?, ue, advertisement).encode()?;
+```rust,no_run
+use std::net::Ipv4Addr;
 
-    // The UE validates the message, and builds its address from the prefix
-    let read = Icmpv6::decode(&packet)?;
-    read.validate()?;
-    let Icmpv6Message::RouterAdvertisement(advertisement) = &read.message else {
-        return Err("a Router Advertisement".into());
+use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig};
+use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
+use oxirush_gtp_u::{Endpoint, Payload, RemoteTunnel};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let (test_upf, _observed) = UpfSimulator::bind("127.0.0.8:2152".parse()?).await?;
+    let (gnb, _received) = Endpoint::bind("127.0.0.1:2152".parse()?).await?;
+    let upf = RemoteTunnel::new(test_upf.local_addr()?, 0x1001);
+    let teid = gnb.install(1, 5, upf, Some(9), Payload::Ip)?;
+    test_upf.set_session(Session::new(0x1001, teid, gnb.local_addr()?, 9))?;
+
+    // Linux sends the packets from the UE's address into the TUN
+    let ue = Ipv4Addr::new(10, 45, 0, 2);
+    let routing = Routing::UePolicy {
+        addresses: Addresses::ipv4(ue),
+        table: 100, // a routing table for this session alone
+        priority: 100,
     };
-    assert!(advertisement.prefixes[0].autonomous);
+    gnb.attach_tun(1, 5, TunConfig::new("ue0", routing))?;
+
+    // The test UPF echoes the datagram
+    let socket = tokio::net::UdpSocket::bind((ue, 0)).await?;
+    socket.send_to(b"hello", "192.0.2.1:7").await?;
+    let mut reply = [0; 16];
+    let (length, _) = socket.recv_from(&mut reply).await?;
+    assert_eq!(&reply[..length], b"hello");
     Ok(())
 }
 ```
 
+To run this program, [`examples/tun.rs`](examples/tun.rs), without root:
+
+```sh
+cargo build --features tun --example tun
+unshare --user --map-root-user --net sh -c 'ip link set lo up && target/debug/examples/tun'
+```
+
+There are three ways to carry the packets of a TUN:
+
+| Use | When | Needs |
+|-----|------|-------|
+| `Endpoint::attach_tun` | Start here. Threads of your process carry the packets | `tun` |
+| `ebpf::FastPath` | You need the highest rate. The kernel carries the packets | `ebpf`, and IPv4 toward the peer |
+| `data_path::DataPath` | Your program handles ping replies and router messages itself | `tun` |
+
+A `Shortcut` tells a `FastPath` or a `DataPath` which tunnel each packet of a TUN takes. To
+carry the TUN above in the kernel:
+
+```rust,no_run
+use oxirush_gtp_u::ebpf::FastPath;
+use oxirush_gtp_u::shortcut::Shortcut;
+use oxirush_gtp_u::tun::TunConfig;
+use oxirush_gtp_u::{Endpoint, RemoteTunnel};
+
+/// Attaches a TUN to session 5 of UE 1. Keep the `FastPath`: dropping it ends the fast path
+fn attach(
+    gnb: &Endpoint,
+    teid: u32,
+    upf: RemoteTunnel,
+    config: TunConfig,
+) -> std::io::Result<FastPath> {
+    let shortcut = Shortcut::one(gnb.local_addr()?, teid, upf, Some(9));
+    let fast_path = FastPath::load()?;
+    // The endpoint carries what the eBPF programs leave, such as ping replies
+    gnb.shortcut(1, 5, &shortcut)?;
+    let tun = gnb.attach_tun(1, 5, config)?;
+    fast_path.add_tun(tun)?;
+    fast_path.shortcut(tun, &shortcut)?;
+    Ok(fast_path)
+}
+```
+
+[`examples/fast_path.rs`](examples/fast_path.rs) is the whole program. The
+[`tun`](https://docs.rs/oxirush-gtp-u/latest/oxirush_gtp_u/tun/) module describes VRFs, IPv6
+and Ethernet sessions. [TUNING.md](TUNING.md) lists host settings for a higher packet rate.
+
+## Run a program through a tunnel
+
+`ebpf::BoundSockets` makes every socket of a program use one TUN or VRF. It needs the
+`ebpf` feature.
+
+```rust,no_run
+use std::process::Command;
+
+use oxirush_gtp_u::ebpf::BoundSockets;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // The interface index of the TUN
+    let index = std::fs::read_to_string("/sys/class/net/ue0/ifindex")?.trim().parse()?;
+    let bound = BoundSockets::new(index)?;
+    let status = bound.enter(Command::new("curl").arg("http://192.0.2.1/")).status()?;
+    println!("{status}");
+    Ok(())
+}
+```
+
+With `BoundSockets::spread`, each new connection uses the next device, so `iperf3 -P` can
+load several UEs.
+
 ## Pick the QoS flow or bearer of a packet
 
-A UE sends each uplink packet on the QoS flow (5G) or the bearer (4G) of the first filter
-that matches it.
+A UE sends each uplink packet on the QoS flow or the bearer of the first filter that
+matches it.
 
 ```rust
-use std::net::Ipv4Addr;
-
 use oxirush_gtp_u::filter::{Direction, FilterList, PacketFilter};
 use oxirush_gtp_u::ip;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Bearer 6 takes TCP to 192.0.2.0/24, and the default bearer 5 takes the rest
-    let video = PacketFilter::new(Direction::Uplink)
-        .protocol(6)
-        .remote_ipv4(Ipv4Addr::new(192, 0, 2, 0), Ipv4Addr::new(255, 255, 255, 0));
-    let tfts = FilterList::new().with(video, 6).otherwise(5);
+    // Bearer 7 takes UDP (protocol 17) to port 5060, and bearer 5 takes the rest
+    let sip = PacketFilter::new(Direction::Uplink).protocol(17).remote_ports(5060, 5060);
+    let filters = FilterList::new().with(sip, 7).otherwise(5);
 
-    let datagram = ip::udp("10.45.0.2:4000".parse()?, "192.0.2.1:53".parse()?, b"query")?;
-    assert_eq!(tfts.uplink(&datagram), Some(&5));
-    let mut segment = datagram.clone();
-    segment[9] = 6; // TCP
-    assert_eq!(tfts.uplink(&segment), Some(&6));
+    let ue = "10.45.0.2:4000".parse()?;
+    let call = ip::udp(ue, "192.0.2.1:5060".parse()?, b"INVITE")?;
+    let query = ip::udp(ue, "192.0.2.1:53".parse()?, b"query")?;
+    assert_eq!(filters.uplink(&call), Some(&7));
+    assert_eq!(filters.uplink(&query), Some(&5));
     Ok(())
 }
 ```
 
-`FilterList::uplink_frame` does the same for Ethernet frames.
-
 ## Watch the path to a peer
 
-An endpoint answers Echo Requests, and sends an Error Indication for a G-PDU of an unknown
-tunnel. It sends at most 1,000 of these replies per second, after a burst of 1,000.
+`supervise` sends Echo Requests regularly. `path_events` reports when the path goes down or
+comes back.
 
 ```rust
 use oxirush_gtp_u::upf_sim::UpfSimulator;
@@ -162,19 +237,18 @@ use oxirush_gtp_u::{Endpoint, PathEvent, Payload, RemoteTunnel};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // A peer sends its Error Indications to port 2152
+    // Use port 2152: Error Indications always go there
     let (gnb, mut received) = Endpoint::bind("127.0.0.9:2152".parse()?).await?;
-    let (peer, _observed) = UpfSimulator::bind("127.0.0.10:2152".parse()?).await?;
+    let (test_upf, _observed) = UpfSimulator::bind("127.0.0.10:2152".parse()?).await?;
 
     // Send one Echo Request, then keep watching the path
     let mut events = gnb.path_events();
-    gnb.echo(peer.local_addr()?).await?;
+    gnb.echo(test_upf.local_addr()?).await?;
     assert!(matches!(events.recv().await, Ok(PathEvent::EchoResponse { .. })));
-    gnb.supervise(peer.local_addr()?)?;
-    assert!(gnb.path_state(peer.local_addr()?).expect("supervised").up);
+    gnb.supervise(test_upf.local_addr()?)?;
 
-    // The peer has no session with TEID 0x1001, so it returns an Error Indication
-    let upf = RemoteTunnel::new(peer.local_addr()?, 0x1001);
+    // The test UPF has no session with TEID 0x1001, so it returns an Error Indication
+    let upf = RemoteTunnel::new(test_upf.local_addr()?, 0x1001);
     gnb.install(1, 5, upf, Some(9), Payload::Ip)?;
     gnb.send(1, 5, b"an IP packet".as_slice()).await?;
     let indication = received.recv().await.expect("the endpoint is running");
@@ -186,8 +260,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Capture received datagrams
 
-A tap receives every datagram except G-PDUs. Add the G-PDUs of a tunnel with
-`tap_tunnel`. The receiver of `bind` no longer gets what the tap gets.
+A tap gets received datagrams instead of the receiver of `bind`: all except the G-PDUs of
+your tunnels. `tap_tunnel` adds those of one tunnel. A tap does not see the packets that a
+`FastPath` or a `DataPath` carries.
 
 ```rust
 use oxirush_gtp_u::tap::{Disposition, Reason};
@@ -204,6 +279,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
     let g_pdu = Packet::g_pdu(teid, b"an IP packet".as_slice()).encode()?;
     peer.send_to(&g_pdu, gnb.local_addr()?).await?;
+    // This datagram ends too early
     peer.send_to(&[0x30, 0xff], gnb.local_addr()?).await?;
 
     let tapped = tap.recv().await.expect("the tap is open");
@@ -224,20 +300,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut packet = Packet::uplink(0x1234_5678, 9, b"an IP packet");
     let kind = ExtensionHeaderType(0x21);
     packet.extension_headers.push(ExtensionHeader::Other { kind, content: vec![7, 0].into() });
-
-    // Read the headers in order
     let datagram = packet.encode()?;
-    let mut forwarded = Packet::decode(&datagram)?;
-    let kinds: Vec<_> = forwarded.extension_headers.iter().map(|h| h.kind().to_string()).collect();
-    assert_eq!(kinds, ["PDU Session Container", "0x21"]);
 
-    // Forward the packet into another tunnel
-    forwarded.teid = 0x9abc_def0;
-    forwarded.set_qfi(5);
-    assert_eq!(
-        forwarded.encode()?[4..16],
-        [0x9a, 0xbc, 0xde, 0xf0, 0x00, 0x00, 0x00, 0x85, 0x01, 0x10, 0x05, 0x21],
-    );
+    // Read the headers, then forward the message into another tunnel
+    let mut message = Packet::decode(&datagram)?;
+    let kinds: Vec<_> = message.extension_headers.iter().map(|h| h.kind().to_string()).collect();
+    assert_eq!(kinds, ["PDU Session Container", "0x21"]);
+    message.teid = 0x9abc_def0;
+    message.set_qfi(5);
+    assert_ne!(message.encode()?, datagram);
     Ok(())
 }
 ```
@@ -255,150 +326,81 @@ use oxirush_gtp_u::tree;
 use oxirush_gtp_u::tree::Tree;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let message = Packet::error_indication(0x1001, "10.0.0.1".parse()?);
+    println!("{}", message.to_tree());
+
     // Names match without case or punctuation
-    let written = tree!({
-        "message": "error indication",
-        "header": {"TEID": 0, "Sequence Number": 0},
-        "ies": {"Tunnel Endpoint Identifier Data I": 4097, "GTP-U Peer Address": "10.0.0.1"}
-    });
-    let indication = tree::from_value::<Packet>(&written)?;
-    assert_eq!(indication, Packet::error_indication(0x1001, "10.0.0.1".parse()?));
-
-    assert_eq!(Packet::uplink(0x1001, 9, vec![0x45, 0, 0, 0x14]).to_tree(), tree!({
-        "message": "G-PDU",
-        "header": {
-            "TEID": 4097,
-            "Extension Headers": [
-                {"PDU Session Container": {"PDU Type": 1, "QoS Flow Identifier": 9}}
-            ]
-        },
-        "t-pdu": "45000014"
-    }));
+    let written = tree!({"message": "echo request", "header": {"teid": 0, "sequence number": 7}});
+    assert_eq!(tree::from_value::<Packet>(&written)?, Packet::echo_request(7));
     Ok(())
 }
 ```
 
-## Connect a tunnel to a TUN device
+It prints one line:
 
-With the `tun` feature, Linux programs send and receive through a tunnel. The endpoint
-carries the packets of the TUN. For more speed, a `DataPath` carries them on several
-threads, and a `FastPath` (feature `ebpf`) carries them in the kernel.
-
-```rust,no_run
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use oxirush_gtp_u::ebpf::FastPath;
-    use oxirush_gtp_u::shortcut::Shortcut;
-    use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig};
-    use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
-    use oxirush_gtp_u::{Endpoint, Payload, RemoteTunnel};
-
-    let local = "127.0.0.1:2152".parse()?;
-    let (peer, _observed) = UpfSimulator::bind("127.0.0.8:2152".parse()?).await?;
-    let (gnb, _received) = Endpoint::bind(local).await?;
-    let remote = RemoteTunnel::new(peer.local_addr()?, 0x1001);
-    let teid = gnb.install(1, 5, remote, Some(9), Payload::Ip)?;
-    peer.set_session(Session::new(0x1001, teid, gnb.local_addr()?, 9))?;
-
-    // A TUN with the UE's address: Linux routes into it what the UE's address sends
-    let ue = std::net::Ipv4Addr::new(10, 45, 0, 2);
-    let routing = Routing::UePolicy { addresses: Addresses::ipv4(ue), table: 100, priority: 100 };
-    let shortcut = Shortcut::one(local, teid, remote, Some(9));
-    gnb.shortcut(1, 5, &shortcut)?; // only for the fast path, before the TUN
-    let tun = gnb.attach_tun(1, 5, TunConfig::new("ue0", routing))?;
-
-    // Carry the tunnel in the kernel. These three lines are optional
-    let fast_path = FastPath::load()?;
-    fast_path.add_tun(tun)?;
-    fast_path.shortcut(tun, &shortcut)?;
-
-    // The peer's echo service answers through the tunnel
-    let socket = tokio::net::UdpSocket::bind((ue, 0)).await?;
-    socket.send_to(b"hello", "192.0.2.1:7").await?;
-    let mut reply = [0; 16];
-    let (length, _) = socket.recv_from(&mut reply).await?;
-    assert_eq!(&reply[..length], b"hello");
-    Ok(())
-}
-```
-
-```sh
-cargo build --features ebpf --examples
-sudo unshare --net sh -c 'ip link set lo up && target/debug/examples/fast_path'
-# Without the fast path, in a user namespace: no root needed
-unshare --user --map-root-user --net sh -c 'ip link set lo up && target/debug/examples/tun'
-```
-
-Other setups:
-
-- `Routing::UeVrf` puts the sessions of a UE in a VRF.
-- `Ipv6::InterfaceIdentifier` gives a TUN an IPv6 address from a Router Advertisement.
-- `Payload::Ethernet` and `Routing::UeEthernet` carry Ethernet frames through a TAP.
-- `Shortcut::new` spreads a TUN's packets over several QoS flows or bearers.
-
-[TUNING.md](TUNING.md) lists the host settings that raise throughput.
-
-## Run a program through a tunnel
-
-`ebpf::BoundSockets` makes every socket of a program use one TUN or VRF. With
-`BoundSockets::spread`, each new connection uses the next device, so `iperf3 -P` can load
-several UEs.
-
-```rust,no_run
-use std::process::Command;
-
-use oxirush_gtp_u::ebpf::BoundSockets;
-
-fn main() -> std::io::Result<()> {
-    let bound = BoundSockets::new(7)?; // the interface index of the UE's VRF
-    let status = bound.enter(Command::new("curl").arg("http://192.0.2.1/")).status()?;
-    println!("{status}");
-    Ok(())
-}
+```json
+{"message":"Error Indication","header":{"TEID":0,"Sequence Number":0},"ies":{"Tunnel Endpoint Identifier Data I":4097,"GTP-U Peer Address":"10.0.0.1"}}
 ```
 
 ## Limits
 
 - It has no control plane: no NGAP, S1AP or PFCP.
-- GTP-U has no authentication. Use the endpoint and the test peer in labs and tests only.
-- The test peer has no QoS and no charging.
-- GTP′ and versions 0 and 2 of GTP are not supported.
-- The UDP helpers of `ip`, the TUN of the test peer and the fast path's network side are
-  IPv4 only.
-- On other systems than Linux, `tun` and `ebpf` compile but add nothing. The same is true
-  of `ebpf` on 32-bit x86 and on big-endian machines.
-- When the downlink becomes too much for one CPU, the fast path drops packets for 2 to 3
-  seconds before it uses a second one.
-- A `DataPath` can reorder a UDP flow that mixes whole and fragmented datagrams.
-- A `DataPath` sets `SO_REUSEPORT` on the endpoint's socket. Another process of the same
-  user can then bind the same address.
-- A TAP is slower than a TUN, because it has no segmentation offload.
+- GTP-U has no authentication. Anyone who reaches the port can send packets into a tunnel.
+- The test UPF has no QoS and no charging, and its TUN is IPv4 only.
+- It does not support GTP′, GTPv0 or GTPv2.
+- The fast path needs IPv4 and port 2152 for the endpoint and its peers. The packets of the
+  UEs can be IPv6.
+- The features `tun` and `ebpf` build on other systems, but add their modules on Linux only.
+  `ebpf` also adds nothing on 32-bit x86 and on big-endian machines.
 
 ## Performance
 
-Packets of 64 octets, in millions a second, compared with
-[go-gtp](https://github.com/wmnsk/go-gtp) v0.8.12:
+Each cell has the packet rate in millions per second, the bit rate in Gbit/s, and the
+factor against [go-gtp](https://github.com/wmnsk/go-gtp) v0.8.12. Userspace is
+`Endpoint::attach_tun`, and eBPF is `FastPath`.
 
-| TUNs | eBPF | Userspace | go-gtp |
+| Packets of 64 octets | eBPF | Userspace | go-gtp |
 |---|---|---|---|
-| Uplink, 1 TUN | 1.83* | 0.70 | 0.07 |
-| Downlink, 1 TUN | 1.09 | 0.37 | 0.14 |
-| Uplink, 1,000 TUNs | 2.22* | 1.55 | 0.09 |
-| Downlink, 1,000 TUNs | 0.74 | 0.49 | 0.09 |
+| Uplink, 1 TUN | … | … | … |
+| Downlink, 1 TUN | … | … | … |
+| Uplink, 1,000 TUNs | … | … | … |
+| Downlink, 1,000 TUNs | … | … | … |
+| Uplink, 1 TAP | … | … | … |
+| Downlink, 1 TAP | … | … | … |
+| Uplink, 1,000 TAPs | … | … | … |
+| Downlink, 1,000 TAPs | … | … | … |
 
-Each figure is the highest rate that loses at most 0.1 % of the packets. A * marks a rate
-that the sending programs limited.
+| Packets of 1,400 octets | eBPF | Userspace | go-gtp |
+|---|---|---|---|
+| Uplink, 1 TUN | … | … | … |
+| Downlink, 1 TUN | … | … | … |
+| Uplink, 1,000 TUNs | … | … | … |
+| Downlink, 1,000 TUNs | … | … | … |
+| Uplink, one TCP stream, 1 TUN | … | … | … |
+| Downlink, one TCP stream, 1 TUN | … | … | … |
 
-The codec, for a G-PDU of 1,400 octets:
+Each rate loses at most 0.1 % of the packets. A * marks a limit of the sending programs.
+Both ends run on one machine, over a veth pair.
 
-| Operation | This crate | go-gtp |
+| Codec, a G-PDU of 1,400 octets | This crate | go-gtp | Factor |
+|---|---|---|---|
+| Encode, with a PDU Session Container | … | … | … |
+| Encode the header in front of the payload | … | none | |
+| Decode, with a PDU Session Container | … | … | … |
+| Round trip between two endpoints, over loopback | … | … | … |
+
+Between two hosts, with all G-PDUs from one peer and 1,000 TUNs:
+
+| Downlink, eBPF | 64 octets | 1,400 octets |
 |---|---|---|
-| Encode, with a PDU Session Container | 53.4 ns, no allocation | 1.13× slower, no allocation |
-| Decode, with a PDU Session Container | 51.9 ns, no allocation | 2.0× slower, 2 allocations |
-| Write the header in front of the payload | 12.1 ns, no allocation | no counterpart |
+| With `steer_downlink` | … | … |
+| Without it | … | … |
 
-Medians on a KVM guest of an Intel Xeon E5-2680 v4, with Linux 7.0, Rust 1.100.0 and
-Go 1.27.4. [`benches/README.md`](benches/README.md) has more results and the commands.
+`steer_downlink` helps when one peer sends more than one CPU can receive. It needs a network
+driver with XDP.
+
+Medians on a KVM guest (Intel Xeon E5-2680 v4), with Linux 7.0, Rust 1.100.0 and Go
+1.27.5. [`benches/README.md`](benches/README.md) has more results and the commands.
 
 ## Contributing
 

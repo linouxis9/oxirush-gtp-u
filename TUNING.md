@@ -151,7 +151,7 @@ net.ipv4.tcp_wmem = 4096 16384 33554432
 
 | Setting | Effect |
 | --- | --- |
-| `rmem_max` | Limits the receive buffer of an endpoint, which asks for 8 MiB. With `CAP_NET_ADMIN`, there is no limit |
+| `rmem_max` | Limits the receive buffer of an endpoint, which asks for 8 MiB and logs a warning if it gets less. With `CAP_NET_ADMIN`, there is no limit |
 | `netdev_budget`, `netdev_budget_usecs` | How much Linux receives before it lets other work run |
 | `netdev_max_backlog` | The input queue of each CPU. Keep the default: a longer queue lost more packets in a test |
 | `tcp_rmem`, `tcp_wmem` | The TCP buffers of the UE. The third value should be at least bandwidth × delay, or 12.5 MB for 10 Gbit/s and 10 ms |
