@@ -287,7 +287,7 @@ impl fmt::Display for Error {
             Error::UnsupportedVersion(flags) => {
                 write!(
                     f,
-                    "invalid GTP-U header: expected GTP version 1 in the first octet, found {flags:#04x}"
+                    "invalid GTP-U header: expected a first octet of 0x30 to 0x3f, found {flags:#04x}"
                 )
             }
             Error::OutOfRange { what, value, max } => {
@@ -406,7 +406,12 @@ mod tests {
             ),
             (
                 Error::UnsupportedVersion(0x50),
-                "invalid GTP-U header: expected GTP version 1 in the first octet, found 0x50",
+                "invalid GTP-U header: expected a first octet of 0x30 to 0x3f, found 0x50",
+            ),
+            // GTP' has version 1 too
+            (
+                crate::Packet::decode(&[0x20, 1, 0, 0, 0, 0, 0, 0]).unwrap_err(),
+                "invalid GTP-U header: expected a first octet of 0x30 to 0x3f, found 0x20",
             ),
             (
                 Error::OutOfRange {
