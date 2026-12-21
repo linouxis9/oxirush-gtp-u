@@ -66,7 +66,8 @@
 //!   has attached its program.
 //! - Messages other than G-PDUs.
 //! - ICMP Echo Replies and router messages.
-//! - IPv6 packets with an extension header other than Fragment.
+//! - IPv6 packets with a Hop-by-Hop Options, Routing or Destination Options
+//!   header.
 //!
 //! And some uplink packets, such as:
 //!
@@ -115,11 +116,22 @@
 //! 2. Linux receives the packet from the TUN and gives it to the program. It
 //!    picks the CPU by the flow of the packet, among those that the thread
 //!    which called [`load`](FastPath::load) and [`add_tun`](FastPath::add_tun)
-//!    may use. Packets of one flow stay in order.
+//!    may use.
 //!
-//! The second step uses receive packet steering (RPS). Without root's rights,
-//! only the TUNs that this process creates after `load` get it. If Linux
-//! refuses it, `load` logs a warning, and one CPU does both steps.
+//! Packets of one flow stay in order, except if only some of them are
+//! fragments, or when step 1 starts or stops to use two CPUs.
+//!
+//! The second step uses receive packet steering (RPS). If Linux refuses it,
+//! `load` logs a warning, and one CPU does both steps.
+//!
+//! Without root's rights, or if `/sys` shows another network namespace (as after
+//! `unshare --net`), only the TUNs that this process creates after `load` get
+//! RPS.
+//!
+//! To set RPS there, the crate changes `net.core.rps_default_mask` of the
+//! network namespace while it creates a device. A device that another program
+//! creates in this moment gets RPS too. If the process is killed in this moment,
+//! the setting stays.
 //!
 //! # The object
 //!
@@ -836,8 +848,6 @@ impl FastPath {
             }
         }
         let index = stage.index;
-        // `uplink` redirects every packet to the near end by its index: the
-        // TUNs and VRFs made from now on keep off its chain.
         // `uplink` redirects every packet to the near end by its index. New TUNs
         // and VRFs keep off its chain.
         crate::netlink::keep_chain(index);
@@ -1047,7 +1057,8 @@ impl FastPath {
     /// milliseconds per TUN. Until then, userspace carries the uplink.
     /// [`FastPathStats::uplinks_waiting`] counts the TUNs that wait.
     ///
-    /// Without root's rights, create the TUN in this process, after
+    /// Without root's rights, or if `/sys` shows another network namespace (as
+    /// after `unshare --net`), create the TUN in this process, after
     /// [`load`](Self::load). Otherwise, the downlink of the TUN is not spread
     /// over the CPUs.
     ///

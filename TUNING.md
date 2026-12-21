@@ -25,7 +25,7 @@ that were measured with this crate link to the
 
 ## What the crate sets
 
-The crate changes only the devices that it creates:
+The crate changes only the devices that it creates, with one exception:
 
 - Each TUN gets the MTU of its `TunConfig`. `Endpoint::tun_mtu` returns the
   MTU that fits one G-PDU. For 5G over an IPv4 network interface of 1,500
@@ -36,6 +36,10 @@ The crate changes only the devices that it creates:
 - The packets of the TUNs on the fast path are spread over the CPUs that the
   process may use. To choose them, start the process with `taskset -c LIST`. If
   Linux does not allow the spreading, `FastPath::load` logs a warning.
+- If the process cannot write `rps_cpus`, `FastPath::load` and each new TUN after
+  it change `net.core.rps_default_mask` of the network namespace for a moment. A
+  device that another program creates in this moment gets the same setting. If
+  the process is killed in this moment, the setting stays.
 
 The fast path also attaches its programs to `eth0`. Everything else is up to
 you.
@@ -95,6 +99,10 @@ tcpdump on the sending host can report "bad udp cksum" for correct packets: it
 sees them before the card writes the checksum. Capture on the peer instead, or
 turn the offload off with `ethtool -K eth0 tx off`, which costs CPU time. Source:
 [checksum offloads](https://docs.kernel.org/networking/checksum-offloads.html).
+
+A capture on the sending host can also show several G-PDUs in one frame, longer
+than the MTU. The threads of `attach_tun` and `DataPath` send them with
+`UDP_SEGMENT`, and Linux or the card splits them after the capture.
 
 ## Receive processing (NAPI)
 
