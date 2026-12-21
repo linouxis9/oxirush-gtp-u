@@ -979,9 +979,13 @@ impl Endpoint {
     ///   for a moment when the downlink starts again, because Linux can move
     ///   the flow to another queue of the TUN.
     ///
-    /// A TUN uses one file descriptor per thread. If the TUNs would take more
-    /// than a quarter of the limit of open files, a new TUN uses a single
-    /// descriptor and a single thread reads it.
+    /// A TUN uses one file descriptor per thread. An endpoint with a TUN also
+    /// uses one socket per thread. If these would take more than a quarter of
+    /// the limit of open files, a new TUN or endpoint uses a single one, and a
+    /// single thread reads it.
+    ///
+    /// The threads keep the network namespace of the endpoint that started them,
+    /// as long as an endpoint uses them.
     ///
     /// The endpoint's address gets `SO_REUSEPORT` with its first TUN. Another
     /// process of the same user can then bind the same address and receive a

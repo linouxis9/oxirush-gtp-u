@@ -58,8 +58,9 @@
 //! error without it. With Podman, `--security-opt unmask=/proc/sys` makes it
 //! writable.
 //!
-//! If `/proc/sys` is read-only, Linux may send IPv6 packets into the TUN of an
-//! IPv4 session. The crate drops them and does not count them.
+//! With a read-only `/proc/sys`, Linux keeps IPv6 on for the TUN of an IPv4
+//! session. The crate drops all IPv6 packets of that session, in both
+//! directions, so a program that uses IPv6 there gets no answer.
 //!
 //! # Examples
 //!
