@@ -932,7 +932,7 @@ impl Endpoint {
     /// For an [`Ipv6::InterfaceIdentifier`](crate::tun::Ipv6::InterfaceIdentifier),
     /// Linux sends a Router Solicitation through the tunnel. It takes its
     /// address from the Router Advertisement
-    /// ([`TunPort::ipv6_addresses`]).
+    /// ([`TunPort::ipv6_addresses`](crate::tun::TunPort::ipv6_addresses)).
     ///
     /// # Threads
     ///
@@ -955,7 +955,7 @@ impl Endpoint {
     /// If a thread panics, the TUNs close and the log has an error. Attach the
     /// TUNs again to go on.
     ///
-    /// To carry the packets without threads, create a [`TunPort`] and use
+    /// To carry the packets without threads, create a [`TunPort`](crate::tun::TunPort) and use
     /// [`send`](Self::send) and the receiver.
     ///
     /// # Errors
@@ -975,7 +975,7 @@ impl Endpoint {
     /// - [`PermissionDenied`](io::ErrorKind::PermissionDenied): the process
     ///   lacks `CAP_NET_ADMIN`. The first TUN also needs `CAP_SYS_ADMIN` if
     ///   the calling thread left the network namespace of the endpoint.
-    /// - Any other error of [`TunPort::create`], or of Linux when it refuses
+    /// - Any other error of [`TunPort::create`](crate::tun::TunPort::create), or of Linux when it refuses
     ///   the threads or their sockets.
     ///
     /// # Panics
