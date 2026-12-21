@@ -673,7 +673,7 @@ impl Core {
         };
         // SAFETY: a limit, which the call fills.
         unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) };
-        let queues = (self.queues.load(Ordering::Relaxed) + threads) as u64;
+        let queues = (self.queues.load(Ordering::Relaxed) + threads) as libc::rlim_t;
         if queues <= limit.rlim_cur / 4 {
             threads
         } else {
