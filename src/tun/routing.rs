@@ -8,7 +8,7 @@ use crate::netlink::{LAST_METRIC, MAIN_TABLE, Netlink, Rule};
 use crate::path::lock;
 use std::fs::File;
 use std::io;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::BorrowedFd;
 use std::sync::Mutex;
 use tokio::sync::watch;
@@ -479,12 +479,9 @@ impl RoutingLease {
                 table,
                 priority,
             };
-            netlink.add_rule(rule).map_err(|e| {
-                context(
-                    e,
-                    format_args!("add rule {priority} from {address} to table {table}"),
-                )
-            })?;
+            netlink
+                .add_rule(rule)
+                .map_err(|e| rule_refused(e, address, table, priority))?;
             *saved_rule = Some(rule);
         }
         Ok(())
@@ -617,9 +614,39 @@ impl RoutingLease {
     }
 }
 
+fn rule_refused(error: io::Error, address: Ipv4Addr, table: u32, priority: u32) -> io::Error {
+    let what = format!("add rule {priority} from {address} to table {table}");
+    if error.raw_os_error() != Some(libc::EEXIST) {
+        return context(error, what);
+    }
+    let kind = error.kind();
+    let remedy = format!("if a killed process left it, run `ip rule del priority {priority}`");
+    io::Error::new(kind, format!("cannot {what}: {error} ({remedy})"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rule_that_is_there_already_says_how_to_remove_it() {
+        let refused = |code| {
+            let error = io::Error::from_raw_os_error(code);
+            rule_refused(error, Ipv4Addr::new(10, 45, 0, 2), 7, 100)
+        };
+        let error = refused(libc::EEXIST);
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            error.to_string(),
+            "cannot add rule 100 from 10.45.0.2 to table 7: File exists (os error 17) \
+             (if a killed process left it, run `ip rule del priority 100`)"
+        );
+        assert_eq!(
+            refused(libc::EPERM).to_string(),
+            "cannot add rule 100 from 10.45.0.2 to table 7: Operation not permitted (os error 1) \
+             (CAP_NET_ADMIN is needed)"
+        );
+    }
 
     #[test]
     fn a_name_has_letters_digits_underscores_and_hyphens() {
