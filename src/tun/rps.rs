@@ -17,6 +17,7 @@ use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::watcher::{Namespace, namespace};
@@ -28,40 +29,39 @@ const DEFAULT_MASK: &str = "/proc/sys/net/core/rps_default_mask";
 /// lock for a few milliseconds.
 const PATIENCE: Duration = Duration::from_secs(1);
 
-/// The network namespace of each [`FromTheStart`].
-static NAMESPACES: Mutex<Vec<Namespace>> = Mutex::new(Vec::new());
+/// The number of each [`FromTheStart`], and its network namespace.
+static NAMESPACES: Mutex<Vec<(u64, Namespace)>> = Mutex::new(Vec::new());
 
 /// While one lives, [`make_tun`] makes TUNs that spread what they receive,
 /// in the network namespace of the thread that made it.
-pub(crate) struct FromTheStart(Namespace);
+pub(crate) struct FromTheStart(u64);
 
 impl FromTheStart {
     pub(crate) fn new() -> io::Result<Self> {
-        let namespace = namespace()?;
-        lock(&NAMESPACES).push(namespace);
-        Ok(Self(namespace))
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        lock(&NAMESPACES).push((number, namespace()?));
+        Ok(Self(number))
     }
 
     /// Whether one lives in this thread's network namespace.
     fn lives() -> bool {
         let namespaces = lock(&NAMESPACES);
-        !namespaces.is_empty() && namespace().is_ok_and(|own| namespaces.contains(&own))
+        !namespaces.is_empty()
+            && namespace().is_ok_and(|own| namespaces.iter().any(|(_, other)| *other == own))
     }
 
     /// End those of this thread's network namespace.
     fn end() {
         if let Ok(own) = namespace() {
-            lock(&NAMESPACES).retain(|other| *other != own);
+            lock(&NAMESPACES).retain(|(_, other)| *other != own);
         }
     }
 }
 
 impl Drop for FromTheStart {
     fn drop(&mut self) {
-        let mut namespaces = lock(&NAMESPACES);
-        if let Some(place) = namespaces.iter().position(|other| *other == self.0) {
-            namespaces.swap_remove(place);
-        }
+        lock(&NAMESPACES).retain(|(number, _)| *number != self.0);
     }
 }
 
@@ -208,6 +208,19 @@ fn bitmap(has: impl Fn(usize) -> bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Of two fast paths the first goes: the TUNs of the second still spread
+    /// what they receive.
+    #[test]
+    fn a_fast_path_that_goes_leaves_the_next_its_spread() {
+        let first = FromTheStart::new().unwrap();
+        // What `make_tun` does where another process holds the lock.
+        FromTheStart::end();
+        let _next = FromTheStart::new().unwrap();
+        assert!(FromTheStart::lives());
+        drop(first);
+        assert!(FromTheStart::lives());
+    }
 
     #[test]
     fn the_bitmap_has_groups_of_32_bits_with_the_highest_first() {
