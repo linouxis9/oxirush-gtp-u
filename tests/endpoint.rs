@@ -1083,9 +1083,15 @@ async fn the_ecn_field_crosses_the_tunnel_both_ways() {
         message.msg_iovlen = 1;
         message.msg_control = control.as_mut_ptr().cast();
         message.msg_controllen = size_of_val(&control);
-        timeout(WAIT, peer.readable()).await.unwrap().unwrap();
-        // SAFETY: the message points to buffers that outlive the call.
-        assert!(unsafe { libc::recvmsg(peer.as_raw_fd(), &raw mut message, 0) } > 0);
+        let receive = || {
+            // SAFETY: the message points to buffers that outlive the call.
+            match unsafe { libc::recvmsg(peer.as_raw_fd(), &raw mut message, 0) } {
+                -1 => Err(io::Error::last_os_error()),
+                size => Ok(size),
+            }
+        };
+        let received = peer.async_io(tokio::io::Interest::READABLE, receive);
+        assert!(timeout(WAIT, received).await.unwrap().unwrap() > 0);
         // SAFETY: the control message that recvmsg wrote: one octet.
         let tos = unsafe { *libc::CMSG_DATA(libc::CMSG_FIRSTHDR(&raw const message)) };
         assert_eq!(tos, ecn, "the uplink G-PDU of a packet of ECN field {ecn}");
