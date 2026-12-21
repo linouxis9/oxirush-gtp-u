@@ -281,6 +281,11 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   `SO_REUSEPORT`, and a TUN uses one file descriptor per thread. A UDP flow
   that mixes whole and fragmented datagrams can be reordered.
 - `Endpoint::shutdown` returns once the threads closed their sockets.
+- An endpoint warns, once for the process, where Linux gives its sockets a
+  smaller receive buffer than they ask for.
+- The Internet checksum is summed eight octets at a time: that of 1,400
+  octets takes 480 instructions, not 3,300. The threads of a data path make
+  or check one for most packets.
 - `Endpoint::install` and `install_with_teid` take the tunnel's `Payload`
   last. A data path spreads the downlink of a tunnel of IP alone over its
   threads.
@@ -407,6 +412,15 @@ All notable changes to `oxirush-gtp-u` are recorded here.
 
 ### Fixed
 
+- The downlink of a fast path spreads over several CPUs whatever the
+  receive queue of N3 that it comes on. Before, only what came on the first
+  queue did.
+- The documentation and the error of a fast path that Linux refuses name
+  `CAP_PERFMON` too: without it, Linux does not load the programs.
+- The downlink of a fast path spreads over several CPUs for a user other
+  than root too, and in a namespace of `unshare --net` alone: it stayed on
+  one CPU, and nothing said so. `FastPath::load` warns where Linux allows no
+  way to spread it.
 - `decap` leaves to userspace every fragment of an ICMP message in IPv4,
   as it leaves those of an ICMPv6 message, so that a caller that pings
   through the endpoint gets all the fragments of a reply. It carried a
