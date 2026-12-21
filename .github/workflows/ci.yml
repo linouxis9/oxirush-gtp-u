@@ -124,7 +124,7 @@ jobs:
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
       # The fast path loads eBPF programs.
-      - run: cargo test --locked --features ebpf --test ebpf_linux -- --ignored ${{ steps.vrf.outputs.ebpf }}
+      - run: cargo test --locked --features ebpf --test ebpf_linux --test signals_linux -- --ignored ${{ steps.vrf.outputs.ebpf }}
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
       # What the fast path hears of the links, and the programs run on

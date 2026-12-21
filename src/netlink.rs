@@ -5,7 +5,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use netlink_packet_core::{
     DefaultNla, NLA_F_NESTED, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_EXCL, NLM_F_REPLACE,
@@ -70,44 +70,44 @@ pub(crate) struct Netlink {
     sequence: u32,
 }
 
-fn socket() -> io::Result<Socket> {
-    let socket = Socket::new(NETLINK_ROUTE)?;
-    let timeout = libc::timeval {
-        tv_sec: ANSWER.as_secs() as libc::time_t,
-        tv_usec: ANSWER.subsec_micros() as libc::suseconds_t,
-    };
-    // SAFETY: the option's value is a timeval, which outlives the call.
-    let set = unsafe {
-        libc::setsockopt(
-            socket.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_RCVTIMEO,
-            (&raw const timeout).cast(),
-            size_of::<libc::timeval>() as libc::socklen_t,
-        )
-    };
-    if set != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(socket)
-}
-
-// Reads the next datagram into `buffer`.
+// Reads the next datagram into `buffer`. A signal does not end the wait, and does
+// not make it longer.
 fn receive(socket: &Socket, buffer: &mut Vec<u8>) -> io::Result<()> {
     buffer.clear();
-    match socket.recv(buffer, 0) {
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!("no answer from rtnetlink within {ANSWER:?}"),
-        )),
-        Err(error) => Err(error),
+    let until = Instant::now() + ANSWER;
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        let mut ready = libc::pollfd {
+            fd: socket.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let left = left.as_micros().div_ceil(1000) as libc::c_int;
+        // SAFETY: one pollfd, which the call writes.
+        let received = match unsafe { libc::poll(&raw mut ready, 1, left) } {
+            0 => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("no answer from rtnetlink within {ANSWER:?}"),
+                ));
+            }
+            1 => socket.recv(buffer, libc::MSG_DONTWAIT).map(drop),
+            _ => Err(io::Error::last_os_error()),
+        };
+        match received {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) => {}
+            received => return received,
+        }
     }
 }
 
 impl Netlink {
     pub fn new() -> io::Result<Self> {
-        let mut socket = socket()?;
+        let mut socket = Socket::new(NETLINK_ROUTE)?;
         socket.bind_auto()?;
         socket.connect(&SocketAddr::new(0, 0))?;
         Ok(Self {
@@ -709,7 +709,7 @@ pub(crate) struct AddressEvents {
 
 impl AddressEvents {
     pub fn new() -> io::Result<Self> {
-        let mut socket = socket()?;
+        let mut socket = Socket::new(NETLINK_ROUTE)?;
         // The group of the IPv6 addresses, RTMGRP_IPV6_IFADDR.
         socket.bind(&SocketAddr::new(0, 0x100))?;
         Ok(Self {
@@ -765,7 +765,7 @@ pub(crate) struct LinkEvents {
 #[cfg(fast_path)]
 impl LinkEvents {
     pub fn new() -> io::Result<Self> {
-        let mut socket = socket()?;
+        let mut socket = Socket::new(NETLINK_ROUTE)?;
         // The group of the links, RTMGRP_LINK.
         socket.bind(&SocketAddr::new(0, 1))?;
         Ok(Self {
@@ -1123,20 +1123,36 @@ mod tests {
         });
     }
 
+    // Signals come all the time. Each one interrupts the wait.
     #[test]
-    fn waiting_for_an_answer_that_does_not_come_ends() {
+    fn waiting_for_an_answer_that_does_not_come_ends_in_time() {
+        use std::os::unix::thread::JoinHandleExt;
+        extern "C" fn nothing(_: libc::c_int) {}
+        // SAFETY: plain data, then a handler that does nothing.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = nothing as extern "C" fn(libc::c_int) as usize;
+            assert_eq!(
+                libc::sigaction(libc::SIGUSR2, &action, std::ptr::null_mut()),
+                0
+            );
+        }
         let (sender, answer) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        let waiting = std::thread::spawn(move || {
             let mut netlink = Netlink::new().unwrap();
-            let started = std::time::Instant::now();
+            let started = Instant::now();
             let error = netlink.receive(&mut Vec::with_capacity(4096)).unwrap_err();
             sender.send((error.kind(), started.elapsed())).unwrap();
         });
-        let (kind, waited) = answer
-            .recv_timeout(4 * ANSWER)
+        let (kind, waited) = (0..80)
+            .find_map(|_| {
+                // SAFETY: the thread is not joined, so its handle is valid.
+                unsafe { libc::pthread_kill(waiting.as_pthread_t(), libc::SIGUSR2) };
+                answer.recv_timeout(ANSWER / 20).ok()
+            })
             .expect("still waiting for the kernel");
         assert_eq!(kind, io::ErrorKind::TimedOut);
-        assert!(waited >= ANSWER / 2, "{waited:?}");
+        assert!(waited >= ANSWER, "{waited:?}");
     }
 
     #[test]
