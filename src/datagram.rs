@@ -396,11 +396,11 @@ impl DatagramSocket {
         self.send_marked(&bytes, ecn, to).await
     }
 
-    // Sends with outer ECN field `ecn`.
+    // Sends with outer ECN field `ecn`, which only Linux can set.
     pub(crate) async fn send_marked(
         &self,
         datagram: &[u8],
-        ecn: u8,
+        #[cfg_attr(not(target_os = "linux"), expect(unused_variables))] ecn: u8,
         to: SocketAddr,
     ) -> io::Result<()> {
         let to = self.destination(to);
