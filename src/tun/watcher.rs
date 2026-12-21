@@ -207,6 +207,18 @@ pub(super) fn route_by_source(
 }
 
 impl Registration {
+    /// Tell the TUN of `address/128`, which the caller gave it: the prefix
+    /// has its rule or its route when this returns, whenever the watcher
+    /// hears of the address.
+    pub(super) fn written(&self, address: Ipv6Addr, netlink: &mut Netlink) {
+        let address = Ipv6Address {
+            index: self.index,
+            address,
+            prefix: 128,
+        };
+        self.watcher.apply(netlink, vec![(address, true)]);
+    }
+
     /// Stop watching the TUN, and remove the rules of its addresses with
     /// `netlink`: the first failure is returned. Its routes go with its
     /// device.
@@ -251,6 +263,10 @@ fn start() -> io::Result<Arc<Watcher>> {
         tuns: Mutex::new(HashMap::new()),
         stop: AtomicBool::new(false),
     });
+    #[cfg(test)]
+    if tests::DEAF.get() {
+        return Ok(watcher);
+    }
     let thread = watcher.clone();
     std::thread::Builder::new()
         .name("gtp-u addresses".into())
@@ -379,6 +395,85 @@ fn changes(tuns: &HashMap<u32, Watched>, present: &[Ipv6Address]) -> Vec<(Ipv6Ad
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tun::{Addresses, Ipv6, Routing, TunConfig, TunPort, Vrf};
+
+    thread_local! {
+        /// Set by a test whose watcher hears of no address, as one that has
+        /// had no CPU yet.
+        pub(super) static DEAF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// A written IPv6 address has its rule by source, or its route by source
+    /// in a VRF of two sessions, and is among the TUN's addresses when
+    /// `create` returns, before the watcher hears of it.
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN"]
+    fn a_written_address_is_routed_once_the_tun_is_made() {
+        // SAFETY: unshare only changes this thread's namespace.
+        assert_eq!(
+            unsafe { libc::unshare(libc::CLONE_NEWNET) },
+            0,
+            "a network namespace of its own: {}",
+            io::Error::last_os_error()
+        );
+        DEAF.set(true);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime = runtime.enter();
+        let ip = |arguments: &str| {
+            let output = std::process::Command::new("ip")
+                .args(arguments.split(' '))
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "ip {arguments}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let create = |name: &str, address: &str, routing: &dyn Fn(Addresses) -> Routing| {
+            let address: Ipv6Addr = address.parse().unwrap();
+            let routing = routing(Addresses::ipv6(Ipv6::Address(address)));
+            let port = TunPort::create(TunConfig::new(name, routing)).unwrap();
+            assert_eq!(*port.ipv6_addresses().borrow(), [address], "{name}");
+            port
+        };
+
+        let policy = create("oxdeaf1", "2001:db8:46::2", &|addresses| {
+            Routing::UePolicy {
+                addresses,
+                table: 32011,
+                priority: 15011,
+            }
+        });
+        let rules = ip("-6 rule show");
+        assert!(
+            rules.contains("15011:\tfrom 2001:db8:46::2 lookup 32011"),
+            "{rules}"
+        );
+        policy.close().unwrap();
+        let rules = ip("-6 rule show");
+        assert!(!rules.contains("15011"), "{rules}");
+
+        let vrf = Vrf::create("oxdeaf", 32012).unwrap();
+        let session = |name, address, metric| {
+            create(name, address, &|addresses| Routing::UeVrf {
+                vrf: vrf.clone(),
+                addresses,
+                metric,
+            })
+        };
+        let first = session("oxdeaf2", "2001:db8:47::2", 10);
+        let second = session("oxdeaf3", "2001:db8:48::2", 20);
+        let routes = ip("-6 route show table 32012");
+        for route in [
+            "default from 2001:db8:47::2 dev oxdeaf2",
+            "default from 2001:db8:48::2 dev oxdeaf3",
+        ] {
+            assert!(routes.contains(route), "{route} is not in\n{routes}");
+        }
+        second.close().unwrap();
+        first.close().unwrap();
+    }
 
     fn watched(by_source: Option<BySource>) -> (Watched, watch::Receiver<Vec<Ipv6Addr>>) {
         let (addresses, receiver) = watch::channel(Vec::new());
