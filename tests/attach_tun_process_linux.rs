@@ -116,18 +116,23 @@ fn ue_tun(number: u16) -> TunConfig {
 
 /// Whether the TUN of UE `number` carries a datagram each way.
 async fn both_ways(gnb: &Endpoint, peer: &UdpSocket, number: u16) {
-    let application = UdpSocket::bind((ue(number), 4000)).await.unwrap();
+    flow(gnb, peer, number, 4000).await;
+}
+
+// The same, for the UDP port `port` of the UE.
+async fn flow(gnb: &Endpoint, peer: &UdpSocket, number: u16, port: u16) {
+    let application = UdpSocket::bind((ue(number), port)).await.unwrap();
     application.send_to(b"up", SERVER).await.unwrap();
     let mut buffer = [0; 2048];
-    let received = timeout(3 * SECOND, peer.recv(&mut buffer)).await;
-    let size = received.expect("no uplink").unwrap();
+    let received = timeout(3 * SECOND, peer.recv_from(&mut buffer)).await;
+    let (size, from) = received.expect("no uplink").unwrap();
+    assert_eq!(from, gnb.local_addr().unwrap());
     let g_pdu = Packet::decode(&buffer[..size]).unwrap();
     assert_eq!(g_pdu.teid, u32::from(number));
     let teid = gnb.local_teid(u32::from(number), 1).unwrap();
-    let packet = ip::udp(SERVER, SocketAddrV4::new(ue(number), 4000), b"down").unwrap();
+    let packet = ip::udp(SERVER, SocketAddrV4::new(ue(number), port), b"down").unwrap();
     let g_pdu = Packet::g_pdu(teid, packet).encode().unwrap();
-    let to = gnb.local_addr().unwrap();
-    peer.send_to(&g_pdu, to).await.unwrap();
+    peer.send_to(&g_pdu, from).await.unwrap();
     let received = timeout(3 * SECOND, application.recv(&mut buffer)).await;
     assert_eq!(received.expect("no downlink").unwrap(), 4);
 }
@@ -335,4 +340,59 @@ async fn the_threads_sleep_while_a_fast_path_carries_their_tun() {
     assert!(idle < 20 && woke < 20, "{idle} and {woke}");
     drop(fast_path);
     both_ways(&gnb, &peer, 1).await;
+}
+
+// The number of UDP sockets with the port of `gnb`.
+fn sockets(gnb: &Endpoint) -> usize {
+    let port = format!(":{:04X} ", gnb.local_addr().unwrap().port());
+    let sockets = std::fs::read_to_string("/proc/thread-self/net/udp").unwrap();
+    sockets.lines().filter(|line| line.contains(&port)).count()
+}
+
+// The threads share one socket of an endpoint, because the process may open few
+// files. Another thread carries each TUN. The last TUN is made when more files
+// can be opened again, so it has a queue for each thread.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn one_socket_serves_every_thread() {
+    let _turn = turn().await;
+    isolate();
+    most_files(256);
+    let peer = UdpSocket::bind("127.0.0.9:0").await.unwrap();
+    let remote = |number: u16| RemoteTunnel::new(peer.local_addr().unwrap(), number.into());
+    let attach = |gnb: &Endpoint, number: u16| {
+        (gnb.install(number.into(), 1, remote(number), None, Payload::Ip)).unwrap();
+        gnb.attach_tun(number.into(), 1, ue_tun(number)).unwrap();
+    };
+    let bind = async |number: u8| {
+        let address = SocketAddr::from(([127, 1, 0, number], 0));
+        Endpoint::bind(address).await.unwrap()
+    };
+    // The TUNs may use 64 files.
+    let mut others = Vec::new();
+    let mut used = 0;
+    while used + threads() <= 64 {
+        let number = others.len() as u8 + 1;
+        others.push(bind(number).await);
+        attach(&others.last().unwrap().0, number.into());
+        used += 2 * threads();
+    }
+    let (gnb, received) = bind(100).await;
+    for number in 101..=109 {
+        attach(&gnb, number);
+    }
+    assert_eq!(sockets(&gnb), 2, "its own socket, and that of the threads");
+    drop(others);
+    assert_eq!(tun::retired(3 * SECOND), 0);
+    attach(&gnb, 110);
+    for number in 101..=110 {
+        for port in 4000..4016 {
+            flow(&gnb, &peer, number, port).await;
+        }
+    }
+    // The address is free again.
+    let local = gnb.local_addr().unwrap();
+    gnb.shutdown().await.unwrap();
+    drop((gnb, received));
+    Endpoint::bind(local).await.unwrap();
 }
