@@ -742,7 +742,7 @@ impl Stage {
         let mut netlink = Netlink::new()?;
         netlink
             .add_veth(near, far)
-            .map_err(|error| context(error, "create the stage"))?;
+            .map_err(|error| context(error, "create the veth pair of the fast path"))?;
         let index = netlink.index_of(near).or_else(|error| {
             // Another way to ask: without an index, the pair would stay.
             let name = std::ffi::CString::new(near)?;
@@ -859,14 +859,14 @@ impl FastPath {
         ethtool(
             &near,
             &mut [ETHTOOL_STXCSUM, 0],
-            "disable the stage's checksum offload",
+            "turn the checksum offload off at the near end of the veth pair",
         )?;
         // The default for a veth. If the far end merged packets, it would join the
         // segments that the near end split, and `encap` would find them too long.
         ethtool(
             &far,
             &mut [ETHTOOL_SGRO, 0],
-            "turn GRO off at the stage's far end",
+            "turn GRO off at the far end of the veth pair",
         )?;
         // Without merging, each TCP packet goes to its TUN alone.
         let merging = merge_at(&near, &far)
@@ -1523,6 +1523,11 @@ fn context(error: io::Error, what: &str) -> io::Error {
 // repeats a cause in its own text. A missing privilege gives `PermissionDenied`
 // with the privileges that are needed.
 fn other(what: &str, error: impl std::error::Error) -> io::Error {
+    with_causes(what, error, RIGHTS)
+}
+
+// As `other`, with `rights` for a missing privilege.
+fn with_causes(what: &str, error: impl std::error::Error, rights: &str) -> io::Error {
     let mut message = format!("cannot {what}: {error}");
     let mut kind = io::ErrorKind::Other;
     let mut cause = error.source();
@@ -1540,7 +1545,7 @@ fn other(what: &str, error: impl std::error::Error) -> io::Error {
         cause = error.source();
     }
     if kind == io::ErrorKind::PermissionDenied {
-        message.push_str(RIGHTS);
+        message.push_str(rights);
     }
     io::Error::new(kind, message)
 }
@@ -2129,15 +2134,27 @@ fn feature_on(name: &str, feature: &str) -> io::Result<bool> {
 // Merges what the far end sends to the near end (GRO), with a NAPI per CPU.
 // veth only merges packets from a device without TSO.
 fn merge_at(near: &str, far: &str) -> io::Result<()> {
-    ethtool(near, &mut [ETHTOOL_SGRO, 1], "turn GRO on at the stage")?;
-    ethtool(far, &mut [ETHTOOL_STSO, 0], "turn TSO off at the stage")?;
+    ethtool(
+        near,
+        &mut [ETHTOOL_SGRO, 1],
+        "turn GRO on at the near end of the veth pair",
+    )?;
+    ethtool(
+        far,
+        &mut [ETHTOOL_STSO, 0],
+        "turn TSO off at the far end of the veth pair",
+    )?;
     // max_rx, max_tx, max_other, max_combined, rx_count, tx_count,
     // other_count, combined_count.
     for (end, count, max) in [(near, 5, 1), (far, 6, 2)] {
         let mut channels = [ETHTOOL_GCHANNELS, 0, 0, 0, 0, 0, 0, 0, 0];
-        ethtool(end, &mut channels, "read the stage's queues")?;
+        ethtool(end, &mut channels, "read the queues of the veth pair")?;
         (channels[0], channels[count]) = (ETHTOOL_SCHANNELS, channels[max]);
-        ethtool(end, &mut channels, "give the stage a queue for each CPU")?;
+        ethtool(
+            end,
+            &mut channels,
+            "give the veth pair a queue for each CPU",
+        )?;
     }
     Ok(())
 }
@@ -2789,11 +2806,11 @@ mod tests {
         );
         let error = context(
             io::Error::from_raw_os_error(libc::EPERM),
-            "create the stage",
+            "create the veth pair of the fast path",
         );
         assert_eq!(
             error.to_string(),
-            "cannot create the stage: Operation not permitted (os error 1) \
+            "cannot create the veth pair of the fast path: Operation not permitted (os error 1) \
              (the fast path needs CAP_BPF, CAP_PERFMON and CAP_NET_ADMIN)"
         );
     }

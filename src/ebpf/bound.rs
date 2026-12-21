@@ -12,6 +12,8 @@ use aya::maps::Array;
 use aya::programs::{CgroupAttachMode, CgroupSock, CgroupSockAddr};
 use aya::{Ebpf, EbpfLoader};
 
+use super::with_causes;
+
 // Built from `src/ebpf/sockets.rs`.
 static OBJECT: &[u8] = aya::include_bytes_aligned!("sockets.o");
 
@@ -64,8 +66,9 @@ impl BoundSockets {
     ///
     /// - [`NotFound`](io::ErrorKind::NotFound): the process is in no cgroup of
     ///   version 2.
-    /// - Any other error of Linux, for example if the process may not create a
-    ///   cgroup.
+    /// - [`PermissionDenied`](io::ErrorKind::PermissionDenied): `CAP_BPF` or
+    ///   `CAP_NET_ADMIN` is missing, or the process may not create a cgroup.
+    /// - Any other error of Linux.
     pub fn new(device: u32) -> io::Result<Self> {
         Self::make(&[device])
     }
@@ -158,11 +161,10 @@ impl BoundSockets {
             table.set(index, device, 0).map_err(load)?;
         }
         let directory = File::open(&bound.cgroup)?;
-        let attached = |error: &dyn std::fmt::Display| {
+        let attached = |error| {
             let cgroup = bound.cgroup.display();
-            io::Error::other(format!(
-                "cannot attach the socket programs to {cgroup}: {error}"
-            ))
+            let what = format!("attach the socket programs to {cgroup}");
+            with_causes(&what, error, RIGHTS)
         };
         let program: &mut CgroupSock = ebpf
             .program_mut("bind_socket")
@@ -172,7 +174,7 @@ impl BoundSockets {
         program.load().map_err(load)?;
         program
             .attach(&directory, CgroupAttachMode::Single)
-            .map_err(|error| attached(&error))?;
+            .map_err(attached)?;
         if count > 1 {
             for name in ["spread_connect4", "spread_connect6"] {
                 let program: &mut CgroupSockAddr = ebpf
@@ -183,7 +185,7 @@ impl BoundSockets {
                 program.load().map_err(load)?;
                 program
                     .attach(&directory, CgroupAttachMode::Single)
-                    .map_err(|error| attached(&error))?;
+                    .map_err(attached)?;
             }
         }
         bound.ebpf = Some(ebpf);
@@ -251,8 +253,10 @@ fn own_cgroup() -> io::Result<PathBuf> {
         })
 }
 
-fn load(error: impl std::fmt::Display) -> io::Error {
-    io::Error::other(format!("cannot load the socket programs: {error}"))
+const RIGHTS: &str = " (`BoundSockets` needs CAP_BPF and CAP_NET_ADMIN)";
+
+fn load(error: impl std::error::Error) -> io::Error {
+    with_causes("load the socket programs", error, RIGHTS)
 }
 
 fn context(error: io::Error, what: std::fmt::Arguments<'_>) -> io::Error {
@@ -262,6 +266,21 @@ fn context(error: io::Error, what: std::fmt::Arguments<'_>) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_error_for_want_of_a_right_says_which_rights() {
+        let error = load(aya::maps::MapError::CreateError {
+            name: "TURN".into(),
+            io_error: io::Error::from_raw_os_error(libc::EPERM),
+        });
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            error.to_string(),
+            "cannot load the socket programs: failed to create map `TURN`: \
+             Operation not permitted (os error 1) \
+             (`BoundSockets` needs CAP_BPF and CAP_NET_ADMIN)"
+        );
+    }
 
     #[test]
     fn the_embedded_object_holds_what_the_loader_names() {
