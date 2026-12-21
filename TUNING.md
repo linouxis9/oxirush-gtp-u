@@ -176,9 +176,10 @@ Sources: [net sysctls](https://docs.kernel.org/admin-guide/sysctl/net.html),
 
 Each TUN of `attach_tun` uses one file descriptor per thread, up to eight, and
 so does each endpoint with a TUN. If all of them would take more than a quarter
-of the limit of open files, a new TUN uses a single thread. With eight threads
-and the usual limit of 1,024, this starts after about 30 TUNs. For 1,000 TUNs,
-set `ulimit -n 65536`.
+of the limit of open files, a new TUN uses a single thread.
+
+With eight threads and the usual limit of 1,024, this starts after about 30
+TUNs. For 1,000 TUNs, set `ulimit -n 65536`.
 
 Creating a TUN on the fast path, and removing a VRF, waits for the kernel (RCU).
 The waits add up, one TUN after another. Expedited RCU shortens them, but
