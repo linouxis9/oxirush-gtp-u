@@ -12,7 +12,7 @@ part of the published crate.
 ## The machine
 
 All figures are from a KVM guest of an Intel Xeon E5-2680 v4 (Broadwell,
-2.4 GHz), bound to one NUMA node. It ran Linux 7.0, Rust 1.100.0 and Go 1.27.4,
+2.4 GHz), bound to one NUMA node. It ran Linux 7.0, Rust 1.100.0 and Go 1.27.5,
 with the code of 0.4.0, on 2026-12-19. The machine was almost idle before each
 run.
 
@@ -159,7 +159,8 @@ With a TAP for each UE, for Ethernet sessions:
 
 To read the tables:
 
-- The uplink runs on the four CPUs of the sending programs.
+- With eBPF, the uplink runs on the four CPUs of the sending programs. The threads
+  of the other two run on six more CPUs.
 - The downlink comes from one peer, so one CPU receives it. The fast path does not
   spread it here, because XDP on a veth breaks the checksums of packets from the
   same host. See [below](#one-peer-over-virtio_net) for a network card.
@@ -204,14 +205,15 @@ The other options, the method and the output are described in
 ### One peer over virtio_net
 
 All G-PDUs of a peer arrive on one CPU. When this CPU is too slow, the XDP
-program `steer` spreads them over two. These are the rates between two hosts,
-with 1,000 tunnels:
+program `steer` spreads them over two. These are the rates between two hosts:
 
-| Downlink | 64 octets | 1,400 octets |
+| Downlink, 64 octets | One flow | 1,000 UEs |
 |---|---|---|
 | eBPF, with `steer` | … | … |
 | eBPF, without `steer` | … | … |
 | go-gtp | … | … |
+
+[README.md](../README.md#performance) has the rates for 1,400 octets.
 
 To measure it, with a network card of each host and SSH access to the other:
 

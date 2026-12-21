@@ -12,7 +12,7 @@ or in the kernel.
 use oxirush_gtp_u::{OwnedPacket, Packet};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // `Packet` is a GTP-U message. Its payload is the packet of a user
+    // `Packet` is a GTP-U message. Its payload is a user's packet
     let datagram = Packet::uplink(0x1234_5678, 9, b"an IP packet").encode()?;
 
     // A decoded message borrows the datagram
@@ -29,7 +29,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 GTP-U carries the packets of users over UDP, between a base station and the core network:
 
-- The **UE** is the device of the user. **Uplink** goes from the UE to the network,
+- The **UE** is the user's device. **Uplink** goes from the UE to the network,
   **downlink** the other way.
 - The base station is a **gNB** in 5G, an **eNB** in 4G. Its peer in the 5G core is the
   **UPF**.
@@ -53,12 +53,13 @@ tokio = { version = "1", features = ["macros", "rt", "net"] }
 
 `ebpf` turns on `tun`, and `tun` turns on `endpoint`. With `default-features = false`, you
 get the codec, the packet filters, and the IP and ICMP helpers, without Tokio. The minimum
-supported Rust version is 1.88.
+Rust version is 1.88.
 
 ## Send packets through a tunnel
 
 `Endpoint` is the GTP-U socket of a gNB or an eNB. `UpfSimulator` is a UPF for tests. It
-answers pings and UDP echo requests, and returns every packet that it receives.
+answers pings and sends back IPv4 UDP datagrams. Your program receives a copy of each
+uplink packet of a session.
 
 ```rust
 use oxirush_gtp_u::icmp::{self, EchoKind};
@@ -93,12 +94,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 A 4G tunnel has no QoS flow: pass `None` to `install`, and use `Session::s1_u`.
 
-`bind` also returns a receiver of the messages that arrive. If you do not need them, drop
-it.
+`bind` also returns a receiver of messages. If you do not need them, drop it.
 
 ## Connect a tunnel to a TUN device
 
-With a TUN, the programs of a Linux host send and receive through a tunnel.
+With a TUN, Linux programs send and receive through a tunnel.
 
 ```rust,no_run
 use std::net::Ipv4Addr;
@@ -141,6 +141,8 @@ cargo build --features tun --example tun
 unshare --user --map-root-user --net sh -c 'ip link set lo up && target/debug/examples/tun'
 ```
 
+If your distribution refuses this, use `sudo unshare --net`.
+
 There are three ways to carry the packets of a TUN:
 
 | Use | When | Needs |
@@ -158,7 +160,7 @@ use oxirush_gtp_u::shortcut::Shortcut;
 use oxirush_gtp_u::tun::TunConfig;
 use oxirush_gtp_u::{Endpoint, RemoteTunnel};
 
-/// Attaches a TUN to session 5 of UE 1. Keep the `FastPath`: dropping it ends the fast path
+/// Attaches a TUN to session 5 of UE 1. Dropping the `FastPath` ends the fast path
 fn attach(
     gnb: &Endpoint,
     teid: u32,
@@ -182,8 +184,7 @@ and Ethernet sessions. [TUNING.md](TUNING.md) lists host settings for a higher p
 
 ## Run a program through a tunnel
 
-`ebpf::BoundSockets` makes every socket of a program use one TUN or VRF. It needs the
-`ebpf` feature.
+With the `ebpf` feature, `BoundSockets` makes every socket of a program use one TUN or VRF.
 
 ```rust,no_run
 use std::process::Command;
@@ -205,7 +206,7 @@ load several UEs.
 
 ## Pick the QoS flow or bearer of a packet
 
-A UE sends each uplink packet on the QoS flow or the bearer of the first filter that
+A UE sends each uplink packet on the QoS flow or bearer of the first filter that
 matches it.
 
 ```rust
@@ -261,8 +262,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## Capture received datagrams
 
 A tap gets received datagrams instead of the receiver of `bind`: all except the G-PDUs of
-your tunnels. `tap_tunnel` adds those of one tunnel. A tap does not see the packets that a
-`FastPath` or a `DataPath` carries.
+your tunnels. `tap_tunnel` adds those of one tunnel, except packets that a `FastPath` or a
+TUN of `DataPath::create_tun` carries.
 
 ```rust
 use oxirush_gtp_u::tap::{Disposition, Reason};
@@ -296,7 +297,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 use oxirush_gtp_u::{ExtensionHeader, ExtensionHeaderType, Packet};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // A PDU Session Container, then a header of a type that the crate does not know
+    // A PDU Session Container, then a header of an unknown type
     let mut packet = Packet::uplink(0x1234_5678, 9, b"an IP packet");
     let kind = ExtensionHeaderType(0x21);
     packet.extension_headers.push(ExtensionHeader::Other { kind, content: vec![7, 0].into() });
@@ -336,7 +337,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-It prints one line:
+It prints:
 
 ```json
 {"message":"Error Indication","header":{"TEID":0,"Sequence Number":0},"ies":{"Tunnel Endpoint Identifier Data I":4097,"GTP-U Peer Address":"10.0.0.1"}}
@@ -344,20 +345,20 @@ It prints one line:
 
 ## Limits
 
-- It has no control plane: no NGAP, S1AP or PFCP.
+- It has no control plane (NGAP, S1AP, PFCP), and no GTP′, GTPv0 or GTPv2.
 - GTP-U has no authentication. Anyone who reaches the port can send packets into a tunnel.
-- The test UPF has no QoS and no charging, and its TUN is IPv4 only.
-- It does not support GTP′, GTPv0 or GTPv2.
-- The fast path needs IPv4 and port 2152 for the endpoint and its peers. The packets of the
-  UEs can be IPv6.
-- The features `tun` and `ebpf` build on other systems, but add their modules on Linux only.
-  `ebpf` also adds nothing on 32-bit x86 and on big-endian machines.
+- The test UPF has no QoS or charging, and its TUN is IPv4 only.
+- The uplink of a UDP flow can be reordered when an answer comes after
+  a 3-second pause.
+- The fast path needs IPv4 and port 2152 for the endpoint and its peers. UEs can use IPv6.
+- `tun` and `ebpf` also build on other systems, but add nothing there. The same holds for
+  `ebpf` on 32-bit x86 and big-endian machines.
 
 ## Performance
 
-Each cell has the packet rate in millions per second, the bit rate in Gbit/s, and the
-factor against [go-gtp](https://github.com/wmnsk/go-gtp) v0.8.12. Userspace is
-`Endpoint::attach_tun`, and eBPF is `FastPath`.
+Each cell has millions of packets per second, Gbit/s, and the factor against
+[go-gtp](https://github.com/wmnsk/go-gtp) v0.8.12. Userspace is `Endpoint::attach_tun`, and
+eBPF is `FastPath`.
 
 | Packets of 64 octets | eBPF | Userspace | go-gtp |
 |---|---|---|---|
@@ -379,8 +380,8 @@ factor against [go-gtp](https://github.com/wmnsk/go-gtp) v0.8.12. Userspace is
 | Uplink, one TCP stream, 1 TUN | … | … | … |
 | Downlink, one TCP stream, 1 TUN | … | … | … |
 
-Each rate loses at most 0.1 % of the packets. A * marks a limit of the sending programs.
-Both ends run on one machine, over a veth pair.
+Each rate loses at most 0.1 % of the packets. A * marks a limit of the senders. Both ends
+run on one machine.
 
 | Codec, a G-PDU of 1,400 octets | This crate | go-gtp | Factor |
 |---|---|---|---|
@@ -389,18 +390,19 @@ Both ends run on one machine, over a veth pair.
 | Decode, with a PDU Session Container | … | … | … |
 | Round trip between two endpoints, over loopback | … | … | … |
 
-Between two hosts, with all G-PDUs from one peer and 1,000 TUNs:
+Between two hosts, with all G-PDUs from one peer:
 
-| Downlink, eBPF | 64 octets | 1,400 octets |
-|---|---|---|
-| With `steer_downlink` | … | … |
-| Without it | … | … |
+| Downlink, 1,400 octets | One flow | 32 flows of one UE | 1,000 UEs |
+|---|---|---|---|
+| eBPF | … | … | … |
+| eBPF without `steer_downlink` | … | … | … |
+| go-gtp | … | … | … |
 
 `steer_downlink` helps when one peer sends more than one CPU can receive. It needs a network
 driver with XDP.
 
 Medians on a KVM guest (Intel Xeon E5-2680 v4), with Linux 7.0, Rust 1.100.0 and Go
-1.27.5. [`benches/README.md`](benches/README.md) has more results and the commands.
+1.27.5. [`benches/README.md`](benches/README.md) has more results and commands.
 
 ## Contributing
 
