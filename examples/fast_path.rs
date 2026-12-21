@@ -44,11 +44,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     fast_path.add_tun(tun)?;
     // The endpoint still carries what the programs leave, such as ping replies.
     fast_path.shortcut(tun, &Shortcut::one(local, teid, remote, Some(9)))?;
-    // `add_tun` returns before its program is attached. Until then, the
-    // endpoint carries the packets.
-    while fast_path.stats().uplinks_waiting > 0 {
-        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-    }
+    // Until its program is attached, the endpoint carries the packets.
+    fast_path.attached(tun).await?;
 
     let socket = tokio::net::UdpSocket::bind((ue, 0)).await?;
     for _ in 0..5 {

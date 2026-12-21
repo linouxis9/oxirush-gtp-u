@@ -229,6 +229,8 @@ struct Inner {
     // `add_tun`.
     uplinks: std::sync::mpsc::Sender<(u32, u64)>,
     uplink_attach_failures: AtomicU64,
+    // Signals each change of `Tun::uplink`, and each TUN that goes.
+    changed: tokio::sync::Notify,
 }
 
 impl Drop for Inner {
@@ -635,7 +637,7 @@ impl Tun {
 enum UplinkProgram {
     Waiting,
     On { _link: Uplink },
-    Failed,
+    Failed(io::ErrorKind, String),
 }
 
 // The TCX link of a program on a TUN. The program leaves the TUN when this drops,
@@ -898,6 +900,7 @@ impl FastPath {
             mtus,
             uplinks,
             uplink_attach_failures: AtomicU64::new(0),
+            changed: tokio::sync::Notify::new(),
         });
         let attaching = Arc::downgrade(&inner);
         std::thread::Builder::new()
@@ -953,7 +956,7 @@ impl FastPath {
     ///
     /// This returns before the uplink program is attached, which takes some
     /// milliseconds per TUN. Until then, userspace carries the uplink.
-    /// [`FastPathStats::uplinks_waiting`] counts the TUNs that wait.
+    /// [`attached`](Self::attached) waits for it.
     ///
     /// Without root's rights, or if `/sys` shows another network namespace (as
     /// after `unshare --net`), create the TUN in this process, after
@@ -995,6 +998,39 @@ impl FastPath {
         Ok(())
     }
 
+    /// Waits until the uplink program of a TUN is attached.
+    ///
+    /// # Errors
+    ///
+    /// - [`NotFound`](io::ErrorKind::NotFound): the TUN is not on the fast path,
+    ///   or [`remove_tun`](Self::remove_tun) took it off meanwhile.
+    /// - The error of Linux if the program could not be attached. Userspace then
+    ///   carries the uplink until you remove the TUN and add it again.
+    pub async fn attached(&self, tun: u32) -> io::Result<()> {
+        loop {
+            // Before the look at the TUN, so that no change is missed.
+            let changed = self.inner.changed.notified();
+            match lock(&self.inner.state)
+                .tuns
+                .get(&tun)
+                .map(|tun| &tun.uplink)
+            {
+                Some(UplinkProgram::Waiting) => {}
+                Some(UplinkProgram::On { .. }) => return Ok(()),
+                Some(UplinkProgram::Failed(kind, text)) => {
+                    return Err(io::Error::new(*kind, text.clone()));
+                }
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("TUN {tun} is not on the fast path"),
+                    ));
+                }
+            }
+            changed.await;
+        }
+    }
+
     /// Takes a TUN off the fast path, and ends its shortcut.
     ///
     /// Call this before you close the TUN, because Linux can give its index to
@@ -1022,6 +1058,7 @@ impl FastPath {
                     state.waiting -= 1;
                     state.removed_waiting += 1;
                 }
+                self.inner.changed.notify_waiters();
                 return;
             }
         }
@@ -1523,10 +1560,11 @@ fn attach_uplinks(inner: &Weak<Inner>, to_attach: &std::sync::mpsc::Receiver<(u3
                     );
                 }
                 if let Some(entry) = state.tuns.get_mut(&tun) {
-                    entry.uplink = UplinkProgram::Failed;
+                    entry.uplink = UplinkProgram::Failed(error.kind(), error.to_string());
                 }
             }
         }
+        inner.changed.notify_waiters();
     }
 }
 
@@ -2025,6 +2063,17 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(1));
             ATTACHES.held("oxw1");
             assert_eq!(fast_path.stats().uplinks_waiting, 2);
+            // It ends with a result, or still waits after the time.
+            let attached = |tun: u32, wait: u64| {
+                runtime.block_on(async {
+                    let wait = Duration::from_millis(wait);
+                    let ended = tokio::time::timeout(wait, fast_path.attached(tun)).await;
+                    ended
+                        .ok()
+                        .map(|result| result.map_err(|error| error.kind()))
+                })
+            };
+            assert_eq!(attached(first.index(), 50), None);
 
             let peer = std::net::UdpSocket::bind("127.0.0.8:2152").unwrap();
             peer.set_read_timeout(Some(Duration::from_millis(300)))
@@ -2047,15 +2096,26 @@ mod tests {
             assert!(packet[..read].ends_with(b"waiting"));
 
             let start = Instant::now();
-            fast_path.remove_tun(second.index());
+            std::thread::scope(|scope| {
+                let ended = scope.spawn(|| {
+                    let runtime = tokio::runtime::Builder::new_current_thread().build();
+                    runtime
+                        .unwrap()
+                        .block_on(fast_path.attached(second.index()))
+                });
+                std::thread::sleep(Duration::from_millis(50));
+                assert!(!ended.is_finished());
+                fast_path.remove_tun(second.index());
+                let error = ended.join().unwrap().unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::NotFound);
+            });
             assert!(start.elapsed() < Duration::from_secs(1));
             let stats = fast_path.stats();
             assert_eq!(stats.uplinks_waiting, 1);
             assert_eq!(stats.uplinks_removed_waiting, 1);
             ATTACHES.open("oxw1");
-            until("the uplink of oxw1 came on", || {
-                fast_path.stats().uplinks_waiting == 0 && uplinks("oxw1") == 1
-            });
+            assert_eq!(attached(first.index(), 2000), Some(Ok(())));
+            assert_eq!((fast_path.stats().uplinks_waiting, uplinks("oxw1")), (0, 1));
 
             application.send_to(b"carried", server).unwrap();
             let (length, _) = peer.recv_from(&mut packet).expect("no G-PDU on N3");
@@ -2066,6 +2126,14 @@ mod tests {
             assert!(reader.is_err(), "the reader took a packet of the program");
             assert_eq!(uplinks("oxw2"), 0);
             assert_eq!(fast_path.stats().uplink_attach_failures, 0);
+
+            ATTACHES.fail_next("oxw2");
+            fast_path.add_tun(second.index()).unwrap();
+            assert_eq!(
+                attached(second.index(), 2000),
+                Some(Err(io::ErrorKind::Other))
+            );
+            assert_eq!(fast_path.stats().uplink_attach_failures, 1);
         });
     }
 
