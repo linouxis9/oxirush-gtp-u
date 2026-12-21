@@ -66,6 +66,7 @@ func main() {
 	for i := range payload {
 		payload[i] = 0x45
 	}
+	payload[1] = 0
 	// Flags 0x30: version 1, GTP, no optional field; 0x34 with the E flag.
 	plain := message.NewHeader(0x30, message.MsgTypeTPDU, teid, 0, payload)
 	container := message.NewHeaderWithExtensionHeaders(0x34, message.MsgTypeTPDU, teid, 0, payload,

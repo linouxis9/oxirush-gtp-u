@@ -95,7 +95,10 @@ fn main() {
     let mut room = vec![0_u8; OCTETS_OF_PAYLOAD + 2 * LINE];
     let at = room.as_ptr().align_offset(LINE) + LINE;
     let payload = &mut room[at..at + OCTETS_OF_PAYLOAD];
+    // An IPv4 packet that is not ECN-capable, as most are: an endpoint gives
+    // the ECN field of another to the outer header, and takes it from there.
     payload.fill(0x45);
+    payload[1] = 0;
     let payload = &*payload;
     let plain = Packet::g_pdu(TEID, payload);
     let container = Packet::uplink(TEID, QFI, payload);
