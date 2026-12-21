@@ -738,6 +738,7 @@ impl FastPath {
     ///   `CAP_NET_ADMIN` or `CAP_PERFMON` is missing.
     /// - Any other error of Linux, for example before Linux 6.6.
     pub fn load() -> io::Result<Self> {
+        RIGHTS.check("load the eBPF programs")?;
         // Listen before the first read, so that no change of an MTU is missed.
         let events = LinkEvents::new()?;
         remove_stale_stages(&mut Netlink::new()?);
@@ -1383,6 +1384,7 @@ struct Rights {
 
 // From linux/capability.h.
 const CAP_NET_ADMIN: u32 = 12;
+const CAP_SYS_ADMIN: u32 = 21;
 const CAP_PERFMON: u32 = 38;
 const CAP_BPF: u32 = 39;
 
@@ -1392,6 +1394,15 @@ const RIGHTS: Rights = Rights {
 };
 
 impl Rights {
+    // Call this before aya. It looks for the features of Linux once in a
+    // process, and without the rights it finds none.
+    fn check(&self, what: &str) -> io::Result<()> {
+        if self.missing() {
+            return Err(self.refused(what));
+        }
+        Ok(())
+    }
+
     // Whether this thread lacks one of them. Linux gives eBPF only to the
     // capabilities of the initial user namespace. `false` without /proc.
     fn missing(&self) -> bool {
@@ -1402,7 +1413,12 @@ impl Rights {
         let effective = (status.lines())
             .find_map(|line| line.strip_prefix("CapEff:"))
             .and_then(|set| u64::from_str_radix(set.trim(), 16).ok());
-        let lacks = |set: u64| (self.capabilities.iter()).any(|right| set >> right & 1 == 0);
+        let lacks = |set: u64| {
+            let has = |right: u32| set >> right & 1 == 1;
+            // `CAP_SYS_ADMIN` includes the two rights of eBPF.
+            (self.capabilities.iter())
+                .any(|&right| !has(right) && (right == CAP_NET_ADMIN || !has(CAP_SYS_ADMIN)))
+        };
         !users.split_whitespace().eq(["0", "0", "4294967295"]) || effective.is_some_and(lacks)
     }
 
@@ -2529,6 +2545,30 @@ mod tests {
                 assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{message}");
                 assert!(message.ends_with(RIGHTS.needed), "{missing}: {message}");
             }
+        });
+    }
+
+    // aya looks for the features of Linux once in a process. Without the rights,
+    // it finds none.
+    #[test]
+    #[ignore = "needs root"]
+    fn load_works_after_a_load_without_the_rights() {
+        const CHILD: &str = "OXIRUSH_GTP_U_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let test = "ebpf::tests::load_works_after_a_load_without_the_rights";
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--include-ignored", "--exact", test])
+                .env(CHILD, "")
+                .output()
+                .unwrap();
+            let report = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{report}");
+            return;
+        }
+        crate::bounded(|| {
+            isolate();
+            with_rights(&[CAP_NET_ADMIN], FastPath::load).unwrap_err();
+            with_rights(&[CAP_NET_ADMIN, CAP_SYS_ADMIN], FastPath::load).unwrap();
         });
     }
 }

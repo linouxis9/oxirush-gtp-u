@@ -122,6 +122,7 @@ impl BoundSockets {
 
     fn make(devices: &[u32]) -> io::Result<Self> {
         static MADE: AtomicU32 = AtomicU32::new(0);
+        RIGHTS.check("load the socket programs")?;
         let name = format!(
             "oxirush-gtp-u-{}-{}",
             std::process::id(),
