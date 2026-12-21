@@ -185,7 +185,7 @@ async fn the_tuns_take_no_more_of_the_process_than_they_need() {
 }
 
 /// The times that the threads which carry TUNs woke up.
-#[cfg(feature = "ebpf")]
+#[cfg(fast_path)]
 fn wakes() -> u64 {
     let tasks = std::fs::read_dir("/proc/self/task").unwrap();
     let status =
@@ -202,7 +202,7 @@ fn wakes() -> u64 {
 
 /// The threads sleep while a fast path carries the packets of their TUN,
 /// and carry them again when it goes.
-#[cfg(feature = "ebpf")]
+#[cfg(fast_path)]
 #[tokio::test]
 #[ignore = "needs root"]
 async fn the_threads_sleep_while_a_fast_path_carries_their_tun() {

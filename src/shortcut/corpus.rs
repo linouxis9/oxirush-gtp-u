@@ -33,7 +33,7 @@ pub(crate) fn shortcut(uplink: FilterList<To>) -> Shortcut {
 
 /// An IPv4 packet from `source` to `destination` of protocol `protocol`,
 /// with `transport` after its header.
-#[cfg(feature = "ebpf")]
+#[cfg(fast_path)]
 pub(crate) fn ipv4(
     source: [u8; 4],
     destination: [u8; 4],
@@ -71,7 +71,7 @@ fn ipv4_with_options(
 
 /// An IPv6 packet, whose extension headers `extensions` (each a type and
 /// its eight octets) come before `transport`, of protocol `protocol`.
-#[cfg(feature = "ebpf")]
+#[cfg(fast_path)]
 pub(crate) fn ipv6(
     source: Ipv6Addr,
     destination: Ipv6Addr,
@@ -304,7 +304,7 @@ fn packet(numbers: &mut Numbers) -> Vec<u8> {
 /// four extension headers of IPv6, and the ports or the SPI of its
 /// transport header where its protocol has them. They leave a packet whose
 /// headers they do not read to the TUN's reader.
-#[cfg(feature = "ebpf")]
+#[cfg(fast_path)]
 pub(crate) fn read_by_the_programs(packet: &[u8]) -> bool {
     let transport = |protocol: u8, header: &[u8]| match protocol {
         6 | 17 | 33 | 132 | 136 | 50 => header.len() >= 4,
@@ -445,7 +445,7 @@ fn frame(numbers: &mut Numbers) -> Vec<u8> {
 /// where it has one there, and the headers of the IP packet of an
 /// EtherType of IP, as [`read_by_the_programs`] says. They leave a frame
 /// shorter than 34 octets to the TAP's reader before they read it.
-#[cfg(feature = "ebpf")]
+#[cfg(fast_path)]
 pub(crate) fn frame_read_by_the_programs(frame: &[u8]) -> bool {
     use crate::filter::matcher::TAGS;
     if frame.len() < 34 {
