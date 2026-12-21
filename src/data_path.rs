@@ -1169,7 +1169,7 @@ struct Queue {
     /// The IP versions of the packets that the TUN carries.
     versions: Versions,
     /// Holds the queue's descriptor open.
-    _port: TunPort,
+    port: TunPort,
     owner: Owner,
 }
 
@@ -1437,7 +1437,7 @@ impl Worker {
                             uso: port.offloads().unwrap_or(false),
                             frames: port.frames(),
                             versions: port.versions(),
-                            _port: port,
+                            port,
                             owner,
                         };
                         self.tuns.insert(id, queue);
@@ -1711,8 +1711,20 @@ impl Worker {
             // SAFETY: room for a packet, which the call writes.
             let read = unsafe { libc::read(fd, room.as_mut_ptr().cast(), room.len()) };
             if read <= (offload::VNET - vnet) as isize {
-                if read < 0 && io::Error::last_os_error().kind() != io::ErrorKind::WouldBlock {
-                    // The TUN went.
+                let error = io::Error::last_os_error();
+                if read < 0 && error.kind() != io::ErrorKind::WouldBlock {
+                    // The TUN went. The program may have taken it off the
+                    // data path itself.
+                    let tables = self.tables.read().unwrap_or_else(|e| e.into_inner());
+                    // Every thread has a queue: the reader of the first says it.
+                    let first = queue.port.queues().first() == Some(&fd);
+                    if first && tables.uplinks.contains_key(&tun) {
+                        warn!(
+                            "the data path no longer reads TUN {}: {error}",
+                            queue.port.index()
+                        );
+                    }
+                    drop(tables);
                     self.remove_tun(tun);
                 }
                 break;
