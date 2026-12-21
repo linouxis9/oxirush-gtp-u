@@ -312,7 +312,7 @@ impl Drop for Shared {
         // The threads hold the routes, which hold the TUNs.
         self.routes.close_tuns();
         #[cfg(all(target_os = "linux", feature = "tun"))]
-        leave(&self.joined, &self.socket);
+        leave(lock(&self.joined).take(), &self.socket);
     }
 }
 
@@ -340,8 +340,8 @@ fn stopped() -> io::Error {
 
 // Takes an endpoint off its data path.
 #[cfg(all(target_os = "linux", feature = "tun"))]
-fn leave(joined: &Mutex<Option<Joined>>, socket: &DatagramSocket) -> Option<Released> {
-    let joined = lock(joined).take()?;
+fn leave(joined: Option<Joined>, socket: &DatagramSocket) -> Option<Released> {
+    let joined = joined?;
     let released = (joined.core.upgrade()).and_then(|core| core.leave(joined.endpoint));
     if let Some(watch) = joined.watch {
         watch.abort();
@@ -805,10 +805,9 @@ impl Endpoint {
         let mut joined = lock(&self.shared.joined);
         let first = !(joined.as_ref()).is_some_and(|joined| joined.core.strong_count() > 0);
         let attached = self.attach((ran_id, session_id), config, &mut joined);
-        drop(joined);
         // Without a TUN, the endpoint uses no threads.
         if attached.is_err() && first {
-            leave(&self.shared.joined, &self.shared.socket);
+            leave(joined.take(), &self.shared.socket);
         }
         attached
     }
@@ -1225,7 +1224,7 @@ impl Endpoint {
         self.shared.paths.end_supervisions();
         self.shared.routes.close_tuns();
         #[cfg(all(target_os = "linux", feature = "tun"))]
-        let released = leave(&self.shared.joined, &self.shared.socket);
+        let released = leave(lock(&self.shared.joined).take(), &self.shared.socket);
         self.shared.socket.returned().await?;
         let mut completion = self.shared.completion.lock().await;
         let result = match completion.as_mut() {
@@ -1528,18 +1527,21 @@ async fn watch_threads(
 ) {
     fault.notified().await;
     error!("closing the TUNs of an endpoint: a thread that carried them ended");
-    let (program, held) = match lock(&joined).as_mut() {
-        Some(joined) => (joined.program, joined.held.take()),
-        None => (false, None),
-    };
-    if program {
+    // An `attach_tun` that runs has its TUN in `routes` when it frees the lock, so
+    // this TUN closes too. The next one waits until the endpoint has left the
+    // failed threads.
+    let mut joined = lock(&joined);
+    match joined.as_mut() {
         // The data path of the program keeps the threads. Once the program drops
         // it, the endpoint can join another one.
-        drop(held);
-        routes.close_devices();
-    } else {
+        Some(joined) if joined.program => {
+            joined.held = None;
+            routes.close_devices();
+        }
         // The next TUN starts new threads.
-        routes.close_devices();
-        leave(&joined, &socket);
+        _ => {
+            routes.close_devices();
+            leave(joined.take(), &socket);
+        }
     }
 }

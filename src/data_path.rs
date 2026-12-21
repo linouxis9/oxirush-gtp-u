@@ -447,6 +447,14 @@ impl Core {
         self.counters.threads_ended.load(Ordering::Relaxed) > 0
     }
 
+    // An error if a thread failed.
+    fn check(&self) -> io::Result<()> {
+        match self.faulted() {
+            true => Err(io::Error::other("a thread of the data path ended")),
+            false => Ok(()),
+        }
+    }
+
     fn tables(&self) -> std::sync::RwLockWriteGuard<'_, Tables> {
         self.tables.write().unwrap_or_else(|e| e.into_inner())
     }
@@ -630,9 +638,7 @@ impl Core {
         shortcut: &Shortcut,
         delivery: Arc<Delivery>,
     ) -> io::Result<(u32, TunPort)> {
-        if self.faulted() {
-            return Err(io::Error::other("a thread of the data path ended"));
-        }
+        self.check()?;
         let ipv6 = lock(&self.addresses)
             .get(endpoint)
             .and_then(Option::as_ref)
@@ -646,7 +652,8 @@ impl Core {
             .fetch_add(port.queues().len(), Ordering::Relaxed);
         self.tables().uplinks.insert(id, Arc::new(carried));
         let given = self.give(id, &port, &Owner::Endpoint(delivery));
-        given.inspect_err(|_| self.detach(id, &port))?;
+        // Nobody reads the queue of a thread that failed meanwhile.
+        (given.and_then(|()| self.check())).inspect_err(|_| self.detach(id, &port))?;
         Ok((id, port))
     }
 
@@ -4072,6 +4079,74 @@ mod tests {
                 next.add_endpoint(&gnb).unwrap();
                 gnb.attach_tun(1, 1, ue_tun(1)).unwrap();
                 assert!(stays(1).await, "the TUN on the new threads closed");
+            });
+        });
+    }
+
+    // The attach fails, or the TUN closes with the other TUNs of the endpoint.
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN"]
+    fn a_tun_attached_while_a_thread_ends_does_not_stay() {
+        let _one = lock(&SHARED);
+        crate::bounded(|| {
+            namespace("link set lo up");
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let remote = RemoteTunnel::new("127.0.0.9:2152".parse().unwrap(), 0x3001);
+                let address = "127.0.0.1:0".parse().unwrap();
+                let (gnb, _received) = Endpoint::bind(address).await.unwrap();
+                for ran_id in [1, 2] {
+                    gnb.install(ran_id, 1, remote, None, Payload::Ip).unwrap();
+                }
+                gnb.attach_tun(1, 1, ue_tun(1)).unwrap();
+                let core = shared();
+                // The first thread fails while the attach waits for the second.
+                core.threads[0].send(Command::Pause(Duration::from_millis(100)));
+                core.threads[0].send(Command::Fail);
+                core.threads[1].send(Command::Pause(Duration::from_millis(400)));
+                let _ = gnb.attach_tun(2, 1, ue_tun(2));
+                assert!(core.faulted());
+                drop(core);
+                while has_tun(1) || has_tun(2) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                gnb.attach_tun(2, 1, ue_tun(2)).unwrap();
+            });
+        });
+    }
+
+    // As above, for the first TUN of an endpoint: the failed thread never had
+    // its socket.
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN"]
+    fn a_first_tun_attached_while_a_thread_ends_does_not_stay() {
+        let _one = lock(&SHARED);
+        crate::bounded(|| {
+            namespace("link set lo up");
+            runtime().block_on(async {
+                let remote = RemoteTunnel::new("127.0.0.9:2152".parse().unwrap(), 0x3001);
+                let mut endpoints = Vec::new();
+                for ue in 1..=2u8 {
+                    let address = SocketAddr::from(([127, 0, 0, ue], 0));
+                    let (gnb, received) = Endpoint::bind(address).await.unwrap();
+                    gnb.install(1, 1, remote, None, Payload::Ip).unwrap();
+                    endpoints.push((gnb, received));
+                }
+                endpoints[0].0.attach_tun(1, 1, ue_tun(1)).unwrap();
+                let core = shared();
+                core.threads[0].send(Command::Pause(Duration::from_millis(100)));
+                core.threads[0].send(Command::Fail);
+                let _ = endpoints[1].0.attach_tun(1, 1, ue_tun(2));
+                assert!(core.faulted());
+                drop(core);
+                while has_tun(1) || has_tun(2) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                endpoints[1].0.attach_tun(1, 1, ue_tun(2)).unwrap();
             });
         });
     }
