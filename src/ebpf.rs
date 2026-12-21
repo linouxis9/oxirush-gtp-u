@@ -1520,25 +1520,67 @@ fn ask(uplinks: &impl N3Links, links: &mut impl Links) -> Vec<Link> {
         .collect()
 }
 
-const RIGHTS: &str = " (the fast path needs CAP_BPF, CAP_PERFMON and CAP_NET_ADMIN)";
+// Privileges, and what an error says if one is missing.
+struct Rights {
+    capabilities: &'static [u32],
+    needed: &'static str,
+}
+
+// From linux/capability.h.
+const CAP_NET_ADMIN: u32 = 12;
+const CAP_PERFMON: u32 = 38;
+const CAP_BPF: u32 = 39;
+
+const RIGHTS: Rights = Rights {
+    capabilities: &[CAP_BPF, CAP_PERFMON, CAP_NET_ADMIN],
+    needed: "CAP_BPF, CAP_PERFMON and CAP_NET_ADMIN are needed in the initial user namespace",
+};
+
+impl Rights {
+    // Whether this thread lacks one of them. Linux gives eBPF only to the
+    // capabilities of the initial user namespace. `false` without /proc.
+    fn missing(&self) -> bool {
+        let read = |name| std::fs::read_to_string(format!("/proc/thread-self/{name}"));
+        let (Ok(status), Ok(users)) = (read("status"), read("uid_map")) else {
+            return false;
+        };
+        let effective = (status.lines())
+            .find_map(|line| line.strip_prefix("CapEff:"))
+            .and_then(|set| u64::from_str_radix(set.trim(), 16).ok());
+        let lacks = |set: u64| (self.capabilities.iter()).any(|right| set >> right & 1 == 0);
+        !users.split_whitespace().eq(["0", "0", "4294967295"]) || effective.is_some_and(lacks)
+    }
+
+    fn refused(&self, what: &str) -> io::Error {
+        let message = format!("cannot {what}: {}", self.needed);
+        io::Error::new(io::ErrorKind::PermissionDenied, message)
+    }
+}
 
 fn context(error: io::Error, what: &str) -> io::Error {
-    let rights = match error.kind() {
-        io::ErrorKind::PermissionDenied => RIGHTS,
-        _ => "",
-    };
-    io::Error::new(error.kind(), format!("cannot {what}: {error}{rights}"))
+    if error.kind() == io::ErrorKind::PermissionDenied && RIGHTS.missing() {
+        return RIGHTS.refused(what);
+    }
+    io::Error::new(error.kind(), format!("cannot {what}: {error}"))
+}
+
+fn other(what: &str, error: impl std::error::Error) -> io::Error {
+    loading(what, &error, &RIGHTS)
+}
+
+// The error of loading or attaching a program. Without the privileges, the
+// error of aya is misleading: it finds a feature of Linux missing, or has the
+// whole output of the verifier.
+fn loading(what: &str, error: &dyn std::error::Error, rights: &Rights) -> io::Error {
+    if rights.missing() {
+        return rights.refused(what);
+    }
+    with_causes(what, error)
 }
 
 // Turns an aya error into an I/O error that names each cause once. aya often
-// repeats a cause in its own text. A missing privilege gives `PermissionDenied`
-// with the privileges that are needed.
-fn other(what: &str, error: impl std::error::Error) -> io::Error {
-    with_causes(what, error, RIGHTS)
-}
-
-// As `other`, with `rights` for a missing privilege.
-fn with_causes(what: &str, error: impl std::error::Error, rights: &str) -> io::Error {
+// repeats a cause in its own text.
+fn with_causes(what: &str, error: &dyn std::error::Error) -> io::Error {
     let mut message = format!("cannot {what}: {error}");
     let mut kind = io::ErrorKind::Other;
     let mut cause = error.source();
@@ -1554,9 +1596,6 @@ fn with_causes(what: &str, error: impl std::error::Error, rights: &str) -> io::E
             kind = io::ErrorKind::PermissionDenied;
         }
         cause = error.source();
-    }
-    if kind == io::ErrorKind::PermissionDenied {
-        message.push_str(rights);
     }
     io::Error::new(kind, message)
 }
@@ -2179,12 +2218,7 @@ mod tests {
     mod classes;
     mod rights;
 
-    use rights::{CAP_BPF, CAP_NET_ADMIN, with_rights};
-
-    const CAP_PERFMON: u32 = 38;
-
-    /// What [`RIGHTS`] names.
-    const RIGHTS_OF_THE_FAST_PATH: [u32; 3] = [CAP_BPF, CAP_PERFMON, CAP_NET_ADMIN];
+    use rights::with_rights;
 
     #[test]
     fn the_links_give_the_mtu_of_a_link() {
@@ -2784,7 +2818,7 @@ mod tests {
             Some(Box::new(map)),
         );
         assert_eq!(
-            other("load the eBPF programs", loader).to_string(),
+            with_causes("load the eBPF programs", &loader).to_string(),
             "cannot load the eBPF programs: map error: failed to create map `UPLINKS`: \
              Operation not permitted (os error 1)"
         );
@@ -2792,37 +2826,13 @@ mod tests {
 
     #[test]
     fn an_error_for_want_of_a_right_says_which_rights() {
-        #[derive(Debug)]
-        struct Error(io::Error);
-        impl fmt::Display for Error {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("failed to create map `UPLINKS`")
-            }
-        }
-        impl std::error::Error for Error {
-            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-                Some(&self.0)
-            }
-        }
-        let error = other(
-            "load the eBPF programs",
-            Error(io::Error::from_raw_os_error(libc::EPERM)),
-        );
+        // As root, no right is missing.
+        let error = RIGHTS.refused("load the eBPF programs");
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(
             error.to_string(),
-            "cannot load the eBPF programs: failed to create map `UPLINKS`: \
-             Operation not permitted (os error 1) \
-             (the fast path needs CAP_BPF, CAP_PERFMON and CAP_NET_ADMIN)"
-        );
-        let error = context(
-            io::Error::from_raw_os_error(libc::EPERM),
-            "create the veth pair of the fast path",
-        );
-        assert_eq!(
-            error.to_string(),
-            "cannot create the veth pair of the fast path: Operation not permitted (os error 1) \
-             (the fast path needs CAP_BPF, CAP_PERFMON and CAP_NET_ADMIN)"
+            "cannot load the eBPF programs: CAP_BPF, CAP_PERFMON and CAP_NET_ADMIN are needed \
+             in the initial user namespace"
         );
     }
 
@@ -3419,6 +3429,24 @@ mod tests {
         );
     }
 
+    // Without `CAP_PERFMON`, the verifier refuses the programs. Without `CAP_BPF`,
+    // aya finds a feature of Linux missing.
+    #[test]
+    #[ignore = "needs root"]
+    fn load_without_one_of_the_rights_says_which_are_needed() {
+        crate::bounded(|| {
+            isolate();
+            for missing in RIGHTS.capabilities {
+                let mut rights = RIGHTS.capabilities.to_vec();
+                rights.retain(|right| right != missing);
+                let error = with_rights(&rights, FastPath::load).err().unwrap();
+                let message = error.to_string();
+                assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{message}");
+                assert!(message.ends_with(RIGHTS.needed), "{missing}: {message}");
+            }
+        });
+    }
+
     // Also with metadata for a frame to another host's address. The loader
     // never puts `steer` on a veth; the test does.
     #[test]
@@ -3443,10 +3471,10 @@ mod tests {
                 .enable_all()
                 .build()
                 .unwrap();
-            let fast_path = with_rights(&RIGHTS_OF_THE_FAST_PATH, FastPath::load).unwrap();
+            let fast_path = with_rights(RIGHTS.capabilities, FastPath::load).unwrap();
             let ue = Ipv4Addr::new(198, 18, 0, 2);
             let routing = crate::tun::Routing::UeVrf {
-                vrf: with_rights(&RIGHTS_OF_THE_FAST_PATH, || {
+                vrf: with_rights(RIGHTS.capabilities, || {
                     crate::tun::Vrf::create("oxr5", 29105)
                 })
                 .unwrap(),
@@ -3456,17 +3484,14 @@ mod tests {
             let port = {
                 let _runtime = runtime.enter();
                 let config = crate::tun::TunConfig::new("oxu5", routing);
-                with_rights(&RIGHTS_OF_THE_FAST_PATH, || {
-                    crate::tun::TunPort::create(config)
-                })
-                .unwrap()
+                with_rights(RIGHTS.capabilities, || crate::tun::TunPort::create(config)).unwrap()
             };
-            with_rights(&RIGHTS_OF_THE_FAST_PATH, || fast_path.add_tun(port.index())).unwrap();
+            with_rights(RIGHTS.capabilities, || fast_path.add_tun(port.index())).unwrap();
             let teid = 0x1001;
             let remote = RemoteTunnel::new("192.0.2.8:2152".parse().unwrap(), 0x2001);
             let local = "192.0.2.1:2152".parse().unwrap();
             let shortcut = Shortcut::one(local, teid, remote, Some(9));
-            with_rights(&RIGHTS_OF_THE_FAST_PATH, || {
+            with_rights(RIGHTS.capabilities, || {
                 fast_path.shortcut(port.index(), &shortcut)
             })
             .unwrap();
@@ -3477,10 +3502,7 @@ mod tests {
             {
                 let mut ebpf = lock(&fast_path.inner.programs);
                 let steer = xdp(&mut ebpf, "steer").unwrap();
-                with_rights(&RIGHTS_OF_THE_FAST_PATH, || {
-                    steer.attach("n3x", XdpMode::Driver)
-                })
-                .unwrap();
+                with_rights(RIGHTS.capabilities, || steer.attach("n3x", XdpMode::Driver)).unwrap();
             }
             let server = std::net::SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 9);
             let frame = |destination: [u8; 6], payload: &[u8]| {

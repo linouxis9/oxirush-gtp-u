@@ -33,7 +33,11 @@ mod rights;
 mod versions;
 use downlink::{N6, SERVER6, UE, UE6, checksummed, fragments, ipv6, udp6};
 use packet_socket::{capture, captured, inject_as};
-use rights::{CAP_BPF, CAP_NET_ADMIN, with_rights};
+use rights::with_rights;
+
+// From linux/capability.h.
+const CAP_NET_ADMIN: u32 = 12;
+const CAP_BPF: u32 = 39;
 
 const SECOND: Duration = Duration::from_secs(3);
 const UPF: &str = "127.0.0.8:2152";

@@ -1,10 +1,7 @@
 //! Runs a function with only some capabilities, to check what the documentation
-//! says about them. `tests/ebpf_linux.rs` has a copy.
+//! says about them. `tests/ebpf_linux.rs` uses this file too.
 
 use std::io;
-
-pub(crate) const CAP_NET_ADMIN: u32 = 12;
-pub(crate) const CAP_BPF: u32 = 39;
 
 // Runs `f` as another user than root, with only the capabilities `rights`. The
 // threads that it starts have the same.

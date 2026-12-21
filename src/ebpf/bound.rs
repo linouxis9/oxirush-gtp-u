@@ -12,7 +12,7 @@ use aya::maps::Array;
 use aya::programs::{CgroupAttachMode, CgroupSock, CgroupSockAddr};
 use aya::{Ebpf, EbpfLoader};
 
-use super::with_causes;
+use super::{CAP_BPF, CAP_NET_ADMIN, Rights, loading};
 
 // Built from `src/ebpf/sockets.rs`.
 static OBJECT: &[u8] = aya::include_bytes_aligned!("sockets.o");
@@ -161,10 +161,10 @@ impl BoundSockets {
             table.set(index, device, 0).map_err(load)?;
         }
         let directory = File::open(&bound.cgroup)?;
-        let attached = |error| {
+        let attached = |error: aya::programs::ProgramError| {
             let cgroup = bound.cgroup.display();
             let what = format!("attach the socket programs to {cgroup}");
-            with_causes(&what, error, RIGHTS)
+            loading(&what, &error, &RIGHTS)
         };
         let program: &mut CgroupSock = ebpf
             .program_mut("bind_socket")
@@ -253,10 +253,13 @@ fn own_cgroup() -> io::Result<PathBuf> {
         })
 }
 
-const RIGHTS: &str = " (`BoundSockets` needs CAP_BPF and CAP_NET_ADMIN)";
+const RIGHTS: Rights = Rights {
+    capabilities: &[CAP_BPF, CAP_NET_ADMIN],
+    needed: "CAP_BPF and CAP_NET_ADMIN are needed in the initial user namespace",
+};
 
 fn load(error: impl std::error::Error) -> io::Error {
-    with_causes("load the socket programs", error, RIGHTS)
+    loading("load the socket programs", &error, &RIGHTS)
 }
 
 fn context(error: io::Error, what: std::fmt::Arguments<'_>) -> io::Error {
@@ -269,16 +272,13 @@ mod tests {
 
     #[test]
     fn an_error_for_want_of_a_right_says_which_rights() {
-        let error = load(aya::maps::MapError::CreateError {
-            name: "TURN".into(),
-            io_error: io::Error::from_raw_os_error(libc::EPERM),
-        });
+        // As root, no right is missing.
+        let error = RIGHTS.refused("load the socket programs");
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(
             error.to_string(),
-            "cannot load the socket programs: failed to create map `TURN`: \
-             Operation not permitted (os error 1) \
-             (`BoundSockets` needs CAP_BPF and CAP_NET_ADMIN)"
+            "cannot load the socket programs: CAP_BPF and CAP_NET_ADMIN are needed \
+             in the initial user namespace"
         );
     }
 
