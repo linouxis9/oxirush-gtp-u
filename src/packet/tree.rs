@@ -195,8 +195,7 @@ impl Tree for Packet<'_> {
         let has = |reading: &mut Reading, name| reading.optional(&read, name, |_, _| Ok(()));
         if message_type == MessageType::G_PDU {
             if has(reading, "ies")?.is_some() {
-                let why = "a G-PDU has no information elements (TS 29.281 §7.1): its payload \
-                           is its t-pdu";
+                let why = "expected t-pdu in a G-PDU, found ies";
                 return Err(reading.refuse(ErrorKind::Value, why));
             }
             packet.payload = (reading.optional(&read, "t-pdu", octets)?)
@@ -204,7 +203,7 @@ impl Tree for Packet<'_> {
                 .into();
         } else {
             if has(reading, "t-pdu")?.is_some() {
-                let why = "only a G-PDU has a t-pdu: another message has ies";
+                let why = "expected ies in a message other than a G-PDU, found t-pdu";
                 return Err(reading.refuse(ErrorKind::Value, why));
             }
             packet.payload = (reading.optional(&read, "ies", read_elements)?)
@@ -332,9 +331,9 @@ fn read_extension(value: &Value, reading: &mut Reading) -> Result<OwnedExtension
             if kind.0 == 0 || ExtensionHeader::TYPES.contains(&kind) {
                 let why = match kind.name() {
                     Some(name) => {
-                        format!("type {:#04x} is the {name}, which goes by its name", kind.0)
+                        format!("expected the name {name}, found the type {:#04x}", kind.0)
                     }
-                    None => "type 0 ends the extension headers".to_string(),
+                    None => "expected a type from 1 to 255, found 0".to_string(),
                 };
                 return Err(reading.refuse(ErrorKind::Value, why));
             }
@@ -351,10 +350,7 @@ fn read_extension(value: &Value, reading: &mut Reading) -> Result<OwnedExtension
                 "Long PDCP PDU Number" | "PDU Set Information Container"
             );
             if legacy_type && !legacy {
-                let why = format!(
-                    "the {name} has one type: legacy_type is for the Long PDCP \
-                                   PDU Number and the PDU Set Information Container"
-                );
+                let why = format!("unknown member \"legacy_type\": {name} has no legacy type");
                 return Err(reading.refuse(ErrorKind::Value, why));
             }
             match name {
@@ -399,7 +395,7 @@ fn read_extension(value: &Value, reading: &mut Reading) -> Result<OwnedExtension
 
 fn one_header(reading: &mut Reading) -> Refused {
     let why = format!(
-        "an extension header is one of {}, with its value, or a type with its octets",
+        "expected one of {} with its value, or a type with its octets",
         EXTENSION_HEADER[..9].join(", ")
     );
     reading.refuse(ErrorKind::Value, why)
@@ -585,7 +581,7 @@ fn read_container(
                 }),
                 [None, None, None] => None,
                 _ => {
-                    let why = format!("the three time stamps come together: {}", stamps.join(", "));
+                    let why = format!("expected all or none of {}", stamps.join(", "));
                     return Err(reading.refuse(ErrorKind::Value, why));
                 }
             };
@@ -620,7 +616,7 @@ fn read_container(
                 }),
                 (None, None) => None,
                 (None, Some(_)) => {
-                    let why = "the octets of new IEs come after their New IE Flags";
+                    let why = "missing New IE Flags for the octets of the new IEs";
                     return Err(reading.refuse(ErrorKind::Value, why));
                 }
             };
@@ -631,7 +627,7 @@ fn read_container(
             let content = reading.member(&read, "octets", octets)?;
             if content.first().map(|first| first >> 4) != Some(pdu_type) {
                 let why = format!(
-                    "the first octet of the octets has PDU Type {pdu_type} in its first four bits"
+                    "expected octets that start with PDU Type {pdu_type} in the first 4 bits"
                 );
                 return Err(reading.refuse(ErrorKind::Value, why));
             }
@@ -710,7 +706,7 @@ fn read_elements(value: &Value, reading: &mut Reading) -> Result<Vec<u8>, Refuse
     };
     if let Some((_, written)) = tree::member(object, "octets") {
         if object.len() > 1 {
-            let why = "octets writes the information elements whole, and goes alone";
+            let why = "expected octets alone, found other members with it";
             return Err(reading.refuse(ErrorKind::Value, why));
         }
         return reading.within("octets", written, octets);
@@ -728,15 +724,15 @@ fn read_elements(value: &Value, reading: &mut Reading) -> Result<Vec<u8>, Refuse
                 Ok(number) => {
                     let kind = InformationElementType(number);
                     if let Some(name) = kind.name() {
-                        let why = format!("type {number} is the {name}, which goes by its name");
+                        let why = format!("expected the name {name}, found the type {number}");
                         return Err(reading.refuse(ErrorKind::Value, why));
                     }
                     kind
                 }
                 Err(_) => {
                     let why = format!(
-                        "{written:?} is not an information element of the tree: it has {}, \
-                         and the number of a type that has no name",
+                        "unknown information element {written:?}, expected one of {}, or the \
+                         number of a type without a name",
                         names.join(", ")
                     );
                     return Err(reading.refuse(ErrorKind::NoSuchMember, why));
@@ -744,7 +740,7 @@ fn read_elements(value: &Value, reading: &mut Reading) -> Result<Vec<u8>, Refuse
             },
         };
         if seen.contains(&kind) {
-            let why = format!("the {} is written twice", element_name(kind));
+            let why = format!("duplicate {}", element_name(kind));
             return Err(reading.refuse(ErrorKind::Value, why));
         }
         seen.push(kind);
@@ -815,7 +811,7 @@ fn read_type(value: &Value, reading: &mut Reading) -> Result<ExtensionHeaderType
         let kind = ExtensionHeaderType(reading.unsigned(value, 0, 255)? as u8);
         if TYPES.contains(&kind) {
             let name = kind.name().expect("a type of the list has a name");
-            let why = format!("type {} is the {name}, which goes by its name", kind.0);
+            let why = format!("expected the name {name}, found the type {}", kind.0);
             return Err(reading.refuse(ErrorKind::Value, why));
         }
         return Ok(kind);
@@ -835,7 +831,7 @@ fn read_cause(value: &Value, reading: &mut Reading) -> Result<Cause, Refused> {
     if value.is_number() {
         let cause = Cause(reading.unsigned(value, 0, 255)? as u8);
         if let Some(name) = cause.name() {
-            let why = format!("cause {} is {name:?}, which goes by its name", cause.0);
+            let why = format!("expected the name {name:?}, found the cause {}", cause.0);
             return Err(reading.refuse(ErrorKind::Value, why));
         }
         return Ok(cause);
@@ -849,7 +845,7 @@ fn read_kind(value: &Value, reading: &mut Reading) -> Result<MessageType, Refuse
         let kind = MessageType(reading.unsigned(value, 0, 255)? as u8);
         if let Some(name) = kind.name() {
             let why = format!(
-                "message type {} is the {name}, which goes by its name",
+                "expected the name {name}, found the message type {}",
                 kind.0
             );
             return Err(reading.refuse(ErrorKind::Value, why));
@@ -1109,15 +1105,15 @@ mod tests {
             };
             refused(
                 oxirush_utils::tree!({"message": "G-PDU", "header": {"TEID": 1}, "ies": {}}),
-                "a G-PDU has no information elements",
+                "expected t-pdu in a G-PDU, found ies",
             );
             refused(
                 oxirush_utils::tree!({"message": "Echo Request", "header": {"TEID": 0}, "t-pdu": "45"}),
-                "only a G-PDU has a t-pdu",
+                "expected ies in a message other than a G-PDU, found t-pdu",
             );
             refused(
                 oxirush_utils::tree!({"message": 255, "header": {"TEID": 0}}),
-                "message type 255 is the G-PDU, which goes by its name",
+                "expected the name G-PDU, found the message type 255",
             );
             refused(
                 oxirush_utils::tree!({"message": "Echo", "header": {"TEID": 0}}),
@@ -1133,23 +1129,23 @@ mod tests {
             );
             refused(
                 oxirush_utils::tree!({"message": "Echo Request", "header": {"TEID": 0}, "ies": {"Recovry": 0}}),
-                "\"Recovry\" is not an information element of the tree: it has Cause, Recovery",
+                "unknown information element \"Recovry\", expected one of Cause, Recovery",
             );
             refused(
                 oxirush_utils::tree!({"message": "Echo Request", "header": {"TEID": 0}, "ies": {"14": {"octets": "00"}}}),
-                "type 14 is the Recovery, which goes by its name",
+                "expected the name Recovery, found the type 14",
             );
             refused(
                 oxirush_utils::tree!({"message": "Echo Request", "header": {"TEID": 0}, "ies": {"Recovery": 0, "recovery": 1}}),
-                "the Recovery is written twice",
+                "duplicate Recovery",
             );
             refused(
                 oxirush_utils::tree!({"message": "Echo Response", "header": {"TEID": 0}, "ies": {"Cause": 193}}),
-                "cause 193 is \"Invalid message format\", which goes by its name",
+                "expected the name \"Invalid message format\", found the cause 193",
             );
             refused(
                 oxirush_utils::tree!({"message": "Echo Response", "header": {"TEID": 0}, "ies": {"Recovery": 0, "octets": "0e00"}}),
-                "octets writes the information elements whole, and goes alone",
+                "expected octets alone, found other members with it",
             );
             refused(
                 oxirush_utils::tree!({"message": "Error Indication", "header": {"TEID": 0}, "ies": {"GTP-U Peer Address": "here"}}),
@@ -1158,15 +1154,15 @@ mod tests {
             let header = |extension: Value| oxirush_utils::tree!({"message": "G-PDU", "header": {"TEID": 1, "Extension Headers": [extension]}});
             refused(
                 header(oxirush_utils::tree!({"UDP Port": 2152, "legacy_type": true})),
-                "the UDP Port has one type",
+                "unknown member \"legacy_type\": UDP Port has no legacy type",
             );
             refused(
                 header(oxirush_utils::tree!({"UDP Port": 2152, "PDCP PDU Number": 1})),
-                "an extension header is one of UDP Port",
+                "expected one of UDP Port",
             );
             refused(
                 header(oxirush_utils::tree!({"type": 133, "octets": "0000"})),
-                "type 0x85 is the PDU Session Container, which goes by its name",
+                "expected the name PDU Session Container, found the type 0x85",
             );
             refused(
                 header(
@@ -1178,13 +1174,13 @@ mod tests {
                 header(
                     oxirush_utils::tree!({"PDU Session Container": {"PDU Type": 1, "QoS Flow Identifier": 1, "UL Sending Time Stamp": 5}}),
                 ),
-                "the three time stamps come together",
+                "expected all or none of ",
             );
             refused(
                 header(
                     oxirush_utils::tree!({"PDU Session Container": {"PDU Type": 2, "octets": "1000"}}),
                 ),
-                "the first octet of the octets has PDU Type 2",
+                "expected octets that start with PDU Type 2",
             );
             // A tree that the encoder refuses: a RAN Container of three octets.
             refused(

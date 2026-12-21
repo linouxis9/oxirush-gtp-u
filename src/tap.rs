@@ -120,17 +120,17 @@ pub enum Reason {
 impl fmt::Display for Reason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Undecodable => "a datagram that does not decode",
-            Self::NoTunnel => "a TEID of no tunnel",
-            Self::NamesNoTunnel => "an Error Indication that names no tunnel",
-            Self::NoRequest => "an Echo Response to no request",
-            Self::UnknownType => "a message of a type that the socket does not take",
-            Self::ExtensionHeader => "an unsupported comprehension-required extension header",
-            Self::IesOutOfOrder => "information elements out of the order of their types",
-            Self::MissingIe => "a missing information element",
-            Self::TunWrite => "a T-PDU that the TUN refused",
-            Self::NotEcnCapable => "Congestion Experienced around a packet that is not ECN-capable",
-            Self::OtherFamily => "a T-PDU of an IP version that its session does not have",
+            Self::Undecodable => "invalid GTP-U message",
+            Self::NoTunnel => "unknown TEID",
+            Self::NamesNoTunnel => "Error Indication for an unknown tunnel",
+            Self::NoRequest => "Echo Response without a request",
+            Self::UnknownType => "unknown message type",
+            Self::ExtensionHeader => "unsupported extension header",
+            Self::IesOutOfOrder => "information elements out of order",
+            Self::MissingIe => "missing information element",
+            Self::TunWrite => "cannot write the packet to the TUN",
+            Self::NotEcnCapable => "Congestion Experienced on a packet that does not support ECN",
+            Self::OtherFamily => "IP version that the session does not carry",
         })
     }
 }

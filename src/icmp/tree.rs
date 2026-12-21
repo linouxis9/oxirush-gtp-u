@@ -226,7 +226,7 @@ impl Tree for Icmpv6 {
                 let code = number(&read, reading, "Code", 255)? as u8;
                 if let Some(name) = typed_name(kind, code) {
                     let why =
-                        format!("type {kind} of code {code} is the {name}, which goes by its name");
+                        format!("expected the name {name}, found type {kind} and code {code}");
                     return Err(reading.refuse(ErrorKind::Value, why));
                 }
                 let body = reading.optional(&read, "octets", octets)?;
@@ -669,8 +669,8 @@ mod tests {
                     "Source Address": "fe80::1",
                     "Destination Address": "ff02::1",
                 })),
-                "this is not a value of ICMPv6 message: type 134 of code 0 is the Router \
-                 Advertisement, which goes by its name"
+                "this is not a value of ICMPv6 message: expected the name Router \
+                 Advertisement, found type 134 and code 0"
             );
             assert!(
                 refused(oxirush_utils::tree!({
