@@ -112,6 +112,33 @@ async fn the_downlink_of_n3_has_its_qos_flow_and_that_of_s1_u_none() {
     }
 }
 
+/// The answer to a packet of another QoS flow than the session's is in that
+/// flow. A packet with no QoS flow has the answer in the session's flow, and
+/// so has the downlink that no packet asked for. S1-U has no QoS flow.
+#[tokio::test]
+async fn the_echo_service_answers_in_the_qos_flow_of_the_packet() {
+    let (upf, _) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let ran = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = ran.local_addr().unwrap();
+    upf.set_session(Session::new(1, 0x11, address, 9)).unwrap();
+    upf.set_session(Session::s1_u(2, 0x12, address)).unwrap();
+    for (uplink, answered) in [
+        (Packet::uplink(1, 9, udp(b"echo")), Some(9)),
+        (Packet::uplink(1, 2, udp(b"echo")), Some(2)),
+        (Packet::g_pdu(1, udp(b"echo")), Some(9)),
+        (Packet::uplink(2, 2, udp(b"echo")), None),
+    ] {
+        ran.send_to(&uplink.encode().unwrap(), upf.local_addr().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(reply(&ran).await.qfi(), answered);
+    }
+    upf.send_downlink(1, udp(b"downlink")).await.unwrap();
+    assert_eq!(reply(&ran).await.qfi(), Some(9));
+}
+
 #[tokio::test]
 async fn n3_packets_follow_the_target_after_a_path_switch() {
     let (upf, mut upf_rx) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap())

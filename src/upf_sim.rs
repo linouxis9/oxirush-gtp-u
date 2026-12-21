@@ -12,6 +12,9 @@
 //! | Neighbor Solicitation of [`ROUTER_ADDRESS`], if the session has a prefix | A Neighbor Advertisement |
 //! | ARP or Neighbor Solicitation, in an Ethernet session | [`ETHERNET_ADDRESS`], for any address |
 //!
+//! In 5G, an answer to a ping or to UDP has the QoS flow of its request. The
+//! rest of the downlink has the QoS flow of the session.
+//!
 //! With `attach_tun`, the other uplink packets of a session, pings and UDP
 //! included, go to a TUN. The test UPF still answers Router and Neighbor
 //! Solicitations.
@@ -102,6 +105,8 @@ pub struct Session {
     /// The address of the gNB or eNB.
     pub gnb_address: SocketAddr,
     /// The QoS flow of the downlink, or `None` for 4G.
+    ///
+    /// An answer to a ping or to UDP has the QoS flow of its request instead.
     pub qfi: Option<u8>,
     /// Whether the session carries IPv4.
     pub ipv4: bool,
@@ -178,6 +183,12 @@ impl Session {
         self.ipv6 = false;
         self.ipv6_prefix = None;
         self.ethernet = true;
+        self
+    }
+
+    // The session with the QoS flow of the uplink `packet`, if both have one.
+    fn in_flow_of(mut self, packet: &Packet<'_>) -> Self {
+        self.qfi = self.qfi.map(|qfi| packet.qfi().unwrap_or(qfi));
         self
     }
 
@@ -1026,7 +1037,8 @@ async fn receive(
                     false => echo_service(&packet.payload),
                 }
                 && let Ok(session) = sessions.downlink(packet.teid, true)
-                && let Err(error) = send_downlink(&socket, session, &reply).await
+                && let Err(error) =
+                    send_downlink(&socket, session.in_flow_of(&packet), &reply).await
             {
                 debug!(
                     "UPF echo reply on uplink TEID {:#010x} failed: {error}",

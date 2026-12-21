@@ -79,6 +79,7 @@ Test UPF:
 
 ### Changed
 
+- The echo service of `UpfSimulator` answers in the QoS flow of the request. Before, each answer had the QoS flow of the session.
 - `Endpoint::shutdown` and `UpfSimulator::shutdown` wait until no task or thread uses the UDP port, for 5 seconds at most. The Tokio runtime needs its timers for that.
 - The socket of an endpoint asks for a receive buffer of 8 MiB. The default of Linux lost packets in bursts. If Linux gives less, a warning is logged.
 - The socket reads up to 32 datagrams with one system call on Linux.
