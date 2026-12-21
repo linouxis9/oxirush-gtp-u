@@ -94,9 +94,8 @@
 //! same namespace removes them. The programs always end with the process.
 //!
 //! The programs run on the TUNs and on the network interface toward the peer.
-//! If the driver of this interface supports XDP, the fast path adds an XDP
-//! program, which spreads the downlink over two CPUs when one is too slow.
-//! [`Options::steer_downlink`] turns it off.
+//! If its driver supports XDP, an XDP program runs there too, unless
+//! [`Options::steer_downlink`] is off.
 //!
 //! The programs send G-PDUs with a UDP checksum of 0, and do not check the UDP
 //! checksum of the G-PDUs that they receive.
@@ -106,39 +105,31 @@
 //!
 //! # The CPUs of the downlink
 //!
-//! Two steps carry a downlink packet, each on a CPU of its own:
+//! The downlink takes two steps:
 //!
-//! 1. Decapsulation runs on the CPU that takes the interrupts of the
-//!    receive queue of N3 on which the G-PDU arrived. A card with several
-//!    queues picks one by the outer addresses and ports, so all G-PDUs from
-//!    one port of a peer use one queue and one CPU. `steer` can give this
-//!    step two CPUs more ([`Options::steer_downlink`]).
-//! 2. The receive path of the UE's IP packet, up to the program's socket,
-//!    runs on a CPU that Linux picks by the packet's own flow (RPS). A flow
-//!    keeps its CPU, and so its order. The flows of a TUN use every CPU
-//!    that the thread which called `load` and `add_tun` may use, without
-//!    another limit. The number of queues of N3 or of the TUN does not
-//!    change this.
+//! 1. A CPU removes the GTP-U header. It is the CPU that handles the receive
+//!    queue of the network interface. The interface picks the queue by the
+//!    outer addresses and ports, so all G-PDUs from one port of a peer use the
+//!    same CPU. If it is too slow, [`Options::steer_downlink`] can spread this
+//!    step over two CPUs.
+//! 2. Linux receives the packet from the TUN and gives it to the program. It
+//!    picks the CPU by the flow of the packet, among those that the thread
+//!    which called [`load`](FastPath::load) and [`add_tun`](FastPath::add_tun)
+//!    may use. Packets of one flow stay in order.
 //!
-//! RPS is on where the process may write `rps_cpus`, as root may: `load`
-//! and `add_tun` do so. Otherwise the devices are made with it, while
-//! `net.core.rps_default_mask` has these CPUs for a moment: the TUNs that
-//! this process makes after `load`, but not one that another program made.
-//! Where Linux refuses both, `load` warns, and the CPU of the first step
-//! does the second one too. A process that is killed at that moment leaves
-//! `net.core.rps_default_mask` set.
+//! The second step uses receive packet steering (RPS). Without root's rights,
+//! only the TUNs that this process creates after `load` get it. If Linux
+//! refuses it, `load` logs a warning, and one CPU does both steps.
 //!
 //! # The object
 //!
-//! The programs' source is `src/ebpf/programs.rs` and their object
-//! `src/ebpf/gtpu.o`, and those of [`BoundSockets`] `src/ebpf/sockets.rs`
-//! and `src/ebpf/sockets.o`: building the crate needs no nightly toolchain
-//! and no eBPF linker. `ebpf/build.sh` rebuilds the objects, with the nightly
-//! toolchain that `ebpf/rust-toolchain.toml` pins, `rust-src` and
-//! `bpf-linker`; CI rebuilds them the same way with bpf-linker 0.11.1 and
-//! fails when one differs from the committed one. The published crate has
-//! these files too: in a copy of it, `ebpf/build.sh` rebuilds the objects
-//! that it ships.
+//! The crate contains the compiled programs, `gtpu.o` and `sockets.o` in
+//! `src/ebpf`, and their source, `programs.rs` and `sockets.rs`. So you need no
+//! nightly toolchain and no eBPF linker to build the crate.
+//!
+//! To rebuild them, run `ebpf/build.sh`. It needs `bpf-linker`, and the nightly
+//! toolchain of `ebpf/rust-toolchain.toml` with `rust-src`. CI also rebuilds
+//! them, and fails if the result differs.
 
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -1056,9 +1047,9 @@ impl FastPath {
     /// milliseconds per TUN. Until then, userspace carries the uplink.
     /// [`FastPathStats::uplinks_waiting`] counts the TUNs that wait.
     ///
-    /// Without root's rights, create the TUN after [`load`](Self::load), with
-    /// this crate: another TUN has its whole downlink on the CPU that
-    /// receives it.
+    /// Without root's rights, create the TUN in this process, after
+    /// [`load`](Self::load). Otherwise, the downlink of the TUN is not spread
+    /// over the CPUs.
     ///
     /// # Errors
     ///
@@ -2539,7 +2530,7 @@ mod tests {
             };
             fast_path.add_tun(port.index()).unwrap();
 
-            // A failed attach leaves the interface to the next short-cut.
+            // A failed attach leaves the interface to the next shortcut.
             let n3r = |fast_path: &FastPath| {
                 let remote = RemoteTunnel::new("192.0.2.8:2152".parse().unwrap(), 0x2001);
                 let local = "192.0.2.1:2152".parse().unwrap();

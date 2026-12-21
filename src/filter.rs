@@ -970,8 +970,7 @@ mod tests {
         assert_eq!(list.otherwise(7).unmatched(), Some(&7));
     }
 
-    /// A list without a filter does not read the packet, and gives what the
-    /// walk over its filters gives.
+    // An empty list does not read the packet. The result is that of a full walk.
     #[test]
     fn a_list_without_a_filter_gives_what_its_walk_gives() {
         let packet = ip::udp(

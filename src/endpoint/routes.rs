@@ -1,4 +1,4 @@
-//! The indexes of the endpoint's tunnel registry, and the tunnels' TUNs.
+//! The tunnels of an endpoint, and their TUNs.
 
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -31,14 +31,12 @@ pub(super) struct Route {
 }
 
 impl Route {
-    /// A packet as the tunnel's uplink G-PDU.
     pub(super) fn uplink<'a>(&self, payload: &'a [u8]) -> Packet<'a> {
         uplink(self.remote.teid, self.qfi, payload)
     }
 }
 
-/// A packet as an uplink G-PDU to remote TEID `teid`, with a PDU Session
-/// Container of QoS flow `qfi`, or none for `None`.
+// An uplink G-PDU, with a PDU Session Container if there is a QFI.
 pub(super) fn uplink(teid: u32, qfi: Option<u8>, payload: &[u8]) -> Packet<'_> {
     match qfi {
         Some(qfi) => Packet::uplink(teid, qfi, payload),
@@ -46,8 +44,8 @@ pub(super) fn uplink(teid: u32, qfi: Option<u8>, payload: &[u8]) -> Packet<'_> {
     }
 }
 
-/// A tunnel's TUN, or its TAP for [`Payload::Ethernet`], and its number
-/// among the TUNs of the threads that carry it. Dropping it closes the TUN.
+// The TUN or TAP of a tunnel, with its number in the data path. Dropping it
+// closes the device.
 #[cfg(all(target_os = "linux", feature = "tun"))]
 pub(super) struct TunAttachment {
     pub(super) port: TunPort,
@@ -58,7 +56,8 @@ pub(super) struct TunAttachment {
 #[cfg(all(target_os = "linux", feature = "tun"))]
 impl Drop for TunAttachment {
     fn drop(&mut self) {
-        // The threads first: a write that Linux refuses is then no drop.
+        // The threads leave the TUN first. Otherwise, writes that fail would count
+        // as drops.
         if let Some(threads) = self.threads.upgrade() {
             threads.detach(self.id, &self.port);
         }
@@ -68,18 +67,17 @@ impl Drop for TunAttachment {
     }
 }
 
-/// Without the `tun` feature no tunnel has a TUN.
+// No tunnel has a TUN without the feature.
 #[cfg(not(all(target_os = "linux", feature = "tun")))]
 pub(super) enum TunAttachment {}
 
-/// The tunnels of an endpoint.
 #[derive(Default)]
 pub(super) struct RouteTable {
     routes: Mutex<Routes>,
 }
 
-/// The far end of a tunnel as an Error Indication names it: the peer's TEID
-/// and its address, IPv4 rather than IPv4-mapped.
+// The peer's end of a tunnel as an Error Indication names it. An IPv4-mapped
+// address is written as IPv4.
 type RemoteKey = (u32, IpAddr);
 
 fn remote_key(remote: &RemoteTunnel) -> RemoteKey {
@@ -90,52 +88,44 @@ fn remote_key(remote: &RemoteTunnel) -> RemoteKey {
 struct Routes {
     by_session: HashMap<SessionKey, Route>,
     by_teid: HashMap<u32, SessionKey>,
-    /// The local TEIDs of the tunnels that do not carry IP, with what they
-    /// carry.
+    // The non-IP tunnels, by local TEID.
     not_ip: BTreeMap<u32, Payload>,
-    /// Whether `not_ip` changed since it was last read.
+    // Since `not_ip` was last read.
     not_ip_changed: bool,
-    /// The tunnels to each far end, as an Error Indication names it.
+    // Several tunnels can have the same peer's end.
     by_remote: HashMap<RemoteKey, BTreeSet<SessionKey>>,
     teids: Teids,
-    /// The TUNs of the tunnels that have one.
     tuns: HashMap<SessionKey, TunAttachment>,
-    /// The tunnels whose drop of a G-PDU marked Congestion Experienced
-    /// around a packet that is not ECN-capable was said.
+    // The tunnels that have logged a drop because of a congestion mark.
     congested_not_ect: HashSet<SessionKey>,
-    /// The tunnels whose G-PDUs the tap has, with those that found it full.
+    // The tapped tunnels, with their drops at a full tap.
     tapped: HashMap<SessionKey, u64>,
-    /// The short-cut of each tunnel whose TUN has one, or is to have one
-    /// when it comes.
+    // By the tunnel of the TUN, also before the TUN exists.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     shortcuts: HashMap<SessionKey, Arc<Shortcut>>,
-    /// The tunnel whose TUN takes the downlink of each local TEID of a
-    /// short-cut, once it has a TUN.
+    // From the local TEID of a tunnel in a shortcut to the tunnel of the TUN.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     carried: HashMap<u32, SessionKey>,
-    /// The data path that carries the TUNs, once one does.
+    // Set with the first TUN.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     threads: Option<Threads>,
-    /// The tunnels that a unit test gave a device that is only this mark.
+    // The tunnels to which a unit test gave a mark instead of a device.
     #[cfg(test)]
     marked: HashSet<SessionKey>,
 }
 
-/// The data path that carries an endpoint's TUNs.
+// The data path of the endpoint's TUNs.
 #[cfg(all(target_os = "linux", feature = "tun"))]
 struct Threads {
     core: Weak<Core>,
-    /// The endpoint's number there.
+    // The number of the endpoint there.
     endpoint: usize,
-    /// The endpoint's address.
     local: std::net::SocketAddr,
 }
 
-/// Where local TEIDs come from. The TEID alone identifies a tunnel, so one
-/// that a peer could guess from another, as 1, 2, 3 are, lets whoever
-/// reaches the socket send on the tunnels of others: each TEID is a keyed
-/// hash (SipHash) of a count, under a key of the endpoint's own, chosen at
-/// random.
+// Creates local TEIDs. A TEID alone identifies a tunnel, so a peer that can
+// guess one can send into another tunnel. Each TEID is a SipHash of a counter,
+// with a random key.
 #[derive(Default)]
 struct Teids {
     key: RandomState,
@@ -150,8 +140,7 @@ impl Teids {
     }
 }
 
-/// The first of `candidates` that a local TEID can be: not 0 and not
-/// `live`.
+// The first candidate that is not 0 and not in use.
 fn first_free(mut candidates: impl FnMut() -> u32, live: impl Fn(u32) -> bool) -> u32 {
     loop {
         let teid = candidates();
@@ -174,7 +163,7 @@ impl Routes {
         Some(route)
     }
 
-    /// Remove tunnel `key`, and leave to the caller to tell the threads.
+    // Removes a tunnel. The caller has to tell the threads.
     fn take(&mut self, key: SessionKey) -> Option<Route> {
         let route = self.by_session.remove(&key)?;
         self.by_teid.remove(&route.local_teid);
@@ -192,8 +181,8 @@ impl Routes {
     }
 
     fn insert(&mut self, key: SessionKey, route: Route) {
-        // A tunnel installed again keeps the TUN that takes its downlink,
-        // unless it has another local TEID.
+        // A tunnel that is installed again stays in its shortcut, unless its local
+        // TEID changes.
         #[cfg(all(target_os = "linux", feature = "tun"))]
         let carried = (self.by_session.get(&key))
             .filter(|old| old.local_teid == route.local_teid)
@@ -205,8 +194,8 @@ impl Routes {
         }
         self.by_session.insert(key, route);
         self.by_teid.insert(route.local_teid, key);
-        // `remove` took the tunnel's entry out: the program is written
-        // again for this one.
+        // `take` removed the entry of the tunnel, so the program is always written
+        // again.
         if route.payload != Payload::Ip {
             self.not_ip.insert(route.local_teid, route.payload);
             self.not_ip_changed = true;
@@ -216,8 +205,7 @@ impl Routes {
             .insert(key);
         #[cfg(all(target_os = "linux", feature = "tun"))]
         {
-            // At once, so that no G-PDU of a tunnel installed again misses
-            // its TUN.
+            // In one step, so that no G-PDU of the tunnel misses its TUN.
             let old = old.map(|old| old.local_teid);
             self.tell([key], old.into_iter().chain([route.local_teid]));
         }
@@ -225,8 +213,8 @@ impl Routes {
         let _ = old;
     }
 
-    /// Tell the threads what the TUNs of the tunnels `keys` send, and which
-    /// TUN the downlink of each local TEID of `teids` goes to.
+    // Tells the threads the shortcuts of the tunnels `keys`, and the TUN of
+    // each local TEID in `teids`.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     fn tell(
         &self,
@@ -248,8 +236,7 @@ impl Routes {
         core.carry(threads.endpoint, uplinks, downlinks);
     }
 
-    /// Where the uplink of the TUN of tunnel `key` goes: its short-cut, or
-    /// the tunnel alone.
+    // The shortcut of a TUN, or one with its own tunnel only.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     fn uplink(&self, key: SessionKey, local: std::net::SocketAddr) -> Option<Arc<Shortcut>> {
         if let Some(shortcut) = self.shortcuts.get(&key) {
@@ -260,9 +247,7 @@ impl Routes {
         Some(Arc::new(one))
     }
 
-    /// The number of the TUN that takes the downlink of `local_teid`: that
-    /// of the short-cut that has the tunnel, once it has a TUN, else the
-    /// tunnel's own.
+    // The number of the TUN that gets the downlink of a tunnel.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     fn downlink_tun(&self, local_teid: u32) -> Option<u32> {
         let key = *self.by_teid.get(&local_teid)?;
@@ -270,8 +255,7 @@ impl Routes {
         self.tuns.get(&owner).map(|tun| tun.id)
     }
 
-    /// The local TEIDs of the tunnels that the short-cut of tunnel `key`
-    /// has, and its own.
+    // The local TEIDs of a tunnel and of all tunnels in its shortcut.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     fn teids(&self, key: SessionKey) -> BTreeSet<u32> {
         let shortcut = self.shortcuts.get(&key).into_iter();
@@ -281,9 +265,8 @@ impl Routes {
             .collect()
     }
 
-    /// Whether tunnel `key` can get a TUN, or a TAP for `frames`: it
-    /// carries IP packets, or frames for a TAP, has no TUN, and no short-cut
-    /// of another tunnel's TUN carries it.
+    // Whether a tunnel can get a TUN, or a TAP for `frames`. It must carry the
+    // right payload, have no device, and be in no other shortcut.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     fn tun_slot(&self, key: SessionKey, frames: bool) -> io::Result<()> {
         let Some(route) = self.by_session.get(&key) else {
@@ -326,9 +309,8 @@ impl Routes {
         Ok(())
     }
 
-    /// The tunnel whose TUN takes the downlink of `local_teid`, of tunnel
-    /// `key`: that of the short-cut that has the tunnel, once it has a TUN,
-    /// else the tunnel itself.
+    // The tunnel whose TUN gets the downlink: the one whose shortcut has the
+    // tunnel, if it has a TUN, or the tunnel itself.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     fn downlink_owner(&self, local_teid: u32, key: SessionKey) -> SessionKey {
         (self.carried.get(&local_teid).copied())
@@ -336,8 +318,7 @@ impl Routes {
             .unwrap_or(key)
     }
 
-    /// Whether tunnel `key` has a TUN or a TAP, or the mark of one that a
-    /// unit test gave it.
+    // Also counts the mark of a unit test.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     fn has_device(&self, key: SessionKey) -> bool {
         #[cfg(test)]
@@ -347,15 +328,12 @@ impl Routes {
         self.tuns.contains_key(&key)
     }
 
-    /// Take tunnel `key`'s device, or its mark.
     fn take_device(&mut self, key: SessionKey) -> Option<TunAttachment> {
         #[cfg(test)]
         self.marked.remove(&key);
         self.tuns.remove(&key)
     }
 
-    /// Take the short-cut of the TUN of tunnel `key`, if it has one, and
-    /// the downlinks of its tunnels.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     fn end_shortcut(&mut self, key: SessionKey) {
         if self.shortcuts.remove(&key).is_some() {
@@ -363,9 +341,7 @@ impl Routes {
         }
     }
 
-    /// Whether tunnel `key` can carry `payload`: a tunnel with a TUN or a
-    /// TAP, its own or that of a short-cut, keeps the payload that the
-    /// device carries.
+    // A tunnel cannot change its payload while a device or a shortcut has it.
     fn keeps_its_device(&self, key: SessionKey, payload: Payload) -> io::Result<()> {
         #[cfg(all(target_os = "linux", feature = "tun"))]
         if let Some(route) = self.by_session.get(&key)
@@ -470,9 +446,8 @@ impl RouteTable {
         Ok(())
     }
 
-    /// Whether tunnel `key` drops a G-PDU marked Congestion Experienced
-    /// around a packet that is not ECN-capable for the first time since it
-    /// was installed.
+    // Whether this is the first drop because of a congestion mark since the
+    // tunnel was installed.
     pub(super) fn first_congested_not_ect(&self, key: SessionKey) -> bool {
         lock(&self.routes).congested_not_ect.insert(key)
     }
@@ -481,7 +456,6 @@ impl RouteTable {
         lock(&self.routes).by_session.get(&key).copied()
     }
 
-    /// The endpoint's own end of tunnel `key`.
     pub(super) fn local_tunnel(&self, key: SessionKey) -> Option<LocalTunnel> {
         let (ran_id, session_id) = key;
         let teid = lock(&self.routes).by_session.get(&key)?.local_teid;
@@ -492,8 +466,7 @@ impl RouteTable {
         })
     }
 
-    /// Whether the tap has the G-PDUs of tunnel `key`, which it keeps when
-    /// the tunnel is installed again.
+    // The choice stays when the tunnel is installed again.
     pub(super) fn tap_tunnel(&self, key: SessionKey, on: bool) -> io::Result<()> {
         let mut routes = lock(&self.routes);
         if !routes.by_session.contains_key(&key) {
@@ -507,26 +480,22 @@ impl RouteTable {
         Ok(())
     }
 
-    /// The G-PDUs of tunnel `key` that found the tap full, where the tap
-    /// has its G-PDUs.
+    // `None` if the tunnel is not tapped.
     pub(super) fn tap_tunnel_drops(&self, key: SessionKey) -> Option<u64> {
         lock(&self.routes).tapped.get(&key).copied()
     }
 
-    /// Whether the tap has the G-PDUs of tunnel `key`.
     pub(super) fn tapped(&self, key: SessionKey) -> bool {
         lock(&self.routes).tapped.contains_key(&key)
     }
 
-    /// Count a G-PDU of tunnel `key` that found the tap full.
     pub(super) fn tap_drop(&self, key: SessionKey) {
         if let Some(drops) = lock(&self.routes).tapped.get_mut(&key) {
             *drops += 1;
         }
     }
 
-    /// The local TEIDs of the tunnels that do not carry IP, with what they
-    /// carry.
+    // The non-IP tunnels, by local TEID.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     pub(super) fn not_ip(&self) -> Vec<(u32, Payload)> {
         let mut routes = lock(&self.routes);
@@ -538,8 +507,6 @@ impl RouteTable {
             .collect()
     }
 
-    /// Whether the tunnels that do not carry IP changed since
-    /// `not_ip` read them.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     pub(super) fn not_ip_changed(&self) -> bool {
         lock(&self.routes).not_ip_changed
@@ -549,8 +516,7 @@ impl RouteTable {
         lock(&self.routes).by_teid.get(&local_teid).copied()
     }
 
-    /// Whether the tunnel of `local_teid` carries IP packets, which have an
-    /// ECN field. A TEID of no tunnel counts as one of IP packets.
+    // An unknown TEID counts as IP.
     pub(super) fn carries_ip(&self, local_teid: u32) -> bool {
         let routes = lock(&self.routes);
         let key = routes.by_teid.get(&local_teid);
@@ -558,17 +524,17 @@ impl RouteTable {
         route.is_none_or(|route| route.payload == Payload::Ip)
     }
 
-    /// The payload of the tunnel whose far end is `remote`, the first by
-    /// RAN UE and session of several, if any.
+    // The payload of the first tunnel with this peer's end, by RAN UE and
+    // session.
     pub(super) fn payload_to(&self, remote: &RemoteTunnel) -> Option<Payload> {
         let routes = lock(&self.routes);
         let key = routes.by_remote.get(&remote_key(remote))?.first()?;
         routes.by_session.get(key).map(|route| route.payload)
     }
 
-    /// Returns the local TEID of the removed tunnel, whose TUN closes.
+    // Closes the TUN of the tunnel, and returns its local TEID.
     pub(super) fn remove(&self, key: SessionKey) -> Option<u32> {
-        // The TUN closes once the lock is released: that is netlink I/O.
+        // Closing a TUN is netlink I/O, so it waits until the lock is released.
         let (route, _tun) = {
             let mut routes = lock(&self.routes);
             routes.congested_not_ect.remove(&key);
@@ -585,7 +551,7 @@ impl RouteTable {
         route.map(|route| route.local_teid)
     }
 
-    /// Returns the local TEIDs of the removed tunnels, whose TUNs close.
+    // Closes the TUNs of the tunnels, and returns their local TEIDs.
     pub(super) fn remove_ran(&self, ran_id: u32) -> Vec<u32> {
         let mut routes = lock(&self.routes);
         let keys: Vec<_> = routes
@@ -621,7 +587,7 @@ impl RouteTable {
         teids
     }
 
-    /// Close every tunnel's TUN. The tunnels keep their short-cuts.
+    // Keeps the shortcuts.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     pub(super) fn close_devices(&self) {
         let mut routes = lock(&self.routes);
@@ -631,7 +597,7 @@ impl RouteTable {
         drop(routes);
     }
 
-    /// Close every tunnel's TUN, with its short-cut.
+    // Also ends the shortcuts.
     pub(super) fn close_tuns(&self) {
         let mut routes = lock(&self.routes);
         #[cfg(all(target_os = "linux", feature = "tun"))]
@@ -647,8 +613,8 @@ impl RouteTable {
         drop(routes);
     }
 
-    /// Where the uplink of the TUN that tunnel `key` can get goes, or of
-    /// its TAP for `frames`, of the endpoint at `local`.
+    // Checks that a tunnel can get a TUN, or a TAP for `frames`, and returns
+    // the shortcut of the device.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     pub(super) fn tun_slot(
         &self,
@@ -661,9 +627,8 @@ impl RouteTable {
         routes.uplink(key, local).ok_or_else(|| no_tunnel(key))
     }
 
-    /// Give tunnel `key` its TUN, or its TAP for `frames`, if it still can
-    /// get one: the endpoint at `local`, number `endpoint` of the TUN's
-    /// threads, has it.
+    // Checks again that the tunnel can get the device, and stores it.
+    // `endpoint` is the number of the endpoint in the data path.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     pub(super) fn attach_tun(
         &self,
@@ -674,8 +639,8 @@ impl RouteTable {
         local: std::net::SocketAddr,
     ) -> io::Result<()> {
         let mut routes = lock(&self.routes);
-        // On an error `tun` closes once the lock is released: a parameter
-        // is dropped after the locals.
+        // On an error, `tun` closes after the lock is released, because parameters
+        // are dropped after locals.
         routes.tun_slot(key, frames)?;
         routes.threads = Some(Threads {
             core: tun.threads.clone(),
@@ -687,11 +652,9 @@ impl RouteTable {
         Ok(())
     }
 
-    /// Give the TUN of tunnel `key`, or the TUN that it is to have,
-    /// short-cut `shortcut`, which [`Shortcut::check`] accepted: the
-    /// downlink of each of its tunnels goes into the TUN, whose uplink it
-    /// classes. A TUN whose short-cut had one of the tunnels keeps it
-    /// without the tunnel, whose packets are discarded.
+    // [`Shortcut::check`] has accepted `shortcut`. The TUN does not have to
+    // exist yet. Another shortcut that has one of the tunnels loses it, and
+    // discards its packets.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     pub(super) fn shortcut(&self, key: SessionKey, shortcut: Shortcut) -> io::Result<()> {
         let mut routes = lock(&self.routes);
@@ -749,9 +712,8 @@ impl RouteTable {
         lock(&self.routes).by_session.len()
     }
 
-    /// Error Indications identify the peer's TEID and address, not our TEID.
-    /// Of several tunnels to that far end, it is the first by RAN UE and
-    /// session.
+    // An Error Indication names the peer's TEID and address, not ours. If
+    // several tunnels match, the first by RAN UE and session counts.
     pub(super) fn error_indication_session(&self, packet: &Packet<'_>) -> Option<SessionKey> {
         let elements = packet.information_elements().ok()?;
         let teid = elements.iter().find_map(|element| match element {
@@ -782,7 +744,7 @@ mod tests {
             assert_eq!(first_free(|| candidates.next().unwrap(), live), 9);
             assert_eq!(first_free(|| candidates.next().unwrap(), live), 9);
             assert_eq!(first_free(|| candidates.next().unwrap(), live), 11);
-            // The next TEIDs of a table, of which the first two are in use.
+            // The next two TEIDs are in use.
             let mut routes = Routes::default();
             let mut copy = Teids {
                 key: routes.teids.key.clone(),
@@ -795,7 +757,6 @@ mod tests {
         });
     }
 
-    /// The table counts its tunnels, and gives the route of one of them.
     #[test]
     fn the_table_counts_its_tunnels_and_gives_each_route() {
         crate::bounded(|| {
@@ -814,7 +775,6 @@ mod tests {
         });
     }
 
-    /// Whoever knows a TEID of an endpoint cannot tell another from it.
     #[test]
     fn local_teids_cannot_be_told_from_one_another() {
         crate::bounded(|| {
@@ -878,13 +838,13 @@ mod tests {
         RemoteTunnel::new(address.parse().unwrap(), teid)
     }
 
-    /// The tunnel of an Error Indication that names `teid` at `peer`.
+    // For an Error Indication with TEID `teid` from `peer`.
     fn indicated(table: &RouteTable, teid: u32, peer: &str) -> Option<SessionKey> {
         let indication = Packet::error_indication(teid, peer.parse().unwrap());
         table.error_indication_session(&indication)
     }
 
-    /// The three maps have every tunnel, and nothing else.
+    // The three maps have the same tunnels.
     fn assert_indexed(table: &RouteTable, tunnels: usize) {
         let routes = lock(&table.routes);
         assert_eq!(routes.by_session.len(), tunnels);
@@ -940,7 +900,7 @@ mod tests {
             let local_teid = table
                 .install((1, 5), remote("192.0.2.1:2152", 44), Some(9), Payload::Ip)
                 .unwrap();
-            // The same call on an existing tunnel changes its far end in place.
+            // A second call for the same tunnel changes the peer's end.
             assert_eq!(
                 table
                     .install((1, 5), remote("192.0.2.1:2152", 45), Some(9), Payload::Ip)
@@ -950,7 +910,7 @@ mod tests {
             assert_eq!(indicated(&table, 44, "192.0.2.1"), None);
             assert_eq!(indicated(&table, 45, "192.0.2.1"), Some((1, 5)));
             assert_indexed(&table, 1);
-            // Another address with the same TEID, then the same far end again.
+            // Another address with the same TEID, then the first one again.
             table
                 .install((1, 5), remote("192.0.2.9:2152", 45), None, Payload::Ip)
                 .unwrap();
@@ -1014,8 +974,8 @@ mod tests {
         });
     }
 
-    /// A table of tunnels (1, 5), (1, 6), (2, 5) and (2, 6) of IP packets,
-    /// and their local TEIDs in that order.
+    // Tunnels (1, 5), (1, 6), (2, 5) and (2, 6), and their local TEIDs in this
+    // order.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     fn four_tunnels() -> (RouteTable, [u32; 4]) {
         let table = RouteTable::default();
@@ -1026,8 +986,7 @@ mod tests {
         (table, teids)
     }
 
-    /// A short-cut of the tunnels of local TEIDs `teids`: every packet in
-    /// the last.
+    // A shortcut that sends every packet to the last tunnel.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     fn last_of(teids: &[u32]) -> Shortcut {
         let tunnels = (teids.iter())
@@ -1041,7 +1000,6 @@ mod tests {
         Shortcut::new("192.0.2.9:2152".parse().unwrap(), tunnels, uplink)
     }
 
-    /// The tunnel whose device takes the downlink of tunnel `key`.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     fn owner(table: &RouteTable, key: SessionKey) -> SessionKey {
         let routes = lock(&table.routes);
@@ -1053,11 +1011,9 @@ mod tests {
         lock(&table.routes).marked.insert(key);
     }
 
-    /// The downlink of a short-cut's tunnels goes to its TUN once the TUN
-    /// is there, and to their own before; a short-cut that takes a tunnel
-    /// of another leaves that one its short-cut without the tunnel; the
-    /// tunnel keeps its short-cut when it is installed again with its TEID,
-    /// and not with another TEID.
+    // From the moment that the TUN exists. A shortcut that takes a tunnel
+    // leaves the rest of the other shortcut. An install with the same TEID
+    // keeps the shortcut, and one with another TEID does not.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     #[test]
     fn the_downlink_of_a_short_cut_s_tunnel_goes_to_its_tun() {
@@ -1068,7 +1024,7 @@ mod tests {
             assert_eq!(owner(&table, (1, 6)), (1, 6));
             mark_device(&table, (1, 5));
             assert_eq!(owner(&table, (1, 6)), (1, 5));
-            // A tunnel of the short-cut gets no device of its own.
+            // A tunnel of the shortcut gets no device of its own.
             assert_eq!(
                 lock(&table.routes)
                     .tun_slot((1, 6), false)
@@ -1076,7 +1032,7 @@ mod tests {
                     .kind(),
                 io::ErrorKind::AlreadyExists
             );
-            // Taken by the short-cut of (2, 5), whose device is there.
+            // In the shortcut of (2, 5), whose device is there.
             mark_device(&table, (2, 5));
             table
                 .shortcut((2, 5), last_of(&[teids[2], teids[1]]))
@@ -1094,9 +1050,7 @@ mod tests {
         });
     }
 
-    /// Removing a tunnel, its UE and every device ends the short-cuts that
-    /// they had: the downlink of their tunnels goes to the tunnels' own
-    /// devices again.
+    // After that, the downlink of the tunnels goes to their own devices.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     #[test]
     fn a_short_cut_ends_with_its_tunnel_its_ue_and_the_devices() {
@@ -1139,9 +1093,7 @@ mod tests {
         });
     }
 
-    /// A tunnel of a short-cut keeps the payload of the short-cut's
-    /// device, of which Congestion Experienced reads the ECN field of IP
-    /// packets alone.
+    // Because the ECN field is read from IP packets only.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     #[test]
     fn a_tunnel_of_a_short_cut_keeps_its_payload() {

@@ -37,7 +37,7 @@ pub(crate) fn member(address: SocketAddr) -> io::Result<OwnedFd> {
     Ok(socket)
 }
 
-/// The network namespace of `socket`. It needs `CAP_NET_ADMIN` there.
+// Needs `CAP_NET_ADMIN` in the network namespace of the socket.
 fn namespace(socket: &impl AsRawFd) -> io::Result<std::fs::File> {
     // SAFETY: a call without an argument, whose descriptor is checked.
     let fd = unsafe { libc::ioctl(socket.as_raw_fd(), libc::SIOCGSKNS as _) };
@@ -48,9 +48,8 @@ fn namespace(socket: &impl AsRawFd) -> io::Result<std::fs::File> {
     Ok(unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
-/// Run `make` in the network namespace of `socket`: on this thread where it
-/// is in that namespace, else on a thread that enters it, for which the
-/// process needs `CAP_SYS_ADMIN`.
+// Runs `make` in the network namespace of `socket`. If this thread is in
+// another one, a new thread enters it, which needs `CAP_SYS_ADMIN`.
 pub(crate) fn beside<T: Send>(
     socket: &(impl AsRawFd + Sync),
     make: impl FnOnce() -> io::Result<T> + Send,
@@ -63,8 +62,8 @@ pub(crate) fn beside<T: Send>(
     }
     // SAFETY: a new descriptor, which nothing else owns.
     let here = unsafe { OwnedFd::from_raw_fd(here) };
-    // Without CAP_NET_ADMIN, the thread's namespace is not known. Such a
-    // process makes no TUN, in this namespace or another.
+    // Without CAP_NET_ADMIN, the namespace is unknown. Such a process cannot
+    // create a TUN anyway.
     let Ok(here) = namespace(&here) else {
         return make();
     };

@@ -1,17 +1,14 @@
-//! Receive packet steering (RPS): Linux spreads what a device receives over
-//! several CPUs, by the flows of the packets.
+//! Receive packet steering (RPS): Linux spreads the packets that a device
+//! receives over several CPUs, by flow.
 //!
-//! A fast path has it on the far end of its stage and on its TUNs: otherwise
-//! the CPU that transmits to the device, an application's or the N3
-//! interface's, also does the encapsulation or the reception of the UE's
-//! packets. There are two ways to turn it on:
+//! The fast path turns it on for its TUNs and for one end of its veth pair.
+//! Without it, the CPU that sends a packet to such a device also does the work
+//! that follows. There are two ways to turn it on:
 //!
-//! - [`spread`] writes a device's `rps_cpus`. It touches that device alone,
-//!   but Linux gives the file to root.
-//! - [`spread_from_the_start`] writes `net.core.rps_default_mask`, the CPUs
-//!   that the queues of a new device begin with. `CAP_NET_ADMIN` is enough
-//!   for it, and it is that of the caller's network namespace, whatever
-//!   `/sys` shows. Linux has it in each version that has TCX.
+//! - [`spread`] writes `rps_cpus` of one device. Only root may write it.
+//! - [`spread_from_the_start`] writes `net.core.rps_default_mask`, which new
+//!   devices start with. It needs `CAP_NET_ADMIN` and works in the network
+//!   namespace of the caller. Every Linux with TCX has it.
 
 use std::io;
 use std::os::linux::net::SocketAddrExt as _;
@@ -25,15 +22,15 @@ use crate::path::lock;
 
 const DEFAULT_MASK: &str = "/proc/sys/net/core/rps_default_mask";
 
-/// How long to wait for another process that makes a device: it holds the
-/// lock for a few milliseconds.
+// The longest wait for another process that creates a device. It holds the lock
+// for some milliseconds.
 const PATIENCE: Duration = Duration::from_secs(1);
 
-/// The number of each [`FromTheStart`], and its network namespace.
+// Each [`FromTheStart`], with its network namespace.
 static NAMESPACES: Mutex<Vec<(u64, Namespace)>> = Mutex::new(Vec::new());
 
-/// While one lives, [`make_tun`] makes TUNs that spread what they receive,
-/// in the network namespace of the thread that made it.
+// While it exists, [`make_tun`] creates TUNs with RPS in the network namespace
+// of its thread. The number is the one in `NAMESPACES`.
 pub(crate) struct FromTheStart(u64);
 
 impl FromTheStart {
@@ -44,14 +41,14 @@ impl FromTheStart {
         Ok(Self(number))
     }
 
-    /// Whether one lives in this thread's network namespace.
+    // In the network namespace of this thread.
     fn lives() -> bool {
         let namespaces = lock(&NAMESPACES);
         !namespaces.is_empty()
             && namespace().is_ok_and(|own| namespaces.iter().any(|(_, other)| *other == own))
     }
 
-    /// End those of this thread's network namespace.
+    // In the network namespace of this thread.
     fn end() {
         if let Ok(own) = namespace() {
             lock(&NAMESPACES).retain(|(_, other)| *other != own);
@@ -65,13 +62,12 @@ impl Drop for FromTheStart {
     }
 }
 
-/// Make a TUN with `make`. `FastPath::add_tun` comes after the TUN is made:
-/// where it could not spread what the TUN receives, the TUN does so from the
-/// start.
-///
-/// Where that fails, the TUN is made without the spread, and so are those
-/// after it: a process that never leaves the lock costs one wait, not one
-/// for each TUN.
+// Creates a TUN, with RPS if a `FastPath` needs that.
+// [`FastPath::add_tun`](crate::ebpf::FastPath::add_tun) would be too late for
+// the default mask.
+//
+// After a failure, this and all later TUNs are created without RPS. So another
+// process that keeps the lock costs one wait, not one per TUN.
 pub(super) fn make_tun<T>(make: impl FnOnce() -> T) -> T {
     if !FromTheStart::lives() {
         return make();
@@ -84,18 +80,17 @@ pub(super) fn make_tun<T>(make: impl FnOnce() -> T) -> T {
     made
 }
 
-/// Whether `/sys` shows the network namespace of device `name`, whose index
-/// there is `index`. It shows the former one after `unshare --net` alone.
+// Whether `/sys` shows the network namespace of the device. After `unshare
+// --net` alone, it shows the former one.
 pub(crate) fn in_sysfs(name: &str, index: u32) -> bool {
     std::fs::read_to_string(format!("/sys/class/net/{name}/ifindex"))
         .is_ok_and(|shown| shown.trim().parse() == Ok(index))
 }
 
-/// Spread what device `name`, of index `index`, receives over the CPUs that
-/// this thread may use.
-///
-/// It fails where `/sys` shows another network namespace, and where the
-/// caller may not write the file.
+// Spreads what a device receives over the CPUs that this thread may use.
+//
+// It fails if `/sys` shows another network namespace, or if the process may not
+// write the file.
 pub(crate) fn spread(name: &str, index: u32) -> io::Result<()> {
     if !in_sysfs(name, index) {
         return Err(io::Error::new(
@@ -107,11 +102,11 @@ pub(crate) fn spread(name: &str, index: u32) -> io::Result<()> {
     std::fs::write(file, allowed_cpus()?)
 }
 
-/// Make devices with `make` whose queues spread what they receive over the
-/// CPUs that this thread may use, and say whether they do.
-///
-/// A device that another program makes in the namespace meanwhile spreads
-/// what it receives too, which does it no harm.
+// Runs `make` while new devices start with RPS on the CPUs that this thread may
+// use. Also returns whether that worked.
+//
+// A device that another program creates in the meantime gets RPS too, which
+// does no harm.
 pub(crate) fn spread_from_the_start<T>(make: impl FnOnce() -> T) -> (io::Result<()>, T) {
     match DefaultMask::set() {
         Ok(_until_made) => (Ok(()), make()),
@@ -122,11 +117,11 @@ pub(crate) fn spread_from_the_start<T>(make: impl FnOnce() -> T) -> (io::Result<
     }
 }
 
-/// The default mask, set until it is dropped. A process that is killed
-/// meanwhile leaves it set.
+// Restores the former mask when it is dropped. If the process is killed first,
+// the mask stays.
 struct DefaultMask {
-    /// So that another thread or process does not take the mask of this one
-    /// for the one to put back.
+    // Without the lock, another thread or process could save this mask as the
+    // former one.
     _lock: UnixDatagram,
     before: String,
 }
@@ -135,8 +130,7 @@ impl DefaultMask {
     fn set() -> io::Result<Self> {
         let cpus = allowed_cpus()?;
         let lock = lock_mask()?;
-        // From here on the former mask comes back, also where Linux refuses
-        // the new one.
+        // Before the write, so that the former mask also comes back after an error.
         let mask = Self {
             before: std::fs::read_to_string(DEFAULT_MASK)?,
             _lock: lock,
@@ -155,10 +149,9 @@ impl Drop for DefaultMask {
     }
 }
 
-/// The lock of the mask: a socket of an abstract name, which one socket of a
-/// network namespace has at a time. The mask is that of the namespace too,
-/// whichever `/proc` a process sees, and Linux frees the name with the
-/// process.
+// Binds a socket to an abstract name, which only one socket of a network
+// namespace can have. The mask belongs to the namespace too, whatever `/proc`
+// shows. Linux frees the name when the process ends.
 fn lock_mask() -> io::Result<UnixDatagram> {
     let name = SocketAddr::from_abstract_name("oxirush-gtp-u net.core.rps_default_mask")?;
     let start = Instant::now();
@@ -174,7 +167,7 @@ fn lock_mask() -> io::Result<UnixDatagram> {
     }
 }
 
-/// The CPUs that this thread may use, as Linux reads a set of CPUs.
+// In the format of Linux for a set of CPUs.
 fn allowed_cpus() -> io::Result<String> {
     // SAFETY: the set is plain data, which sched_getaffinity fills.
     let cpus = unsafe {
@@ -188,7 +181,7 @@ fn allowed_cpus() -> io::Result<String> {
     Ok(bitmap(|cpu| unsafe { libc::CPU_ISSET(cpu, &cpus) }))
 }
 
-/// A set of CPUs in hexadecimal groups of 32 bits, the highest first.
+// Hexadecimal groups of 32 bits, the highest first.
 fn bitmap(has: impl Fn(usize) -> bool) -> String {
     let mut groups: Vec<u32> = (0..libc::CPU_SETSIZE as usize / 32)
         .map(|group| {
@@ -212,12 +205,10 @@ fn bitmap(has: impl Fn(usize) -> bool) -> String {
 mod tests {
     use super::*;
 
-    /// Of two fast paths the first goes: the TUNs of the second still spread
-    /// what they receive.
     #[test]
     fn a_fast_path_that_goes_leaves_the_next_its_spread() {
         let first = FromTheStart::new().unwrap();
-        // What `make_tun` does where another process holds the lock.
+        // `make_tun` does this if another process holds the lock.
         FromTheStart::end();
         let _next = FromTheStart::new().unwrap();
         assert!(FromTheStart::lives());
@@ -233,16 +224,15 @@ mod tests {
         assert_eq!(bitmap(|_| false), "00000000");
     }
 
-    /// Move this thread, and the threads that it starts, to a network
-    /// namespace and a mount namespace of their own.
+    // Moves this thread to a new network namespace and a new mount namespace.
+    // The threads that it starts are there too.
     fn isolate() {
         // SAFETY: this thread's namespaces alone.
         let status = unsafe { libc::unshare(libc::CLONE_NEWNET | libc::CLONE_NEWNS) };
         assert_eq!(status, 0, "{}", io::Error::last_os_error());
     }
 
-    /// The mask that was there comes back after each device: also where
-    /// several make theirs at once, and where one panics.
+    // Also if several threads create devices at once, and if one panics.
     #[test]
     #[ignore = "needs root"]
     fn the_default_mask_comes_back() {
@@ -273,8 +263,8 @@ mod tests {
         });
     }
 
-    /// A lock that another process keeps costs one wait of [`PATIENCE`]: the
-    /// TUN is made without the spread, and the next one does not wait.
+    // Another process keeps the lock. The first TUN waits for [`PATIENCE`], and
+    // the next one does not.
     #[test]
     #[ignore = "needs root"]
     fn a_lock_that_stays_costs_one_wait() {
@@ -295,8 +285,7 @@ mod tests {
         });
     }
 
-    /// Processes of one network namespace exclude each other also where each
-    /// has a `/proc` of its own, as two containers of a pod do.
+    // Also if each process has its own `/proc`, as two containers of a pod do.
     #[test]
     #[ignore = "needs root"]
     fn the_lock_is_that_of_the_network_namespace() {
@@ -333,8 +322,7 @@ mod tests {
         });
     }
 
-    /// Where Linux refuses the default mask, as in a container whose
-    /// `/proc/sys` is read-only, the device is made all the same.
+    // As in a container whose `/proc/sys` is read-only.
     #[test]
     #[ignore = "needs root"]
     fn a_device_is_made_where_the_default_mask_is_refused() {

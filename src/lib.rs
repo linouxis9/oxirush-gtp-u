@@ -60,7 +60,8 @@
 //! | Pick the QoS flow or bearer of a packet | [`filter::FilterList`], [`filter::PacketFilter`] |
 //! | Build UDP and ICMP packets | [`ip::udp`], [`icmp::echo_request`], [`icmp::Icmpv6`] |
 //! | Connect a tunnel to a TUN device | [`Endpoint::attach_tun`], [`tun::TunConfig`] |
-//! | Carry a tunnel on threads or in the kernel | [`data_path::DataPath`], [`ebpf::FastPath`] |
+//! | Carry the packets of a TUN in the kernel | [`ebpf::FastPath`] |
+//! | Handle ping replies and router messages of a TUN yourself | [`data_path::DataPath`] |
 //!
 // These links need every feature on Linux, as docs.rs has.
 #![cfg_attr(
@@ -78,9 +79,8 @@
 //! | `ebpf` | [`ebpf`] | Linux 6.6, `CAP_BPF`, `CAP_PERFMON` and `CAP_NET_ADMIN` |
 //!
 //! Only `endpoint` is on by default. `ebpf` turns on `tun`, and `tun` turns on
-//! `endpoint`. On other systems, `tun`
-//! and `ebpf` compile and add nothing. `ebpf` also adds nothing on 32-bit x86
-//! and on big-endian machines.
+//! `endpoint`. On other systems, `tun` and `ebpf` compile and add nothing. `ebpf`
+//! also adds nothing on 32-bit x86 and on big-endian machines.
 //!
 //! # Terms
 //!

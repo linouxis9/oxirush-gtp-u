@@ -25,6 +25,28 @@
 //! assert_eq!(icmp::parse_echo(&reply)?.destination, ue);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
+//!
+//! A router advertises the prefix of a session, from which the UE builds its
+//! IPv6 address:
+//!
+//! ```
+//! use oxirush_gtp_u::icmp::{Icmpv6, Icmpv6Message, PrefixInformation, RouterAdvertisement};
+//!
+//! let mut advertisement = RouterAdvertisement::default();
+//! advertisement.router_lifetime = 1800;
+//! advertisement.prefixes.push(PrefixInformation::new("2001:db8:64:1::".parse()?, 64));
+//! let ue = "fe80::1111:2222:3333:4444".parse()?;
+//! let packet = Icmpv6::new("fe80::1".parse()?, ue, advertisement).encode()?;
+//!
+//! // The UE checks the message before it uses it
+//! let read = Icmpv6::decode(&packet)?;
+//! read.validate()?;
+//! let Icmpv6Message::RouterAdvertisement(advertisement) = &read.message else {
+//!     panic!("not a Router Advertisement");
+//! };
+//! assert!(advertisement.prefixes[0].autonomous);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 use std::net::IpAddr;
 

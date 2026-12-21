@@ -39,17 +39,16 @@ mod routes;
 use routes::TunAttachment;
 use routes::{RouteTable, SessionKey};
 
-/// Messages the receiver of [`Endpoint::bind`] can lag behind by before
-/// newer ones are dropped.
+// The messages that wait for the receiver of [`Endpoint::bind`].
 const QUEUE: usize = 256;
 
-/// The datagrams that the threads of a data path can hand the endpoint's
-/// task before they drop more: those that they do not carry.
+// The datagrams that wait for the endpoint's task, from the threads of a data
+// path.
 #[cfg(all(target_os = "linux", feature = "tun"))]
 const LEFT: usize = 4096;
 
-/// A datagram that another reader of the endpoint's address leaves to the
-/// endpoint's task: its octets, its source and its outer ECN field.
+// A datagram that a thread leaves to the endpoint's task: the octets, the
+// source and the outer ECN field.
 #[cfg(all(target_os = "linux", feature = "tun"))]
 pub(crate) type Left = (Vec<u8>, SocketAddr, u8);
 
@@ -131,6 +130,10 @@ impl fmt::Debug for LocalTunnel {
 /// What the G-PDUs of a tunnel carry.
 ///
 /// It depends on the type of the PDU session or PDN connection.
+///
+/// If an endpoint has more than 200 tunnels of [`Ethernet`](Self::Ethernet) and
+/// [`Unstructured`](Self::Unstructured), each of its tunnels uses a single
+/// thread for the downlink of its TUN.
 ///
 /// # Examples
 ///
@@ -282,18 +285,18 @@ pub struct Endpoint {
 
 struct Shared {
     socket: Arc<DatagramSocket>,
-    /// Where the threads of a data path send what they leave.
+    // For the datagrams that the threads leave.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     left: mpsc::Sender<Left>,
     #[cfg(all(target_os = "linux", feature = "tun"))]
     left_worker: AbortHandle,
-    /// The program of the endpoint's socket and of a data path's.
+    // The program that spreads the datagrams over the threads.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     steering: Arc<crate::datagram::reuse::Steering>,
-    /// The data path whose threads read the endpoint's address.
+    // The data path that the endpoint uses.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     joined: Arc<Mutex<Option<Joined>>>,
-    /// The runtime of `bind`, whose tasks the endpoint lives on.
+    // The runtime of `bind`, where the tasks of the endpoint run.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     runtime: tokio::runtime::Handle,
     routes: Arc<RouteTable>,
@@ -317,25 +320,25 @@ impl Drop for Shared {
     }
 }
 
-/// A data path that reads an endpoint's address.
+// The data path of an endpoint.
 #[cfg(all(target_os = "linux", feature = "tun"))]
 struct Joined {
     core: Weak<Core>,
-    /// The endpoint's number there.
+    // The number of the endpoint there.
     endpoint: usize,
-    /// Whether the program made the data path, or the endpoints of the
-    /// process share it.
+    // Whether the program created it. Otherwise, the endpoints of the process
+    // share it.
     program: bool,
-    /// Keeps the threads once the endpoint had a TUN there.
+    // Keeps the threads alive once the endpoint had a TUN.
     held: Option<Arc<Core>>,
-    /// Told when a thread of `core` ends by a fault. It keeps a notice that
-    /// nothing waits for, so each `Joined` has its own.
+    // Signals that a thread failed. It keeps a signal that nothing waits for,
+    // so each `Joined` has its own.
     fault: Arc<Notify>,
-    /// Closes the TUNs after a thread ended.
+    // Closes the TUNs after a thread failed.
     watch: Option<AbortHandle>,
 }
 
-/// Take the endpoint of `socket` off the data path that reads it.
+// Takes an endpoint off its data path.
 #[cfg(all(target_os = "linux", feature = "tun"))]
 fn leave(joined: &Mutex<Option<Joined>>, socket: &DatagramSocket) -> Option<Released> {
     let joined = lock(joined).take()?;
@@ -349,7 +352,7 @@ fn leave(joined: &Mutex<Option<Joined>>, socket: &DatagramSocket) -> Option<Rele
     released
 }
 
-/// What the threads of a data path need of an endpoint.
+// What the threads need of an endpoint.
 #[cfg(all(target_os = "linux", feature = "tun"))]
 pub(crate) struct Delivery {
     routes: Arc<RouteTable>,
@@ -363,17 +366,17 @@ impl Delivery {
         &self.counters
     }
 
-    /// Whether the endpoint has a tunnel of `teid`.
+    // Whether the endpoint has a tunnel with this TEID.
     pub(crate) fn has_tunnel(&self, teid: u32) -> bool {
         self.routes.session(teid).is_some()
     }
 
-    /// Whether an open tap has the G-PDUs of the tunnel of `teid`.
+    // Whether the tap gets the G-PDUs of a tunnel.
     pub(crate) fn taps(&self, teid: u32) -> bool {
         self.tap.is_open() && (self.routes.session(teid)).is_some_and(|key| self.routes.tapped(key))
     }
 
-    /// Give the tap a G-PDU of the tunnel of `teid`, as it was received.
+    // Gives the tap a G-PDU, as it was received.
     pub(crate) fn give(
         &self,
         teid: u32,
@@ -396,8 +399,8 @@ impl Delivery {
         }
     }
 
-    /// Count a G-PDU of the tunnel of `teid` that was marked Congestion
-    /// Experienced around a packet that is not ECN-capable.
+    // Counts a dropped G-PDU: it was marked as congested, but its packet does
+    // not support ECN.
     pub(crate) fn congested_not_ect(&self, teid: u32, from: SocketAddr) {
         self.counters.ce_on_not_ect.fetch_add(1, Ordering::Relaxed);
         if let Some(key) = self.routes.session(teid) {
@@ -406,8 +409,7 @@ impl Delivery {
     }
 }
 
-/// Log, once for tunnel `key`, that it drops G-PDUs marked Congestion
-/// Experienced around packets that are not ECN-capable.
+// Logs the first of these drops of a tunnel.
 fn say_congested_not_ect(routes: &RouteTable, key: SessionKey, from: SocketAddr) {
     if routes.first_congested_not_ect(key) {
         let (ran_id, session_id) = key;
@@ -508,30 +510,27 @@ impl Endpoint {
         self.shared.socket.local_addr()
     }
 
-    /// Let the threads of a data path join the endpoint's socket, or no
-    /// longer for `false`.
+    // Sets SO_REUSEPORT, so that the threads can bind the address, or clears
+    // it.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     pub(crate) fn share(&self, shared: bool) -> io::Result<()> {
         self.shared.socket.share(shared)
     }
 
-    /// Have the `threads` sockets that joined the endpoint's share its
-    /// datagrams, by the flows of its tunnels of IP.
+    // Spreads the datagrams over the sockets of the threads.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     pub(crate) fn steer(&self, threads: u32) -> io::Result<()> {
         let routes = &self.shared.routes;
         (self.shared.steering).start(&*self.shared.socket, threads, || routes.not_ip())
     }
 
-    /// The program of the endpoint's socket, which the threads give the
-    /// endpoint back.
+    // The threads use it to give all datagrams back to the endpoint.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     pub(crate) fn steering(&self) -> Arc<crate::datagram::reuse::Steering> {
         self.shared.steering.clone()
     }
 
-    /// Write the program again where the tunnels that are not of IP
-    /// changed.
+    // Updates the program after a change of the non-IP tunnels.
     fn steer_again(&self) {
         #[cfg(all(target_os = "linux", feature = "tun"))]
         {
@@ -546,20 +545,19 @@ impl Endpoint {
         }
     }
 
-    /// Where another reader of the endpoint's address sends the datagrams
-    /// that it leaves to the endpoint's task.
+    // For the datagrams that the threads leave.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     pub(crate) fn left(&self) -> mpsc::Sender<Left> {
         self.shared.left.clone()
     }
 
-    /// The endpoint's socket, whose network namespace is the endpoint's.
+    // Its network namespace is the one of the endpoint.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     pub(crate) fn socket(&self) -> &DatagramSocket {
         &self.shared.socket
     }
 
-    /// What the threads of a data path need of the endpoint.
+    // For the threads of a data path.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     pub(crate) fn delivery(&self) -> Arc<Delivery> {
         Arc::new(Delivery {
@@ -569,8 +567,7 @@ impl Endpoint {
         })
     }
 
-    /// Have the threads of the program's data path `core` read the
-    /// endpoint's address.
+    // Uses the data path of the program.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     pub(crate) fn join(&self, core: &Arc<Core>) -> io::Result<()> {
         let mut joined = lock(&self.shared.joined);
@@ -592,7 +589,6 @@ impl Endpoint {
         Ok(())
     }
 
-    /// Receive counters, including overload drops. Clones share the counters.
     /// Returns the receive counters. Clones share them.
     pub fn stats(&self) -> ReceiveStats {
         self.shared.socket.stats()
@@ -605,19 +601,13 @@ impl Endpoint {
     /// [`tap_tunnel`](Self::tap_tunnel) to add the G-PDUs of a tunnel.
     ///
     /// The endpoint works as usual: it still replies, and still writes packets
-    /// to a TUN. A tap never gets G-PDUs that a fast path or a data path
-    /// carries.
+    /// to a TUN. The tap also gets the G-PDUs of a TUN of
+    /// [`attach_tun`](Self::attach_tun), but not those that a
+    /// [`FastPath`](crate::ebpf::FastPath) or your own
+    /// [`DataPath`](crate::data_path::DataPath) carries.
     ///
     /// A second call closes the first tap. Dropping the receiver closes the
     /// tap.
-    /// The tap holds 1,024 datagrams, of which a G-PDU leaves the last 256
-    /// to the others: what finds no place is dropped and counted in
-    /// [`tap_stats`](Self::tap_stats). The socket does its part before:
-    /// a dropped datagram was answered, and its T-PDU went to its TUN. A
-    /// second call ends the first tap, and dropping the receiver ends it.
-    /// The tap gets no G-PDU that a [`FastPath`](crate::ebpf::FastPath) or a
-    /// program's own [`DataPath`](crate::data_path::DataPath) carries. It gets
-    /// those of a TUN of [`attach_tun`](Self::attach_tun).
     pub fn tap(&self) -> mpsc::Receiver<TappedDatagram<LocalTunnel>> {
         self.shared.tap.open()
     }
@@ -655,9 +645,10 @@ impl Endpoint {
 
     /// Stops the endpoint for all clones, and closes the TUNs.
     ///
-    /// After that, sending returns [`BrokenPipe`](io::ErrorKind::BrokenPipe).
-    /// The UDP port stays in use until the last clone is dropped. Calling this
-    /// again is safe.
+    /// It returns once the threads that carried the TUNs have closed their
+    /// sockets. After that, sending returns
+    /// [`BrokenPipe`](io::ErrorKind::BrokenPipe). The UDP port stays in use
+    /// until the last clone is dropped. Calling this again is safe.
     pub async fn shutdown(&self) -> io::Result<()> {
         self.shared.stopped.store(true, Ordering::Relaxed);
         self.shared.worker.abort();
@@ -933,73 +924,80 @@ impl Endpoint {
         Ok(teid)
     }
 
-    /// Gives a tunnel a Linux TUN and carries its packets in both directions.
+    /// Creates a TUN for a tunnel, and carries its packets in both directions.
     ///
     /// Packets that Linux routes into the TUN go into the tunnel. Packets of
     /// the tunnel go to Linux, and no longer to the receiver of
-    /// [`bind`](Self::bind). The receiver still gets the tunnel's End Markers
-    /// and Error Indications, and its G-PDUs without a payload.
+    /// [`bind`](Self::bind). The receiver still gets the End Markers and Error
+    /// Indications of the tunnel, and G-PDUs without a payload.
     ///
-    /// The method returns the interface index of the TUN. A
-    /// [`FastPath`](crate::ebpf::FastPath) takes the index to carry the tunnel
-    /// in the kernel. [`shortcut`](Self::shortcut) adds tunnels to the TUN.
+    /// Returns the interface index of the TUN. Give it to a
+    /// [`FastPath`](crate::ebpf::FastPath) to carry the tunnel in the kernel.
+    /// Call [`shortcut`](Self::shortcut) to add tunnels to the TUN.
     ///
-    /// The TUN closes when the tunnel is removed, when the endpoint shuts
-    /// down, and when the last clone of the endpoint is dropped. Installing
-    /// the tunnel again changes its remote end or QFI and keeps the TUN.
+    /// For a tunnel of [`Payload::Ethernet`], use [`Routing::UeEthernet`],
+    /// which creates a TAP.
     ///
-    /// For an [`Ipv6::InterfaceIdentifier`](crate::tun::Ipv6::InterfaceIdentifier),
-    /// Linux sends a Router Solicitation through the tunnel. It takes its
-    /// address from the Router Advertisement
-    /// ([`TunPort::ipv6_addresses`](crate::tun::TunPort::ipv6_addresses)).
+    /// The TUN closes when the tunnel is removed, or when the endpoint stops.
+    /// If you install the tunnel again, with another peer or QFI, the TUN stays
+    /// and uses them.
+    ///
+    /// For a session with
+    /// [`Ipv6::InterfaceIdentifier`](crate::tun::Ipv6::InterfaceIdentifier),
+    /// Linux sends a Router Solicitation through the tunnel, and takes its
+    /// address from the Router Advertisement.
     ///
     /// # Threads
     ///
-    /// Threads carry the packets: one per available CPU, up to eight. The
-    /// first TUN starts them, and all endpoints of the process share them. An
-    /// endpoint in a [`DataPath`](crate::data_path::DataPath) uses the threads
-    /// of that `DataPath`.
+    /// One thread per available CPU, up to eight, carries the packets. The
+    /// first TUN starts the threads, and all endpoints of the process share
+    /// them. If you added the endpoint to a
+    /// [`DataPath`](crate::data_path::DataPath), it uses the threads of that
+    /// `DataPath`.
     ///
-    /// Packets of one flow stay in order, with three exceptions:
+    /// Packets are spread over the threads by flow. Packets of one flow stay in
+    /// order, except in these cases:
     ///
-    /// - A UDP flow that mixes whole and fragmented datagrams.
-    /// - A flow where only some G-PDUs have a sequence number, or an extension
-    ///   header longer than 4 octets.
-    /// - The uplink of a UDP flow, for a moment, when a packet of its downlink
-    ///   comes after 3 seconds without one: Linux can then move the flow to
-    ///   another queue of the TUN.
+    /// - Only some packets of the flow are fragmented, or have an IPv6
+    ///   extension header.
+    /// - Only some G-PDUs have a sequence number, or an extension header longer
+    ///   than 4 octets.
+    /// - A UDP flow had no downlink for 3 seconds. Its uplink can be reordered
+    ///   for a moment when the downlink starts again, because Linux can move
+    ///   the flow to another queue of the TUN.
     ///
-    /// A TUN uses one file descriptor per thread. It uses a single one when
-    /// the process is close to its limit of open files.
+    /// A TUN uses one file descriptor per thread. If the TUNs would take more
+    /// than a quarter of the limit of open files, a new TUN uses a single
+    /// descriptor and a single thread reads it.
     ///
     /// The endpoint's address gets `SO_REUSEPORT` with its first TUN. Another
-    /// process of the same user can then bind the address too.
+    /// process of the same user can then bind the same address and receive a
+    /// part of the datagrams.
     ///
-    /// If a thread panics, the TUNs close and the log has an error. Attach the
-    /// TUNs again to go on.
+    /// If a thread fails, the TUNs close, and the log has an error. Attach them
+    /// again to go on.
     ///
-    /// To carry the packets without threads, create a [`TunPort`](crate::tun::TunPort) and use
-    /// [`send`](Self::send) and the receiver.
+    /// To carry the packets yourself, without threads, create a
+    /// [`TunPort`](crate::tun::TunPort) and use [`send`](Self::send) and the
+    /// receiver.
     ///
     /// # Errors
     ///
-    /// After an error the tunnel has no TUN, and no interface is left.
+    /// After an error, the tunnel has no TUN, and no interface is left.
     ///
-    /// - [`NotFound`](io::ErrorKind::NotFound): the endpoint has no such
-    ///   tunnel.
-    /// - [`AlreadyExists`](io::ErrorKind::AlreadyExists): the tunnel has a
-    ///   TUN, another TUN carries the tunnel ([`shortcut`](Self::shortcut)),
-    ///   or an interface has the name of the TUN.
-    /// - [`InvalidInput`](io::ErrorKind::InvalidInput): the tunnel's
-    ///   [`Payload`] does not fit the device. A TUN takes IP packets, and a
-    ///   TAP ([`Routing::UeEthernet`]) takes Ethernet frames.
-    /// - [`BrokenPipe`](io::ErrorKind::BrokenPipe): the endpoint is not
-    ///   running.
+    /// - [`NotFound`](io::ErrorKind::NotFound): there is no such tunnel.
+    /// - [`AlreadyExists`](io::ErrorKind::AlreadyExists): the tunnel has a TUN,
+    ///   or another TUN carries it because of a [`shortcut`](Self::shortcut).
+    ///   Or the name, the table or the address of the TUN is in use.
+    /// - [`InvalidInput`](io::ErrorKind::InvalidInput): the tunnel carries IP
+    ///   packets and `config` is for a TAP, or the other way round. Or a
+    ///   setting of `config` is invalid.
+    /// - [`BrokenPipe`](io::ErrorKind::BrokenPipe): the endpoint is shut down.
     /// - [`PermissionDenied`](io::ErrorKind::PermissionDenied): the process
-    ///   lacks `CAP_NET_ADMIN`. The first TUN also needs `CAP_SYS_ADMIN` if
-    ///   the calling thread left the network namespace of the endpoint.
-    /// - Any other error of [`TunPort::create`](crate::tun::TunPort::create), or of Linux when it refuses
-    ///   the threads or their sockets.
+    ///   does not have `CAP_NET_ADMIN`. The first TUN of an endpoint also needs
+    ///   `CAP_SYS_ADMIN` if the calling thread is in another network namespace
+    ///   than the endpoint.
+    /// - Any other error of Linux, for the TUN, the threads or their sockets.
     ///
     /// # Panics
     ///
@@ -1013,15 +1011,14 @@ impl Endpoint {
         let first = !(joined.as_ref()).is_some_and(|joined| joined.core.strong_count() > 0);
         let attached = self.attach((ran_id, session_id), config, &mut joined);
         drop(joined);
-        // An endpoint without a TUN has no threads.
+        // Without a TUN, the endpoint uses no threads.
         if attached.is_err() && first {
             leave(&self.shared.joined, &self.shared.socket);
         }
         attached
     }
 
-    /// [`attach_tun`](Self::attach_tun) on the data path of `joined`, or on
-    /// that of the process where the endpoint has none.
+    // Uses the data path of `joined`, or the one of the process.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     fn attach(
         &self,
@@ -1056,10 +1053,10 @@ impl Endpoint {
         let index = port.index();
         let threads = Arc::downgrade(&core);
         let tun = TunAttachment { port, threads, id };
-        // Linux solicits a router once the TUN has its link-local address.
-        // On an error `tun` closes the TUN.
+        // Linux sends a Router Solicitation once the TUN has its link-local
+        // address. On an error, dropping `tun` closes the TUN.
         tun.port.add_link_local()?;
-        // Unless the tunnel went away or got a TUN meanwhile.
+        // The tunnel can be gone meanwhile, or have another TUN.
         routes.attach_tun(key, tun, frames, endpoint, local)?;
         if !self.is_running() {
             routes.close_tuns();
@@ -1081,47 +1078,46 @@ impl Endpoint {
         Ok(index)
     }
 
-    /// Carry what [`Shortcut`] `shortcut` says through the TUN or TAP of the
-    /// tunnel of RAN UE `ran_id`, session `session_id`
-    /// ([`attach_tun`](Self::attach_tun)), as a backend that short-cuts the
-    /// TUN carries it: the TUN's reader sends each packet in the tunnel of
-    /// its [`Shortcut::target`], or [`Shortcut::target_frame`] for a TAP,
-    /// with its QFI, or discards it and counts it in
-    /// [`tun_uplink_discards`](crate::ReceiveStats::tun_uplink_discards);
-    /// and the downlink of each of its tunnels goes into the TUN.
+    /// Sets the tunnels that the TUN of a tunnel carries.
     ///
-    /// Give the endpoint the short-cut that the TUN's backend has
-    /// ([`FastPath::shortcut`](crate::ebpf::FastPath::shortcut)): what the
-    /// backend leaves to the TUN's reader then goes where the backend would
-    /// send it. For the eBPF programs that is:
+    /// Without a shortcut, a TUN carries its own tunnel. With one, each uplink
+    /// packet goes to the tunnel that [`Shortcut::target`] picks, or
+    /// [`Shortcut::target_frame`] for a TAP.
+    /// [`tun_uplink_discards`](ReceiveStats::tun_uplink_discards) counts the
+    /// packets that it discards. The downlink of all its tunnels goes to the
+    /// TUN.
     ///
-    /// - every packet before the program is on the TUN, and of a TUN whose
-    ///   short-cut they cannot carry;
-    /// - a packet whose headers they do not read far enough, one that does
-    ///   not fit N3, and one that a helper of Linux cannot make longer;
-    /// - a packet on its way when the short-cut ends;
-    /// - of a TAP, a frame shorter than 34 octets, a GSO frame that is not
-    ///   TCP, and a frame with a VLAN tag both beside it and in it.
+    /// You can call this before [`attach_tun`](Self::attach_tun). The shortcut
+    /// then applies from the first packet of the TUN. Until the TUN exists, the
+    /// downlink of its tunnels goes where it went before.
     ///
-    /// It may be given before the TUN, and then classes the TUN's first
-    /// packets: the Router Solicitations, MLD reports and duplicate address
-    /// detection that Linux sends from the TUN's start, and what a program
-    /// sends once the TUN routes. Until the TUN comes, the downlink of its
-    /// tunnels goes where it went.
+    /// If a [`FastPath`](crate::ebpf::FastPath) carries the TUN, give the
+    /// endpoint the same shortcut. Packets that the eBPF programs leave to
+    /// userspace then use the same tunnels.
     ///
-    /// It replaces the TUN's short-cut at once. A TUN whose short-cut had
-    /// one of the tunnels keeps it without that tunnel: its reader discards
-    /// what it would send in it, and counts it in
-    /// [`tun_uplink_discards`](crate::ReceiveStats::tun_uplink_discards),
-    /// until that TUN's next short-cut. The short-cut lasts as long as the
-    /// tunnel: the endpoint has no `end_shortcut`, since the TUN's reader
-    /// carries the TUN whether a backend short-cuts it or not, and
-    /// [`Shortcut::one`] of the TUN's own tunnel gives the TUN that tunnel
-    /// alone again, with the remote end and the QFI that it names. Unlike a
-    /// TUN without a short-cut, whose reader follows each `install` of its
-    /// tunnel, a TUN with one keeps them until its next short-cut: call it
-    /// again after an [`install`](Self::install) that changes a remote end
-    /// or a QFI, and at each change of the UE's QoS rules or TFTs.
+    /// The call replaces the former shortcut in one step. If the shortcut of
+    /// another TUN had one of the tunnels, that TUN loses the tunnel, and
+    /// discards the packets for it.
+    ///
+    /// A shortcut has its own copy of the peer's address, the TEID and the QFI.
+    /// After an [`install`](Self::install) that changes a tunnel, or a change
+    /// of the QoS rules, set the shortcut again.
+    ///
+    /// The shortcut ends when the tunnel is removed. To end it earlier, set
+    /// [`Shortcut::one`] with the TUN's own tunnel.
+    ///
+    /// # Errors
+    ///
+    /// After an error, the TUN keeps its former shortcut.
+    ///
+    /// - [`InvalidInput`](io::ErrorKind::InvalidInput): the shortcut has no
+    ///   tunnel, a target without a tunnel, a QFI above 63, or an address other
+    ///   than the endpoint's. Or one of its tunnels has another [`Payload`]
+    ///   than the tunnel of the TUN.
+    /// - [`NotFound`](io::ErrorKind::NotFound): the endpoint does not have the
+    ///   tunnel, or one of the tunnels of the shortcut.
+    ///
+    /// # Examples
     ///
     /// ```no_run
     /// # #[tokio::main(flavor = "current_thread")]
@@ -1133,7 +1129,7 @@ impl Endpoint {
     ///
     /// let local = "192.0.2.1:2152".parse().unwrap();
     /// let (enb, _received) = Endpoint::bind(local).await?;
-    /// // The default bearer, E-RAB 5, and a dedicated bearer, E-RAB 6, for the
+    /// // The default bearer 5, and a dedicated bearer 6 for UDP to port 5060
     /// // UE's UDP to port 5060
     /// let sgw = "192.0.2.4:2152".parse().unwrap();
     /// let default = enb.install(1, 5, RemoteTunnel::new(sgw, 0x2001), None, Payload::Ip)?;
@@ -1156,18 +1152,6 @@ impl Endpoint {
     /// # Ok(())
     /// # }
     /// ```
-    ///
-    /// # Errors
-    ///
-    /// On an error the TUN keeps the short-cut that it had.
-    ///
-    /// - [`InvalidInput`](io::ErrorKind::InvalidInput): `shortcut` has no
-    ///   tunnel, a target of no tunnel, or a QFI above 63; its address is
-    ///   not the endpoint's; or one of its tunnels carries another
-    ///   [`Payload`] than the TUN's tunnel.
-    /// - [`NotFound`](io::ErrorKind::NotFound): the endpoint has no such
-    ///   tunnel, or no tunnel of the endpoint has one of the local TEIDs of
-    ///   `shortcut`.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     pub fn shortcut(&self, ran_id: u32, session_id: u8, shortcut: &Shortcut) -> io::Result<()> {
         shortcut.check()?;
@@ -1309,7 +1293,7 @@ impl fmt::Debug for Endpoint {
     }
 }
 
-/// What the receive tasks of an endpoint share.
+// Shared by the two receive tasks of an endpoint.
 #[derive(Clone)]
 struct Receiving {
     socket: Arc<DatagramSocket>,
@@ -1329,8 +1313,7 @@ async fn receive(receiving: Receiving) -> io::Result<()> {
     }
 }
 
-/// Take the datagrams that another reader of the endpoint's address leaves
-/// to it, as the socket's own.
+// Handles the datagrams that the threads leave.
 #[cfg(all(target_os = "linux", feature = "tun"))]
 async fn take_left(receiving: Receiving, mut left: mpsc::Receiver<Left>) {
     while let Some((mut datagram, from, outer)) = left.recv().await {
@@ -1338,8 +1321,8 @@ async fn take_left(receiving: Receiving, mut left: mpsc::Receiver<Left>) {
     }
 }
 
-/// Take a datagram that the socket read: a tunnel's message goes to the
-/// receiver, or to the tap while one is open.
+// Handles a received datagram. A message of a tunnel goes to the tap or to the
+// receiver.
 async fn take(receiving: &Receiving, datagram: &mut [u8], from: SocketAddr, outer: u8) {
     let Receiving {
         socket,
@@ -1431,8 +1414,7 @@ async fn take(receiving: &Receiving, datagram: &mut [u8], from: SocketAddr, oute
             none(Disposition::Path, None);
             return;
         }
-        // An Echo Response that answers no request is a duplicate,
-        // which TS 29.281 §11 discards.
+        // A duplicate Echo Response, which TS 29.281 §11 discards.
         message_type => {
             counters.ignored_messages.fetch_add(1, Ordering::Relaxed);
             debug!("N3 ignored message type {message_type} from {from}");
@@ -1446,8 +1428,8 @@ async fn take(receiving: &Receiving, datagram: &mut [u8], from: SocketAddr, oute
         }
     };
     let g_pdu = packet.message_type == MessageType::G_PDU;
-    // While a tap is open, it has the tunnel's messages that are no G-PDU,
-    // and its G-PDUs where they were asked for.
+    // An open tap gets the messages of the tunnels, but the G-PDUs only of
+    // tapped ones.
     let tapped = tapping && (!g_pdu || routes.tapped(key));
     let tunnel = tapped.then(|| routes.local_tunnel(key)).flatten();
     let give = |disposition| {
@@ -1481,8 +1463,8 @@ async fn take(receiving: &Receiving, datagram: &mut [u8], from: SocketAddr, oute
     });
 }
 
-/// The tunnel that a message which the socket discarded names: that of its
-/// TEID, or the far end that an Error Indication names.
+// The tunnel of a message that the socket discarded: by its TEID, or for an
+// Error Indication by the peer's TEID and address.
 fn named(routes: &RouteTable, packet: &Packet<'_>) -> Option<LocalTunnel> {
     let key = match packet.message_type {
         MessageType::G_PDU | MessageType::END_MARKER | MessageType::TUNNEL_STATUS => {
@@ -1494,8 +1476,8 @@ fn named(routes: &RouteTable, packet: &Packet<'_>) -> Option<LocalTunnel> {
     routes.local_tunnel(key)
 }
 
-/// Close the endpoint's TUNs once a thread that carries them ended by a
-/// fault: a part of their packets would be lost for good.
+// Closes the TUNs of the endpoint after a thread failed. Otherwise, a part of
+// their packets would be lost for good.
 #[cfg(all(target_os = "linux", feature = "tun"))]
 async fn watch_threads(
     fault: Arc<Notify>,
@@ -1506,7 +1488,7 @@ async fn watch_threads(
     fault.notified().await;
     error!("closing the TUNs of an endpoint: a thread that carried them ended");
     routes.close_devices();
-    // The next TUN goes to new threads, unless the program made these.
+    // The next TUN starts new threads, except in a data path of the program.
     let program = (lock(&joined).as_ref()).is_some_and(|joined| joined.program);
     if !program {
         leave(&joined, &socket);

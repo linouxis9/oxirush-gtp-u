@@ -32,13 +32,13 @@
 //!
 //! | Option | Effect |
 //! |---|---|
-//! | `--backend B` | `ebpf`, `userspace` (the tasks of an `Endpoint`), `data-path`, `go-gtp` or `direct` |
+//! | `--backend B` | `ebpf`, `userspace` (the threads of `Endpoint::attach_tun`), `go-gtp` or `direct` |
 //! | `--tuns N`, `--upfs N`, `--flows N` | The number of UEs, of peers, and of inner flows (32 by default) |
 //! | `--tap` | A TAP per UE, for IPv4. It needs `--rtt-samples 0` |
 //! | `--family 6` | IPv6 packets of the UEs. The outer packets stay IPv4 |
 //! | `--sizes L`, `--directions L` | The packet sizes and directions |
 //! | `--mtu N` | The MTU of the TUNs. Linux chooses 1,500 |
-//! | `--filters N` | N uplink filters per TUN that no packet matches, to measure their cost |
+//! | `--filters N` | With `ebpf` and `userspace`: N uplink filters per TUN that no packet matches, to measure their cost |
 //! | `--udp-segment N` | N datagrams per system call of the UE (`UDP_SEGMENT`) |
 //! | `--tcp`, `--streams N` | N TCP streams through the first TUN |
 //! | `--setup-only` | Only the setup and the removal of the TUNs |
@@ -53,7 +53,7 @@
 //! | `--loss F` | The share of packets that may be lost |
 //! | `--search-high PPS` | A higher start of the search, for a path that carries less under overload |
 //! | `--trial-warmup S` | With two hosts: seconds at the rate before each trial, until `steer` is stable |
-//! | `--cpu-rate PPS`, `--cpu-trial S`, `--cpu-rate-warmup S` | One more trial, to compare the CPU time at the same rate |
+//! | `--cpu-rate PPS,PPS`, `--cpu-trial S`, `--cpu-rate-warmup S` | One more trial at each rate, to compare the CPU time of the backends |
 //! | `--hold-rate PPS`, `--hold-seconds S` | Holds a rate, to see whether `steer` stays on |
 //! | `--rtt-samples N`, `--rtt-rate PPS` | The round trips. 0 samples for none |
 //!
@@ -93,8 +93,8 @@
 //! - `teardown`: the time to remove the TUNs and their VRFs.
 //! - `program`: the size of each eBPF program, and its helper calls.
 //! - `rate`: `no_drop_pps` and `no_drop_bps` for a direction and a size, the
-//!   CPU time per packet, and each trial. With `generator_bound`, the
-//!   generators were the limit.
+//!   CPU time per packet, also at the rates of `--cpu-rate` (`cpu_at_rates`),
+//!   and each trial. With `generator_bound`, the generators were the limit.
 //! - `round_trip`: the median, the 99th and 99.9th percentiles and the maximum.
 //!   Both ends poll, so that no wake-up of a thread is measured.
 //! - `tcp`: the goodput, the retransmissions and the busy share of each CPU.

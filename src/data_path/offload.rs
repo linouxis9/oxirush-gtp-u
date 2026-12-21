@@ -1,16 +1,15 @@
-//! The offloads of a TUN (`IFF_VNET_HDR`, `TUNSETOFFLOAD`): each packet
-//! that the TUN gives or takes has a `virtio_net_hdr` in front, which may
-//! make it the packets of one TCP or UDP flow in one (GSO). Linux gives the
-//! data path the packets of a flow so, up to 64 KiB, which it cuts into
-//! the packets that they stand for ([`split`]); and the data path gives
-//! Linux the packets of a flow that come together so
-//! ([`Coalescer`]), as Linux's GRO does.
+//! Segmentation offload of a TUN (`IFF_VNET_HDR`, `TUNSETOFFLOAD`).
+//!
+//! Each packet has a `virtio_net_hdr` in front. Linux joins up to 64 KiB of
+//! packets of a TCP or UDP flow into one, and [`split`] cuts it into the single
+//! packets. In the other direction, the [`Coalescer`] joins packets of a flow,
+//! as GRO does.
 
 use std::os::fd::RawFd;
 
 use crate::ip::{fold, sum};
 
-/// The size of a `virtio_net_hdr`.
+// The size of a `virtio_net_hdr`.
 pub(super) const VNET: usize = 10;
 
 const NEEDS_CSUM: u8 = 1;
@@ -23,7 +22,7 @@ const GSO_ECN: u8 = 0x80;
 const TCP: u8 = 6;
 const UDP: u8 = 17;
 
-/// The `virtio_net_hdr` of a packet, in the host's byte order.
+// The `virtio_net_hdr` of a packet, in the byte order of the host.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Vnet {
     flags: u8,
@@ -60,14 +59,14 @@ impl Vnet {
         }
     }
 
-    /// Whether the packet stands for several.
+    // Whether the packet is several joined packets.
     pub(super) fn gso(&self) -> bool {
         self.gso_type & !GSO_ECN != GSO_NONE
     }
 }
 
-/// The sum of the pseudo-header of IP packet `packet` for an upper-layer
-/// packet of `protocol` and `length` octets.
+// The sum of the pseudo-header. `length` is that of the transport header and
+// its payload.
 fn pseudo(packet: &[u8], protocol: u8, length: usize) -> u16 {
     let addresses = if packet[0] >> 4 == 4 {
         &packet[12..20]
@@ -77,15 +76,15 @@ fn pseudo(packet: &[u8], protocol: u8, length: usize) -> u16 {
     fold(u32::from(sum(addresses)) + u32::from(protocol) + length as u32)
 }
 
-/// The sum of the upper-layer packet of `protocol` at `start` of IP packet
-/// `packet` with its pseudo-header: 0xffff where its checksum holds.
+// The sum of a transport header at `start`, its payload and the pseudo-header.
+// It is 0xffff if the checksum is right.
 fn whole_sum(packet: &[u8], protocol: u8, start: usize) -> u16 {
     let pseudo = pseudo(packet, protocol, packet.len() - start);
     fold(u32::from(pseudo) + u32::from(sum(&packet[start..])))
 }
 
-/// Set the checksum of the upper-layer packet at `start` of IP packet
-/// `packet`, at `offset` of it.
+// Writes the checksum of the transport header at `start`, `offset` octets after
+// it.
 fn checksum(packet: &mut [u8], protocol: u8, start: usize, offset: usize) {
     let field = start + offset;
     packet[field..field + 2].fill(0);
@@ -98,7 +97,6 @@ fn checksum(packet: &mut [u8], protocol: u8, start: usize, offset: usize) {
     packet[field..field + 2].copy_from_slice(&sum.to_be_bytes());
 }
 
-/// Set the header checksum of IPv4 packet `packet`.
 fn ipv4_checksum(packet: &mut [u8]) {
     let length = usize::from(packet[0] & 0x0f) * 4;
     packet[10..12].fill(0);
@@ -106,7 +104,7 @@ fn ipv4_checksum(packet: &mut [u8]) {
     packet[10..12].copy_from_slice(&sum.to_be_bytes());
 }
 
-/// Set the length of IP packet `packet` to its own.
+// Writes the actual length into the IP header.
 fn set_length(packet: &mut [u8]) {
     if packet[0] >> 4 == 4 {
         let length = packet.len() as u16;
@@ -118,12 +116,12 @@ fn set_length(packet: &mut [u8]) {
     }
 }
 
-/// Cut the packet that a TUN gave, `packet` with header `vnet`, into the
-/// packets that it stands for, each after `before` octets of room, at the
-/// end of `out`; their lengths in `lengths`. Every one but the last has the
-/// length of the first. A packet that stands for one, or that the data path
-/// cannot read, goes as it is, with its checksum where Linux left it to
-/// make.
+// Cuts a joined packet of a TUN. Appends each packet to `out`, after `before`
+// octets of room, and its length to `lengths`. All have the length of the
+// first, except the last.
+//
+// A single packet, or one that cannot be read, stays whole. Its checksum is
+// completed if Linux left that to the reader.
 pub(super) fn split(
     vnet: Vnet,
     packet: &[u8],
@@ -144,8 +142,7 @@ pub(super) fn split(
         GSO_UDP_L4 => UDP,
         _ => return whole(out, lengths),
     };
-    // A TCP header of 20 octets at least, as Linux's GSO takes it, after
-    // an IP header.
+    // At least 20 octets of TCP header, as GSO in Linux requires.
     let headers = match protocol {
         TCP => packet
             .get(start + 12)
@@ -154,7 +151,7 @@ pub(super) fn split(
         _ => Some(start + 8),
     };
     let size = usize::from(vnet.gso_size);
-    // The transport header right after the IP header, as Linux puts it.
+    // Linux puts the transport header directly after the IP header.
     let after_ip = match packet.first().map(|first| first >> 4) {
         Some(4) => start == usize::from(packet[0] & 0x0f) * 4,
         Some(6) => start >= 40,
@@ -206,8 +203,8 @@ pub(super) fn split(
     }
 }
 
-/// Make the checksum that Linux left to make, if it did: the sum from
-/// `csum_start`, on the sum of the pseudo-header that the field holds.
+// Completes the checksum if Linux left it to the reader. The field already
+// holds the sum of the pseudo-header.
 pub(super) fn finish(packet: &mut [u8], vnet: Vnet) {
     if vnet.flags & NEEDS_CSUM == 0 {
         return;
@@ -218,8 +215,8 @@ pub(super) fn finish(packet: &mut [u8], vnet: Vnet) {
         return;
     }
     let sum = !sum(&packet[start..]);
-    // A UDP checksum, the one at offset 6, of 0 says that there is none:
-    // the same sum is 0xffff (RFC 768).
+    // At offset 6 it is a UDP checksum, where 0 means that there is none.
+    // 0xffff is the same sum (RFC 768).
     let sum = if sum == 0 && vnet.csum_offset == 6 {
         0xffff
     } else {
@@ -228,29 +225,31 @@ pub(super) fn finish(packet: &mut [u8], vnet: Vnet) {
     packet[field..field + 2].copy_from_slice(&sum.to_be_bytes());
 }
 
-/// What a packet of a flow that the coalescer may join others to has.
+// The flow of a packet that can be joined.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Flow {
-    /// The key's octets folded, which tells most flows apart at once.
+    // The folded key, which is fast to compare.
     tag: u64,
     queue: RawFd,
-    /// The addresses, the protocol and the ports, then zeros.
+    // The addresses, the protocol and the ports, then zeros.
     key: [u8; 40],
 }
 
-/// What [`read`] finds of a packet that may join others.
+// A packet that can be joined, from [`read`].
 struct Read {
     flow: Flow,
     protocol: u8,
-    /// Where the upper-layer header starts and the payload starts.
+    // The offsets of the transport header and of the payload.
     start: usize,
     headers: usize,
     sequence: u32,
 }
 
-/// The packet's flow, where it is a TCP segment with data and no other
-/// flag than ACK and PSH, or a UDP datagram with `udp`, in IPv4 without
-/// options or fragments or in IPv6 without extension headers.
+// `None` if the packet cannot be joined. These can:
+//
+// - TCP segments with data, and no flag but ACK and PSH.
+// - UDP datagrams, if `udp` is set.
+// - Only IPv4 without options or fragments, and IPv6 without extension headers.
 fn read(queue: RawFd, packet: &[u8], udp: bool) -> Option<Read> {
     let (start, protocol) = match packet.first()? >> 4 {
         4 => {
@@ -275,7 +274,7 @@ fn read(queue: RawFd, packet: &[u8], udp: bool) -> Option<Read> {
     let headers = match protocol {
         TCP => {
             let flags = *packet.get(start + 13)?;
-            // A data offset under 5, which Linux's GRO does not join either.
+            // GRO in Linux does not join a data offset below 5 either.
             if flags & !0x18 != 0 || flags & 0x10 == 0 || packet[start + 12] >> 4 < 5 {
                 return None;
             }
@@ -287,9 +286,9 @@ fn read(queue: RawFd, packet: &[u8], udp: bool) -> Option<Read> {
     if headers >= packet.len() {
         return None;
     }
-    // Sound checksums, as Linux's GRO checks them before it joins: the
-    // joined packet's are made anew, which Linux then trusts. A UDP
-    // datagram without one (0) does not join either.
+    // Checks the checksums as GRO in Linux does, because Linux trusts the new
+    // checksum of a joined packet. A UDP datagram without a checksum is not
+    // joined.
     if start == 20 && sum(&packet[..20]) != 0xffff
         || protocol == UDP && packet[start + 6..start + 8] == [0, 0]
         || whole_sum(packet, protocol, start) != 0xffff
@@ -329,36 +328,36 @@ fn read(queue: RawFd, packet: &[u8], udp: bool) -> Option<Read> {
     })
 }
 
-/// The packets of a flow that the coalescer joins: the first one's headers
-/// and every one's payload, after the room of a `virtio_net_hdr`.
+// Joined packets of a flow: room for a `virtio_net_hdr`, the headers of the
+// first packet, and all payloads.
 struct Open {
     flow: Flow,
     protocol: u8,
     start: usize,
     headers: usize,
     buffer: Vec<u8>,
-    /// The payload of each but the last.
+    // The payload length of each packet, except the last.
     size: usize,
     count: usize,
     next: u32,
-    /// The last packet was shorter than the others, or had PSH.
+    // Set by a shorter packet or by PSH: no other packet can follow.
     closed: bool,
 }
 
-/// The longest packet that the coalescer makes.
+// The longest joined packet.
 const LONGEST: usize = 65535;
-/// The flows that the coalescer joins packets of at once.
+// The most flows at once.
 const OPEN: usize = 64;
 
-/// Joins the packets of a flow that come together into one, for a TUN
-/// with offloads, as Linux's GRO does: the TCP segments that follow each
-/// other with the same headers but for their lengths, IPv4 ID, sequence
-/// number and checksums, and the UDP datagrams of the same size but the
-/// last, for a TUN that takes them (`TUN_F_USO4`, `TUN_F_USO6`).
+// Joins packets of a flow for a TUN with offloads, as GRO in Linux does.
+//
+// It joins consecutive TCP segments whose headers only differ in the lengths,
+// IPv4 ID, sequence number and checksums. It joins UDP datagrams of the same
+// size, except the last, if the TUN takes them (`TUN_F_USO4`, `TUN_F_USO6`).
 pub(super) struct Coalescer {
     open: Vec<Open>,
     free: Vec<Vec<u8>>,
-    /// The packets written that join several.
+    // The number of joined packets that were written.
     pub(super) joined: u64,
 }
 
@@ -371,10 +370,8 @@ impl Coalescer {
         }
     }
 
-    /// Give `packet` of queue `queue` to the coalescer, which writes what
-    /// it can no longer join with `write`: the packet itself, or the
-    /// packets of its flow before it, joined, with the number of packets
-    /// that it writes.
+    // Adds a packet. Calls `write` for packets that nothing can join any more,
+    // each with the number of packets in it.
     pub(super) fn push(
         &mut self,
         queue: RawFd,
@@ -416,8 +413,7 @@ impl Coalescer {
         });
     }
 
-    /// Write `packet` to `queue` at once and alone, after what the coalescer
-    /// holds for the queue.
+    // Writes a packet at once, after the packets that wait for the same queue.
     pub(super) fn alone(
         &mut self,
         queue: RawFd,
@@ -440,7 +436,7 @@ impl Coalescer {
         }
     }
 
-    /// Write what the coalescer holds.
+    // Writes all packets that wait.
     pub(super) fn flush(&mut self, write: &mut impl FnMut(RawFd, &[u8], u64)) {
         // Its room stays for the next flows.
         let mut open = std::mem::take(&mut self.open);
@@ -461,7 +457,7 @@ impl Coalescer {
 }
 
 impl Open {
-    /// Join `packet` of the flow: whether it did.
+    // Returns whether the packet was joined.
     fn join(&mut self, read: &Read, packet: &[u8]) -> bool {
         let payload = &packet[read.headers..];
         let first = &self.buffer[VNET..];
@@ -508,7 +504,7 @@ impl Open {
         true
     }
 
-    /// The `virtio_net_hdr`, lengths and checksum of the packets joined.
+    // Writes the `virtio_net_hdr`, the lengths and the checksum.
     fn finish(&mut self) {
         let start = self.start;
         let packet = &mut self.buffer[VNET..];
@@ -523,8 +519,8 @@ impl Open {
                 (6, GSO_UDP_L4)
             }
         };
-        // The field holds the pseudo-header's sum, from which Linux makes
-        // each segment's checksum.
+        // Linux makes the checksum of each segment from the sum of the
+        // pseudo-header.
         let sum = pseudo(packet, self.protocol, length);
         packet[start + offset..start + offset + 2].copy_from_slice(&sum.to_be_bytes());
         let vnet = Vnet {
@@ -543,7 +539,7 @@ impl Open {
 mod tests {
     use super::*;
 
-    /// Whether the checksums of IP packet `packet` add up.
+    // Whether all checksums are right.
     fn sound(packet: &[u8]) -> bool {
         let (start, protocol) = if packet[0] >> 4 == 4 {
             if sum(&packet[..20]) != 0xffff {
@@ -592,7 +588,7 @@ mod tests {
         packet
     }
 
-    /// What the coalescer writes, each with its `virtio_net_hdr`.
+    // Returns what the coalescer writes.
     fn coalesce(packets: &[Vec<u8>], udp: bool) -> Vec<(Vnet, Vec<u8>)> {
         let mut coalescer = Coalescer::new();
         let mut written = Vec::new();
@@ -623,13 +619,11 @@ mod tests {
             .collect()
     }
 
-    /// A joined packet whose `virtio_net_hdr` puts its transport header
-    /// elsewhere than after the IP header, which only a local writer of
-    /// the TUN makes, is not cut: it goes as it came.
+    // Only a local writer of the TUN can give such a `virtio_net_hdr`, whose
+    // transport header is not after the IP header.
     #[test]
     fn a_packet_whose_header_disagrees_with_it_is_not_cut() {
-        // IPv4 with 28 octets of options (IHL 12), and a UDP header where
-        // the `virtio_net_hdr` says, inside the options.
+        // IPv4 with 28 octets of options (IHL 12), and a UDP header inside them.
         let mut long = vec![
             0x4c, 0, 0, 0, 0, 7, 0, 0, 64, UDP, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2,
         ];
@@ -656,14 +650,12 @@ mod tests {
         assert_eq!(cut(udp(20), &short).len(), 1);
     }
 
-    /// A TCP segment whose data offset is under 5 joins no other and is not
-    /// cut, as Linux's GRO leaves it: it is written as it came, whatever
-    /// its peer or a program of the host made it.
+    // GRO in Linux leaves such a segment alone too.
     #[test]
     fn a_tcp_data_offset_under_five_is_written_as_it_came() {
         for offset in [0u8, 3, 4] {
-            // Sound, and the second right after the first by the data
-            // offset, so that only that offset keeps them apart.
+            // Two sound, consecutive segments, so only the data offset keeps them
+            // apart.
             let segment = |sequence| {
                 let mut segment = tcp(false, sequence, 0x10, &[1; 100]);
                 segment[32] = offset << 4;
@@ -694,8 +686,7 @@ mod tests {
         }
     }
 
-    /// A segment or a datagram whose checksum is wrong joins no other: it is
-    /// written as it came, which Linux then checks and drops.
+    // Each is written as it came. Linux then checks and drops it.
     #[test]
     fn a_wrong_checksum_joins_nothing() {
         for wrong in [60usize, 10] {
@@ -719,8 +710,7 @@ mod tests {
         assert_eq!(coalesce(&datagrams, true).len(), 2);
     }
 
-    /// The segments of a TCP flow come together into one, which cuts back
-    /// into the same segments, in IPv4 and IPv6.
+    // In IPv4 and IPv6.
     #[test]
     fn tcp_segments_join_and_split_back() {
         for ipv6 in [false, true] {
@@ -739,8 +729,7 @@ mod tests {
             let (vnet, joined) = &written[0];
             assert!(vnet.gso());
             assert_eq!((vnet.gso_size, vnet.flags), (100, NEEDS_CSUM));
-            // What Linux would cut from it: the field holds the
-            // pseudo-header's sum.
+            // As Linux cuts it: the field holds the sum of the pseudo-header.
             let mut cut_back = cut(*vnet, joined);
             for segment in &mut cut_back {
                 assert!(sound(segment), "{segment:?}");
@@ -753,9 +742,9 @@ mod tests {
         }
     }
 
-    /// A gap in the sequence, a flag, another flow or a longer segment
-    /// starts another packet; a packet that cannot join is written alone,
-    /// after what came before it.
+    // A gap in the sequence, a flag, another flow or a longer segment starts a
+    // new packet. A packet that cannot be joined is written after the waiting
+    // ones.
     #[test]
     fn what_cannot_join_is_written_apart_in_its_order() {
         let segments = [
@@ -798,8 +787,6 @@ mod tests {
         assert_eq!(cut_back, datagrams);
     }
 
-    /// A packet that stands for one goes as it is, its checksum made where
-    /// Linux left it.
     #[test]
     fn a_packet_that_stands_for_one_gets_its_checksum() {
         let packet = udp(b"hello");
@@ -814,8 +801,8 @@ mod tests {
         };
         assert_eq!(cut(vnet, &partial), std::slice::from_ref(&packet));
         assert_eq!(cut(Vnet::default(), &packet), [packet]);
-        // A UDP datagram whose sum is 0xffff: its checksum is written as
-        // 0xffff, since 0 says that it has none (RFC 768, RFC 8200 §8.1).
+        // A UDP datagram whose sum is 0xffff. The checksum is written as 0xffff,
+        // because 0 means that there is none (RFC 768, RFC 8200 §8.1).
         let mut partial = udp(&[0, 0]);
         let sum = pseudo(&partial, UDP, partial.len() - 20);
         partial[26..28].copy_from_slice(&sum.to_be_bytes());
@@ -840,27 +827,24 @@ mod tests {
     }
 }
 
-/// What `cargo fuzz` drives, which builds the crate with `--cfg fuzzing`.
+// For `cargo fuzz`, which builds the crate with `--cfg fuzzing`.
 #[cfg(fuzzing)]
 pub(crate) mod fuzzing {
     use super::*;
 
-    /// The packets that `packet` of header `vnet` (its ten octets) stands
-    /// for, each after `before` octets of room, and their lengths.
+    // The packets, each after `before` octets, and their lengths.
     pub(crate) fn split(vnet: &[u8], packet: &[u8], before: usize) -> (Vec<u8>, Vec<usize>) {
         let (mut out, mut lengths) = (Vec::new(), Vec::new());
         super::split(Vnet::read(vnet), packet, before, &mut out, &mut lengths);
         (out, lengths)
     }
 
-    /// The protocol of `packet`, where its upper-layer header starts and
-    /// where its payload starts, where the coalescer may join it.
+    // The protocol, and the offsets of the transport header and of the payload.
     pub(crate) fn read(packet: &[u8], udp: bool) -> Option<(u8, usize, usize)> {
         super::read(0, packet, udp).map(|read| (read.protocol, read.start, read.headers))
     }
 
-    /// What the coalescer writes of `packets`, each with its queue, and
-    /// the number of packets that each write stands for.
+    // What the coalescer writes, with the number of packets in each write.
     pub(crate) fn coalesce(packets: &[(RawFd, &[u8])], udp: bool) -> Vec<(RawFd, Vec<u8>, u64)> {
         let mut coalescer = Coalescer::new();
         let mut written = Vec::new();

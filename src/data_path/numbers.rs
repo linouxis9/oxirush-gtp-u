@@ -1,18 +1,18 @@
-//! Maps whose keys are a few small numbers: an endpoint's place, a local
-//! TEID, a TUN's number.
+//! Hash maps with small numbers as keys: the number of an endpoint or a TUN, or
+//! a TEID.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher, RandomState};
 
-/// A map by such numbers. Its hash is two multiplications, not the hash of
-/// the standard library, which costs more than the rest of a lookup.
-///
-/// Another node may choose the TEIDs, as an SMF does for a UPF. The second
-/// factor is random, so that no TEIDs can be chosen that share one place in
-/// the map and make its lookups long.
+// A hash of two multiplications. The default hash costs more than the rest of a
+// lookup.
+//
+// Another node can choose the TEIDs, as an SMF does for a UPF. The random
+// factor keeps it from choosing TEIDs that share a place in the map, which
+// would slow the lookups down.
 pub(super) type Numbers<K, V> = HashMap<K, V, Factor>;
 
-/// The random factor of a map, which is odd.
+// A random odd number.
 #[derive(Clone)]
 pub(super) struct Factor(u64);
 
@@ -33,20 +33,20 @@ impl BuildHasher for Factor {
     }
 }
 
-/// The numbers of a key, side by side: two of 32 bits stay apart.
+// The numbers of a key. Two numbers of 32 bits stay apart.
 pub(super) struct Folded {
     numbers: u64,
     factor: u64,
 }
 
-/// The product of the two, its upper half folded onto the lower one: a map
-/// reads both the lowest and the highest bits of a hash.
+// Multiplies, and folds the upper half onto the lower one, because a map reads
+// the lowest and the highest bits of a hash.
 fn folded(one: u64, other: u64) -> u64 {
     let product = u128::from(one) * u128::from(other);
     product as u64 ^ (product >> 64) as u64
 }
 
-/// The golden ratio, whose multiples spread evenly.
+// The golden ratio, whose multiples spread evenly.
 const RATIO: u64 = 0x9e37_79b9_7f4a_7c15;
 
 impl Hasher for Folded {
@@ -69,8 +69,8 @@ impl Hasher for Folded {
     }
 
     fn finish(&self) -> u64 {
-        // The first multiplication breaks up numbers in a row, for which
-        // some of the random factors would do badly.
+        // The first multiplication breaks up consecutive numbers, which some random
+        // factors spread badly.
         folded(folded(self.numbers, RATIO), self.factor)
     }
 }
@@ -81,9 +81,9 @@ mod tests {
 
     use super::*;
 
-    /// The most of `keys` that share one of as many places as a map of them
-    /// has, by the lowest bits of their hash, and the number of values of
-    /// its highest seven, which a map compares before the keys.
+    // Returns the most keys that share a place of the map, by the lowest bits
+    // of the hash, and the number of different values of the highest seven
+    // bits, which a map compares first.
     fn spread<K: Hash>(keys: impl Iterator<Item = K>) -> (usize, usize) {
         let hash = Factor::default();
         let hashes: Vec<u64> = keys.map(|key| hash.hash_one(key)).collect();
@@ -97,9 +97,7 @@ mod tests {
         (held.into_iter().max().unwrap(), tags.len())
     }
 
-    /// The numbers that this process gives out, in a row, at equal steps
-    /// whose lowest bits are equal, or at random, spread over a map as those
-    /// of a random hash do: few share a place.
+    // Consecutive numbers, numbers at equal steps, and random numbers.
     #[test]
     fn numbers_spread_over_a_map() {
         let mut random = 0x1234_5678u32;
@@ -125,8 +123,7 @@ mod tests {
         assert!(most <= 32 && tags > 100, "{most}, {tags}");
     }
 
-    /// TEIDs that all share one place of a map whose hash has no random
-    /// factor, which a node could choose, spread over a map as any others.
+    // TEIDs that share a place in a map without a random factor.
     #[test]
     fn chosen_teids_spread_over_a_map() {
         let places = 4096;
@@ -140,8 +137,7 @@ mod tests {
         }
     }
 
-    /// A map by numbers does what one of the standard library's hash does,
-    /// for the same calls in any order.
+    // For the same random calls.
     #[test]
     fn a_map_by_numbers_holds_what_another_map_holds() {
         let mut ours: Numbers<(usize, u32), u32> = Numbers::default();

@@ -49,6 +49,18 @@
 //! none is left. Until then, creating a TUN with the same IPv4 address, table
 //! and priority fails.
 //!
+//! # Containers
+//!
+//! A container needs `CAP_NET_ADMIN` and the device `/dev/net/tun`.
+//!
+//! In most containers, `/proc/sys` is read-only. A TUN of an IPv4 session works
+//! there. A TUN with IPv6 and a TAP need a writable `/proc/sys`, and return an
+//! error without it. With Podman, `--security-opt unmask=/proc/sys` makes it
+//! writable.
+//!
+//! If `/proc/sys` is read-only, Linux may send IPv6 packets into the TUN of an
+//! IPv4 session. The crate drops them and does not count them.
+//!
 //! # Examples
 //!
 //! A TUN for a UE. Programs on this host use it when they send from 10.45.0.2.
@@ -77,19 +89,6 @@
 //!     Ok(())
 //! }
 //! ```
-//!
-//! # Containers
-//!
-//! A container needs `CAP_NET_ADMIN` and the device `/dev/net/tun`.
-//!
-//! Container engines mount `/proc/sys` read-only by default. A session of
-//! IPv4 works there. A session with IPv6 and a TAP need a writable
-//! `/proc/sys`, and creating their device fails without one. Podman's option
-//! `--security-opt unmask=/proc/sys` makes it writable.
-//!
-//! With a read-only `/proc/sys`, Linux keeps IPv6 on for the TUN of an IPv4
-//! session. The crate drops all IPv6 packets of that session, in both
-//! directions, so a program that uses IPv6 there gets no answer.
 
 use crate::netlink::Netlink;
 use std::fmt;
@@ -538,7 +537,7 @@ impl TunPort {
         self.inner.versions
     }
 
-    /// Whether the device is a TAP, whose packets are Ethernet frames.
+    // Whether the device is a TAP, whose packets are Ethernet frames.
     pub(crate) fn frames(&self) -> bool {
         self.inner.device.tap()
     }

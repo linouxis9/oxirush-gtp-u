@@ -321,12 +321,12 @@ pub fn checksum(parts: &[&[u8]]) -> u16 {
     })
 }
 
-/// The ones' complement sum of `octets` as 16-bit words, the last octet of
-/// an odd length padded with a zero: 0 where every octet is 0.
+// The ones' complement sum of 16-bit words. An odd last octet is padded with a
+// zero.
 pub(crate) fn sum(octets: &[u8]) -> u16 {
-    // The sum does not depend on the size of the words nor on their byte
-    // order, but for the order of its own two octets (RFC 1071 §2): words
-    // of 64 bits, whose carries go to the upper half of a total.
+    // The sum does not depend on the size and the byte order of the words,
+    // except for the order of its own two octets (RFC 1071 §2). So this adds
+    // words of 64 bits, whose carries collect in the upper half.
     let (words, rest) = octets.as_chunks::<8>();
     let mut total: u128 = 0;
     for word in words {
@@ -339,14 +339,14 @@ pub(crate) fn sum(octets: &[u8]) -> u16 {
     if let [last] = rest {
         total += u128::from(u16::from_ne_bytes([*last, 0]));
     }
-    // Each half added to the other with its carry, down to 16 bits.
+    // Folds the sum to 16 bits.
     let (sum, carry) = (total as u64).overflowing_add((total >> 64) as u64);
     let sum = sum + u64::from(carry);
     let (sum, carry) = (sum as u32).overflowing_add((sum >> 32) as u32);
     u16::from_be(fold(sum + u32::from(carry)))
 }
 
-/// `sum` with its upper half added to the lower one, until it has 16 bits.
+// Adds the upper half to the lower one until the sum has 16 bits.
 pub(crate) fn fold(sum: u32) -> u16 {
     let sum = (sum & 0xffff) + (sum >> 16);
     ((sum & 0xffff) + (sum >> 16)) as u16
@@ -417,9 +417,9 @@ mod tests {
         });
     }
 
-    /// The sum of each length up to 9000 octets, from each place of a word
-    /// of 64 bits, is that of its 16-bit words one after the other: also of
-    /// octets that are all 0 or all 0xff, whose sums are 0 and 0xffff.
+    // Compared with a sum of 16-bit words, for each length up to 9,000 octets
+    // and from each octet of a 64-bit word. Also for octets that are all 0 or
+    // all 0xff.
     #[test]
     fn the_sum_is_that_of_the_words_of_two_octets() {
         crate::bounded(|| {

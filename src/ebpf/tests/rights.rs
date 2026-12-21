@@ -1,16 +1,17 @@
-//! A call with some capabilities alone, for the tests that hold what the
-//! documentation says of them. `tests/ebpf_linux.rs` has it too.
+//! Runs a function with only some capabilities, to check what the documentation
+//! says about them. `tests/ebpf_linux.rs` has a copy.
 
 use std::io;
 
 pub(crate) const CAP_NET_ADMIN: u32 = 12;
 pub(crate) const CAP_BPF: u32 = 39;
 
-/// Call `f` as a user other than root, with the capabilities `rights` alone,
-/// which the threads that it starts keep.
+// Runs `f` as another user than root, with only the capabilities `rights`. The
+// threads that it starts have the same.
 pub(crate) fn with_rights<T>(rights: &[u32], f: impl FnOnce() -> T) -> T {
     // Version 3 of the header and this thread, then the effective, the
-    // permitted and the inheritable set, the lower halves first (capset(2)).
+    // permitted and the inheritable set, each with the lower half first
+    // (capset(2)).
     let header = [0x2008_0522_u32, 0];
     let mut sets = [0_u32; 6];
     let call = |number, sets: &mut [u32; 6]| {
