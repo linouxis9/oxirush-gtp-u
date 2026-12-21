@@ -66,7 +66,6 @@ Fast path:
 
 - `data_path::DataPath` carries the packets of TUNs on threads, and leaves ping replies and router messages to your program.
 - The eBPF fast path carries IPv6 and TAPs. It classifies the uplink with up to 32 filters, for up to 11 tunnels.
-- An XDP program spreads the downlink over two CPUs when one is too slow. `ebpf::Options::steer_downlink` turns it off.
 - `ebpf::BoundSockets` makes another program send through a TUN or a VRF.
 
 Test UPF:
@@ -99,7 +98,7 @@ Test UPF:
 ### Fixed
 
 - Congestion marks (ECN) now pass through the tunnels, as RFC 6040 requires. `ReceiveStats::ce_on_not_ect` counts the packets that are dropped for this.
-- The downlink of the fast path is spread over the CPUs, also without root and from every receive queue. Before, one CPU took all packets of a peer. If Linux does not allow the spreading, `FastPath::load` logs a warning.
+- The downlink of the fast path is spread over the CPUs, also without root and from every receive queue. Before, one CPU took all packets of a peer. With many flows, the downlink is about twice as fast. If Linux does not allow the spreading, `FastPath::load` logs a warning.
 - The fast path no longer drops these uplink packets: those sent while a shortcut ends, packets longer than about 16 KiB, and packets in a VXLAN or GRE tunnel of the UE.
 - A caller that pings through the endpoint gets every fragment of a fragmented Echo Reply.
 - The fast path no longer loses the first uplink packets after `FastPath::load`, nor uplink packets when the last `FastPath` is dropped.

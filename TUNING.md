@@ -19,7 +19,7 @@ The crate logs its warnings with
 | What you see | What to do |
 | --- | --- |
 | A warning about `rx-gro-list` | `ethtool -K eth0 rx-gro-list off`, then load the fast path again |
-| One CPU is busy with all the downlink | Several peers: [queues](#network-card). One peer: [XDP](#one-peer-one-cpu) |
+| One CPU is busy with all the downlink | Several peers: [queues](#network-card). One peer: [its limit](#one-peer-one-cpu) |
 | `nstat -az UdpRcvbufErrors` grows | [Raise `rmem_max`](#sysctls), or give the process `CAP_NET_ADMIN` |
 | `ethtool -S eth0` shows drops | [A longer receive ring](#network-card) |
 | The third column of `/proc/net/softnet_stat` grows | [Raise `netdev_budget`](#sysctls) |
@@ -74,15 +74,15 @@ Sources: [ethtool(8)](https://man7.org/linux/man-pages/man8/ethtool.8.html),
 ### One peer, one CPU
 
 All G-PDUs between two addresses are one flow for the card: UDP port 2152 to
-2152. They arrive on one queue, however many there are. The CPU of this queue
-then limits the downlink from this peer.
+2152. They arrive on one queue, however many there are.
 
-If the driver of `eth0` supports XDP, the fast path spreads this flow over two
-CPUs when one is too slow. [`Options::steer_downlink`][steer] describes it, and
-the [benchmarks](benches/README.md#one-peer-over-virtio_net) have a command to
+On the fast path, the CPU of this queue only removes the GTP-U header. Linux then
+spreads the packets over the CPUs that the process may use, by the flows inside
+the tunnels. One flow of one UE stays on one CPU.
+
+When the CPU of the queue is busy all the time, it is the limit for this peer.
+The [benchmarks](benches/README.md#one-peer-over-virtio_net) have a command to
 measure it.
-
-[steer]: https://docs.rs/oxirush-gtp-u/latest/oxirush_gtp_u/ebpf/struct.Options.html#structfield.steer_downlink
 
 ### Queues for GTP-U only
 

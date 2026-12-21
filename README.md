@@ -392,10 +392,7 @@ Between two hosts, with all G-PDUs from one peer:
 | Downlink, 1,400 octets | One flow | 32 flows of one UE | 1,000 UEs |
 |---|---|---|---|
 | eBPF | … | … | … |
-| eBPF without `steer_downlink` | … | … | … |
 | go-gtp | … | … | … |
-
-`steer_downlink` spreads the downlink over two CPUs when one is too slow.
 
 Medians on a KVM guest (Intel Xeon E5-2680 v4), with Linux 7.0, Rust 1.100.0 and Go
 1.27.5. [`benches/README.md`](benches/README.md) has more results and commands.

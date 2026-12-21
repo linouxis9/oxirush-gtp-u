@@ -161,9 +161,8 @@ To read the tables:
 
 - With eBPF, the uplink runs on the four CPUs of the sending programs. The threads
   of the other two run on six more CPUs.
-- The downlink comes from one peer, so one CPU receives it. The fast path does not
-  spread it here, because XDP on a veth breaks the checksums of packets from the
-  same host. See [below](#one-peer-over-virtio_net) for a network card.
+- The downlink comes from one peer, so one CPU receives it. See
+  [below](#one-peer-over-virtio_net) for a network card.
 - go-gtp lost more than 0.1 % of the downlink of 1,400 octets with one TUN, at
   every rate.
 - go-gtp sends no PDU Session Container, so its G-PDUs are 8 octets shorter. Its
@@ -204,13 +203,13 @@ The other options, the method and the output are described in
 
 ### One peer over virtio_net
 
-All G-PDUs of a peer arrive on one CPU. When this CPU is too slow, the XDP
-program `steer` spreads them over two. These are the rates between two hosts:
+All G-PDUs of a peer arrive on one CPU. With eBPF, this CPU only removes the GTP-U
+header, and Linux then spreads the packets over the CPUs by their flows. These are
+the rates between two hosts:
 
 | Downlink, 64 octets | One flow | 1,000 UEs |
 |---|---|---|
-| eBPF, with `steer` | … | … |
-| eBPF, without `steer` | … | … |
+| eBPF | … | … |
 | go-gtp | … | … |
 
 [README.md](../README.md#performance) has the rates for 1,400 octets.
@@ -226,8 +225,8 @@ sudo numactl --cpunodebind=0 --membind=0 target/release/fast_path \
 ```
 
 It copies itself to the other host and takes both network cards while it runs.
-`--no-steer` measures without `steer`. `--cpu-rate` measures the CPU time per
-packet at each rate that you give, such as `100000,150000`.
+`--cpu-rate` measures the CPU time per packet at each rate that you give, such as
+`100000,150000`.
 
 ### Device scale
 
