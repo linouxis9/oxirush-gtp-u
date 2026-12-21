@@ -133,12 +133,17 @@ mod linux {
     /// `read` once the socket is readable, which returns how many datagrams
     /// it took.
     ///
-    /// One that took fewer than `DATAGRAMS` has emptied the socket: Linux has
-    /// no other reason to end `recvmmsg` early on a socket that is not
-    /// connected. tokio then learns that the socket is not readable, as from
-    /// a read that finds nothing, and the next read waits without such a
-    /// call. A datagram that comes meanwhile is not missed: tokio takes back
-    /// only the readiness that it had before the call.
+    /// One that took fewer than `DATAGRAMS` has emptied the socket. tokio then
+    /// learns that the socket is not readable, as from a read that finds
+    /// nothing, and the next read waits without such a call. A datagram that
+    /// comes meanwhile is not missed: tokio takes back only the readiness
+    /// that it had before the call.
+    ///
+    /// The socket is not connected and has no `IP_RECVERR`, so it has no
+    /// error of its own to report. On one that has, `recvmmsg` also ends
+    /// early at an error after the first datagram and leaves it for the next
+    /// call, without a wake-up: this function would wait on it, and on the
+    /// datagrams behind it.
     pub(super) async fn once_readable(
         socket: &UdpSocket,
         mut read: impl FnMut() -> io::Result<usize>,
