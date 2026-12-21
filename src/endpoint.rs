@@ -510,385 +510,6 @@ impl Endpoint {
         self.shared.socket.local_addr()
     }
 
-    // Sets SO_REUSEPORT, so that the threads can bind the address, or clears
-    // it.
-    #[cfg(all(target_os = "linux", feature = "tun"))]
-    pub(crate) fn share(&self, shared: bool) -> io::Result<()> {
-        self.shared.socket.share(shared)
-    }
-
-    // Spreads the datagrams over the sockets of the threads.
-    #[cfg(all(target_os = "linux", feature = "tun"))]
-    pub(crate) fn steer(&self, threads: u32) -> io::Result<()> {
-        let routes = &self.shared.routes;
-        (self.shared.steering).start(&*self.shared.socket, threads, || routes.not_ip())
-    }
-
-    // The threads use it to give all datagrams back to the endpoint.
-    #[cfg(all(target_os = "linux", feature = "tun"))]
-    pub(crate) fn steering(&self) -> Arc<crate::datagram::reuse::Steering> {
-        self.shared.steering.clone()
-    }
-
-    // Updates the program after a change of the non-IP tunnels.
-    fn steer_again(&self) {
-        #[cfg(all(target_os = "linux", feature = "tun"))]
-        {
-            let routes = &self.shared.routes;
-            if !routes.not_ip_changed() {
-                return;
-            }
-            let steering = &self.shared.steering;
-            if let Err(error) = steering.update(&*self.shared.socket, || routes.not_ip()) {
-                tracing::warn!("cannot update how the threads share the datagrams: {error}");
-            }
-        }
-    }
-
-    // For the datagrams that the threads leave.
-    #[cfg(all(target_os = "linux", feature = "tun"))]
-    pub(crate) fn left(&self) -> mpsc::Sender<Left> {
-        self.shared.left.clone()
-    }
-
-    // Its network namespace is the one of the endpoint.
-    #[cfg(all(target_os = "linux", feature = "tun"))]
-    pub(crate) fn socket(&self) -> &DatagramSocket {
-        &self.shared.socket
-    }
-
-    // For the threads of a data path.
-    #[cfg(all(target_os = "linux", feature = "tun"))]
-    pub(crate) fn delivery(&self) -> Arc<Delivery> {
-        Arc::new(Delivery {
-            routes: self.shared.routes.clone(),
-            tap: self.shared.tap.clone(),
-            counters: self.shared.socket.counters().clone(),
-        })
-    }
-
-    // Uses the data path of the program.
-    #[cfg(all(target_os = "linux", feature = "tun"))]
-    pub(crate) fn join(&self, core: &Arc<Core>) -> io::Result<()> {
-        let mut joined = lock(&self.shared.joined);
-        if (joined.as_ref()).is_some_and(|joined| joined.core.strong_count() > 0) {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "another data path has the endpoint: add the endpoint before its first attach_tun",
-            ));
-        }
-        let fault = Arc::default();
-        *joined = Some(Joined {
-            core: Arc::downgrade(core),
-            endpoint: core.join(self, &fault)?,
-            program: true,
-            held: None,
-            fault,
-            watch: None,
-        });
-        Ok(())
-    }
-
-    /// Returns the receive counters. Clones share them.
-    pub fn stats(&self) -> ReceiveStats {
-        self.shared.socket.stats()
-    }
-
-    /// Opens a tap, which gets received datagrams instead of the receiver of
-    /// [`bind`](Self::bind).
-    ///
-    /// The [`tap`](crate::tap) module lists the datagrams that it gets. Call
-    /// [`tap_tunnel`](Self::tap_tunnel) to add the G-PDUs of a tunnel.
-    ///
-    /// The endpoint works as usual: it still replies, and still writes packets
-    /// to a TUN. The tap also gets the G-PDUs of a TUN of
-    /// [`attach_tun`](Self::attach_tun), but not those that a
-    /// [`FastPath`](crate::ebpf::FastPath) or a TUN of
-    /// [`DataPath::create_tun`](crate::data_path::DataPath::create_tun) carries.
-    ///
-    /// A second call closes the first tap. Dropping the receiver closes the
-    /// tap.
-    pub fn tap(&self) -> mpsc::Receiver<TappedDatagram<LocalTunnel>> {
-        self.shared.tap.open()
-    }
-
-    /// Adds the G-PDUs of a tunnel to the tap, or removes them.
-    ///
-    /// The choice stays when the tunnel is installed again, and ends when the
-    /// tunnel is removed.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`NotFound`](io::ErrorKind::NotFound) if there is no such
-    /// tunnel.
-    pub fn tap_tunnel(&self, ran_id: u32, session_id: u8, on: bool) -> io::Result<()> {
-        self.shared.routes.tap_tunnel((ran_id, session_id), on)
-    }
-
-    /// Returns the number of G-PDUs of a tunnel that were dropped because the
-    /// tap was full.
-    ///
-    /// Returns `None` if the tunnel is not tapped.
-    pub fn tap_tunnel_drops(&self, ran_id: u32, session_id: u8) -> Option<u64> {
-        self.shared.routes.tap_tunnel_drops((ran_id, session_id))
-    }
-
-    /// Returns the counters of datagrams that the tap dropped.
-    pub fn tap_stats(&self) -> TapStats {
-        self.shared.tap.stats()
-    }
-
-    /// Returns `true` until the endpoint stops.
-    pub fn is_running(&self) -> bool {
-        !self.shared.stopped.load(Ordering::Relaxed) && !self.shared.worker.is_finished()
-    }
-
-    /// Stops the endpoint for all clones, and closes the TUNs.
-    ///
-    /// It waits for the endpoint's tasks, and for the threads that carried the
-    /// TUNs to close their sockets. After that, sending returns
-    /// [`BrokenPipe`](io::ErrorKind::BrokenPipe). Calling this again is safe.
-    ///
-    /// The UDP port is free as soon as the last clone is dropped. If you drop it
-    /// without calling this, the endpoint stops too, but the port can stay in
-    /// use for a moment. A new [`bind`](Self::bind) then returns
-    /// [`AddrInUse`](io::ErrorKind::AddrInUse).
-    ///
-    /// # Errors
-    ///
-    /// - The error that stopped the endpoint before this call, for example an
-    ///   error of its socket.
-    /// - [`TimedOut`](io::ErrorKind::TimedOut): a task did not stop within 5
-    ///   seconds, because its Tokio runtime is blocked or no longer runs. The
-    ///   port can still be in use.
-    ///
-    /// # Panics
-    ///
-    /// Panics in a Tokio runtime without timers. Create it with `enable_all` or
-    /// `enable_time`.
-    pub async fn shutdown(&self) -> io::Result<()> {
-        self.shared.stopped.store(true, Ordering::Relaxed);
-        self.shared.worker.abort();
-        #[cfg(all(target_os = "linux", feature = "tun"))]
-        self.shared.left_worker.abort();
-        self.shared.paths.end_supervisions();
-        self.shared.routes.close_tuns();
-        #[cfg(all(target_os = "linux", feature = "tun"))]
-        let released = leave(&self.shared.joined, &self.shared.socket);
-        self.shared.socket.returned().await?;
-        let mut completion = self.shared.completion.lock().await;
-        let result = match completion.as_mut() {
-            Some(worker) => match worker.await {
-                Ok(result) => result,
-                Err(error) if error.is_cancelled() => Ok(()),
-                Err(error) => Err(io::Error::other(error)),
-            },
-            None => Ok(()),
-        };
-        completion.take();
-        // The threads' sockets too: the last drop then frees the address.
-        #[cfg(all(target_os = "linux", feature = "tun"))]
-        if let Some(mut released) = released {
-            released.recv().await;
-        }
-        result
-    }
-
-    /// Sends any message to any address.
-    ///
-    /// To send an Echo Request and wait for the response, use
-    /// [`echo`](Self::echo).
-    ///
-    /// # Errors
-    ///
-    /// - [`BrokenPipe`](io::ErrorKind::BrokenPipe): the endpoint is shut down.
-    /// - [`InvalidInput`](io::ErrorKind::InvalidInput): the message cannot be
-    ///   encoded.
-    /// - The errors of sending the datagram.
-    pub async fn send_to(&self, packet: &Packet<'_>, to: SocketAddr) -> io::Result<()> {
-        if !self.is_running() {
-            return Err(stopped());
-        }
-        let far = RemoteTunnel::new(to, packet.teid);
-        let payload = self.shared.routes.payload_to(&far);
-        let ip = payload.is_none_or(|payload| payload == Payload::Ip);
-        self.shared.socket.send_in_tunnel(packet, to, ip).await
-    }
-
-    /// Sends octets as they are, for example an invalid message.
-    ///
-    /// # Errors
-    ///
-    /// - [`BrokenPipe`](io::ErrorKind::BrokenPipe): the endpoint is shut down.
-    /// - The errors of sending the datagram.
-    pub async fn send_octets(&self, octets: &[u8], to: SocketAddr) -> io::Result<()> {
-        if !self.is_running() {
-            return Err(stopped());
-        }
-        self.shared.socket.send_octets(octets, to).await
-    }
-
-    /// Sends an Echo Request, waits for the response, and returns the
-    /// round-trip time.
-    ///
-    /// It sends the request again until a response arrives.
-    /// [`path_timers`](Self::path_timers) sets how often: by default 5 times,
-    /// every 3 seconds.
-    ///
-    /// # Errors
-    ///
-    /// - [`TimedOut`](io::ErrorKind::TimedOut): no response arrived.
-    /// - [`BrokenPipe`](io::ErrorKind::BrokenPipe): the endpoint is shut down.
-    /// - The errors of sending the request.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # #[tokio::main(flavor = "current_thread")]
-    /// # async fn main() -> std::io::Result<()> {
-    /// use oxirush_gtp_u::upf_sim::UpfSimulator;
-    /// use oxirush_gtp_u::{Endpoint, PathEvent};
-    ///
-    /// let (peer, _observed) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap()).await?;
-    /// let (gnb, _received) = Endpoint::bind("127.0.0.1:0".parse().unwrap()).await?;
-    ///
-    /// // The response is also an event of the path
-    /// let mut events = gnb.path_events();
-    /// let round_trip = gnb.echo(peer.local_addr()?).await?;
-    /// let Ok(PathEvent::EchoResponse { from, .. }) = events.recv().await else { unreachable!() };
-    /// assert_eq!(from, peer.local_addr()?);
-    /// assert!(round_trip < std::time::Duration::from_secs(3));
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub async fn echo(&self, peer: SocketAddr) -> io::Result<Duration> {
-        if !self.is_running() {
-            return Err(stopped());
-        }
-        paths::exchange(&self.shared.socket, &self.shared.paths, peer, true).await
-    }
-
-    /// Checks the path to a peer regularly.
-    ///
-    /// The endpoint sends an Echo Request at each interval of
-    /// [`path_timers`](Self::path_timers). [`path_events`](Self::path_events)
-    /// reports when the path goes down or comes back, and
-    /// [`path_state`](Self::path_state) returns the current state. The tunnels
-    /// to the peer do not change.
-    ///
-    /// With the default timers, a path is reported down about one minute after
-    /// its first unanswered request. For a faster check, change the timers.
-    ///
-    /// This goes on until [`end_supervision`](Self::end_supervision), or until
-    /// the endpoint stops. Another call for the same peer changes nothing.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BrokenPipe`](io::ErrorKind::BrokenPipe) if the endpoint is
-    /// shut down.
-    ///
-    /// # Panics
-    ///
-    /// Panics outside a Tokio runtime.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # #[tokio::main(flavor = "current_thread")]
-    /// # async fn main() -> std::io::Result<()> {
-    /// use oxirush_gtp_u::Endpoint;
-    /// use oxirush_gtp_u::upf_sim::UpfSimulator;
-    ///
-    /// let (peer, _observed) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap()).await?;
-    /// let (gnb, _received) = Endpoint::bind("127.0.0.1:0".parse().unwrap()).await?;
-    ///
-    /// gnb.supervise(peer.local_addr()?)?;
-    /// let state = gnb.path_state(peer.local_addr()?).unwrap();
-    /// assert!(state.up);
-    /// assert_eq!(state.unanswered, 0);
-    ///
-    /// // Other paths have no state
-    /// assert!(gnb.path_state("127.0.0.1:9".parse().unwrap()).is_none());
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub fn supervise(&self, peer: SocketAddr) -> io::Result<()> {
-        if !self.is_running() {
-            return Err(stopped());
-        }
-        let (socket, paths) = (self.shared.socket.lend(), self.shared.paths.clone());
-        self.shared.paths.supervise(peer, || {
-            tokio::spawn(paths::supervise(socket, paths, peer)).abort_handle()
-        });
-        // The endpoint can be shut down meanwhile.
-        if !self.is_running() {
-            self.shared.paths.end_supervisions();
-            return Err(stopped());
-        }
-        Ok(())
-    }
-
-    /// Stops checking the path to a peer.
-    pub fn end_supervision(&self, peer: SocketAddr) {
-        self.shared.paths.end_supervision(peer);
-    }
-
-    /// Returns the state of the path to a peer, or `None` if
-    /// [`supervise`](Self::supervise) was not called for it.
-    pub fn path_state(&self, peer: SocketAddr) -> Option<PathState> {
-        self.shared.paths.path_state(peer)
-    }
-
-    /// Returns the timers of the Echo Requests.
-    pub fn path_timers(&self) -> PathTimers {
-        self.shared.paths.timers()
-    }
-
-    /// Sets the timers of the Echo Requests. They apply to the next request.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`InvalidInput`](io::ErrorKind::InvalidInput) if a timer or the
-    /// number of requests is 0.
-    pub fn set_path_timers(&self, timers: PathTimers) -> io::Result<()> {
-        self.shared.paths.set_timers(timers)
-    }
-
-    /// Returns a receiver of path events.
-    ///
-    /// It gets the events that happen after this call: Echo Responses,
-    /// Supported Extension Headers Notifications, and changes of the paths that
-    /// [`supervise`](Self::supervise) checks. A receiver that falls 64 events
-    /// behind loses the oldest ones.
-    pub fn path_events(&self) -> broadcast::Receiver<PathEvent> {
-        self.shared.paths.events()
-    }
-
-    /// Creates or updates a tunnel with a local TEID that you choose.
-    ///
-    /// Everything else works as in [`install`](Self::install).
-    ///
-    /// # Errors
-    ///
-    /// - [`InvalidInput`](io::ErrorKind::InvalidInput): `local_teid` is 0, or
-    ///   [`install`](Self::install) would return this error.
-    /// - [`AlreadyExists`](io::ErrorKind::AlreadyExists): another tunnel has
-    ///   this TEID.
-    pub fn install_with_teid(
-        &self,
-        ran_id: u32,
-        session_id: u8,
-        local_teid: u32,
-        remote: RemoteTunnel,
-        qfi: Option<u8>,
-        payload: Payload,
-    ) -> io::Result<()> {
-        let key = (ran_id, session_id);
-        (self.shared.routes).install_with_teid(key, local_teid, remote, qfi, payload)?;
-        self.steer_again();
-        Ok(())
-    }
-
     /// Creates or updates a tunnel, and returns its local TEID.
     ///
     /// - `ran_id` and `session_id` are numbers that you choose, for the UE and
@@ -947,6 +568,144 @@ impl Endpoint {
         let teid = (self.shared.routes).install((ran_id, session_id), remote, qfi, payload)?;
         self.steer_again();
         Ok(teid)
+    }
+
+    /// Creates or updates a tunnel with a local TEID that you choose.
+    ///
+    /// Everything else works as in [`install`](Self::install).
+    ///
+    /// # Errors
+    ///
+    /// - [`InvalidInput`](io::ErrorKind::InvalidInput): `local_teid` is 0, or
+    ///   [`install`](Self::install) would return this error.
+    /// - [`AlreadyExists`](io::ErrorKind::AlreadyExists): another tunnel has
+    ///   this TEID.
+    pub fn install_with_teid(
+        &self,
+        ran_id: u32,
+        session_id: u8,
+        local_teid: u32,
+        remote: RemoteTunnel,
+        qfi: Option<u8>,
+        payload: Payload,
+    ) -> io::Result<()> {
+        let key = (ran_id, session_id);
+        (self.shared.routes).install_with_teid(key, local_teid, remote, qfi, payload)?;
+        self.steer_again();
+        Ok(())
+    }
+
+    /// Sends a packet in a tunnel.
+    ///
+    /// # Errors
+    ///
+    /// - [`NotFound`](io::ErrorKind::NotFound): there is no such tunnel.
+    /// - [`BrokenPipe`](io::ErrorKind::BrokenPipe): the endpoint is shut down.
+    /// - The errors of sending the datagram.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> std::io::Result<()> {
+    /// use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
+    /// use oxirush_gtp_u::{Endpoint, Payload, RemoteTunnel, ip};
+    ///
+    /// let (peer, mut observed) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap()).await?;
+    /// let (gnb, _received) = Endpoint::bind("127.0.0.1:0".parse().unwrap()).await?;
+    /// let upf = RemoteTunnel::new(peer.local_addr()?, 0x1001);
+    /// let teid = gnb.install(1, 5, upf, Some(9), Payload::Ip)?;
+    /// peer.set_session(Session::new(0x1001, teid, gnb.local_addr()?, 9))?;
+    ///
+    /// // Send an IP packet of UE 1 in session 5
+    /// let (ue, server) = ("10.45.0.2:4000".parse().unwrap(), "192.0.2.1:7".parse().unwrap());
+    /// gnb.send(1, 5, ip::udp(ue, server, b"hello")?).await?;
+    /// let uplink = observed.recv().await.unwrap();
+    /// assert_eq!((uplink.uplink_teid, uplink.packet.qfi()), (0x1001, Some(9)));
+    ///
+    /// // UE 2 has no tunnel
+    /// let missing = gnb.send(2, 1, ip::udp(ue, server, b"hello")?).await.unwrap_err();
+    /// assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn send<P: AsRef<[u8]>>(
+        &self,
+        ran_id: u32,
+        session_id: u8,
+        payload: P,
+    ) -> io::Result<()> {
+        let key = (ran_id, session_id);
+        let route = self
+            .shared
+            .routes
+            .route(key)
+            .ok_or_else(|| routes::no_tunnel(key))?;
+        if !self.is_running() {
+            return Err(stopped());
+        }
+        let ip = route.payload == Payload::Ip;
+        let uplink = route.uplink(payload.as_ref());
+        (self.shared.socket)
+            .send_in_tunnel(&uplink, route.remote.address, ip)
+            .await
+    }
+
+    /// Sends any message to any address.
+    ///
+    /// To send an Echo Request and wait for the response, use
+    /// [`echo`](Self::echo).
+    ///
+    /// # Errors
+    ///
+    /// - [`BrokenPipe`](io::ErrorKind::BrokenPipe): the endpoint is shut down.
+    /// - [`InvalidInput`](io::ErrorKind::InvalidInput): the message cannot be
+    ///   encoded.
+    /// - The errors of sending the datagram.
+    pub async fn send_to(&self, packet: &Packet<'_>, to: SocketAddr) -> io::Result<()> {
+        if !self.is_running() {
+            return Err(stopped());
+        }
+        let far = RemoteTunnel::new(to, packet.teid);
+        let payload = self.shared.routes.payload_to(&far);
+        let ip = payload.is_none_or(|payload| payload == Payload::Ip);
+        self.shared.socket.send_in_tunnel(packet, to, ip).await
+    }
+
+    /// Sends octets as they are, for example an invalid message.
+    ///
+    /// # Errors
+    ///
+    /// - [`BrokenPipe`](io::ErrorKind::BrokenPipe): the endpoint is shut down.
+    /// - The errors of sending the datagram.
+    pub async fn send_octets(&self, octets: &[u8], to: SocketAddr) -> io::Result<()> {
+        if !self.is_running() {
+            return Err(stopped());
+        }
+        self.shared.socket.send_octets(octets, to).await
+    }
+
+    /// Returns the local TEID of a tunnel, if it exists.
+    pub fn local_teid(&self, ran_id: u32, session_id: u8) -> Option<u32> {
+        self.shared
+            .routes
+            .route((ran_id, session_id))
+            .map(|route| route.local_teid)
+    }
+
+    /// Removes a tunnel, and closes its TUN if it has one.
+    ///
+    /// The endpoint then answers the G-PDUs of the tunnel with an Error
+    /// Indication.
+    pub fn remove(&self, ran_id: u32, session_id: u8) {
+        self.shared.routes.remove((ran_id, session_id));
+        self.steer_again();
+    }
+
+    /// Removes all tunnels of a UE, and closes their TUNs.
+    pub fn remove_ran(&self, ran_id: u32) {
+        self.shared.routes.remove_ran(ran_id);
+        self.steer_again();
     }
 
     /// Creates a TUN for a tunnel, and carries its packets in both directions.
@@ -1113,6 +872,42 @@ impl Endpoint {
         Ok(index)
     }
 
+    /// Returns the MTU that a TUN of this tunnel should have.
+    ///
+    /// It is the MTU of the path to the peer, without the GTP-U, UDP and IP
+    /// headers. A packet of this size fits in one G-PDU without fragmentation.
+    /// For a peer on the same host, the path counts as 1,500 octets.
+    ///
+    /// For a TAP, the Ethernet header of 14 octets is subtracted too. A VLAN
+    /// device on the TAP needs 4 octets less.
+    ///
+    /// # Errors
+    ///
+    /// - [`NotFound`](io::ErrorKind::NotFound): there is no such tunnel.
+    /// - Another error: Linux has no route to the peer.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    pub fn tun_mtu(&self, ran_id: u32, session_id: u8) -> io::Result<u32> {
+        let key = (ran_id, session_id);
+        let route = (self.shared.routes.route(key)).ok_or_else(|| routes::no_tunnel(key))?;
+        let local = SocketAddr::new(self.local_addr()?.ip(), 0);
+        let remote = route.remote.address;
+        let ip = if remote.is_ipv4() { 20 } else { 40 };
+        let gtp = route
+            .uplink(&[][..])
+            .encoded_len()
+            .map_err(io::Error::other)?;
+        let frame = match route.payload {
+            Payload::Ethernet => 14,
+            Payload::Ip | Payload::Unstructured => 0,
+        };
+        // Only an address of this host can be bound.
+        let mtu = match std::net::UdpSocket::bind((remote.ip(), 0)) {
+            Ok(_) => 1500,
+            Err(_) => crate::tun::path_mtu(local, remote)?,
+        };
+        Ok(mtu.saturating_sub(ip + 8 + gtp as u32 + frame))
+    }
+
     /// Sets the tunnels that the TUN of a tunnel carries.
     ///
     /// Without a shortcut, a TUN carries its own tunnel. With one, each uplink
@@ -1204,119 +999,324 @@ impl Endpoint {
         (self.shared.routes).shortcut((ran_id, session_id), shortcut.clone())
     }
 
-    /// Returns the MTU that a TUN of this tunnel should have.
+    /// Sends an Echo Request, waits for the response, and returns the
+    /// round-trip time.
     ///
-    /// It is the MTU of the path to the peer, without the GTP-U, UDP and IP
-    /// headers. A packet of this size fits in one G-PDU without fragmentation.
-    /// For a peer on the same host, the path counts as 1,500 octets.
-    ///
-    /// For a TAP, the Ethernet header of 14 octets is subtracted too. A VLAN
-    /// device on the TAP needs 4 octets less.
+    /// It sends the request again until a response arrives.
+    /// [`path_timers`](Self::path_timers) sets how often: by default 5 times,
+    /// every 3 seconds.
     ///
     /// # Errors
     ///
-    /// - [`NotFound`](io::ErrorKind::NotFound): there is no such tunnel.
-    /// - Another error: Linux has no route to the peer.
-    #[cfg(all(target_os = "linux", feature = "tun"))]
-    pub fn tun_mtu(&self, ran_id: u32, session_id: u8) -> io::Result<u32> {
-        let key = (ran_id, session_id);
-        let route = (self.shared.routes.route(key)).ok_or_else(|| routes::no_tunnel(key))?;
-        let local = SocketAddr::new(self.local_addr()?.ip(), 0);
-        let remote = route.remote.address;
-        let ip = if remote.is_ipv4() { 20 } else { 40 };
-        let gtp = route
-            .uplink(&[][..])
-            .encoded_len()
-            .map_err(io::Error::other)?;
-        let frame = match route.payload {
-            Payload::Ethernet => 14,
-            Payload::Ip | Payload::Unstructured => 0,
-        };
-        // Only an address of this host can be bound.
-        let mtu = match std::net::UdpSocket::bind((remote.ip(), 0)) {
-            Ok(_) => 1500,
-            Err(_) => crate::tun::path_mtu(local, remote)?,
-        };
-        Ok(mtu.saturating_sub(ip + 8 + gtp as u32 + frame))
-    }
-
-    /// Returns the local TEID of a tunnel, if it exists.
-    pub fn local_teid(&self, ran_id: u32, session_id: u8) -> Option<u32> {
-        self.shared
-            .routes
-            .route((ran_id, session_id))
-            .map(|route| route.local_teid)
-    }
-
-    /// Removes a tunnel, and closes its TUN if it has one.
-    ///
-    /// The endpoint then answers the G-PDUs of the tunnel with an Error
-    /// Indication.
-    pub fn remove(&self, ran_id: u32, session_id: u8) {
-        self.shared.routes.remove((ran_id, session_id));
-        self.steer_again();
-    }
-
-    /// Removes all tunnels of a UE, and closes their TUNs.
-    pub fn remove_ran(&self, ran_id: u32) {
-        self.shared.routes.remove_ran(ran_id);
-        self.steer_again();
-    }
-
-    /// Sends a packet in a tunnel.
-    ///
-    /// # Errors
-    ///
-    /// - [`NotFound`](io::ErrorKind::NotFound): there is no such tunnel.
+    /// - [`TimedOut`](io::ErrorKind::TimedOut): no response arrived.
     /// - [`BrokenPipe`](io::ErrorKind::BrokenPipe): the endpoint is shut down.
-    /// - The errors of sending the datagram.
+    /// - The errors of sending the request.
     ///
     /// # Examples
     ///
     /// ```
     /// # #[tokio::main(flavor = "current_thread")]
     /// # async fn main() -> std::io::Result<()> {
-    /// use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
-    /// use oxirush_gtp_u::{Endpoint, Payload, RemoteTunnel, ip};
+    /// use oxirush_gtp_u::upf_sim::UpfSimulator;
+    /// use oxirush_gtp_u::{Endpoint, PathEvent};
     ///
-    /// let (peer, mut observed) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap()).await?;
+    /// let (peer, _observed) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap()).await?;
     /// let (gnb, _received) = Endpoint::bind("127.0.0.1:0".parse().unwrap()).await?;
-    /// let upf = RemoteTunnel::new(peer.local_addr()?, 0x1001);
-    /// let teid = gnb.install(1, 5, upf, Some(9), Payload::Ip)?;
-    /// peer.set_session(Session::new(0x1001, teid, gnb.local_addr()?, 9))?;
     ///
-    /// // Send an IP packet of UE 1 in session 5
-    /// let (ue, server) = ("10.45.0.2:4000".parse().unwrap(), "192.0.2.1:7".parse().unwrap());
-    /// gnb.send(1, 5, ip::udp(ue, server, b"hello")?).await?;
-    /// let uplink = observed.recv().await.unwrap();
-    /// assert_eq!((uplink.uplink_teid, uplink.packet.qfi()), (0x1001, Some(9)));
-    ///
-    /// // UE 2 has no tunnel
-    /// let missing = gnb.send(2, 1, ip::udp(ue, server, b"hello")?).await.unwrap_err();
-    /// assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+    /// // The response is also an event of the path
+    /// let mut events = gnb.path_events();
+    /// let round_trip = gnb.echo(peer.local_addr()?).await?;
+    /// let Ok(PathEvent::EchoResponse { from, .. }) = events.recv().await else { unreachable!() };
+    /// assert_eq!(from, peer.local_addr()?);
+    /// assert!(round_trip < std::time::Duration::from_secs(3));
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn send<P: AsRef<[u8]>>(
-        &self,
-        ran_id: u32,
-        session_id: u8,
-        payload: P,
-    ) -> io::Result<()> {
-        let key = (ran_id, session_id);
-        let route = self
-            .shared
-            .routes
-            .route(key)
-            .ok_or_else(|| routes::no_tunnel(key))?;
+    pub async fn echo(&self, peer: SocketAddr) -> io::Result<Duration> {
         if !self.is_running() {
             return Err(stopped());
         }
-        let ip = route.payload == Payload::Ip;
-        let uplink = route.uplink(payload.as_ref());
-        (self.shared.socket)
-            .send_in_tunnel(&uplink, route.remote.address, ip)
-            .await
+        paths::exchange(&self.shared.socket, &self.shared.paths, peer, true).await
+    }
+
+    /// Checks the path to a peer regularly.
+    ///
+    /// The endpoint sends an Echo Request at each interval of
+    /// [`path_timers`](Self::path_timers). [`path_events`](Self::path_events)
+    /// reports when the path goes down or comes back, and
+    /// [`path_state`](Self::path_state) returns the current state. The tunnels
+    /// to the peer do not change.
+    ///
+    /// With the default timers, a path is reported down about one minute after
+    /// its first unanswered request. For a faster check, change the timers.
+    ///
+    /// This goes on until [`end_supervision`](Self::end_supervision), or until
+    /// the endpoint stops. Another call for the same peer changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BrokenPipe`](io::ErrorKind::BrokenPipe) if the endpoint is
+    /// shut down.
+    ///
+    /// # Panics
+    ///
+    /// Panics outside a Tokio runtime.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> std::io::Result<()> {
+    /// use oxirush_gtp_u::Endpoint;
+    /// use oxirush_gtp_u::upf_sim::UpfSimulator;
+    ///
+    /// let (peer, _observed) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap()).await?;
+    /// let (gnb, _received) = Endpoint::bind("127.0.0.1:0".parse().unwrap()).await?;
+    ///
+    /// gnb.supervise(peer.local_addr()?)?;
+    /// let state = gnb.path_state(peer.local_addr()?).unwrap();
+    /// assert!(state.up);
+    /// assert_eq!(state.unanswered, 0);
+    ///
+    /// // Other paths have no state
+    /// assert!(gnb.path_state("127.0.0.1:9".parse().unwrap()).is_none());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn supervise(&self, peer: SocketAddr) -> io::Result<()> {
+        if !self.is_running() {
+            return Err(stopped());
+        }
+        let (socket, paths) = (self.shared.socket.lend(), self.shared.paths.clone());
+        self.shared.paths.supervise(peer, || {
+            tokio::spawn(paths::supervise(socket, paths, peer)).abort_handle()
+        });
+        // The endpoint can be shut down meanwhile.
+        if !self.is_running() {
+            self.shared.paths.end_supervisions();
+            return Err(stopped());
+        }
+        Ok(())
+    }
+
+    /// Stops checking the path to a peer.
+    pub fn end_supervision(&self, peer: SocketAddr) {
+        self.shared.paths.end_supervision(peer);
+    }
+
+    /// Returns the state of the path to a peer, or `None` if
+    /// [`supervise`](Self::supervise) was not called for it.
+    pub fn path_state(&self, peer: SocketAddr) -> Option<PathState> {
+        self.shared.paths.path_state(peer)
+    }
+
+    /// Returns a receiver of path events.
+    ///
+    /// It gets the events that happen after this call: Echo Responses,
+    /// Supported Extension Headers Notifications, and changes of the paths that
+    /// [`supervise`](Self::supervise) checks. A receiver that falls 64 events
+    /// behind loses the oldest ones.
+    pub fn path_events(&self) -> broadcast::Receiver<PathEvent> {
+        self.shared.paths.events()
+    }
+
+    /// Returns the timers of the Echo Requests.
+    pub fn path_timers(&self) -> PathTimers {
+        self.shared.paths.timers()
+    }
+
+    /// Sets the timers of the Echo Requests. They apply to the next request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidInput`](io::ErrorKind::InvalidInput) if a timer or the
+    /// number of requests is 0.
+    pub fn set_path_timers(&self, timers: PathTimers) -> io::Result<()> {
+        self.shared.paths.set_timers(timers)
+    }
+
+    /// Opens a tap, which gets received datagrams instead of the receiver of
+    /// [`bind`](Self::bind).
+    ///
+    /// The [`tap`](crate::tap) module lists the datagrams that it gets. Call
+    /// [`tap_tunnel`](Self::tap_tunnel) to add the G-PDUs of a tunnel.
+    ///
+    /// The endpoint works as usual: it still replies, and still writes packets
+    /// to a TUN. The tap also gets the G-PDUs of a TUN of
+    /// [`attach_tun`](Self::attach_tun), but not those that a
+    /// [`FastPath`](crate::ebpf::FastPath) or a TUN of
+    /// [`DataPath::create_tun`](crate::data_path::DataPath::create_tun) carries.
+    ///
+    /// A second call closes the first tap. Dropping the receiver closes the
+    /// tap.
+    pub fn tap(&self) -> mpsc::Receiver<TappedDatagram<LocalTunnel>> {
+        self.shared.tap.open()
+    }
+
+    /// Adds the G-PDUs of a tunnel to the tap, or removes them.
+    ///
+    /// The choice stays when the tunnel is installed again, and ends when the
+    /// tunnel is removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NotFound`](io::ErrorKind::NotFound) if there is no such
+    /// tunnel.
+    pub fn tap_tunnel(&self, ran_id: u32, session_id: u8, on: bool) -> io::Result<()> {
+        self.shared.routes.tap_tunnel((ran_id, session_id), on)
+    }
+
+    /// Returns the number of G-PDUs of a tunnel that were dropped because the
+    /// tap was full.
+    ///
+    /// Returns `None` if the tunnel is not tapped.
+    pub fn tap_tunnel_drops(&self, ran_id: u32, session_id: u8) -> Option<u64> {
+        self.shared.routes.tap_tunnel_drops((ran_id, session_id))
+    }
+
+    /// Returns the counters of datagrams that the tap dropped.
+    pub fn tap_stats(&self) -> TapStats {
+        self.shared.tap.stats()
+    }
+
+    /// Returns the receive counters. Clones share them.
+    pub fn stats(&self) -> ReceiveStats {
+        self.shared.socket.stats()
+    }
+
+    /// Returns `true` until the endpoint stops.
+    pub fn is_running(&self) -> bool {
+        !self.shared.stopped.load(Ordering::Relaxed) && !self.shared.worker.is_finished()
+    }
+
+    /// Stops the endpoint for all clones, and closes the TUNs.
+    ///
+    /// It waits for the endpoint's tasks, and for the threads that carried the
+    /// TUNs to close their sockets. After that, sending returns
+    /// [`BrokenPipe`](io::ErrorKind::BrokenPipe). Calling this again is safe.
+    ///
+    /// The UDP port is free as soon as the last clone is dropped. If you drop it
+    /// without calling this, the endpoint stops too, but the port can stay in
+    /// use for a moment. A new [`bind`](Self::bind) then returns
+    /// [`AddrInUse`](io::ErrorKind::AddrInUse).
+    ///
+    /// # Errors
+    ///
+    /// - The error that stopped the endpoint before this call, for example an
+    ///   error of its socket.
+    /// - [`TimedOut`](io::ErrorKind::TimedOut): a task did not stop within 5
+    ///   seconds, because its Tokio runtime is blocked or no longer runs. The
+    ///   port can still be in use.
+    ///
+    /// # Panics
+    ///
+    /// Panics in a Tokio runtime without timers. Create it with `enable_all` or
+    /// `enable_time`.
+    pub async fn shutdown(&self) -> io::Result<()> {
+        self.shared.stopped.store(true, Ordering::Relaxed);
+        self.shared.worker.abort();
+        #[cfg(all(target_os = "linux", feature = "tun"))]
+        self.shared.left_worker.abort();
+        self.shared.paths.end_supervisions();
+        self.shared.routes.close_tuns();
+        #[cfg(all(target_os = "linux", feature = "tun"))]
+        let released = leave(&self.shared.joined, &self.shared.socket);
+        self.shared.socket.returned().await?;
+        let mut completion = self.shared.completion.lock().await;
+        let result = match completion.as_mut() {
+            Some(worker) => match worker.await {
+                Ok(result) => result,
+                Err(error) if error.is_cancelled() => Ok(()),
+                Err(error) => Err(io::Error::other(error)),
+            },
+            None => Ok(()),
+        };
+        completion.take();
+        // The threads' sockets too: the last drop then frees the address.
+        #[cfg(all(target_os = "linux", feature = "tun"))]
+        if let Some(mut released) = released {
+            released.recv().await;
+        }
+        result
+    }
+
+    // Uses the data path of the program.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    pub(crate) fn join(&self, core: &Arc<Core>) -> io::Result<()> {
+        let mut joined = lock(&self.shared.joined);
+        if (joined.as_ref()).is_some_and(|joined| joined.core.strong_count() > 0) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "another data path has the endpoint: add the endpoint before its first attach_tun",
+            ));
+        }
+        let fault = Arc::default();
+        *joined = Some(Joined {
+            core: Arc::downgrade(core),
+            endpoint: core.join(self, &fault)?,
+            program: true,
+            held: None,
+            fault,
+            watch: None,
+        });
+        Ok(())
+    }
+
+    // Sets SO_REUSEPORT, so that the threads can bind the address, or clears
+    // it.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    pub(crate) fn share(&self, shared: bool) -> io::Result<()> {
+        self.shared.socket.share(shared)
+    }
+
+    // Spreads the datagrams over the sockets of the threads.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    pub(crate) fn steer(&self, threads: u32) -> io::Result<()> {
+        let routes = &self.shared.routes;
+        (self.shared.steering).start(&*self.shared.socket, threads, || routes.not_ip())
+    }
+
+    // The threads use it to give all datagrams back to the endpoint.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    pub(crate) fn steering(&self) -> Arc<crate::datagram::reuse::Steering> {
+        self.shared.steering.clone()
+    }
+
+    // Updates the program after a change of the non-IP tunnels.
+    fn steer_again(&self) {
+        #[cfg(all(target_os = "linux", feature = "tun"))]
+        {
+            let routes = &self.shared.routes;
+            if !routes.not_ip_changed() {
+                return;
+            }
+            let steering = &self.shared.steering;
+            if let Err(error) = steering.update(&*self.shared.socket, || routes.not_ip()) {
+                tracing::warn!("cannot update how the threads share the datagrams: {error}");
+            }
+        }
+    }
+
+    // For the datagrams that the threads leave.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    pub(crate) fn left(&self) -> mpsc::Sender<Left> {
+        self.shared.left.clone()
+    }
+
+    // Its network namespace is the one of the endpoint.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    pub(crate) fn socket(&self) -> &DatagramSocket {
+        &self.shared.socket
+    }
+
+    // For the threads of a data path.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    pub(crate) fn delivery(&self) -> Arc<Delivery> {
+        Arc::new(Delivery {
+            routes: self.shared.routes.clone(),
+            tap: self.shared.tap.clone(),
+            counters: self.shared.socket.counters().clone(),
+        })
     }
 }
 
