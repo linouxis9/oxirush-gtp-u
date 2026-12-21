@@ -18,7 +18,8 @@
 //!
 //! - ICMP Echo Replies, and fragments of ICMP messages, in IPv4 and IPv6.
 //! - Router Solicitations and Router Advertisements.
-//! - IPv6 packets with an extension header other than Fragment.
+//! - IPv6 packets with a Hop-by-Hop Options, Routing or Destination Options
+//!   header.
 //! - Packets that are neither IPv4 nor IPv6, and Ethernet frames shorter than
 //!   34 octets.
 //! - Packets of an IP version that the session of the TUN does not have.
@@ -160,10 +161,10 @@ pub struct DataPathStats {
     /// because too many waited for the endpoint. Packets of a TUN that was just
     /// removed do not count.
     pub downlink_drops: u64,
-    /// Threads that failed. The log says why.
+    /// Threads that failed. The log has an error.
     ///
     /// The endpoints then get all datagrams. But nothing reads the TUN queues
-    /// of a failed thread.
+    /// of a failed thread. To go on, create a new `DataPath` and new endpoints.
     pub threads_ended: u64,
 }
 
@@ -358,8 +359,8 @@ struct Address {
 /// threads leave to your program.
 ///
 /// Dropping it stops the threads, and nothing reads its TUNs after that. So
-/// remove the TUNs first. The threads go on while a TUN of
-/// [`Endpoint::attach_tun`] uses them.
+/// remove the TUNs first. If an added endpoint had a TUN of
+/// [`Endpoint::attach_tun`], the threads go on until this endpoint stops.
 pub struct DataPath {
     core: Arc<Core>,
 }
@@ -710,6 +711,9 @@ impl Core {
 impl DataPath {
     /// Starts the threads: one per available CPU, up to eight.
     ///
+    /// The available CPUs are those that the calling thread may use. The threads
+    /// run on the same CPUs.
+    ///
     /// # Errors
     ///
     /// Returns the error of Linux if a thread cannot start.
@@ -737,6 +741,9 @@ impl DataPath {
     ///
     /// - [`AlreadyExists`](io::ErrorKind::AlreadyExists): the data path has an
     ///   endpoint with this address, or the endpoint uses other threads.
+    /// - [`PermissionDenied`](io::ErrorKind::PermissionDenied): the calling
+    ///   thread is in another network namespace than the endpoint, and has no
+    ///   `CAP_SYS_ADMIN`.
     /// - The errors of opening a socket.
     pub fn add_endpoint(&self, endpoint: &Endpoint) -> io::Result<()> {
         let local = endpoint.local_addr()?;
@@ -764,7 +771,8 @@ impl DataPath {
     /// IPv6 address.
     ///
     /// A TAP ([`Routing::UeEthernet`](crate::tun::Routing::UeEthernet)) has no
-    /// segmentation offload, so it is slower than a TUN.
+    /// segmentation offload: Linux gives it each TCP segment as a frame of its
+    /// own.
     ///
     /// It returns once all threads have the TUN, after one second at most.
     ///
@@ -794,7 +802,8 @@ impl DataPath {
     ///
     /// The call replaces the former shortcut of the TUN in one step. If another
     /// TUN of `create_tun` had one of the tunnels, that TUN loses its whole
-    /// shortcut.
+    /// shortcut. A TUN of [`Endpoint::attach_tun`] keeps its uplink, and loses
+    /// the downlink of that tunnel.
     ///
     /// A shortcut has its own copy of the peer's address and TEID. After an
     /// [`install`](Endpoint::install) that changes a tunnel, or a change of the
