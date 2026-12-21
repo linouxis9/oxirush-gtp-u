@@ -81,7 +81,7 @@
 //! | The tree of an ICMPv6 message ([`icmp::Icmpv6`] as a [`tree::Tree`]) | `tree` | oxirush-utils |
 //! | [`Endpoint`], [`upf_sim`], [`tap`] | `endpoint`, the default | a Tokio runtime |
 //! | [`tun`], and `attach_tun` of [`Endpoint`] and [`UpfSimulator`](upf_sim::UpfSimulator) | `tun` | Linux, `CAP_NET_ADMIN` |
-//! | [`ebpf`] | `ebpf` | Linux 6.6, `CAP_BPF` and `CAP_NET_ADMIN` |
+//! | [`ebpf`] | `ebpf` | Linux 6.6, `CAP_BPF`, `CAP_PERFMON` and `CAP_NET_ADMIN` |
 //!
 //! `ebpf` brings `tun`, and `tun` brings `endpoint`. Off
 //! Linux, `tun` and `ebpf` build and add nothing; so does `ebpf` on an

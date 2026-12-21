@@ -53,7 +53,7 @@ tokio = { version = "1", features = ["macros", "rt", "net"] } # for the endpoint
 | `tree` | GTP-U and ICMPv6 messages as JSON trees, with the names of the specifications | oxirush-utils |
 | `endpoint` (default) | `Endpoint` and the test peer, `upf_sim` | A Tokio runtime |
 | `tun` | TUN and TAP devices for the tunnels | Linux, `CAP_NET_ADMIN`; turns on `endpoint` |
-| `ebpf` | The eBPF fast path, prebuilt | Linux 6.6, `CAP_BPF` and `CAP_NET_ADMIN`; turns on `tun` |
+| `ebpf` | The eBPF fast path, prebuilt | Linux 6.6, `CAP_BPF`, `CAP_PERFMON` and `CAP_NET_ADMIN`; turns on `tun` |
 
 The minimum supported Rust version is 1.88.
 
