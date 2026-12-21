@@ -2563,17 +2563,19 @@ mod tests {
                 assert_eq!(rounds(), 0);
                 drop(capture);
 
-                // One thread answers late, but before `DRAIN` ends.
-                data_path.core.threads[0].send(Command::Pause(Duration::from_millis(50)));
-                for _ in 0..200 {
+                // One thread answers late, but before `DRAIN` ends. Each End Marker
+                // comes in a read of its own.
+                data_path.core.threads[0].send(Command::Pause(Duration::from_millis(80)));
+                for _ in 0..50 {
                     send(teid);
+                    std::thread::sleep(Duration::from_micros(100));
                 }
-                for _ in 0..200 {
+                for _ in 0..50 {
                     let message = tokio::time::timeout(3 * second, received.recv()).await;
                     let message = message.unwrap().unwrap();
                     assert_eq!(message.packet.message_type, crate::MessageType::END_MARKER);
                 }
-                assert!((1..20).contains(&rounds()), "{} rounds", rounds());
+                assert!((1..=3).contains(&rounds()), "{} rounds", rounds());
                 assert_eq!(data_path.stats().downlink_drops, 0);
             });
         });
