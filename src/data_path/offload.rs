@@ -8,6 +8,8 @@
 
 use std::os::fd::RawFd;
 
+use crate::ip::{fold, sum};
+
 /// The size of a `virtio_net_hdr`.
 pub(super) const VNET: usize = 10;
 
@@ -64,34 +66,22 @@ impl Vnet {
     }
 }
 
-/// The sum of `bytes` as 16-bit words (RFC 1071), added to `sum`.
-fn add(mut sum: u64, bytes: &[u8]) -> u64 {
-    let (words, last) = bytes.as_chunks::<2>();
-    for word in words {
-        sum += u64::from(u16::from_be_bytes(*word));
-    }
-    if let [last] = last {
-        sum += u64::from(*last) << 8;
-    }
-    sum
-}
-
-fn fold(mut sum: u64) -> u16 {
-    while sum > 0xffff {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    sum as u16
-}
-
 /// The sum of the pseudo-header of IP packet `packet` for an upper-layer
 /// packet of `protocol` and `length` octets.
-fn pseudo(packet: &[u8], protocol: u8, length: usize) -> u64 {
+fn pseudo(packet: &[u8], protocol: u8, length: usize) -> u16 {
     let addresses = if packet[0] >> 4 == 4 {
         &packet[12..20]
     } else {
         &packet[8..40]
     };
-    add(0, addresses) + u64::from(protocol) + length as u64
+    fold(u32::from(sum(addresses)) + u32::from(protocol) + length as u32)
+}
+
+/// The sum of the upper-layer packet of `protocol` at `start` of IP packet
+/// `packet` with its pseudo-header: 0xffff where its checksum holds.
+fn whole_sum(packet: &[u8], protocol: u8, start: usize) -> u16 {
+    let pseudo = pseudo(packet, protocol, packet.len() - start);
+    fold(u32::from(pseudo) + u32::from(sum(&packet[start..])))
 }
 
 /// Set the checksum of the upper-layer packet at `start` of IP packet
@@ -99,8 +89,7 @@ fn pseudo(packet: &[u8], protocol: u8, length: usize) -> u64 {
 fn checksum(packet: &mut [u8], protocol: u8, start: usize, offset: usize) {
     let field = start + offset;
     packet[field..field + 2].fill(0);
-    let length = packet.len() - start;
-    let sum = !fold(add(pseudo(packet, protocol, length), &packet[start..]));
+    let sum = !whole_sum(packet, protocol, start);
     let sum = if sum == 0 && protocol == UDP {
         0xffff
     } else {
@@ -113,7 +102,7 @@ fn checksum(packet: &mut [u8], protocol: u8, start: usize, offset: usize) {
 fn ipv4_checksum(packet: &mut [u8]) {
     let length = usize::from(packet[0] & 0x0f) * 4;
     packet[10..12].fill(0);
-    let sum = !fold(add(0, &packet[..length]));
+    let sum = !sum(&packet[..length]);
     packet[10..12].copy_from_slice(&sum.to_be_bytes());
 }
 
@@ -228,7 +217,7 @@ pub(super) fn finish(packet: &mut [u8], vnet: Vnet) {
     if field + 2 > packet.len() {
         return;
     }
-    let sum = !fold(add(0, &packet[start..]));
+    let sum = !sum(&packet[start..]);
     // A UDP checksum, the one at offset 6, of 0 says that there is none:
     // the same sum is 0xffff (RFC 768).
     let sum = if sum == 0 && vnet.csum_offset == 6 {
@@ -301,12 +290,9 @@ fn read(queue: RawFd, packet: &[u8], udp: bool) -> Option<Read> {
     // Sound checksums, as Linux's GRO checks them before it joins: the
     // joined packet's are made anew, which Linux then trusts. A UDP
     // datagram without one (0) does not join either.
-    if start == 20 && fold(add(0, &packet[..20])) != 0xffff
+    if start == 20 && sum(&packet[..20]) != 0xffff
         || protocol == UDP && packet[start + 6..start + 8] == [0, 0]
-        || fold(add(
-            pseudo(packet, protocol, packet.len() - start),
-            &packet[start..],
-        )) != 0xffff
+        || whole_sum(packet, protocol, start) != 0xffff
     {
         return None;
     }
@@ -538,7 +524,7 @@ impl Open {
         };
         // The field holds the pseudo-header's sum, from which Linux makes
         // each segment's checksum.
-        let sum = fold(pseudo(packet, self.protocol, length));
+        let sum = pseudo(packet, self.protocol, length);
         packet[start + offset..start + offset + 2].copy_from_slice(&sum.to_be_bytes());
         let vnet = Vnet {
             flags: NEEDS_CSUM,
@@ -559,15 +545,14 @@ mod tests {
     /// Whether the checksums of IP packet `packet` add up.
     fn sound(packet: &[u8]) -> bool {
         let (start, protocol) = if packet[0] >> 4 == 4 {
-            if fold(add(0, &packet[..20])) != 0xffff {
+            if sum(&packet[..20]) != 0xffff {
                 return false;
             }
             (20, packet[9])
         } else {
             (40, packet[6])
         };
-        let length = packet.len() - start;
-        fold(add(pseudo(packet, protocol, length), &packet[start..])) == 0xffff
+        whole_sum(packet, protocol, start) == 0xffff
     }
 
     fn tcp(ipv6: bool, sequence: u32, flags: u8, payload: &[u8]) -> Vec<u8> {
@@ -818,7 +803,7 @@ mod tests {
     fn a_packet_that_stands_for_one_gets_its_checksum() {
         let packet = udp(b"hello");
         let mut partial = packet.clone();
-        let sum = fold(pseudo(&partial, UDP, partial.len() - 20));
+        let sum = pseudo(&partial, UDP, partial.len() - 20);
         partial[26..28].copy_from_slice(&sum.to_be_bytes());
         let vnet = Vnet {
             flags: NEEDS_CSUM,
@@ -831,17 +816,17 @@ mod tests {
         // A UDP datagram whose sum is 0xffff: its checksum is written as
         // 0xffff, since 0 says that it has none (RFC 768, RFC 8200 §8.1).
         let mut partial = udp(&[0, 0]);
-        let sum = fold(pseudo(&partial, UDP, partial.len() - 20));
+        let sum = pseudo(&partial, UDP, partial.len() - 20);
         partial[26..28].copy_from_slice(&sum.to_be_bytes());
-        let word = 0xffff - fold(add(0, &partial[20..]));
+        let word = 0xffff - super::sum(&partial[20..]);
         partial[28..30].copy_from_slice(&word.to_be_bytes());
         let finished = cut(vnet, &partial);
         assert_eq!(finished[0][26..28], [0xff, 0xff]);
         // A TCP segment's stays 0, which a TCP checksum may be.
         let mut segment = tcp(false, 1000, 0x10, &[0, 0]);
-        let sum = fold(pseudo(&segment, TCP, segment.len() - 20));
+        let sum = pseudo(&segment, TCP, segment.len() - 20);
         segment[36..38].copy_from_slice(&sum.to_be_bytes());
-        let word = 0xffff - fold(add(0, &segment[20..]));
+        let word = 0xffff - super::sum(&segment[20..]);
         let end = segment.len();
         segment[end - 2..].copy_from_slice(&word.to_be_bytes());
         let vnet = Vnet {

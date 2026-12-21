@@ -296,21 +296,40 @@ fn udp_checksum(source: Ipv4Addr, destination: Ipv4Addr, udp: &[u8]) -> u16 {
 /// assert_eq!(ip::checksum(&[&octets[..2], &octets[2..]]), 0x220d);
 /// ```
 pub fn checksum(parts: &[&[u8]]) -> u16 {
-    let mut sum: u32 = 0;
-    for part in parts {
-        let (words, last) = part.as_chunks::<2>();
-        for word in words {
-            sum += u32::from(u16::from_be_bytes(*word));
-        }
-        if let [last] = last {
-            sum += u32::from(*last) << 8;
-        }
-        sum = (sum & 0xffff) + (sum >> 16);
+    !(parts.iter()).fold(0, |total, part| {
+        fold(u32::from(total) + u32::from(sum(part)))
+    })
+}
+
+/// The ones' complement sum of `octets` as 16-bit words, the last octet of
+/// an odd length padded with a zero: 0 where every octet is 0.
+pub(crate) fn sum(octets: &[u8]) -> u16 {
+    // The sum does not depend on the size of the words nor on their byte
+    // order, but for the order of its own two octets (RFC 1071 §2): words
+    // of 64 bits, whose carries go to the upper half of a total.
+    let (words, rest) = octets.as_chunks::<8>();
+    let mut total: u128 = 0;
+    for word in words {
+        total += u128::from(u64::from_ne_bytes(*word));
     }
-    while sum > 0xffff {
-        sum = (sum & 0xffff) + (sum >> 16);
+    let (words, rest) = rest.as_chunks::<2>();
+    for word in words {
+        total += u128::from(u16::from_ne_bytes(*word));
     }
-    !(sum as u16)
+    if let [last] = rest {
+        total += u128::from(u16::from_ne_bytes([*last, 0]));
+    }
+    // Each half added to the other with its carry, down to 16 bits.
+    let (sum, carry) = (total as u64).overflowing_add((total >> 64) as u64);
+    let sum = sum + u64::from(carry);
+    let (sum, carry) = (sum as u32).overflowing_add((sum >> 32) as u32);
+    u16::from_be(fold(sum + u32::from(carry)))
+}
+
+/// `sum` with its upper half added to the lower one, until it has 16 bits.
+pub(crate) fn fold(sum: u32) -> u16 {
+    let sum = (sum & 0xffff) + (sum >> 16);
+    ((sum & 0xffff) + (sum >> 16)) as u16
 }
 
 #[cfg(test)]
@@ -380,9 +399,70 @@ mod tests {
         });
     }
 
+    /// The sum of each length up to 9000 octets, from each place of a word
+    /// of 64 bits, is that of its 16-bit words one after the other: also of
+    /// octets that are all 0 or all 0xff, whose sums are 0 and 0xffff.
+    #[test]
+    fn the_sum_is_that_of_the_words_of_two_octets() {
+        crate::bounded(|| {
+            const LONGEST: usize = 9000;
+            let mut room = vec![0; LONGEST + 16];
+            let start = room.as_ptr().align_offset(8);
+            let places = (0..8).map(|place| (place, None));
+            for (place, all) in places.chain([(0, Some(0)), (3, Some(0xff))]) {
+                let octets = &mut room[start + place..][..LONGEST];
+                let mut state = 1 + place as u32;
+                for octet in octets.iter_mut() {
+                    // xorshift32
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    *octet = all.unwrap_or(state as u8);
+                }
+                let mut total = 0_u64;
+                for length in 0..=LONGEST {
+                    let odd = length % 2 == 1;
+                    // The words before, and the last octet of an odd length.
+                    let last = if odd {
+                        u64::from(octets[length - 1]) << 8
+                    } else {
+                        0
+                    };
+                    if !odd && length > 0 {
+                        total +=
+                            u64::from(u16::from_be_bytes([octets[length - 2], octets[length - 1]]));
+                    }
+                    let folded = |mut sum: u64| {
+                        while sum > 0xffff {
+                            sum = (sum & 0xffff) + (sum >> 16);
+                        }
+                        sum as u16
+                    };
+                    let octets = &octets[..length];
+                    assert_eq!(
+                        sum(octets),
+                        folded(total + last),
+                        "{length} octets at {place}"
+                    );
+                    // After another part, and cut into two at an even place.
+                    let cut = length / 4 * 2;
+                    assert_eq!(
+                        checksum(&[&[0xfe, 0xdc], &octets[..cut], &octets[cut..]]),
+                        !folded(0xfedc + total + last),
+                        "{length} octets at {place}, cut at {cut}"
+                    );
+                }
+            }
+        });
+    }
+
     #[test]
     fn known_checksum() {
         crate::bounded(|| {
+            // Two words of 64 bits whose carry carries again.
+            let mut octets = [0xff; 24];
+            octets[16..].copy_from_slice(&1_u64.to_ne_bytes());
+            assert_eq!(sum(&octets), u16::from_be(1));
             // RFC 1071 §3 example.
             let bytes = [0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7];
             assert_eq!(checksum(&[&bytes]), 0x220d);
