@@ -112,27 +112,11 @@ version that it pins; perf may need `PERF="sudo -n perf"`.
 A payload and the octets of the extension headers are an `Octets`, which
 borrows the datagram or owns a `Vec<u8>`, as a `Cow<[u8]>` does. A form
 that keeps up to 22 owned octets in the message itself, of the same 24
-octets, saves an allocation where a decoded message is made owned
-(`into_owned`), and its third case costs every read of the octets a
-branch. Ten rounds of `compare.sh` on core 3 of the machine above, on
-2026-12-19 with Rust 1.100.0, each form once a round, in turns:
-
-| Operation | `Vec` (ns) | Inline (ns) | Inline against `Vec` |
-|---|---|---|---|
-| Decode, no extension header | 3.5 | 11.9 | 3.4× slower |
-| Decode, PDU Session Container | 47.6 | 61.0 | 1.28× slower |
-| Decode, then read the QFI | 56.1 | 64.2 | about the same |
-| Decode, PDU Session Container, then `into_owned` | 160.1, 2 allocations | 151.1, 1 allocation | about the same |
-| Encode, PDU Session Container | 81.5 | 84.1 | about the same |
-| Endpoint to endpoint and back, loopback | 22,933 | 22,996 | about the same |
-
-The decode without an extension header depends on whether the compiler
-inlines the drop of the message into the loop, which changes with the
-code around it: its 3.4× is the most that the form costs, not what it
-costs everywhere. The decode with a PDU Session Container, the one of N3,
-is 1.28× slower inline on every G-PDU, and what the form saves, one
-allocation of a few octets, is paid only by a message that is kept. The
-crate keeps the `Vec`.
+octets, was tried in its place. It saves an allocation where a decoded
+message is made owned (`into_owned`), which was about as fast with either.
+Its third case costs every read of the octets a branch, and made the decode
+of a G-PDU with a PDU Session Container, as on N3, slower. The crate keeps
+the `Vec`.
 
 ## The fast path
 
