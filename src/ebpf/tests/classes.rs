@@ -605,50 +605,62 @@ fn decap_hands_a_tap_the_frame_of_its_tunnel() {
     });
 }
 
-// `decap` removes the headers later. `steer` still spreads it over the CPUs.
+// Linux gets every other frame unchanged.
 #[test]
 #[ignore = "needs root"]
-fn steer_leaves_a_tap_s_g_pdu_whole() {
+fn decap_takes_only_the_g_pdus_of_a_short_cut_tunnel() {
     crate::bounded(|| {
-        let (fast_path, port, _runtime) = tap_fast_path();
-        let all = FilterList::new().otherwise(To::Tunnel {
-            index: 0,
-            qfi: None,
-        });
-        fast_path.shortcut(port.index(), &shortcut(all)).unwrap();
-        // A test run receives on loopback (index 1), and the frame goes to address
-        // zero.
+        isolate();
+        let fast_path = FastPath::load().unwrap();
         let shortcuts = lock(&fast_path.inner.state).shortcuts.clone();
-        (lock(&shortcuts).decapsulate_to(1, [0; 6])).unwrap();
+        let write = |versions| {
+            let state = Resolved {
+                versions,
+                ..resolved(vec![carried(1, 1, 1500)])
+            };
+            lock(&shortcuts).write(9, state).unwrap();
+        };
         let fd = {
             let mut ebpf = lock(&fast_path.inner.programs);
-            let cpus = ebpf.map_mut("CPUS").unwrap();
-            let mut cpus: CpuMap<&mut MapData> = CpuMap::try_from(cpus).unwrap();
-            cpus.set(0, CPU_QUEUE, None, 0).unwrap();
-            let list = ebpf.map_mut("TARGETS").unwrap();
-            let mut list: Array<&mut MapData, u32> = Array::try_from(list).unwrap();
-            list.set(1, 0, 0).unwrap();
-            list.set(0, 1, 0).unwrap();
-            let steer = xdp(&mut ebpf, "steer").unwrap();
-            steer.fd().unwrap().as_fd().as_raw_fd()
+            let decap = program(&mut ebpf, "decap").unwrap();
+            decap.fd().unwrap().as_fd().as_raw_fd()
         };
-        let packet = ipv4(
-            [192, 0, 2, 1],
-            [10, 45, 0, 2],
-            17,
-            0,
-            0,
-            &transport(17, [53, 4000], 0),
-        );
-        let frame = [&MACS[0][..], &MACS[1], &[0x08, 0x00], &packet].concat();
-        let g_pdu = g_pdu_of(1, &frame);
-        const XDP_PASS: u32 = 2;
-        const XDP_REDIRECT: u32 = 4;
-        for (on, verdict) in [(false, XDP_PASS), (true, XDP_REDIRECT)] {
-            set_steering(&fast_path.inner, on).unwrap();
-            assert_eq!(test_run(fd, &g_pdu), (verdict, g_pdu.clone()));
-        }
-        assert_eq!(fast_path.stats().downlink_packets, 0);
+        let datagram = transport(17, [53, 4000], 0);
+        let packet = ipv4([192, 0, 2, 1], [10, 45, 0, 2], 17, 0, 0, &datagram);
+        let g_pdu = g_pdu_of(1, &packet);
+        let changed = |at: usize, octets: &[u8]| {
+            let mut frame = g_pdu.clone();
+            frame[at..at + octets.len()].copy_from_slice(octets);
+            frame
+        };
+        let left = |frame: &[u8]| {
+            let (verdict, out, _) = run(fd, frame, 0);
+            assert_eq!((verdict, out), (u32::MAX, frame.to_vec()));
+        };
+
+        write(Versions::ALL);
+        let (verdict, out, _) = run(fd, &g_pdu, 0);
+        assert_eq!((verdict, &out[14..]), (TC_ACT_REDIRECT, &packet[..]));
+        left(&g_pdu_of(2, &packet));
+        // To port 2153.
+        left(&changed(14 + 20 + 3, &[0x69]));
+        // More Fragments, with the checksum of the header that this makes.
+        let sum = u16::from_be_bytes([g_pdu[14 + 10], g_pdu[14 + 11]]);
+        let mut fragment = changed(14 + 6, &[0x20]);
+        fragment[14 + 10..14 + 12].copy_from_slice(&(sum - 0x2000).to_be_bytes());
+        left(&fragment);
+        // To another host.
+        left(&changed(0, &[2, 0, 0, 0, 0, 9]));
+        let mut tagged = g_pdu.clone();
+        tagged.splice(12..12, [0x81, 0x00, 0x00, 0x07]);
+        left(&tagged);
+        write(Versions::of(&Routing::UePolicy {
+            addresses: Addresses::ipv6(Ipv6::InterfaceIdentifier(1)),
+            table: 1,
+            priority: 1,
+        }));
+        left(&g_pdu);
+        assert_eq!(fast_path.stats().downlink_packets, 1);
     });
 }
 

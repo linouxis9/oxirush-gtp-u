@@ -45,7 +45,7 @@ const UPF: &str = "127.0.0.8:2152";
 
 /// Move this thread, and the processes it starts, to a new network
 /// namespace with loopback up, and to a mount namespace whose `/sys` shows
-/// it, as on a host: the fast path then steers its devices.
+/// it, as on a host: the fast path then spreads its downlink over the CPUs.
 fn isolate() {
     // SAFETY: unshare only changes this thread's namespaces.
     let status = unsafe { libc::unshare(libc::CLONE_NEWNET | libc::CLONE_NEWNS) };
@@ -93,7 +93,7 @@ fn stages() -> Vec<String> {
 }
 
 /// The CPUs that share what `interface` receives (RPS), as a bitmap.
-fn steering(interface: &str) -> u128 {
+fn rps_cpus(interface: &str) -> u128 {
     let path = format!("/sys/class/net/{interface}/queues/rx-0/rps_cpus");
     let mask = std::fs::read_to_string(path).unwrap();
     u128::from_str_radix(&mask.trim().replace(',', ""), 16).unwrap()
@@ -665,7 +665,7 @@ async fn the_downlink_spreads_for_a_user_other_than_root() {
     };
     let user = |make: &dyn Fn() -> TunPort| with_rights(&RIGHTS_OF_THE_FAST_PATH, make);
     one_upf_spreads(|| {
-        let default = steering("lo");
+        let default = rps_cpus("lo");
         drop(user(&|| tun("oxu8")));
         with_rights(&RIGHTS_OF_THE_FAST_PATH, || {
             let refused = std::fs::write("/sys/class/net/lo/queues/rx-0/rps_cpus", "1");
@@ -684,9 +684,9 @@ async fn the_downlink_spreads_for_a_user_other_than_root() {
             let stage = stages();
             assert_eq!(stage.len(), 2, "one stage: {stage:?}");
             for device in [&stage[1], "oxu1"] {
-                assert_eq!(steering(device), allowed_cpus(), "{device}");
+                assert_eq!(rps_cpus(device), allowed_cpus(), "{device}");
             }
-            assert_eq!(steering("lo"), default);
+            assert_eq!(rps_cpus("lo"), default);
             (fast_path, port)
         })
     })
@@ -699,7 +699,7 @@ async fn the_downlink_spreads_for_a_user_other_than_root() {
         std::thread::sleep(Duration::from_millis(1));
     }
     let port = user(&|| tun("oxu9"));
-    assert_eq!(steering("oxu9"), 1);
+    assert_eq!(rps_cpus("oxu9"), 1);
     drop(port);
 }
 
@@ -979,8 +979,8 @@ async fn a_tunnel_is_carried_in_the_kernel_once_its_tun_sent_through_userspace()
     let alias = std::fs::read_to_string(format!("/sys/class/net/{}/ifalias", stage[1])).unwrap();
     assert_eq!(alias.trim_end(), "oxirush-gtp-u fast path stage");
     // The CPUs of this process share what the stage's far end receives.
-    assert_ne!(steering(&stage[1]), 0);
-    assert_eq!(steering("oxs0000cafeb"), 0);
+    assert_ne!(rps_cpus(&stage[1]), 0);
+    assert_eq!(rps_cpus("oxs0000cafeb"), 0);
     let stage = stage[0].clone();
     let (gnb, mut received) = Endpoint::bind("127.0.0.1:2152".parse().unwrap())
         .await
@@ -992,7 +992,7 @@ async fn a_tunnel_is_carried_in_the_kernel_once_its_tun_sent_through_userspace()
     let downlink_teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
     let (_upf, _observed) = upf(remote.teid, downlink_teid, &gnb).await;
     let port = ue_tun(&fast_path, Addresses::ipv4(UE));
-    assert_ne!(steering(port.name()), 0);
+    assert_ne!(rps_cpus(port.name()), 0);
 
     // The N3 interface gets its program with a first short-cut.
     shortcut(&fast_path, &gnb, (1, 1), remote, Some(9), port.index()).unwrap();

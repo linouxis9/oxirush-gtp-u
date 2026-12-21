@@ -787,24 +787,21 @@ impl LinkEvents {
 pub(crate) struct Link {
     pub index: u32,
     pub mtu: u32,
-    pub address: Option<[u8; 6]>,
 }
 
 // `None` without an MTU.
 #[cfg(fast_path)]
 fn link_of(message: &LinkMessage) -> Option<Link> {
-    let (mut mtu, mut address) = (None, None);
-    for attribute in &message.attributes {
-        match attribute {
-            LinkAttribute::Mtu(value) => mtu = Some(*value),
-            LinkAttribute::Address(value) => address = <[u8; 6]>::try_from(&value[..]).ok(),
-            _ => {}
-        }
-    }
+    let mtu = message
+        .attributes
+        .iter()
+        .find_map(|attribute| match attribute {
+            LinkAttribute::Mtu(mtu) => Some(*mtu),
+            _ => None,
+        })?;
     Some(Link {
         index: message.header.index,
-        mtu: mtu?,
-        address,
+        mtu,
     })
 }
 
@@ -991,10 +988,10 @@ pub(crate) const CHAIN_ATTEMPTS: usize = 8;
 mod tests {
     use super::*;
 
-    // One of the three links has no MTU, and one has an Ethernet address.
+    // One of the three links has no MTU.
     #[cfg(fast_path)]
     #[test]
-    fn the_mtu_and_the_address_of_announced_links_are_read() {
+    fn the_mtu_of_announced_links_is_read() {
         let message = |payload: RouteNetlinkMessage| {
             let mut message = NetlinkMessage::new(NetlinkHeader::default(), payload.into());
             message.finalize();
@@ -1002,38 +999,25 @@ mod tests {
             message.serialize(&mut bytes);
             bytes
         };
-        let link = |index, mtu: Option<u32>, address: Option<Vec<u8>>| {
+        let link = |index, mtu: Option<u32>| {
             let mut link = LinkMessage::default();
             link.header.index = index;
             link.attributes
                 .push(LinkAttribute::IfName(format!("n3{index}")));
-            link.attributes.extend(address.map(LinkAttribute::Address));
             link.attributes.extend(mtu.map(LinkAttribute::Mtu));
             RouteNetlinkMessage::NewLink(link)
         };
         let mut address = AddressMessage::default();
         address.header.index = 7;
         let datagram = [
-            message(link(7, Some(1400), Some(vec![2, 0, 0, 0, 0, 7]))),
+            message(link(7, Some(1400))),
             message(RouteNetlinkMessage::NewAddress(address)),
-            message(link(9, None, Some(vec![2, 0, 0, 0, 0, 9]))),
-            message(link(1, Some(65536), Some(vec![0; 6]))),
-            message(link(4, Some(1280), None)),
+            message(link(9, None)),
+            message(link(1, Some(65536))),
         ]
         .concat();
-        let link = |index, mtu, address| Link {
-            index,
-            mtu,
-            address,
-        };
-        assert_eq!(
-            announced(&datagram),
-            [
-                link(7, 1400, Some([2, 0, 0, 0, 0, 7])),
-                link(1, 65536, Some([0; 6])),
-                link(4, 1280, None)
-            ]
-        );
+        let link = |index, mtu| Link { index, mtu };
+        assert_eq!(announced(&datagram), [link(7, 1400), link(1, 65536)]);
         assert_eq!(announced(&datagram[..3]), []);
     }
 

@@ -82,7 +82,7 @@ pub(super) fn make_tun<T>(make: impl FnOnce() -> T) -> T {
 
 // Whether `/sys` shows the network namespace of the device. After `unshare
 // --net` alone, it shows the former one.
-pub(crate) fn in_sysfs(name: &str, index: u32) -> bool {
+fn in_sysfs(name: &str, index: u32) -> bool {
     std::fs::read_to_string(format!("/sys/class/net/{name}/ifindex"))
         .is_ok_and(|shown| shown.trim().parse() == Ok(index))
 }

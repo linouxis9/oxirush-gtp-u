@@ -19,12 +19,11 @@ use aya_ebpf::bindings::{
 };
 use aya_ebpf::helpers::{
     bpf_redirect, bpf_redirect_neigh, bpf_set_hash, bpf_skb_change_head, bpf_skb_change_type,
-    bpf_skb_vlan_pop, bpf_xdp_adjust_head, bpf_xdp_adjust_meta,
+    bpf_skb_vlan_pop,
 };
-use aya_ebpf::bindings::xdp_action::{XDP_PASS, XDP_REDIRECT};
-use aya_ebpf::macros::{classifier, map, xdp};
-use aya_ebpf::maps::{Array, CpuMap, HashMap, PerCpuArray, ProgramArray};
-use aya_ebpf::programs::{TcContext, XdpContext};
+use aya_ebpf::macros::{classifier, map};
+use aya_ebpf::maps::{HashMap, PerCpuArray, ProgramArray};
+use aya_ebpf::programs::TcContext;
 
 #[path = "layout.rs"]
 mod layout;
@@ -36,6 +35,9 @@ use matcher::{
 };
 
 const ETH: usize = 14;
+// The headers that `decap` reads of every G-PDU, up to the first extension
+// header.
+const HEADERS: usize = ETH + IP + UDP + GTP_EXTENSION + 4;
 // The most that `decap` reads: up to the data offset of the TCP header of an
 // IPv6 packet, behind the longest GTP-U header that it takes.
 const LINEAR: usize = ETH + IP + UDP + 16 + IPV6 + 13;
@@ -130,27 +132,6 @@ struct FrameKeys {
 #[map]
 static STATS: PerCpuArray<u64> = PerCpuArray::with_max_entries(UPLINK_DISCARDS + 1, 0);
 
-// A queue for each CPU that `steer` can use. The loader sizes it to the CPUs of
-// the host.
-#[map]
-static CPUS: CpuMap = CpuMap::with_max_entries(1, 0);
-
-// The number of CPUs that `steer` uses, then the CPUs in ascending order, as in
-// an RPS mask. Sized by the loader.
-#[map]
-static TARGETS: Array<u32> = Array::with_max_entries(1, 0);
-
-// The Ethernet address of each interface with `steer`, by index, in the first
-// six octets. `steer` only decapsulates frames to this address. A promiscuous
-// interface also receives frames for other hosts, which `decap` leaves to
-// Linux.
-#[map]
-static N3_ADDRESSES: HashMap<u32, [u8; 8]> = HashMap::with_max_entries(64, 0);
-
-// 1 while `steer` spreads packets over CPUs. The loader decides.
-#[map]
-static STEERING: Array<u32> = Array::with_max_entries(1, 0);
-
 // The near end of a veth pair without checksum offload: sending through it
 // makes the kernel split the UE's large TCP segments and complete their
 // checksums.
@@ -165,12 +146,6 @@ static FAR: Global<u32> = Global::new(0);
 // The first octets of the source address of a packet that `decap` sends through
 // the stage. The TUN's index follows.
 const MERGED: [u8; 2] = [0x02, 0x00];
-
-// The XDP metadata of a packet that `steer` decapsulated: [`DECAPSULATED`], the
-// TUN's index and the flow hash, in host order. GRO only merges packets with
-// equal metadata, so it keeps TUNs apart.
-const META: usize = 12;
-const DECAPSULATED: u32 = 0x4f58_4755;
 
 #[inline(always)]
 fn state(number: u32) -> Option<&'static TunState> {
@@ -197,7 +172,7 @@ fn mix(hash: u32, octets: &[u8], at: usize) -> u32 {
 // Whether the TCP segment at `offset` has a payload. `length` includes its
 // header. GRO cannot merge a pure ACK, so the stage would only delay it.
 #[inline(always)]
-fn has_payload(ctx: &impl Linear, offset: usize, length: u32) -> bool {
+fn has_payload(ctx: &TcContext, offset: usize, length: u32) -> bool {
     at::<13>(ctx, offset).is_some_and(|tcp| length > u32::from(tcp[12] >> 4) * 4)
 }
 
@@ -207,37 +182,9 @@ fn has_ports(protocol: u8) -> bool {
     matches!(protocol, IPPROTO_TCP | IPPROTO_UDP | IPPROTO_SCTP)
 }
 
-// Direct reads of the linear part of a packet.
-trait Linear {
-    fn data(&self) -> usize;
-    fn data_end(&self) -> usize;
-}
-
-impl Linear for TcContext {
-    #[inline(always)]
-    fn data(&self) -> usize {
-        TcContext::data(self)
-    }
-    #[inline(always)]
-    fn data_end(&self) -> usize {
-        TcContext::data_end(self)
-    }
-}
-
-impl Linear for XdpContext {
-    #[inline(always)]
-    fn data(&self) -> usize {
-        XdpContext::data(self)
-    }
-    #[inline(always)]
-    fn data_end(&self) -> usize {
-        XdpContext::data_end(self)
-    }
-}
-
 // `None` if the linear part ends before `N` octets.
 #[inline(always)]
-fn at<const N: usize>(ctx: &impl Linear, offset: usize) -> Option<&[u8; N]> {
+fn at<const N: usize>(ctx: &TcContext, offset: usize) -> Option<&[u8; N]> {
     let start = ctx.data() + offset;
     if start + N > ctx.data_end() {
         return None;
@@ -581,18 +528,6 @@ fn send(ctx: &TcContext, state: &TunState, target: Target, mark: u32, frames: bo
 pub fn decap(ctx: TcContext) -> i32 {
     let skb = ctx.skb.skb;
     let pass = NEXT;
-    // Decapsulated by `steer`. SAFETY: the context is this program's packet.
-    let meta = unsafe { (*skb).data_meta } as usize;
-    if meta + META <= ctx.data() {
-        // SAFETY: within the packet's metadata, as the verifier checks by the
-        // comparison above.
-        let [mark, tun, hash] = unsafe { *(meta as *const [u32; 3]) };
-        if mark == DECAPSULATED {
-            // SAFETY: a helper.
-            unsafe { bpf_set_hash(skb, hash) };
-            return receive(&ctx, tun);
-        }
-    }
     // SAFETY: the context is this program's packet.
     let (protocol, segments, kind, vlan) =
         unsafe { ((*skb).protocol, (*skb).gso_segs, (*skb).pkt_type, (*skb).vlan_present) };
@@ -610,10 +545,13 @@ pub fn decap(ctx: TcContext) -> i32 {
     if ctx.data() + want as usize > ctx.data_end() && ctx.pull_data(want).is_err() {
         return pass;
     }
-    let Some((gtp, tun, number)) = short_cut(&ctx, ETH) else {
+    let Some(headers) = at::<HEADERS>(&ctx, 0) else {
         return pass;
     };
-    let Some((total, outer)) = outer_rules(&ctx, ctx.len()) else {
+    let Some((gtp, tun, number)) = short_cut(headers) else {
+        return pass;
+    };
+    let Some((total, outer)) = outer_rules(headers, ctx.len()) else {
         return pass;
     };
     if tun & FRAMES != 0 {
@@ -758,8 +696,7 @@ pub fn deliver(ctx: TcContext) -> i32 {
 // length). The UDP checksum is not checked, because a TCX program cannot know
 // if Linux did, and one from this host may still be incomplete.
 #[inline(always)]
-fn outer_rules(ctx: &impl Linear, length: u32) -> Option<(u32, u8)> {
-    let h = at::<{ ETH + IP + UDP + 8 }>(ctx, 0)?;
+fn outer_rules(h: &[u8; HEADERS], length: u32) -> Option<(u32, u8)> {
     let (ip, udp, g) = (ETH, ETH + IP, ETH + IP + UDP);
     let datagram = u32::from(h[udp + 4]) << 8 | u32::from(h[udp + 5]);
     let message = u32::from(h[g + GTP_LENGTH]) << 8 | u32::from(h[g + GTP_LENGTH + 1]);
@@ -797,7 +734,7 @@ fn outer_rules(ctx: &impl Linear, length: u32) -> Option<(u32, u8)> {
 //   an IP version that the TUN does not carry. Userspace drops and counts them.
 #[inline(always)]
 fn inner_rules(
-    ctx: &impl Linear,
+    ctx: &TcContext,
     offset: usize,
     outer: u8,
     number: u32,
@@ -876,19 +813,17 @@ fn inner_rules(
     }
 }
 
-// The G-PDU whose IPv4 header is at `ip`: the length of its GTP-U header, and
-// its key in `DOWNLINKS`.
+// The length of the GTP-U header of a G-PDU, and its key in `DOWNLINKS`.
 //
 // It must have an IPv4 header without options, no fragmentation, the GTP-U
 // port, and either no extension header or one PDU Session Container of one
 // word. [`outer_rules`] checks the lengths and the checksum.
 #[inline(always)]
-fn g_pdu(ctx: &impl Linear, ip: usize) -> Option<(usize, DownlinkKey)> {
-    let h = at::<{ IP + UDP + GTP_EXTENSION + 4 }>(ctx, ip)?;
-    let (udp, g) = (IP, IP + UDP);
-    let fragment = (u16::from(h[6]) << 8 | u16::from(h[7])) & 0x3fff;
+fn g_pdu(h: &[u8; HEADERS]) -> Option<(usize, DownlinkKey)> {
+    let (ip, udp, g) = (ETH, ETH + IP, ETH + IP + UDP);
+    let fragment = (u16::from(h[ip + 6]) << 8 | u16::from(h[ip + 7])) & 0x3fff;
     let port = u16::from(h[udp + 2]) << 8 | u16::from(h[udp + 3]);
-    if h[0] != 0x45 || h[9] != IPPROTO_UDP || fragment != 0 || port != GTPU_PORT {
+    if h[ip] != 0x45 || h[ip + 9] != IPPROTO_UDP || fragment != 0 || port != GTPU_PORT {
         return None;
     }
     let flags = h[g + GTP_FLAGS];
@@ -906,7 +841,7 @@ fn g_pdu(ctx: &impl Linear, ip: usize) -> Option<(usize, DownlinkKey)> {
         return None;
     };
     let key = DownlinkKey {
-        local: [h[16], h[17], h[18], h[19]],
+        local: [h[ip + 16], h[ip + 17], h[ip + 18], h[ip + 19]],
         teid: [
             h[g + GTP_TEID],
             h[g + GTP_TEID + 1],
@@ -920,8 +855,8 @@ fn g_pdu(ctx: &impl Linear, ip: usize) -> Option<(usize, DownlinkKey)> {
 // As [`g_pdu`], for a tunnel with a shortcut. Returns the length of the GTP-U
 // header, the TUN, and its state number.
 #[inline(always)]
-fn short_cut(ctx: &impl Linear, ip: usize) -> Option<(usize, u32, u32)> {
-    let (gtp, key) = g_pdu(ctx, ip)?;
+fn short_cut(headers: &[u8; HEADERS]) -> Option<(usize, u32, u32)> {
+    let (gtp, key) = g_pdu(headers)?;
     // SAFETY: a map value, valid for this run of the program.
     let number = unsafe { *DOWNLINKS.get_ptr(&key)? };
     let state = state(number)?;
@@ -1220,7 +1155,7 @@ fn transport(ctx: &TcContext, offset: usize, key: &mut Key) -> bool {
 // TCP, UDP and SCTP. Without ports for all fragments, so that they share a CPU.
 // Never 0, which RPS takes for no hash.
 #[inline(always)]
-fn flow_hash(ctx: &impl Linear, inner: usize) -> Option<u32> {
+fn flow_hash(ctx: &TcContext, inner: usize) -> Option<u32> {
     let first = at::<1>(ctx, inner)?;
     let hash = if first[0] >> 4 == 4 {
         let h = at::<IP>(ctx, inner)?;
@@ -1255,7 +1190,7 @@ fn flow_hash(ctx: &impl Linear, inner: usize) -> Option<u32> {
 // The flow hash of a frame: that of its IP packet, or of its Ethernet
 // addresses. Never 0.
 #[inline(always)]
-fn frame_hash(ctx: &impl Linear, frame: usize) -> Option<u32> {
+fn frame_hash(ctx: &TcContext, frame: usize) -> Option<u32> {
     let header = at::<ETH>(ctx, frame)?;
     let ethertype = u16::from_be_bytes([header[12], header[13]]);
     if (ethertype == ETH_P_IP || ethertype == ETH_P_IPV6)
@@ -1265,279 +1200,6 @@ fn frame_hash(ctx: &impl Linear, frame: usize) -> Option<u32> {
     }
     let hash = mix(mix(mix(0, header, 0), header, 4), header, 8);
     Some((hash ^ hash >> 16) | 1)
-}
-
-// XDP on the network interface. Removes the IPv4, UDP and GTP-U headers of the
-// G-PDUs of tunnels with a shortcut, by the rules of `decap`, and names the TUN
-// in the metadata. `decap` then gives the packet to the TUN.
-//
-// While `STEERING` is on, a cpumap sends each packet to a CPU of `TARGETS` by
-// its flow. A network card puts all G-PDUs of a peer on one queue, because they
-// share their addresses and ports.
-//
-// A G-PDU keeps its headers, for `decap`, if it carries a frame, or if it stays
-// on its CPU and `inner_checksum_holds` is false. A G-PDU whose headers are not
-// in the first buffer passes.
-#[xdp(frags)]
-pub fn steer(ctx: XdpContext) -> u32 {
-    let Some(found) = find(&ctx) else {
-        return XDP_PASS;
-    };
-    let verdict = steered(found.hash);
-    // Without a cpumap, the driver's verdict on the outer UDP checksum stays
-    // with the packet.
-    if found.size != 0
-        && (verdict == XDP_REDIRECT || inner_checksum_holds(&ctx, found.size, found.ipv4))
-    {
-        decapsulate(&ctx, &found);
-    }
-    verdict
-}
-
-// A frame of a tunnel with a shortcut.
-#[derive(Clone, Copy)]
-struct Found {
-    hash: u32,
-    tun: u32,
-    // The length of the outer headers to remove. 0 for a TAP's frame.
-    size: usize,
-    ipv4: bool,
-    // If the ECN field changes: the first two octets of the inner header, and
-    // the new second octet.
-    marked: Option<([u8; 2], u8)>,
-}
-
-// Finds a G-PDU that `decap` would deliver, in an untagged frame to this
-// interface's own address.
-#[inline(always)]
-fn find(ctx: &XdpContext) -> Option<Found> {
-    let ethernet = at::<ETH>(ctx, 0)?;
-    if ethernet[12..14] != ETH_P_IP.to_be_bytes() {
-        return None;
-    }
-    let address = N3_ADDRESSES.get_ptr(&(ctx.ingress_ifindex() as u32))?;
-    // SAFETY: a map value, valid for this run of the program.
-    let address = unsafe { &*address };
-    if ethernet[..6] != address[..6] {
-        return None;
-    }
-    let (gtp, tun, number) = short_cut(ctx, ETH)?;
-    let length = (ctx.data_end() - ctx.data()) as u32;
-    let (_, outer) = outer_rules(ctx, length)?;
-    let size = IP + UDP + gtp;
-    if tun & FRAMES != 0 {
-        let hash = frame_hash(ctx, ETH + size)?;
-        return Some(Found {
-            hash,
-            tun,
-            size: 0,
-            ipv4: false,
-            marked: None,
-        });
-    }
-    let (ipv4, _, marked) = inner_rules(ctx, ETH + size, outer, number)?;
-    let hash = flow_hash(ctx, ETH + size)?;
-    Some(Found {
-        hash,
-        tun,
-        size,
-        ipv4,
-        marked,
-    })
-}
-
-// Redirects to the CPU that RPS would pick for `hash` among `TARGETS`
-// (reciprocal_scale) while `STEERING` is on. Otherwise `XDP_PASS`.
-#[inline(always)]
-fn steered(hash: u32) -> u32 {
-    if STEERING.get(0) != Some(&1) {
-        return XDP_PASS;
-    }
-    let Some(&count) = TARGETS.get(0) else {
-        return XDP_PASS;
-    };
-    let index = (u64::from(hash) * u64::from(count) >> 32) as u32;
-    match TARGETS.get(1 + index) {
-        Some(&cpu) if count > 0 => CPUS.redirect(cpu, u64::from(XDP_PASS)).unwrap_or(XDP_PASS),
-        _ => XDP_PASS,
-    }
-}
-
-// Whether the outer headers can go before Linux makes the sk_buff on this CPU.
-//
-// After XDP, many drivers mark the packet CHECKSUM_UNNECESSARY because the card
-// checked the outer UDP checksum: ixgbe, i40e, bnxt, mlx5, ice except on E830,
-// and virtio_net if the host says so. Without the outer headers, Linux takes
-// this for the inner checksum. So the inner checksum must be known to hold
-// here. That is the case for a whole TCP segment or UDP datagram that fills the
-// G-PDU exactly, without IPv4 options, and with a UDP length that fits, if one
-// of these is true:
-//
-// - It is an IPv4 UDP datagram without a checksum.
-// - The G-PDU has a UDP checksum, and the inner checksum holds whenever the
-//   outer one does. The headers alone show this: the sum of the inner segment
-//   is the negative of the sum of the pseudo-header and the headers before it
-//   (RFC 1071). If the card did not check the outer checksum, Linux checks the
-//   inner one.
-//
-// XDP cannot see the verdict of two drivers:
-//
-// - ice on E830 gives CHECKSUM_COMPLETE for the whole frame. Linux finds it
-//   wrong, logs "hw csum failure" once, and checks the inner checksum itself.
-//   One wrong checksum in 65,535 passes.
-// - mlx5 and bnxt can set `csum_level` 1. Then the checksum of a UDP tunnel
-//   inside the inner packet is not checked.
-#[inline(always)]
-fn inner_checksum_holds(ctx: &XdpContext, size: usize, ipv4: bool) -> bool {
-    let Some(outer) = at::<{ IP + UDP }>(ctx, ETH) else {
-        return false;
-    };
-    let offset = ETH + size;
-    // Inner header length, protocol, total length, and the sums of the
-    // pseudo-header's addresses and of the header.
-    let (header, protocol, total, mut pseudo, inner) = if ipv4 {
-        let Some(inner) = at::<IP>(ctx, offset) else {
-            return false;
-        };
-        let fragment = (u16::from(inner[6]) << 8 | u16::from(inner[7])) & 0x3fff;
-        if inner[0] != 0x45 || fragment != 0 {
-            return false;
-        }
-        let total = u32::from(inner[2]) << 8 | u32::from(inner[3]);
-        (IP, inner[9], total, words(inner, 12, IP), words(inner, 0, IP))
-    } else {
-        let Some(inner) = at::<IPV6>(ctx, offset) else {
-            return false;
-        };
-        let payload = u32::from(inner[4]) << 8 | u32::from(inner[5]);
-        let total = IPV6 as u32 + payload;
-        (IPV6, inner[6], total, words(inner, 8, IPV6), words(inner, 0, IPV6))
-    };
-    let datagram = u32::from(outer[IP + 4]) << 8 | u32::from(outer[IP + 5]);
-    if (protocol != IPPROTO_TCP && protocol != IPPROTO_UDP)
-        || total < header as u32
-        || datagram != (size - IP) as u32 + total
-    {
-        return false;
-    }
-    if protocol == IPPROTO_UDP {
-        let Some(udp) = at::<UDP>(ctx, offset + header) else {
-            return false;
-        };
-        // Linux trims a datagram to its UDP length, and checks that length
-        // (`__udp4_lib_rcv`, `udp6_csum_init`).
-        let length = u32::from(udp[4]) << 8 | u32::from(udp[5]);
-        if length != total - header as u32 {
-            return false;
-        }
-        if ipv4 && udp[6] == 0 && udp[7] == 0 {
-            return true;
-        }
-    }
-    if outer[IP + 6] == 0 && outer[IP + 7] == 0 {
-        return false;
-    }
-    // The GTP-U header, of 8, 12 or 16 octets (`g_pdu`).
-    let gtp = match size - IP - UDP {
-        8 => at::<8>(ctx, ETH + IP + UDP).map(|h| words(h, 0, 8)),
-        12 => at::<12>(ctx, ETH + IP + UDP).map(|h| words(h, 0, 12)),
-        16 => at::<16>(ctx, ETH + IP + UDP).map(|h| words(h, 0, 16)),
-        _ => None,
-    };
-    let Some(gtp) = gtp else {
-        return false;
-    };
-    pseudo += u32::from(protocol) + total - header as u32;
-    let sum = words(outer, 12, IP) + u32::from(IPPROTO_UDP) + datagram
-        + words(outer, IP, IP + UDP)
-        + gtp
-        + inner;
-    fold(sum) % 0xffff == fold(pseudo) % 0xffff
-}
-
-// The sum of the 16-bit words from `from` to `to`.
-#[inline(always)]
-fn words<const N: usize>(octets: &[u8; N], from: usize, to: usize) -> u32 {
-    let mut sum = 0;
-    let mut at = from;
-    while at + 1 < to && at + 1 < N {
-        sum += u32::from(octets[at]) << 8 | u32::from(octets[at + 1]);
-        at += 2;
-    }
-    sum
-}
-
-// Adds the carries back, to 16 bits (RFC 1071).
-#[inline(always)]
-fn fold(sum: u32) -> u32 {
-    let sum = (sum & 0xffff) + (sum >> 16);
-    (sum & 0xffff) + (sum >> 16)
-}
-
-// Removes the outer headers. Writes an Ethernet header with an all-zero
-// destination, so that Linux drops the packet if `decap` does not take it, and
-// the metadata. Some drivers have no room for metadata (ENA, gve, netvsc,
-// vmxnet3). Their G-PDUs stay whole, for `decap`.
-#[inline(always)]
-fn decapsulate(ctx: &XdpContext, found: &Found) {
-    let Found {
-        hash,
-        tun,
-        size,
-        ipv4,
-        marked,
-    } = *found;
-    // SAFETY: a helper on this program's frame.
-    if unsafe { bpf_xdp_adjust_meta(ctx.ctx, -(META as i32)) } != 0 {
-        return;
-    }
-    let meta = ctx.metadata();
-    if meta + META > ctx.data() {
-        // SAFETY: a helper on this program's frame, which takes back the
-        // metadata that it gave.
-        unsafe { bpf_xdp_adjust_meta(ctx.ctx, META as i32) };
-        return;
-    }
-    // SAFETY: within the frame's metadata, as the verifier checks above.
-    unsafe { *(meta as *mut [u32; 3]) = [DECAPSULATED, tun, hash] };
-    // SAFETY: a helper on this program's frame, which moves the metadata
-    // with its start.
-    if unsafe { bpf_xdp_adjust_head(ctx.ctx, size as i32) } != 0 {
-        // SAFETY: as above.
-        unsafe { bpf_xdp_adjust_meta(ctx.ctx, META as i32) };
-        return;
-    }
-    let start = ctx.data();
-    // Never true, because `inner_rules` read the header. The verifier needs the
-    // check.
-    if start + ETH + IP > ctx.data_end() {
-        return;
-    }
-    let [a, b, c, d] = tun.to_be_bytes();
-    let [e, f] = if ipv4 {
-        ETH_P_IP.to_be_bytes()
-    } else {
-        ETH_P_IPV6.to_be_bytes()
-    };
-    let header = [0, 0, 0, 0, 0, 0, MERGED[0], MERGED[1], a, b, c, d, e, f];
-    // SAFETY: within the frame, as the verifier checks above.
-    unsafe { *(start as *mut [u8; ETH]) = header };
-    if let Some(([first, second], changed)) = marked {
-        // SAFETY: as above.
-        let inner = unsafe { &mut *((start + ETH) as *mut [u8; IP]) };
-        inner[1] = changed;
-        if ipv4 {
-            // The header's checksum, as RFC 1624 updates it for one word.
-            let old = u32::from(u16::from_be_bytes([first, second]));
-            let new = u32::from(u16::from_be_bytes([first, inner[1]]));
-            let checksum = u32::from(u16::from_be_bytes([inner[10], inner[11]]));
-            let mut sum = (!checksum & 0xffff) + (!old & 0xffff) + new;
-            sum = (sum & 0xffff) + (sum >> 16);
-            sum = (sum & 0xffff) + (sum >> 16);
-            [inner[10], inner[11]] = (!(sum as u16)).to_be_bytes();
-        }
-    }
-    count(DOWNLINK_PACKETS);
 }
 
 #[panic_handler]

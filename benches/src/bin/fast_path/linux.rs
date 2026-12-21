@@ -42,7 +42,6 @@
 //! | `--udp-segment N` | N datagrams per system call of the UE (`UDP_SEGMENT`) |
 //! | `--tcp`, `--streams N` | N TCP streams through the first TUN |
 //! | `--setup-only` | Only the setup and the removal of the TUNs |
-//! | `--no-steer` | The fast path without `steer` |
 //! | `--relay PATH` | The program of `compare/relay`, for `go-gtp` |
 //!
 //! How to search:
@@ -52,9 +51,7 @@
 //! | `--trial S`, `--iterations N` | The seconds of a trial, and the steps of the search |
 //! | `--loss F` | The share of packets that may be lost |
 //! | `--search-high PPS` | A higher start of the search, for a path that carries less under overload |
-//! | `--trial-warmup S` | With two hosts: seconds at the rate before each trial, until `steer` is stable |
-//! | `--cpu-rate PPS,PPS`, `--cpu-trial S`, `--cpu-rate-warmup S` | One more trial at each rate, to compare the CPU time of the backends |
-//! | `--hold-rate PPS`, `--hold-seconds S` | Holds a rate, to see whether `steer` stays on |
+//! | `--cpu-rate PPS,PPS`, `--cpu-trial S` | One more trial at each rate, to compare the CPU time of the backends |
 //! | `--rtt-samples N`, `--rtt-rate PPS` | The round trips. 0 samples for none |
 //!
 //! The CPUs of each role. The defaults are CPUs 2 to 17:
@@ -98,7 +95,6 @@
 //! - `round_trip`: the median, the 99th and 99.9th percentiles and the maximum.
 //!   Both ends poll, so that no wake-up of a thread is measured.
 //! - `tcp`: the goodput, the retransmissions and the busy share of each CPU.
-//! - `hold`: the loss at the held rate, and what `steer` did.
 //!
 //! The CPU time comes from `/proc/stat`, without the time of the generators in
 //! user mode. Linux does not count all the time of a CPU that is often idle, so
@@ -228,19 +224,6 @@ struct Args {
     /// A rate at which a trial also measures the CPU time, the same for
     /// every variant.
     cpu_rate: Vec<f64>,
-    /// The seconds at `cpu_rate` before its trial, for a fast path that
-    /// changes what it does by the load.
-    cpu_rate_warmup: f64,
-    /// A rate held for `hold_seconds` after the search, through which the
-    /// steering of the downlink may turn on and off.
-    hold_rate: Option<f64>,
-    hold_seconds: f64,
-    /// Load the fast path without `steer`.
-    no_steer: bool,
-    /// The seconds at the rate of each trial of two hosts before it is
-    /// measured: a steady load, for a fast path that changes what it does
-    /// by the load.
-    trial_warmup: f64,
     /// The least upper bound of the search.
     search_high: f64,
     loss: f64,
@@ -252,7 +235,7 @@ struct Args {
     /// downlink, the round trips.
     app_cpus: Vec<usize>,
     /// The path: the runtime of the endpoint, and what the fast path
-    /// steers its devices' work to.
+    /// spreads its devices' work over.
     path_cpus: Vec<usize>,
     /// What `n3` receives, as a network card's queue would have it, spread
     /// by RPS over these CPUs.
@@ -352,11 +335,6 @@ fn parse() -> Args {
         trial: 1.0,
         cpu_trial: 3.0,
         cpu_rate: Vec::new(),
-        cpu_rate_warmup: 0.0,
-        hold_rate: None,
-        hold_seconds: 60.0,
-        no_steer: false,
-        trial_warmup: 0.0,
         search_high: 0.0,
         loss: 0.001,
         iterations: 8,
@@ -428,11 +406,6 @@ fn parse() -> Args {
                     .map(|rate| rate.parse().unwrap())
                     .collect();
             }
-            "--cpu-rate-warmup" => args.cpu_rate_warmup = value().parse().unwrap(),
-            "--hold-rate" => args.hold_rate = Some(value().parse().unwrap()),
-            "--hold-seconds" => args.hold_seconds = value().parse().unwrap(),
-            "--no-steer" => args.no_steer = true,
-            "--trial-warmup" => args.trial_warmup = value().parse().unwrap(),
             "--search-high" => args.search_high = value().parse().unwrap(),
             "--loss" => args.loss = value().parse().unwrap(),
             "--iterations" => args.iterations = value().parse().unwrap(),
@@ -527,8 +500,8 @@ fn usage(error: &str) -> ! {
          \x20 [--rtt-samples N] [--rtt-rate PPS] [--dump DIR] [--app-cpus L] [--path-cpus L]\n\
          \x20 [--n3-cpus L] [--far-gen-cpus L] [--far-cpu C] [--reflect-cpu C]\n\
          \x20 [--n3-net A.B.C] [--n3 DEVICE --far HOST --far-n3 DEVICE [--known-hosts FILE]]\n\
-         \x20 [--trial-warmup S] [--search-high PPS] [--cpu-rate PPS,PPS [--cpu-rate-warmup S]]\n\
-         \x20 [--hold-rate PPS [--hold-seconds S]] [--no-steer] [--setup-only] [--udp-segment N]\n\
+         \x20 [--search-high PPS] [--cpu-rate PPS,PPS]\n\
+         \x20 [--setup-only] [--udp-segment N]\n\
          \x20 [--filters N] [--tap]"
     );
     std::process::exit(2);
@@ -696,12 +669,11 @@ fn runtime(args: &Args) -> tokio::runtime::Runtime {
 fn two_hosts(args: &Args, host: Far, started: SystemTime) {
     pin(&args.path_cpus);
     // N3's receive interrupts on N3's CPUs, which the near side's CPU time
-    // counts: `decap` runs there unless the downlink is steered.
+    // counts: `decap` runs there.
     let name = args.n3_name().to_owned();
     let irqs = host.run(move || receive_irqs(&name));
     let pinned = IrqPins::new(&irqs, &args.n3_cpus, "near");
     let n3 = Device::take(host, args.n3_name(), gnb_address(), None);
-    features(args, "before");
     let runtime = runtime(args);
     let gnb = runtime.block_on(Gnb::create(args));
     if args.backend == Backend::Ebpf {
@@ -709,7 +681,6 @@ fn two_hosts(args: &Args, host: Far, started: SystemTime) {
     }
     // The programs on N3 are attached on a thread of their own.
     std::thread::sleep(Duration::from_millis(500));
-    features(args, "after");
     let mut far = FarHost::start(&n3.host, args, &gnb.teids[..args.tuns]);
     if args.tcp {
         println!("{}", remote_stream(args, &gnb, &mut far));
@@ -729,27 +700,11 @@ fn two_hosts(args: &Args, host: Far, started: SystemTime) {
         }
         sink.stop();
     }
-    // Once the downlink ran: a steering program on N3 is attached by then.
-    features(args, "end");
     println!("{}", far.stop());
     drop(gnb);
     drop(runtime);
     drop(n3);
     drop(pinned);
-}
-
-/// Write `ethtool -k` of N3 to `ethtool-k-WHEN.txt` in the directory of
-/// `--dump`: a native XDP program turns some of a card's offloads off.
-fn features(args: &Args, when: &str) {
-    let Some(directory) = &args.dump else {
-        return;
-    };
-    let shown = std::process::Command::new("ethtool")
-        .args(["-k", args.n3_name()])
-        .output();
-    if let Ok(shown) = shown {
-        let _ = std::fs::write(format!("{directory}/ethtool-k-{when}.txt"), shown.stdout);
-    }
 }
 
 /// The far side of two hosts, which the near side starts: N3's device of
@@ -1432,11 +1387,7 @@ impl Gnb {
         let (endpoint, _received) = Endpoint::bind(SocketAddr::V4(local)).await.unwrap();
         // Its receiver is dropped: the endpoint then drops what it would
         // have given it.
-        let fast_path = (args.backend == Backend::Ebpf).then(|| {
-            let mut options = oxirush_gtp_u::ebpf::Options::default();
-            options.steer_downlink = !args.no_steer;
-            FastPath::load_with(options).unwrap()
-        });
+        let fast_path = (args.backend == Backend::Ebpf).then(|| FastPath::load().unwrap());
         let (mut teids, mut names) = (Vec::new(), Vec::new());
         let (mut tun_setup, mut fast_setup) = (Duration::ZERO, Duration::ZERO);
         // The addresses and routes of the TAPs, given after the loop.
@@ -2442,9 +2393,6 @@ impl Meter<'_> {
         }
         let fixed: Vec<String> = (args.cpu_rate.iter())
             .map(|&rate| {
-                if args.cpu_rate_warmup > 0.0 {
-                    run(Some(rate), args.cpu_rate_warmup);
-                }
                 let fixed = run(Some(rate), args.cpu_trial);
                 let received: Vec<String> = (fixed.cpus.iter())
                     .filter(|(_, _, received, _)| *received > 0)
@@ -2464,26 +2412,6 @@ impl Meter<'_> {
             .collect();
         if !fixed.is_empty() {
             let _ = write!(line, ",\"cpu_at_rates\":[{}]", fixed.join(","));
-        }
-        if let Some(rate) = args.hold_rate {
-            let steering = || {
-                self.gnb.fast_path.as_ref().map_or((0, 0), |fast_path| {
-                    let stats = fast_path.stats();
-                    (stats.steering_turns, stats.steered_seconds)
-                })
-            };
-            let before = steering();
-            let held = run(Some(rate), args.hold_seconds);
-            let after = steering();
-            let _ = write!(
-                line,
-                ",\"hold\":{{\"rate\":{rate:.0},\"seconds\":{:.1},\"pps\":{:.0},\"loss\":{:.6},\"turns\":{},\"steered_seconds\":{}}}",
-                held.seconds,
-                held.delivered_rate(),
-                held.loss(),
-                after.0 - before.0,
-                after.1 - before.1
-            );
         }
         let trials: Vec<String> = trials.iter().map(Trial::json).collect();
         let _ = write!(line, ",\"trials\":[{}]}}", trials.join(","));
@@ -3428,9 +3356,6 @@ fn remote_downlink(args: &Args, gnb: &Gnb, far: &FarHost, sink: &Sink, size: usi
         far: None,
     };
     let run = |rate: Option<f64>, seconds: f64| {
-        if args.trial_warmup > 0.0 {
-            FarHost::generate(&far.io, size, rate, args.trial_warmup);
-        }
         meter.trial(
             Direction::Downlink,
             rate,
