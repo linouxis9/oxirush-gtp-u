@@ -23,13 +23,19 @@
 //!   interface, which sends it back, without PDU Session Container as go-gtp
 //!   has none.
 //!
-//! Two cases are of this crate alone:
+//! The packet inside is an IPv4 one that is not ECN-capable.
+//!
+//! Three cases are of this crate alone:
 //!
 //! - `encode-container-in-place`: the header of the uplink G-PDU written in
 //!   front of its payload, where the payload lies, from a message built once
 //!   for the tunnel: the payload is not copied;
 //! - `decode-qfi`: a G-PDU with its PDU Session Container decoded and its
-//!   QFI read: go-gtp keeps the container as octets.
+//!   QFI read: go-gtp keeps the container as octets;
+//! - `round-trip-ect1`: `round-trip` with a packet that is marked ECT(1), as
+//!   one of L4S is. The endpoint that sends it gives the mark to the outer
+//!   header, and the one that receives it gives it back to the packet
+//!   (RFC 6040), which go-gtp does not do.
 //!
 //! It prints `case iterations ns/op allocations/op octets/op max-rss-KiB`.
 
@@ -95,10 +101,9 @@ fn main() {
     let mut room = vec![0_u8; OCTETS_OF_PAYLOAD + 2 * LINE];
     let at = room.as_ptr().align_offset(LINE) + LINE;
     let payload = &mut room[at..at + OCTETS_OF_PAYLOAD];
-    // An IPv4 packet that is not ECN-capable, as most are: an endpoint gives
-    // the ECN field of another to the outer header, and takes it from there.
+    // An IPv4 packet that is not ECN-capable, as most are, or is ECT(1).
     payload.fill(0x45);
-    payload[1] = 0;
+    payload[1] = u8::from(case == "round-trip-ect1");
     let payload = &*payload;
     let plain = Packet::g_pdu(TEID, payload);
     let container = Packet::uplink(TEID, QFI, payload);
@@ -122,7 +127,7 @@ fn main() {
         "decode-plain" => decode(&plain_octets, iterations, &mut sum),
         "decode-container" => decode(&container_octets, iterations, &mut sum),
         "decode-qfi" => decode_qfi(&container_octets, iterations, &mut sum),
-        "round-trip" => round_trip(iterations, payload),
+        "round-trip" | "round-trip-ect1" => round_trip(iterations, payload),
         _ => panic!("no case {case}"),
     };
     let per = |total: u64| total as f64 / iterations as f64;

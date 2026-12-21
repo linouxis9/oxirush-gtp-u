@@ -39,14 +39,14 @@ counted() { # program case iterations
 	done | awk -v n="$3" 'NR == 1 { c = $1; i = $2 } NR == 2 { printf "%.0f %.0f", ($1 - c) / n, ($2 - i) / n }'
 }
 
-cases="encode-plain encode-plain-aligned encode-container encode-container-aligned encode-container-in-place decode-plain decode-container decode-qfi round-trip"
-alone="encode-container-in-place decode-qfi"
+cases="encode-plain encode-plain-aligned encode-container encode-container-aligned encode-container-in-place decode-plain decode-container decode-qfi round-trip round-trip-ect1"
+alone="encode-container-in-place decode-qfi round-trip-ect1"
 rows=$scratch/rows
 echo "load before: $(cut -d' ' -f1-3 /proc/loadavg); core $core, $rounds rounds"
 round=0
 while [ "$round" -lt "$rounds" ]; do
 	for case in $cases; do
-		case $case in round-trip) n=20000 ;; *) n=5000000 ;; esac
+		case $case in round-trip*) n=20000 ;; *) n=5000000 ;; esac
 		for side in ours theirs; do
 			[ "$side" = theirs ] && case " $alone " in *" $case "*) continue ;; esac
 			eval program=\$$side
