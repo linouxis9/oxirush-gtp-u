@@ -105,8 +105,10 @@ enum Kind {
 /// | `Other Options` | A list of `{"type": N, "octets": HEX}`, if there are any |
 /// | `Code`, `octets` | An unknown message only. `Code` is written if it is not 0 |
 ///
-/// When a tree is read, prefixes and their lengths are required too. Any other
-/// missing member is zero, false, `Medium` or empty.
+/// When a tree is read, these members are required too: `message`, `Target
+/// Address`, the `Prefix` and `Prefix Length` of a prefix or route, and the
+/// `type` of an option. A missing `Hop Limit` has its default. Any other missing
+/// member is zero, false, `Medium` or empty.
 #[cfg_attr(docsrs, doc(cfg(feature = "tree")))]
 impl Tree for Icmpv6 {
     const NAME: &'static str = "ICMPv6 message";

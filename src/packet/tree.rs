@@ -161,9 +161,10 @@ const NUMBERS: [&str; 256] = [
 /// The Private Extension is a list. Elements that are malformed, repeated or
 /// out of order are one `{"octets": HEX}` for the whole payload.
 ///
-/// When a tree is read, `message`, `header` and `TEID` are required, and the
-/// elements are written in ascending order of type. Reading fails if
-/// [`Packet::encode`] would fail.
+/// When a tree is read, these members are required: `message`, `header`, `TEID`,
+/// the `PDU Type` and `QoS Flow Identifier` of a PDU Session Container, and the
+/// `Extension Identifier` of a Private Extension. The elements are written in
+/// ascending order of type. Reading fails if [`Packet::encode`] would fail.
 #[cfg_attr(docsrs, doc(cfg(feature = "tree")))]
 impl Tree for Packet<'_> {
     const NAME: &'static str = "GTP-U message";
