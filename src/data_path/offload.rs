@@ -232,10 +232,10 @@ pub(super) fn finish(packet: &mut [u8], vnet: Vnet) {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Flow {
     /// The key's octets folded, which tells most flows apart at once.
-    tag: u32,
+    tag: u64,
     queue: RawFd,
-    /// The addresses, the protocol and the ports.
-    key: [u8; 37],
+    /// The addresses, the protocol and the ports, then zeros.
+    key: [u8; 40],
 }
 
 /// What [`read`] finds of a packet that may join others.
@@ -296,7 +296,7 @@ fn read(queue: RawFd, packet: &[u8], udp: bool) -> Option<Read> {
     {
         return None;
     }
-    let mut key = [0; 37];
+    let mut key = [0; 40];
     let addresses = if start == 20 {
         &packet[12..20]
     } else {
@@ -316,10 +316,8 @@ fn read(queue: RawFd, packet: &[u8], udp: bool) -> Option<Read> {
     };
     Some(Read {
         flow: Flow {
-            tag: (key.chunks(4)).fold(0, |tag, chunk| {
-                let mut word = [0; 4];
-                word[..chunk.len()].copy_from_slice(chunk);
-                tag.rotate_left(5) ^ u32::from_ne_bytes(word)
+            tag: (key.as_chunks::<8>().0.iter()).fold(0, |tag, word| {
+                tag.rotate_left(5) ^ u64::from_ne_bytes(*word)
             }),
             queue,
             key,
@@ -444,9 +442,12 @@ impl Coalescer {
 
     /// Write what the coalescer holds.
     pub(super) fn flush(&mut self, write: &mut impl FnMut(RawFd, &[u8], u64)) {
-        for open in std::mem::take(&mut self.open) {
+        // Its room stays for the next flows.
+        let mut open = std::mem::take(&mut self.open);
+        for open in open.drain(..) {
             self.write(open, write);
         }
+        self.open = open;
     }
 
     fn write(&mut self, mut open: Open, write: &mut impl FnMut(RawFd, &[u8], u64)) {
