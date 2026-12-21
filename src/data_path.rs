@@ -41,12 +41,13 @@
 //! spread over the threads by flow, so one busy tunnel can use several CPUs.
 //!
 //! Packets of one flow stay in order, with the exceptions that
-//! [`Endpoint::attach_tun`] lists. An End Marker waits up to 100 ms, so that the
-//! endpoint gets it after the G-PDUs that came before it.
+//! [`Endpoint::attach_tun`] lists. An End Marker waits for the other threads, so
+//! that the endpoint gets it after the G-PDUs that came before it.
 //!
 //! Each TUN and each endpoint use one file descriptor per thread. Near the limit
-//! of open files, a new endpoint uses a single one, as [`Endpoint::attach_tun`]
-//! describes. Raise the limit if you create many TUNs or endpoints.
+//! of open files, a new endpoint uses a single one for all threads, as
+//! [`Endpoint::attach_tun`] describes. Raise the limit if you create many TUNs
+//! or endpoints.
 //!
 //! # Examples
 //!
@@ -128,7 +129,8 @@ const BURST: usize = 32;
 // The longest wait of `create_tun` for the threads.
 const TAKEN: std::time::Duration = std::time::Duration::from_secs(1);
 
-// The longest wait of an End Marker for the other threads.
+// The longest wait of a round of End Markers for the other threads. A marker
+// that arrives during a round waits for the next one too.
 const DRAIN: std::time::Duration = std::time::Duration::from_millis(100);
 // The most End Markers of an endpoint that a thread keeps for its next round.
 const NEXT: usize = 1024;
