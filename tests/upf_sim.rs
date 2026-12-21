@@ -1119,7 +1119,8 @@ async fn a_program_that_answers_for_n6_turns_the_echo_service_off() {
 /// A simulator that is dropped stops, and leaves its address to another.
 #[tokio::test]
 async fn a_dropped_simulator_lets_its_address_go() {
-    let (upf, receiver) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap())
+    // An address of its own: another test cannot take the port meanwhile.
+    let (upf, receiver) = UpfSimulator::bind("127.0.0.31:0".parse().unwrap())
         .await
         .unwrap();
     let address = upf.local_addr().unwrap();
