@@ -110,19 +110,19 @@ impl InformationElement {
                 CAUSE => {
                     let (&cause, rest) = rest
                         .split_first()
-                        .ok_or_else(|| truncated(Part::Cause, 1, rest))?;
+                        .ok_or_else(|| truncated(Part::Cause, 2, bytes))?;
                     (InformationElement::Cause(Cause(cause)), rest)
                 }
                 RECOVERY => {
                     let (&counter, rest) = rest
                         .split_first()
-                        .ok_or_else(|| truncated(Part::Recovery, 1, rest))?;
+                        .ok_or_else(|| truncated(Part::Recovery, 2, bytes))?;
                     (InformationElement::Recovery(counter), rest)
                 }
                 TEID_DATA_I => {
                     let (teid, rest) = rest
                         .split_first_chunk::<4>()
-                        .ok_or_else(|| truncated(Part::TeidDataI, 4, rest))?;
+                        .ok_or_else(|| truncated(Part::TeidDataI, 5, bytes))?;
                     (
                         InformationElement::TeidDataI(u32::from_be_bytes(*teid)),
                         rest,
@@ -130,12 +130,13 @@ impl InformationElement {
                 }
                 EXTENSION_HEADER_TYPE_LIST => {
                     let list = Part::ExtensionHeaderTypeList;
-                    let (&length, rest) =
-                        rest.split_first().ok_or_else(|| truncated(list, 1, rest))?;
+                    let (&length, rest) = rest
+                        .split_first()
+                        .ok_or_else(|| truncated(list, 2, bytes))?;
                     let length = usize::from(length);
                     let (types, rest) = rest
                         .split_at_checked(length)
-                        .ok_or_else(|| truncated(list, length, rest))?;
+                        .ok_or_else(|| truncated(list, 2 + length, bytes))?;
                     let types = types.iter().copied().map(ExtensionHeaderType).collect();
                     (InformationElement::ExtensionHeaderTypeList(types), rest)
                 }
@@ -143,11 +144,11 @@ impl InformationElement {
                     let element = Part::InformationElement;
                     let (length, rest) = rest
                         .split_first_chunk::<2>()
-                        .ok_or_else(|| truncated(element, 2, rest))?;
+                        .ok_or_else(|| truncated(element, 3, bytes))?;
                     let length = usize::from(u16::from_be_bytes(*length));
                     let (value, rest) = rest
                         .split_at_checked(length)
-                        .ok_or_else(|| truncated(element, length, rest))?;
+                        .ok_or_else(|| truncated(element, 3 + length, bytes))?;
                     (Self::decode_tlv(kind, value)?, rest)
                 }
                 _ => {
@@ -156,7 +157,7 @@ impl InformationElement {
                     ))?;
                     let (value, rest) = rest
                         .split_at_checked(length)
-                        .ok_or_else(|| truncated(Part::InformationElement, length, rest))?;
+                        .ok_or_else(|| truncated(Part::InformationElement, 1 + length, bytes))?;
                     (
                         InformationElement::Other {
                             kind: InformationElementType(kind),
@@ -368,6 +369,38 @@ mod tests {
     }
 
     #[test]
+    fn a_truncated_element_counts_its_octets_from_its_type() {
+        // Cause, Recovery and TEID Data I, an Extension Header Type List and a
+        // GTP-U Peer Address, the last two also cut before their length
+        for (wire, what, needed) in [
+            (&[1u8][..], Part::Cause, 2),
+            (&[14], Part::Recovery, 2),
+            (&[16, 0, 0], Part::TeidDataI, 5),
+            (&[141], Part::ExtensionHeaderTypeList, 2),
+            (&[141, 3, 0x85], Part::ExtensionHeaderTypeList, 5),
+            (&[133, 0], Part::InformationElement, 3),
+            (&[133, 0, 4, 10, 0], Part::InformationElement, 7),
+        ] {
+            // Another element in front does not count
+            let wire = [&[14, 0], wire].concat();
+            let available = wire.len() - 2;
+            let error = InformationElement::decode_all(&wire).unwrap_err();
+            assert_eq!(
+                error,
+                Error::Truncated {
+                    what,
+                    needed,
+                    available
+                }
+            );
+            assert_eq!(
+                error.to_string(),
+                format!("truncated {what}: expected {needed} octets, found {available}")
+            );
+        }
+    }
+
+    #[test]
     fn every_known_tv_ie_has_its_specified_length() {
         // TS 29.060 V19.0.0 table 37, excluding the separately typed
         // Cause (1), Recovery (14) and Tunnel Endpoint Identifier Data I (16).
@@ -417,8 +450,8 @@ mod tests {
                     InformationElement::decode_all(&wire[..cut]),
                     Err(Error::Truncated {
                         what: Part::InformationElement,
-                        needed: length,
-                        available: cut - 1
+                        needed: 1 + length,
+                        available: cut
                     })
                 );
             }

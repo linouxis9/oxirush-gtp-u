@@ -32,9 +32,11 @@ pub enum Error {
     Truncated {
         /// The part that is incomplete.
         what: Part,
-        /// The number of octets that the part needs.
+        /// The number of octets that the part needs, as far as they are known.
+        ///
+        /// Both numbers count from the start of the part.
         needed: usize,
-        /// The number of octets that are left.
+        /// The number of octets that are there.
         available: usize,
     },
     /// `what` has a wrong length.

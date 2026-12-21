@@ -1089,7 +1089,7 @@ impl DownlinkPduSessionInformation {
     }
 
     fn decode(content: &[u8]) -> Result<Self, Error> {
-        let mut reader = Reader(content);
+        let mut reader = Reader::new(content);
         let flags = reader.u8()?;
         let octet = reader.u8()?;
         let ppi_octet = if octet & 0x80 != 0 {
@@ -1293,7 +1293,7 @@ impl UplinkPduSessionInformation<'_> {
 
 impl<'a> UplinkPduSessionInformation<'a> {
     fn decode(content: &'a [u8]) -> Result<Self, Error> {
-        let mut reader = Reader(content);
+        let mut reader = Reader::new(content);
         let flags = reader.u8()?;
         let octet = reader.u8()?;
         let time_stamps = if flags & 0x08 != 0 {
@@ -1314,13 +1314,13 @@ impl<'a> UplinkPduSessionInformation<'a> {
         let (mut ul_available_bitrate, mut dl_available_bitrate) = (None, None);
         if octet & 0x40 != 0 {
             // The New IE Flags, with their extension octets, before the IEs.
-            let at_flags = reader.0;
+            let at_flags = reader.rest;
             let first = reader.u8()?;
             let mut last = first;
             while last & 0x80 != 0 {
                 last = reader.u8()?;
             }
-            let flags = &at_flags[..at_flags.len() - reader.0.len()];
+            let flags = &at_flags[..at_flags.len() - reader.rest.len()];
             if first & 0x01 != 0 {
                 d1_ul_pdcp_delay_result_ind = Some(reader.u8()? & 0x01 != 0);
             }
@@ -1341,7 +1341,7 @@ impl<'a> UplinkPduSessionInformation<'a> {
                 };
                 unknown_new_ies = Some(UnknownNewIes {
                     flags,
-                    content: reader.0.into(),
+                    content: reader.rest.into(),
                 });
             }
         }
@@ -1471,15 +1471,26 @@ pub(crate) fn check(what: Part, value: Option<u32>, max: u32) -> Result<(), Erro
     }
 }
 
-struct Reader<'a>(&'a [u8]);
+// Reads the fields of a PDU Session Container in order.
+struct Reader<'a> {
+    content: &'a [u8],
+    rest: &'a [u8],
+}
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
+    fn new(content: &'a [u8]) -> Self {
+        Self {
+            content,
+            rest: content,
+        }
+    }
+
     fn take<const N: usize>(&mut self) -> Result<[u8; N], Error> {
-        let (field, rest) = self
-            .0
-            .split_first_chunk::<N>()
-            .ok_or_else(|| truncated(Part::PduSessionContainer, N, self.0))?;
-        self.0 = rest;
+        let (field, rest) = self.rest.split_first_chunk::<N>().ok_or_else(|| {
+            let read = self.content.len() - self.rest.len();
+            truncated(Part::PduSessionContainer, read + N, self.content)
+        })?;
+        self.rest = rest;
         Ok(*field)
     }
 

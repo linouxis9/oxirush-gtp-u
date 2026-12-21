@@ -1308,8 +1308,8 @@ mod tests {
                 )),
                 Err(Error::Truncated {
                     what: Part::PduSessionContainer,
-                    needed: 4,
-                    available: 3
+                    needed: 11,
+                    available: 10
                 })
             );
         });
@@ -1363,7 +1363,7 @@ mod tests {
     fn downlink_burst_information_rejects_invalid_fields() {
         // BSSize ends after the QFI Sequence Number, beyond the container,
         // and so does TTNB after BSSize.
-        for (content, needed) in [("04 85 02 000001", 3), ("00 85 03 010203", 2)] {
+        for (content, needed) in [("04 85 02 000001", 9), ("00 85 03 010203", 8)] {
             assert_eq!(
                 Packet::decode(&hex(&format!(
                     "34 ff 000c 00000001 0000 00 85 02 {content} 00"
@@ -1371,7 +1371,7 @@ mod tests {
                 Err(Error::Truncated {
                     what: Part::PduSessionContainer,
                     needed,
-                    available: 0
+                    available: 6
                 }),
             );
         }
@@ -1546,9 +1546,16 @@ mod tests {
                 Packet::decode(&hex("34 ff 0008 00000001 0000 00 85 01 00 80 00")),
                 Err(Error::Truncated {
                     what: Part::PduSessionContainer,
-                    needed: 1,
-                    available: 0
+                    needed: 3,
+                    available: 2
                 })
+            );
+            // The flags announce a time stamp of 8 octets.
+            assert_eq!(
+                Packet::decode(&hex("34 ff 0008 00000001 0000 00 85 01 08 09 00"))
+                    .unwrap_err()
+                    .to_string(),
+                "truncated PDU Session Container: expected 10 octets, found 2"
             );
         });
     }

@@ -88,6 +88,7 @@ Test UPF:
 - A TUN has no qdisc, which saves about 68 KiB of memory for each.
 - The uplink of the fast path stays as fast with thousands of TUNs.
 - `InformationElementType::TEID_DATA_I` is displayed as "Tunnel Endpoint Identifier Data I".
+- `Error::Truncated` counts `needed` and `available` from the start of the part. For an information element or a field of a PDU Session Container, they counted from the field in which the input ends.
 - The texts of the errors have one form: what is wrong, what was expected and what was found.
 
 ### Fixed
