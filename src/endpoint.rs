@@ -338,6 +338,10 @@ struct Joined {
     watch: Option<AbortHandle>,
 }
 
+fn stopped() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "the endpoint has stopped")
+}
+
 // Takes an endpoint off its data path.
 #[cfg(all(target_os = "linux", feature = "tun"))]
 fn leave(joined: &Mutex<Option<Joined>>, socket: &DatagramSocket) -> Option<Released> {
@@ -689,7 +693,7 @@ impl Endpoint {
     /// - The errors of sending the datagram.
     pub async fn send_to(&self, packet: &Packet<'_>, to: SocketAddr) -> io::Result<()> {
         if !self.is_running() {
-            return Err(io::ErrorKind::BrokenPipe.into());
+            return Err(stopped());
         }
         let far = RemoteTunnel::new(to, packet.teid);
         let payload = self.shared.routes.payload_to(&far);
@@ -705,7 +709,7 @@ impl Endpoint {
     /// - The errors of sending the datagram.
     pub async fn send_octets(&self, octets: &[u8], to: SocketAddr) -> io::Result<()> {
         if !self.is_running() {
-            return Err(io::ErrorKind::BrokenPipe.into());
+            return Err(stopped());
         }
         self.shared.socket.send_octets(octets, to).await
     }
@@ -745,7 +749,7 @@ impl Endpoint {
     /// ```
     pub async fn echo(&self, peer: SocketAddr) -> io::Result<Duration> {
         if !self.is_running() {
-            return Err(io::ErrorKind::BrokenPipe.into());
+            return Err(stopped());
         }
         paths::exchange(&self.shared.socket, &self.shared.paths, peer, true).await
     }
@@ -796,7 +800,7 @@ impl Endpoint {
     /// ```
     pub fn supervise(&self, peer: SocketAddr) -> io::Result<()> {
         if !self.is_running() {
-            return Err(io::ErrorKind::BrokenPipe.into());
+            return Err(stopped());
         }
         let (socket, paths) = (self.shared.socket.clone(), self.shared.paths.clone());
         self.shared.paths.supervise(peer, || {
@@ -1005,7 +1009,7 @@ impl Endpoint {
     #[cfg(all(target_os = "linux", feature = "tun"))]
     pub fn attach_tun(&self, ran_id: u32, session_id: u8, config: TunConfig) -> io::Result<u32> {
         if !self.is_running() {
-            return Err(io::ErrorKind::BrokenPipe.into());
+            return Err(stopped());
         }
         let mut joined = lock(&self.shared.joined);
         let first = !(joined.as_ref()).is_some_and(|joined| joined.core.strong_count() > 0);
@@ -1060,7 +1064,7 @@ impl Endpoint {
         routes.attach_tun(key, tun, frames, endpoint, local)?;
         if !self.is_running() {
             routes.close_tuns();
-            return Err(io::ErrorKind::BrokenPipe.into());
+            return Err(stopped());
         }
         if let Some(joined) = joined
             && joined.held.is_none()
@@ -1274,7 +1278,7 @@ impl Endpoint {
             .route(key)
             .ok_or_else(|| routes::no_tunnel(key))?;
         if !self.is_running() {
-            return Err(io::ErrorKind::BrokenPipe.into());
+            return Err(stopped());
         }
         let ip = route.payload == Payload::Ip;
         let uplink = route.uplink(payload.as_ref());

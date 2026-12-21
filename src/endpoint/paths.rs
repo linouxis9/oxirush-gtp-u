@@ -183,10 +183,15 @@ impl Paths {
     }
 
     pub(super) fn set_timers(&self, timers: PathTimers) -> io::Result<()> {
-        if timers.n3_requests == 0 || timers.t3_response.is_zero() || timers.interval.is_zero() {
+        let zero = [
+            ("t3_response", timers.t3_response.is_zero()),
+            ("n3_requests", timers.n3_requests == 0),
+            ("interval", timers.interval.is_zero()),
+        ];
+        if let Some((name, _)) = zero.iter().find(|(_, zero)| *zero) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("invalid path timers: expected values other than 0, found {timers:?}"),
+                format!("invalid {name} of the path timers: expected more than 0, found 0"),
             ));
         }
         lock(&self.state).timers = timers;
@@ -363,7 +368,7 @@ pub(super) async fn exchange(
         match tokio::time::timeout(timers.t3_response, &mut answer).await {
             Ok(Ok(round_trip)) => return Ok(round_trip),
             // The registration went with the endpoint.
-            Ok(Err(_)) => return Err(io::ErrorKind::BrokenPipe.into()),
+            Ok(Err(_)) => return Err(super::stopped()),
             Err(_) => paths.expired(target),
         }
     }

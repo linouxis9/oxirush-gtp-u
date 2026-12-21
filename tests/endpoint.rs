@@ -87,6 +87,7 @@ async fn octets_go_from_the_socket_as_written() {
     endpoint.shutdown().await.unwrap();
     let error = endpoint.send_octets(&octets, to).await.unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    assert_eq!(error.to_string(), "the endpoint has stopped");
 }
 
 #[tokio::test]

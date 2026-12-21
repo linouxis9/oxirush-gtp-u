@@ -287,6 +287,10 @@ fn timers_that_send_nothing_are_refused() {
         for timers in [fast(50, 0, 100), fast(0, 3, 100), fast(50, 3, 0)] {
             let error = gnb.set_path_timers(timers).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(
+                (error.to_string()).ends_with("of the path timers: expected more than 0, found 0"),
+                "{error}"
+            );
         }
         assert_eq!(gnb.path_timers(), PathTimers::default());
         // Timers that send are taken
