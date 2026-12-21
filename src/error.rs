@@ -296,7 +296,7 @@ impl fmt::Display for Error {
             Error::InvalidType { what, kind } => {
                 write!(
                     f,
-                    "invalid {what}: type {kind} ({kind:#04x}) has a variant of its own"
+                    "invalid {what}: type {kind} ({kind:#04x}) is not allowed here"
                 )
             }
             Error::Missing(what) => write!(f, "missing {what}"),
@@ -426,7 +426,7 @@ mod tests {
                     what: Part::ExtensionHeader,
                     kind: 0x85,
                 },
-                "invalid extension header: type 133 (0x85) has a variant of its own",
+                "invalid extension header: type 133 (0x85) is not allowed here",
             ),
             (Error::Missing(Part::Ppi), "missing PPI"),
             (Error::Malformed(Part::NewIeFlags), "malformed New IE Flags"),
@@ -475,5 +475,47 @@ mod tests {
         ] {
             assert_eq!(error.to_string(), text);
         }
+    }
+
+    // None of these types has a variant of its own.
+    #[test]
+    fn a_type_that_is_not_allowed_is_named() {
+        use crate::icmp::{Icmpv6, NdOption, RouterAdvertisement};
+        use crate::{ExtensionHeader, ExtensionHeaderType, InformationElement, Packet};
+
+        let mut packet = Packet::g_pdu(1, []);
+        packet.extension_headers = vec![ExtensionHeader::Other {
+            kind: ExtensionHeaderType(0),
+            content: vec![0, 0].into(),
+        }]
+        .into();
+        assert_eq!(
+            packet.encode().unwrap_err().to_string(),
+            "invalid extension header: type 0 (0x00) is not allowed here"
+        );
+
+        let element = InformationElement::Other {
+            kind: InformationElementType(6),
+            value: vec![],
+        };
+        assert_eq!(
+            InformationElement::encode_all(&[element])
+                .unwrap_err()
+                .to_string(),
+            "invalid information element: type 6 (0x06) is not allowed here"
+        );
+
+        // The MTU option has a field.
+        let mut advertisement = RouterAdvertisement::default();
+        advertisement.other_options.push(NdOption::new(5, &[0; 6]));
+        let router = "fe80::1".parse().unwrap();
+        let host = "fe80::2".parse().unwrap();
+        assert_eq!(
+            Icmpv6::new(router, host, advertisement)
+                .encode()
+                .unwrap_err()
+                .to_string(),
+            "invalid Neighbor Discovery option: type 5 (0x05) is not allowed here"
+        );
     }
 }
