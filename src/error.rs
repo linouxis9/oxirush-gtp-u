@@ -19,8 +19,7 @@ use crate::{InformationElementType, MessageType};
 /// );
 /// assert_eq!(
 ///     error.to_string(),
-///     "truncated GTP-U message: the Length field says 9 octets after the header, \
-///      the datagram has 1"
+///     "truncated GTP-U message: expected 9 octets after the header (Length field), found 1"
 /// );
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -258,8 +257,8 @@ impl fmt::Display for Error {
                 available,
             } => write!(
                 f,
-                "truncated GTP-U message: the Length field says {needed} octets after the \
-                 header, the datagram has {available}"
+                "truncated GTP-U message: expected {needed} octets after the header (Length field), \
+                 found {available}"
             ),
             Error::InvalidLength {
                 what: Part::Message,
@@ -267,8 +266,7 @@ impl fmt::Display for Error {
                 expected,
             } => write!(
                 f,
-                "invalid GTP-U message length: the Length field says {length} octets after \
-                 the header, the datagram has {expected}"
+                "invalid GTP-U Length field: expected {expected}, found {length}"
             ),
             Error::Truncated {
                 what,
@@ -276,7 +274,7 @@ impl fmt::Display for Error {
                 available,
             } => write!(
                 f,
-                "truncated {what}: {needed} octets needed, {available} left"
+                "truncated {what}: expected {needed} octets, found {available}"
             ),
             Error::InvalidLength {
                 what,
@@ -284,41 +282,46 @@ impl fmt::Display for Error {
                 expected,
             } => write!(
                 f,
-                "invalid {what} length: {length} octets, expected {expected}"
+                "invalid {what} length: expected {expected} octets, found {length}"
             ),
             Error::UnsupportedVersion(flags) => {
-                write!(f, "not a GTPv1-U message (first octet {flags:#04x})")
+                write!(
+                    f,
+                    "invalid GTP-U header: expected GTP version 1 in the first octet, found {flags:#04x}"
+                )
             }
             Error::OutOfRange { what, value, max } => {
-                write!(f, "{what} out of range: {value}, at most {max}")
+                write!(f, "invalid {what}: expected at most {max}, found {value}")
             }
             Error::InvalidType { what, kind } => {
-                write!(f, "{what} kept as octets under type {kind} ({kind:#04x})")
+                write!(
+                    f,
+                    "invalid {what}: type {kind} ({kind:#04x}) has a variant of its own"
+                )
             }
-            Error::Missing(what) => write!(f, "{what} missing"),
+            Error::Missing(what) => write!(f, "missing {what}"),
             Error::Malformed(what) => write!(f, "malformed {what}"),
             Error::TooManyExtensionHeaders { max } => {
-                write!(f, "more than {max} extension headers")
+                write!(f, "too many extension headers: expected at most {max}")
             }
             Error::NoRoom { needed, available } => write!(
                 f,
-                "a GTP-U header of {needed} octets does not fit in the {available} octets in \
-                 front of the payload"
+                "no room for the GTP-U header: expected {needed} octets in front of the \
+                 payload, found {available}"
             ),
             Error::UnknownInformationElement(kind) => {
                 write!(f, "unknown TV information element type {}", kind.0)
             }
-            Error::NoInformationElements(message) => write!(
-                f,
-                "a {message} has no information elements: its payload is the packet it carries"
-            ),
+            Error::NoInformationElements(message) => {
+                write!(f, "no information elements in a {message}")
+            }
             Error::UnexpectedPacket(expected) => write!(f, "unexpected packet: {expected}"),
             Error::AddressFamilies {
                 source,
                 destination,
             } => write!(
                 f,
-                "a packet from {source} to {destination}: the two addresses are of two families"
+                "invalid addresses: expected two of IPv4 or two of IPv6, found {source} and {destination}"
             ),
             Error::InvalidChecksum {
                 what,
@@ -326,7 +329,7 @@ impl fmt::Display for Error {
                 computed,
             } => write!(
                 f,
-                "invalid {what} checksum: {received:#06x}, computed {computed:#06x}"
+                "invalid {what} checksum: expected {computed:#06x}, found {received:#06x}"
             ),
         }
     }
@@ -391,7 +394,7 @@ mod tests {
                     needed: 8,
                     available: 5,
                 },
-                "truncated extension header: 8 octets needed, 5 left",
+                "truncated extension header: expected 8 octets, found 5",
             ),
             (
                 Error::InvalidLength {
@@ -399,11 +402,11 @@ mod tests {
                     length: 8,
                     expected: 4,
                 },
-                "invalid UDP Port extension header length: 8 octets, expected 4",
+                "invalid UDP Port extension header length: expected 4 octets, found 8",
             ),
             (
                 Error::UnsupportedVersion(0x50),
-                "not a GTPv1-U message (first octet 0x50)",
+                "invalid GTP-U header: expected GTP version 1 in the first octet, found 0x50",
             ),
             (
                 Error::OutOfRange {
@@ -411,27 +414,27 @@ mod tests {
                     value: 64,
                     max: 63,
                 },
-                "QFI out of range: 64, at most 63",
+                "invalid QFI: expected at most 63, found 64",
             ),
             (
                 Error::InvalidType {
                     what: Part::ExtensionHeader,
                     kind: 0x85,
                 },
-                "extension header kept as octets under type 133 (0x85)",
+                "invalid extension header: type 133 (0x85) has a variant of its own",
             ),
-            (Error::Missing(Part::Ppi), "PPI missing"),
+            (Error::Missing(Part::Ppi), "missing PPI"),
             (Error::Malformed(Part::NewIeFlags), "malformed New IE Flags"),
             (
                 Error::TooManyExtensionHeaders { max: 16 },
-                "more than 16 extension headers",
+                "too many extension headers: expected at most 16",
             ),
             (
                 Error::NoRoom {
                     needed: 16,
                     available: 8,
                 },
-                "a GTP-U header of 16 octets does not fit in the 8 octets in front of the payload",
+                "no room for the GTP-U header: expected 16 octets in front of the payload, found 8",
             ),
             (
                 Error::UnknownInformationElement(InformationElementType(6)),
@@ -439,7 +442,7 @@ mod tests {
             ),
             (
                 Error::NoInformationElements(MessageType::G_PDU),
-                "a G-PDU has no information elements: its payload is the packet it carries",
+                "no information elements in a G-PDU",
             ),
             (
                 Error::UnexpectedPacket(Expected::Udp),
@@ -447,14 +450,14 @@ mod tests {
             ),
             (
                 Error::UnexpectedPacket(Expected::HopLimit255),
-                "unexpected packet: a Neighbor Discovery message whose Hop Limit is not 255",
+                "unexpected packet: a Neighbor Discovery message with a Hop Limit other than 255",
             ),
             (
                 Error::AddressFamilies {
                     source: "10.45.0.2".parse().unwrap(),
                     destination: "2001:db8::1".parse().unwrap(),
                 },
-                "a packet from 10.45.0.2 to 2001:db8::1: the two addresses are of two families",
+                "invalid addresses: expected two of IPv4 or two of IPv6, found 10.45.0.2 and 2001:db8::1",
             ),
             (
                 Error::InvalidChecksum {
@@ -462,7 +465,7 @@ mod tests {
                     received: 0x1234,
                     computed: 0x0abc,
                 },
-                "invalid UDP datagram checksum: 0x1234, computed 0x0abc",
+                "invalid UDP datagram checksum: expected 0x0abc, found 0x1234",
             ),
         ] {
             assert_eq!(error.to_string(), text);

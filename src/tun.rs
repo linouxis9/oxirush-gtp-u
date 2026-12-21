@@ -673,8 +673,8 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(
             error.to_string(),
-            "remove TUN: Operation not permitted (os error 1) \
-             (TUN devices and their routing need CAP_NET_ADMIN)"
+            "cannot remove TUN: Operation not permitted (os error 1) \
+             (CAP_NET_ADMIN is needed)"
         );
         let source = error.get_ref().unwrap().source().unwrap();
         assert_eq!(

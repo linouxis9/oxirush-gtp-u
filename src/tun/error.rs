@@ -47,10 +47,10 @@ struct OperationError {
 
 impl fmt::Display for OperationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.operation, self.source)?;
+        write!(f, "cannot {}: {}", self.operation, self.source)?;
         if self.source.kind() == io::ErrorKind::PermissionDenied {
             // What a program without the right has to be given.
-            f.write_str(" (TUN devices and their routing need CAP_NET_ADMIN)")?;
+            f.write_str(" (CAP_NET_ADMIN is needed)")?;
         }
         Ok(())
     }
@@ -106,7 +106,7 @@ mod tests {
         assert_eq!(
             chain(&marked),
             [
-                format!("create TUN oxu1: {}", einval()),
+                format!("cannot create TUN oxu1: {}", einval()),
                 einval().to_string()
             ]
         );

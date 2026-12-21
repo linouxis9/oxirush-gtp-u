@@ -198,7 +198,7 @@ impl Paths {
         if timers.n3_requests == 0 || timers.t3_response.is_zero() || timers.interval.is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("path timers that send no Echo Request or wait for none: {timers:?}"),
+                format!("invalid path timers: expected values other than 0, found {timers:?}"),
             ));
         }
         lock(&self.state).timers = timers;
@@ -261,7 +261,7 @@ impl Paths {
         }
         Err(io::Error::new(
             io::ErrorKind::WouldBlock,
-            "every sequence number has an outstanding Echo Request",
+            "too many outstanding Echo Requests",
         ))
     }
 
@@ -392,7 +392,7 @@ pub(super) async fn exchange(
     Err(io::Error::new(
         io::ErrorKind::TimedOut,
         format!(
-            "no Echo Response from {peer} to {} Echo Requests {:?} apart",
+            "no Echo Response from {peer} to {} Echo Requests, sent every {:?}",
             timers.n3_requests, timers.t3_response
         ),
     ))

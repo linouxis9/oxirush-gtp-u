@@ -70,16 +70,18 @@ impl fmt::Display for Expected {
             Expected::Echo => "not an ICMP Echo",
             Expected::Ipv6 => "not IPv6",
             Expected::Icmpv6 => "not ICMPv6",
-            Expected::HopLimit255 => "a Neighbor Discovery message whose Hop Limit is not 255",
-            Expected::LinkLocalSource => "a Router Advertisement from no link-local address",
+            Expected::HopLimit255 => "a Neighbor Discovery message with a Hop Limit other than 255",
+            Expected::LinkLocalSource => {
+                "a Router Advertisement from an address that is not link-local"
+            }
             Expected::UnicastSource => "a Neighbor Discovery message from a multicast address",
-            Expected::UnicastTarget => "a Target Address that is multicast",
+            Expected::UnicastTarget => "a multicast Target Address",
             Expected::UnsolicitedToMulticast => {
                 "a solicited Neighbor Advertisement to a multicast address"
             }
             Expected::UnspecifiedSource => {
                 "a solicitation from the unspecified address with a Source Link-Layer Address \
-                 option, or a Neighbor Solicitation from it to no solicited-node address"
+                 option, or not to a solicited-node address"
             }
         })
     }

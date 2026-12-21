@@ -215,9 +215,7 @@ mod linux {
                 let port = u16::from_be(name.sin6_port);
                 Ok(SocketAddrV6::new(ip, port, name.sin6_flowinfo, name.sin6_scope_id).into())
             }
-            family => Err(io::Error::other(format!(
-                "a datagram from address family {family}"
-            ))),
+            family => Err(io::Error::other(format!("unknown address family {family}"))),
         }
     }
 

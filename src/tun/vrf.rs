@@ -170,7 +170,7 @@ impl Vrf {
         let alias = format!("{ALIAS} {}", std::process::id());
         netlink
             .set_alias(*index, &alias)
-            .map_err(|e| context(e, format_args!("give VRF {name} its alias")))?;
+            .map_err(|e| context(e, format_args!("set the alias of VRF {name}")))?;
         // A host that turns IPv6 off by default turns it off on the VRF too,
         // which then carries no IPv6 of a socket bound to it.
         write_setting(name, "disable_ipv6", "0")
@@ -276,9 +276,7 @@ fn check_routes_by_source(netlink: &mut Netlink, index: u32, table: u32) -> io::
     } else {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "a second session of IPv6 in a VRF needs a kernel with \
-             CONFIG_IPV6_SUBTREES, whose routes by source have what is sent from \
-             each session's prefixes leave by its TUN",
+            "a second IPv6 session in a VRF needs a kernel with CONFIG_IPV6_SUBTREES",
         ))
     }
 }
@@ -307,9 +305,7 @@ fn own_table(netlink: &mut Netlink, index: u32, name: &str, table: u32) -> io::R
                 if let Some((_, other, _)) = other {
                     return Err(io::Error::new(
                         io::ErrorKind::AlreadyExists,
-                        format!(
-                            "add VRF {name} for table {table}: the table is that of VRF {other}"
-                        ),
+                        format!("cannot add VRF {name}: VRF {other} already uses table {table}"),
                     ));
                 }
                 netlink.add_unreachable_default_route(ipv6, table, true)
@@ -343,7 +339,7 @@ fn remove_stale(netlink: &mut Netlink, name: &str) -> io::Result<()> {
     let in_use = |whose: String| {
         io::Error::new(
             io::ErrorKind::AlreadyExists,
-            format!("add VRF {name}: a device of that name exists, {whose}"),
+            format!("cannot add VRF {name}: a device with this name already exists, {whose}"),
         )
     };
     let Some((index, alias)) = netlink.alias_of(name)? else {
@@ -371,7 +367,7 @@ fn remove_stale(netlink: &mut Netlink, name: &str) -> io::Result<()> {
     // of a process that this one does not see, in another PID namespace.
     if netlink.has_ports(index)? {
         return Err(in_use(format!(
-            "the VRF of process {process}, which this process does not see, and which a device is in"
+            "the VRF of process {process}, which still has a device"
         )));
     }
     let vrfs = netlink.vrfs()?;
@@ -379,7 +375,7 @@ fn remove_stale(netlink: &mut Netlink, name: &str) -> io::Result<()> {
         Err(error) if error.raw_os_error() != Some(libc::ENODEV) => {
             return Err(context(
                 error,
-                format_args!("remove VRF {name} of process {process}, which ended"),
+                format_args!("remove VRF {name} of the ended process {process}"),
             ));
         }
         _ => {}
@@ -409,7 +405,7 @@ pub(super) fn remove_routes(netlink: &mut Netlink, table: u32, name: &str) {
                     Some(libc::ESRCH | libc::ENOENT | libc::EAFNOSUPPORT)
                 ) => {}
             Err(error) => tracing::warn!(
-                "remove the unreachable default route of table {table}, VRF {name}'s: {error}"
+                "cannot remove the unreachable default route of table {table} of VRF {name}: {error}"
             ),
             Ok(()) => {}
         }
@@ -434,7 +430,7 @@ impl Drop for Inner {
         }
         match remove_link(netlink, self.index, &self.name) {
             Ok(()) => remove_routes(netlink, self.table, &self.name),
-            Err(error) => tracing::warn!("remove VRF {}: {error}", self.name),
+            Err(error) => tracing::warn!("cannot remove VRF {}: {error}", self.name),
         }
     }
 }
@@ -552,9 +548,8 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{error}");
         assert_eq!(
             error.to_string(),
-            "route IPv6 by source through oxsub2: a second session of IPv6 in a VRF \
-             needs a kernel with CONFIG_IPV6_SUBTREES, whose routes by source have \
-             what is sent from each session's prefixes leave by its TUN"
+            "cannot add the IPv6 source route via oxsub2: a second IPv6 session in a VRF \
+             needs a kernel with CONFIG_IPV6_SUBTREES"
         );
         assert_eq!(routes_by_source(), Vec::<String>::new());
         first.close().unwrap();

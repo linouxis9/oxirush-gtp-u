@@ -91,7 +91,7 @@ impl BoundSockets {
         if devices.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "no device to spread over",
+                "missing device: expected at least one",
             ));
         }
         Self::make(devices)
@@ -106,7 +106,7 @@ impl BoundSockets {
         );
         let cgroup = own_cgroup()?.join(name);
         std::fs::create_dir(&cgroup)
-            .map_err(|error| context(error, format_args!("make cgroup {}", cgroup.display())))?;
+            .map_err(|error| context(error, format_args!("create cgroup {}", cgroup.display())))?;
         let procs = File::options()
             .write(true)
             .open(cgroup.join("cgroup.procs"));
@@ -140,7 +140,9 @@ impl BoundSockets {
         let directory = File::open(&bound.cgroup)?;
         let attached = |error: &dyn std::fmt::Display| {
             let cgroup = bound.cgroup.display();
-            io::Error::other(format!("attach the socket programs to {cgroup}: {error}"))
+            io::Error::other(format!(
+                "cannot attach the socket programs to {cgroup}: {error}"
+            ))
         };
         let program: &mut CgroupSock = ebpf
             .program_mut("bind_socket")
@@ -196,7 +198,7 @@ impl Drop for BoundSockets {
     fn drop(&mut self) {
         drop(self.ebpf.take());
         if let Err(error) = std::fs::remove_dir(&self.cgroup) {
-            tracing::warn!("cgroup {} not removed: {error}", self.cgroup.display());
+            tracing::warn!("cannot remove cgroup {}: {error}", self.cgroup.display());
         }
     }
 }
@@ -207,7 +209,7 @@ fn own_cgroup() -> io::Result<PathBuf> {
     let cgroups = std::fs::read_to_string("/proc/self/cgroup")?;
     let own = (cgroups.lines())
         .find_map(|line| line.strip_prefix("0::"))
-        .ok_or_else(|| not_found("this process is in no cgroup of version 2"))?;
+        .ok_or_else(|| not_found("the process is not in a cgroup of version 2"))?;
     let mounts = std::fs::read_to_string("/proc/self/mountinfo")?;
     mounts
         .lines()
@@ -221,15 +223,17 @@ fn own_cgroup() -> io::Result<PathBuf> {
             let own = own.strip_prefix(root.trim_end_matches('/'))?;
             Some(Path::new(point).join(own.trim_start_matches('/')))
         })
-        .ok_or_else(|| not_found("no cgroup2 file system holds this process's cgroup"))
+        .ok_or_else(|| {
+            not_found("the cgroup of the process is not in a mounted cgroup2 file system")
+        })
 }
 
 fn load(error: impl std::fmt::Display) -> io::Error {
-    io::Error::other(format!("load the socket program: {error}"))
+    io::Error::other(format!("cannot load the socket programs: {error}"))
 }
 
 fn context(error: io::Error, what: std::fmt::Arguments<'_>) -> io::Error {
-    io::Error::new(error.kind(), format!("{what}: {error}"))
+    io::Error::new(error.kind(), format!("cannot {what}: {error}"))
 }
 
 #[cfg(test)]

@@ -296,7 +296,7 @@ fn start() -> io::Result<Arc<Watcher>> {
         .spawn(move || {
             if let Err(error) = thread.run(events, requests) {
                 tracing::warn!(
-                    "the global IPv6 addresses of the TUNs are no longer watched: {error}"
+                    "new IPv6 addresses of the TUNs get no rule or route any more: {error}"
                 );
             }
         })?;
@@ -323,8 +323,7 @@ impl Watcher {
                         return Err(error);
                     }
                     tracing::warn!(
-                        "the watcher of the IPv6 addresses lost the announcements ({error}): \
-                         it listens again"
+                        "lost announcements of IPv6 addresses, listening again: {error}"
                     );
                     events = AddressEvents::new()?;
                     listened_again = Some(Instant::now());
@@ -377,7 +376,7 @@ fn change(
         if let Some(entry) = entry.filter(|&entry| !watched.has_entry(entry)) {
             match entry.delete(requests) {
                 Err(error) if !matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {
-                    tracing::warn!("remove {entry:?}: {error}");
+                    tracing::warn!("cannot remove {entry:?}: {error}");
                 }
                 _ => {}
             }

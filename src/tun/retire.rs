@@ -272,13 +272,13 @@ fn remove(mut chunk: Vec<Item>, group: u32) {
             Ok(()) => marked.push((name, table)),
             // Gone already.
             Err(error) if error.raw_os_error() == Some(libc::ENODEV) => {}
-            Err(error) => tracing::warn!("remove device {name}: {error}"),
+            Err(error) => tracing::warn!("cannot remove device {name}: {error}"),
         }
     }
     if !marked.is_empty() {
         match netlink.delete_group(group) {
             Err(error) if error.raw_os_error() != Some(libc::ENODEV) => {
-                tracing::warn!("remove {} devices: {error}", marked.len());
+                tracing::warn!("cannot remove {} devices: {error}", marked.len());
             }
             _ => {
                 for (name, table) in marked {

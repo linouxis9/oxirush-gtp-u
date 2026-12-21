@@ -16,7 +16,7 @@ use tokio::sync::watch;
 pub(super) fn validate_name(name: &str) -> io::Result<()> {
     if name.is_empty() || name.len() >= libc::IFNAMSIZ {
         return Err(invalid(format!(
-            "interface name {name:?} must have 1 to 15 bytes"
+            "invalid interface name: expected 1 to 15 characters, found {name:?}"
         )));
     }
     if !name
@@ -24,7 +24,7 @@ pub(super) fn validate_name(name: &str) -> io::Result<()> {
         .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
     {
         return Err(invalid(format!(
-            "interface name {name:?} has characters other than letters, digits, _ and -"
+            "invalid interface name: expected letters, digits, _ and -, found {name:?}"
         )));
     }
     Ok(())
@@ -35,7 +35,7 @@ pub(super) fn validate_name(name: &str) -> io::Result<()> {
 fn validate_altname(name: &str) -> io::Result<()> {
     if name.is_empty() || name.len() >= 128 || name == "." || name == ".." {
         return Err(invalid(format!(
-            "alternative name {name:?} must have 1 to 127 bytes, and not be . or .."
+            "invalid alternative name: expected 1 to 127 bytes, neither . nor .., found {name:?}"
         )));
     }
     if name
@@ -43,7 +43,7 @@ fn validate_altname(name: &str) -> io::Result<()> {
         .any(|c| c == b'/' || c == b':' || c.is_ascii_whitespace())
     {
         return Err(invalid(format!(
-            "alternative name {name:?} has a /, a : or white space"
+            "invalid alternative name: expected no /, : or white space, found {name:?}"
         )));
     }
     Ok(())
@@ -52,7 +52,9 @@ fn validate_altname(name: &str) -> io::Result<()> {
 pub(super) fn validate_table(table: u32) -> io::Result<()> {
     // Unspecified, default, main and local.
     if table == 0 || (253..=255).contains(&table) {
-        return Err(invalid(format!("routing table {table} is reserved")));
+        return Err(invalid(format!(
+            "invalid routing table: {table} is reserved"
+        )));
     }
     Ok(())
 }
@@ -60,7 +62,7 @@ pub(super) fn validate_table(table: u32) -> io::Result<()> {
 fn validate_addresses(addresses: &Addresses) -> io::Result<()> {
     if addresses.ipv4.is_none() && addresses.ipv6.is_none() {
         return Err(invalid(
-            "a UE session has an IPv4 address, an IPv6 one or both".to_owned(),
+            "missing address: expected an IPv4 address, an IPv6 address or both".to_owned(),
         ));
     }
     Ok(())
@@ -81,7 +83,7 @@ pub(super) fn validate(config: &TunConfig) -> io::Result<()> {
             validate_table(*table)?;
             if !(1..32766).contains(priority) {
                 return Err(invalid(format!(
-                    "rule priority {priority} is outside 1..=32765"
+                    "invalid rule priority: expected 1 to 32765, found {priority}"
                 )));
             }
         }
@@ -91,7 +93,7 @@ pub(super) fn validate(config: &TunConfig) -> io::Result<()> {
             validate_addresses(addresses)?;
             if *metric >= LAST_METRIC {
                 return Err(invalid(format!(
-                    "metric {metric} is not below {LAST_METRIC}, that of the VRF's unreachable defaults"
+                    "invalid metric: expected less than {LAST_METRIC}, found {metric}"
                 )));
             }
         }
@@ -102,7 +104,7 @@ pub(super) fn validate(config: &TunConfig) -> io::Result<()> {
         && ipv6_of(&config.routing).is_some()
     {
         return Err(invalid(format!(
-            "MTU {mtu} is below {IPV6_MIN_MTU}, the least of IPv6, which the TUN has"
+            "invalid MTU: expected at least {IPV6_MIN_MTU} for IPv6, found {mtu}"
         )));
     }
     Ok(())
@@ -198,10 +200,7 @@ fn write_ipv6_settings(name: &str) -> io::Result<()> {
     let path = format!("/proc/sys/net/ipv6/conf/{name}/force_mld_version");
     let version = std::fs::read_to_string(&path).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
-            io::Error::new(
-                io::ErrorKind::Unsupported,
-                "a session with IPv6 needs a kernel with IPv6",
-            )
+            io::Error::new(io::ErrorKind::Unsupported, "the kernel has no IPv6")
         } else {
             error
         }
@@ -367,7 +366,7 @@ impl RoutingLease {
         if let Some(mtu) = mtu {
             netlink
                 .set_mtu(index, mtu)
-                .map_err(|e| context(e, format_args!("give {name} the MTU {mtu}")))?;
+                .map_err(|e| context(e, format_args!("set the MTU of {name} to {mtu}")))?;
         }
         if ipv6 {
             write_ipv6_settings(name)
@@ -434,16 +433,19 @@ impl RoutingLease {
             }
         }
         if let Some(altname) = &altname {
-            netlink
-                .add_altname(index, altname)
-                .map_err(|e| context(e, format_args!("give {name} the altname {altname}")))?;
+            netlink.add_altname(index, altname).map_err(|e| {
+                context(
+                    e,
+                    format_args!("add the alternative name {altname} to {name}"),
+                )
+            })?;
         }
         *saved_altname = altname;
         // A TUN never stops its queue, so a qdisc would hold no packet: the
         // host's default one (fq_codel takes about 68 KiB) is not made.
         netlink
             .set_noqueue(index)
-            .map_err(|e| context(e, format_args!("give {name} no queue")))?;
+            .map_err(|e| context(e, format_args!("remove the qdisc of {name}")))?;
         // A session of IPv4 has the loose reverse path filter: a strict one
         // drops the downlink of a session of a VRF that is not the VRF's
         // default, whose source the VRF's table routes back by the default.
@@ -466,7 +468,7 @@ impl RoutingLease {
         // the VRF's default of IPv6 takes no other session's packets.
         if let (Some(metric), Some(vrf), Some(_)) = (metric, saved_vrf.as_ref(), addresses.ipv6) {
             vrf.add_ipv6_session(netlink, index, metric)
-                .map_err(|e| context(e, format_args!("route IPv6 by source through {name}")))?;
+                .map_err(|e| context(e, format_args!("add the IPv6 source route via {name}")))?;
         }
         let families = [
             (false, addresses.ipv4.is_some()),
@@ -498,7 +500,7 @@ impl RoutingLease {
             netlink.add_rule(rule).map_err(|e| {
                 context(
                     e,
-                    format_args!("add rule {priority}: from {address} lookup {table}"),
+                    format_args!("add rule {priority} from {address} to table {table}"),
                 )
             })?;
             *saved_rule = Some(rule);
@@ -552,13 +554,19 @@ impl RoutingLease {
         }
         if let Some(old) = current.as_deref() {
             netlink.delete_altname(index, old).map_err(|e| {
-                context(e, format_args!("take the altname {old} from {}", self.name))
+                context(
+                    e,
+                    format_args!("remove the alternative name {old} of {}", self.name),
+                )
             })?;
             *current = None;
         }
         if let Some(altname) = altname {
             netlink.add_altname(index, altname).map_err(|e| {
-                context(e, format_args!("give {} the altname {altname}", self.name))
+                context(
+                    e,
+                    format_args!("add the alternative name {altname} to {}", self.name),
+                )
             })?;
             *current = Some(altname.to_owned());
         }
@@ -589,7 +597,7 @@ impl RoutingLease {
                 Err(error) if !matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {
                     failure = Some(context(
                         error,
-                        format_args!("remove rule of TUN {}", self.name),
+                        format_args!("remove the rule of TUN {}", self.name),
                     ));
                 }
                 _ => {}

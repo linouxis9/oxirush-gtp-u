@@ -104,7 +104,7 @@ fn receive(socket: &Socket, buffer: &mut Vec<u8>) -> io::Result<()> {
         Ok(_) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            format!("the kernel said nothing over rtnetlink in {ANSWER:?}"),
+            format!("no answer from rtnetlink within {ANSWER:?}"),
         )),
         Err(error) => Err(error),
     }
@@ -258,7 +258,7 @@ impl Netlink {
             Some(RouteNetlinkMessage::NewLink(link)) => Ok(link),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "missing link reply",
+                "no link in the answer of rtnetlink",
             )),
         }
     }
@@ -319,7 +319,12 @@ impl Netlink {
                 _ => None,
             })
             .map(Some)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing link name"))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "no link name in the answer of rtnetlink",
+                )
+            })
     }
 
     pub fn set_up(&mut self, index: u32) -> io::Result<()> {
@@ -477,8 +482,12 @@ impl Netlink {
     pub fn link(&mut self, index: u32) -> io::Result<Link> {
         let mut message = LinkMessage::default();
         message.header.index = index;
-        link_of(&self.get_link(message)?)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing link MTU"))
+        link_of(&self.get_link(message)?).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "no link MTU in the answer of rtnetlink",
+            )
+        })
     }
 
     /// Give link `index` the alias `alias` (`ip link set … alias`).

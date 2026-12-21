@@ -190,7 +190,7 @@ impl DatagramSocket {
         if address.ip().to_canonical().is_unspecified() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "GTP-U requires a specific bind address",
+                "invalid address: expected the address of one interface, found the unspecified address",
             ));
         }
         let socket = UdpSocket::bind(address).await?;

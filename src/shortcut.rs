@@ -158,7 +158,7 @@ impl Shortcut {
     pub(crate) fn check(&self) -> io::Result<()> {
         let invalid = |what: String| Err(io::Error::new(io::ErrorKind::InvalidInput, what));
         if self.tunnels.is_empty() {
-            return invalid("a short-cut without a tunnel".into());
+            return invalid("invalid shortcut: expected at least one tunnel".into());
         }
         let targets = (self.uplink.entries().iter())
             .map(|(_, target)| target)
@@ -167,7 +167,7 @@ impl Shortcut {
             if let Target::Tunnel { index, qfi } = *target {
                 if index >= self.tunnels.len() {
                     return invalid(format!(
-                        "a target of tunnel {index} in a short-cut of {} tunnels",
+                        "invalid shortcut target: expected a tunnel index below {}, found {index}",
                         self.tunnels.len()
                     ));
                 }

@@ -279,6 +279,8 @@ All notable changes to `oxirush-gtp-u` are recorded here.
 
 ### Changed
 
+- The texts of the errors have one form: what is wrong, what was expected and
+  what was found.
 - `Endpoint::attach_tun` carries its TUNs with threads, up to eight per
   process, instead of the endpoint's task. The endpoint's address then has
   `SO_REUSEPORT`, and a TUN uses one file descriptor per thread. A UDP flow

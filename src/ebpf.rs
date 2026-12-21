@@ -594,7 +594,7 @@ impl Shortcuts {
                 self.remove(tun);
                 return Err(io::Error::new(
                     io::ErrorKind::OutOfMemory,
-                    format!("the fast path has {STATE_NUMBERS} states already"),
+                    "too many shortcuts on the fast path",
                 ));
             }
         };
@@ -704,8 +704,8 @@ impl Shortcuts {
         for (tun, resolved) in with_mtu(&self.tuns, n3, mtu) {
             if let Err(error) = self.write(tun, resolved) {
                 tracing::warn!(
-                    "the fast path leaves interface {tun} to userspace: its state with \
-                     the MTU of interface {n3} was not written: {error}"
+                    "userspace carries interface {tun}: cannot write the new MTU of interface \
+                     {n3}: {error}"
                 );
             }
         }
@@ -782,10 +782,7 @@ fn reclaim(shortcuts: &Mutex<Shortcuts>, retiring: &std::sync::Condvar, stop: &A
     let mut grace = match Grace::new() {
         Ok(grace) => grace,
         Err(error) => {
-            tracing::warn!(
-                "the fast path deletes no former state of a short-cut, whose number it \
-                 does not use again: {error}"
-            );
+            tracing::warn!("cannot free the memory of ended shortcuts: {error}");
             return;
         }
     };
@@ -804,10 +801,7 @@ fn reclaim(shortcuts: &Mutex<Shortcuts>, retiring: &std::sync::Condvar, stop: &A
             continue;
         }
         if let Err(error) = grace.wait() {
-            tracing::warn!(
-                "the fast path deletes no former state of a short-cut, whose number it does \
-                 not use again: {error}"
-            );
+            tracing::warn!("cannot free the memory of ended shortcuts: {error}");
             return;
         }
         {
@@ -1082,7 +1076,7 @@ impl FastPath {
         // come.
         let merging = merge_at(&near, &far)
             .inspect_err(|error| {
-                tracing::warn!("the fast path does not merge the tunnels' TCP packets: {error}")
+                tracing::warn!("the fast path does not merge TCP segments: {error}")
             })
             .map_or(0, |()| far_index);
 
@@ -1167,9 +1161,7 @@ impl FastPath {
             };
             move || {
                 if let Err(error) = follow_links(&*shortcuts, &stop, &mut links) {
-                    tracing::warn!(
-                        "the fast path no longer follows the MTU of the N3 interfaces: {error}"
-                    );
+                    tracing::warn!("the fast path no longer follows changes of the MTU: {error}");
                     *lock(&ended) = Some((error.kind(), error.to_string()));
                 }
             }
@@ -1439,10 +1431,9 @@ impl FastPath {
             let name = match name_of(n3) {
                 Ok(name) if feature_on(&name, MERGES_DATAGRAMS).unwrap_or(false) => {
                     tracing::warn!(
-                        "the downlink through interface {name} stays in userspace: Linux merges \
-                         the G-PDUs of a peer there ({MERGES_DATAGRAMS}), which `decap` leaves \
-                         to userspace; turn it off (ethtool -K {name} {MERGES_DATAGRAMS} off) \
-                         before the fast path is loaded"
+                        "the downlink through interface {name} stays in userspace, because \
+                         {MERGES_DATAGRAMS} is on: run `ethtool -K {name} {MERGES_DATAGRAMS} off` \
+                         before you load the fast path"
                     );
                     return;
                 }
@@ -1467,7 +1458,9 @@ impl FastPath {
                 Ok(name) => {
                     let ours = lock(&inner.state).in_sysfs;
                     if let Err(error) = steer_downlink(&inner, &name, ours) {
-                        tracing::warn!("the downlink of interface {name} is not steered: {error}");
+                        tracing::warn!(
+                            "the downlink of interface {name} uses one CPU per peer: {error}"
+                        );
                     }
                 }
             }
@@ -1507,7 +1500,7 @@ impl State {
             SocketAddr::V4(local) if local.port() == crate::PORT => local,
             _ => {
                 return unsupported(
-                    "the fast path needs an endpoint of IPv4 on the GTP-U port".into(),
+                    "invalid endpoint address: the fast path needs IPv4 and port 2152".into(),
                 );
             }
         };
@@ -1520,7 +1513,7 @@ impl State {
         };
         if shortcut.tunnels.len() > TUNNELS {
             return unsupported(format!(
-                "a short-cut of {} tunnels: the fast path carries {TUNNELS} at most",
+                "too many tunnels in a shortcut: expected at most {TUNNELS}, found {}",
                 shortcut.tunnels.len()
             ));
         }
@@ -1544,7 +1537,7 @@ impl State {
         }
         if entries.len() > FILTERS {
             return unsupported(format!(
-                "a short-cut of {} uplink filters: the fast path carries {FILTERS} at most",
+                "too many uplink filters in a shortcut: expected at most {FILTERS}, found {}",
                 entries.len()
             ));
         }
@@ -1607,7 +1600,7 @@ impl State {
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
-                    "the fast path needs a peer of IPv4 on the GTP-U port",
+                    "invalid peer address: the fast path needs IPv4 and port 2152",
                 ));
             }
         };
@@ -1691,7 +1684,7 @@ impl N3Links for Mutex<Shortcuts> {
                 && let Err(error) = shortcuts.decapsulate_to(link.index, address)
             {
                 tracing::warn!(
-                    "`steer` keeps the former Ethernet address of interface {}: {error}",
+                    "cannot write the new Ethernet address of interface {}: {error}",
                     link.index
                 );
             }
@@ -1728,7 +1721,7 @@ fn follow_links(
                     return Err(error);
                 }
                 tracing::warn!(
-                    "the fast path lost the announcements of the links ({error}): it listens again"
+                    "lost announcements of network interfaces, listening again: {error}"
                 );
                 links.listen_again()?;
                 listened_again = Some(std::time::Instant::now());
@@ -1757,7 +1750,7 @@ fn context(error: io::Error, what: &str) -> io::Error {
         io::ErrorKind::PermissionDenied => RIGHTS,
         _ => "",
     };
-    io::Error::new(error.kind(), format!("{what}: {error}{rights}"))
+    io::Error::new(error.kind(), format!("cannot {what}: {error}{rights}"))
 }
 
 /// An aya error with its causes, the kernel's among them, each once: the
@@ -1765,7 +1758,7 @@ fn context(error: io::Error, what: &str) -> io::Error {
 /// Linux refused for want of a right is `PermissionDenied`, and says which
 /// rights the fast path needs.
 fn other(what: &str, error: impl std::error::Error) -> io::Error {
-    let mut message = format!("{what}: {error}");
+    let mut message = format!("cannot {what}: {error}");
     let mut kind = io::ErrorKind::Other;
     let mut cause = error.source();
     while let Some(error) = cause {
@@ -1854,8 +1847,7 @@ fn steer_downlink(inner: &Arc<Inner>, name: &str, ours: bool) -> io::Result<()> 
     let shortcuts = lock(&inner.state).shortcuts.clone();
     lock(&shortcuts).decapsulate_for(name)?;
     tracing::info!(
-        "the downlink of interface {name} goes to the CPU of its inner flow, over {} CPUs, \
-         while the CPU that runs `decap` does not keep up",
+        "the downlink of interface {name} can use {} CPUs per peer when one is too slow",
         targets.len()
     );
     if !inner.switching.swap(true, Ordering::Relaxed) {
@@ -2045,15 +2037,12 @@ fn switch(inner: &Weak<Inner>) {
         if on != was {
             match set_steering(&inner, on) {
                 Ok(()) if on => tracing::info!(
-                    "the CPU that runs `decap` does not keep up with N3: the downlink goes \
-                     to the CPUs of its flows, from {rate:.0} packets a second"
+                    "spreading the downlink over several CPUs, at {rate:.0} packets per second"
                 ),
                 Ok(()) => tracing::info!(
-                    "the downlink is under {QUIET_SHARE} of the rate at which it was steered: \
-                     `decap` runs on the CPU that receives it again, from {rate:.0} packets a \
-                     second"
+                    "the downlink is back on one CPU per peer, at {rate:.0} packets per second"
                 ),
-                Err(error) => tracing::warn!("steer the downlink: {error}"),
+                Err(error) => tracing::warn!("cannot change how the downlink is spread: {error}"),
             }
         }
         if on {
@@ -2218,8 +2207,8 @@ fn attach_uplinks(inner: &Weak<Inner>, to_attach: &std::sync::mpsc::Receiver<(u3
             Err(error) => {
                 if inner.uplink_attach_failures.fetch_add(1, Ordering::Relaxed) == 0 {
                     tracing::warn!(
-                        "the uplink of TUN {tun} stays in userspace (further ones are only \
-                         counted): {error}"
+                        "the uplink of TUN {tun} stays in userspace, further failures are only counted: \
+                         {error}"
                     );
                 }
                 if let Some(entry) = state.tuns.get_mut(&tun) {
@@ -3082,7 +3071,7 @@ mod tests {
         );
         assert_eq!(
             other("load the eBPF programs", loader).to_string(),
-            "load the eBPF programs: map error: failed to create map `UPLINKS`: \
+            "cannot load the eBPF programs: map error: failed to create map `UPLINKS`: \
              Operation not permitted (os error 1)"
         );
     }
@@ -3109,7 +3098,7 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(
             error.to_string(),
-            "load the eBPF programs: failed to create map `UPLINKS`: \
+            "cannot load the eBPF programs: failed to create map `UPLINKS`: \
              Operation not permitted (os error 1) \
              (the fast path needs CAP_BPF, CAP_PERFMON and CAP_NET_ADMIN)"
         );
@@ -3119,7 +3108,7 @@ mod tests {
         );
         assert_eq!(
             error.to_string(),
-            "create the stage: Operation not permitted (os error 1) \
+            "cannot create the stage: Operation not permitted (os error 1) \
              (the fast path needs CAP_BPF, CAP_PERFMON and CAP_NET_ADMIN)"
         );
     }

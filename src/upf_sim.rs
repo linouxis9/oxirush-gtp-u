@@ -399,7 +399,9 @@ impl Sessions {
                 }
                 Err(io::Error::new(
                     io::ErrorKind::NotConnected,
-                    format!("the downlink of uplink TEID {uplink_teid:#010x} is suspended"),
+                    format!(
+                        "the downlink of the session with uplink TEID {uplink_teid:#010x} is suspended"
+                    ),
                 ))
             }
         }
@@ -476,7 +478,7 @@ fn unknown_session(uplink_teid: u32) -> io::Error {
 }
 
 fn stopped() -> io::Error {
-    io::Error::new(io::ErrorKind::BrokenPipe, "UPF simulator has stopped")
+    io::Error::new(io::ErrorKind::BrokenPipe, "the test UPF has stopped")
 }
 
 impl UpfSimulator {
@@ -629,18 +631,20 @@ impl UpfSimulator {
         let invalid = |why: String| Err(io::Error::new(io::ErrorKind::InvalidInput, why));
         match session.ipv6_prefix {
             Some(prefix) if u128::from(prefix) as u64 != 0 => {
-                return invalid(format!("{prefix} is no /64 prefix"));
+                return invalid(format!(
+                    "invalid IPv6 prefix: expected a /64, found {prefix}"
+                ));
             }
             Some(prefix) if !session.ipv6 => {
-                return invalid(format!("a session without IPv6 has the prefix {prefix}"));
+                return invalid(format!(
+                    "invalid session: IPv6 prefix {prefix} without IPv6"
+                ));
             }
             _ if session.ethernet && (session.ipv4 || session.ipv6) => {
-                return invalid(
-                    "an Ethernet session carries frames, of neither IPv4 nor IPv6".into(),
-                );
+                return invalid("invalid session: Ethernet together with IPv4 or IPv6".into());
             }
             _ if !session.ipv4 && !session.ipv6 && !session.ethernet => {
-                return invalid("a session carries IPv4, IPv6 or both, or Ethernet".into());
+                return invalid("invalid session: expected IPv4, IPv6 or Ethernet".into());
             }
             _ => {}
         }
@@ -823,13 +827,13 @@ fn tun_slot(
     if entry.session.ethernet {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            format!("uplink TEID {uplink_teid:#010x} is of an Ethernet session, which has no TUN"),
+            format!("no TUN for the Ethernet session with uplink TEID {uplink_teid:#010x}"),
         ));
     }
     match entry.tun {
         Some(_) => Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            format!("a TUN is already attached to uplink TEID {uplink_teid:#010x}"),
+            format!("the session with uplink TEID {uplink_teid:#010x} already has a TUN"),
         )),
         None => Ok(&mut entry.tun),
     }
