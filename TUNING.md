@@ -126,6 +126,11 @@ Source: [NAPI](https://docs.kernel.org/networking/napi.html).
 | SMT | Keeps two busy threads off one core | `echo off > /sys/devices/system/cpu/smt/control` |
 | Isolation | Keeps other programs off the CPUs of the interrupts | `isolcpus=LIST` on the kernel command line |
 
+Ubuntu and other distributions set new kernel memory to zero
+(`init_on_alloc=1`), which takes time for each packet. This is a protection: a
+bug in the kernel cannot show old memory, for example the packets of a UE.
+`init_on_alloc=0` on the kernel command line turns it off.
+
 Sources: [frequency](https://docs.kernel.org/admin-guide/pm/cpufreq.html),
 [idle states](https://docs.kernel.org/admin-guide/pm/cpuidle.html),
 [kernel parameters](https://docs.kernel.org/admin-guide/kernel-parameters.html).
