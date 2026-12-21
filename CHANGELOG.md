@@ -443,6 +443,8 @@ All notable changes to `oxirush-gtp-u` are recorded here.
   uplink packet.
 - `FastPath::load` returns once its veth pair sends. Linux could drop the
   first uplink packets before.
+- A TUN loses no uplink packet when the last clone of its `FastPath` is
+  dropped: its reader gets the packets from then on.
 - A packet that Linux does not let the fast path make longer goes to the
   TUN's reader: one that is not segmented and is longer than about 16 KiB,
   and one that Linux marks as encapsulated, as some packets of a VXLAN or

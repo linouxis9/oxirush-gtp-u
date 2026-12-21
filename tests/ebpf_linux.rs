@@ -11,7 +11,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use aya::programs::{SchedClassifier, TcAttachType};
@@ -2820,6 +2820,188 @@ async fn a_tun_that_the_endpoint_attached_is_short_cut_by_its_index() {
     gnb.remove(1, 1);
     assert!(gone("oxu1"));
     assert_eq!(format!("{fast_path:?}"), "FastPath { tuns: 0 }");
+}
+
+/// The packets that go one way through a tunnel, each with its number.
+#[derive(Default)]
+struct Stream {
+    sent: AtomicU64,
+    /// One past the greatest number that arrived.
+    last: AtomicU64,
+    arrived: std::sync::Mutex<std::collections::HashSet<u64>>,
+}
+
+impl Stream {
+    /// Send packets with `send` until `stop`, at most 32 ahead of those that
+    /// arrived: no queue on their way overflows.
+    fn send(&self, stop: &AtomicBool, send: impl Fn(&[u8])) {
+        let mut stalled = std::time::Instant::now();
+        while !stop.load(Ordering::Relaxed) {
+            let sent = self.sent.load(Ordering::Relaxed);
+            let ahead = sent.saturating_sub(self.last.load(Ordering::Relaxed));
+            if ahead >= 32 && stalled.elapsed() < SECOND {
+                std::thread::sleep(Duration::from_micros(20));
+                continue;
+            }
+            stalled = std::time::Instant::now();
+            send(&sent.to_be_bytes());
+            self.sent.store(sent + 1, Ordering::Relaxed);
+        }
+    }
+
+    /// Note the packets that `receive` gives, until `stop`.
+    fn receive(&self, stop: &AtomicBool, mut receive: impl FnMut() -> Option<u64>) {
+        while !stop.load(Ordering::Relaxed) {
+            if let Some(number) = receive() {
+                self.last.fetch_max(number + 1, Ordering::Relaxed);
+                self.arrived.lock().unwrap().insert(number);
+            }
+        }
+    }
+
+    /// Wait until `count` more packets were sent and arrived.
+    fn wait(&self, count: u64) {
+        let until = self.sent.load(Ordering::Relaxed) + count;
+        let start = std::time::Instant::now();
+        while self.last.load(Ordering::Relaxed) < until {
+            assert!(start.elapsed() < 5 * SECOND, "no packet arrives");
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    }
+}
+
+/// A TUN loses no packet, either way, where the fast path takes it from the
+/// threads of its endpoint and where it gives it back.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn no_packet_is_lost_where_the_fast_path_takes_a_tun_and_gives_it_back() {
+    isolate();
+    let gnb = bind("127.0.0.1:2152").await;
+    let local = gnb.local_addr().unwrap();
+    let peer = std::net::UdpSocket::bind("127.0.0.9:2152").unwrap();
+    peer.set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x7001);
+    let teid = gnb.install(1, 1, remote, None, Payload::Ip).unwrap();
+    let routing = Routing::UePolicy {
+        addresses: Addresses::ipv4(UE),
+        table: 29100,
+        priority: 15100,
+    };
+    let tun = gnb
+        .attach_tun(1, 1, TunConfig::new("oxu1", routing))
+        .unwrap();
+    let application = std::net::UdpSocket::bind((UE, 4000)).unwrap();
+    application
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    let server = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 9);
+
+    let (up, down) = (Stream::default(), Stream::default());
+    let (stop, end) = (AtomicBool::new(false), AtomicBool::new(false));
+    // The switch that goes on, and the packets sent before each.
+    let mut switches = Vec::new();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            up.send(&stop, |number| {
+                application.send_to(number, server).unwrap();
+            })
+        });
+        scope.spawn(|| {
+            down.send(&stop, |number| {
+                let packet = ip::udp(server, SocketAddrV4::new(UE, 4000), number).unwrap();
+                let g_pdu = Packet::g_pdu(teid, packet).encode().unwrap();
+                peer.send_to(&g_pdu, local).unwrap();
+            })
+        });
+        scope.spawn(|| {
+            up.receive(&end, || {
+                let mut buffer = [0; 2048];
+                let size = peer.recv(&mut buffer).ok()?;
+                let g_pdu = Packet::decode(&buffer[..size]).unwrap();
+                let (_, _, number) = ip::parse_udp(&g_pdu.payload).unwrap();
+                Some(u64::from_be_bytes(number.try_into().unwrap()))
+            })
+        });
+        scope.spawn(|| {
+            down.receive(&end, || {
+                let mut buffer = [0; 2048];
+                let size = application.recv(&mut buffer).ok()?;
+                Some(u64::from_be_bytes(buffer[..size].try_into().unwrap()))
+            })
+        });
+        let mut switch = |name: &'static str| {
+            up.wait(50);
+            down.wait(50);
+            let sent = |stream: &Stream| stream.sent.load(Ordering::Relaxed);
+            switches.push((name, sent(&up), sent(&down)));
+        };
+        let start = std::time::Instant::now();
+        for _ in 0..8 {
+            switch("load");
+            let fast_path = FastPath::load().unwrap();
+            for _ in 0..2 {
+                switch("add_tun");
+                fast_path.add_tun(tun).unwrap();
+                for _ in 0..3 {
+                    let before = fast_path.stats();
+                    switch("shortcut");
+                    fast_path
+                        .shortcut(tun, &Shortcut::one(local, teid, remote, None))
+                        .unwrap();
+                    loop {
+                        let stats = fast_path.stats();
+                        if stats.uplink_packets > before.uplink_packets + 50
+                            && stats.downlink_packets > before.downlink_packets + 50
+                        {
+                            break;
+                        }
+                        assert!(start.elapsed() < 20 * SECOND, "{stats:?}");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    switch("end_shortcut");
+                    fast_path.end_shortcut(tun);
+                }
+                fast_path
+                    .shortcut(tun, &Shortcut::one(local, teid, remote, None))
+                    .unwrap();
+                switch("remove_tun");
+                fast_path.remove_tun(tun);
+            }
+            fast_path.add_tun(tun).unwrap();
+            fast_path
+                .shortcut(tun, &Shortcut::one(local, teid, remote, None))
+                .unwrap();
+            while fast_path.stats().uplinks_waiting > 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            switch("drop");
+            drop(fast_path);
+        }
+        switch("end");
+        stop.store(true, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(500));
+        end.store(true, Ordering::Relaxed);
+    });
+    println!(
+        "{} switches, {} uplink and {} downlink packets",
+        switches.len(),
+        up.sent.load(Ordering::Relaxed),
+        down.sent.load(Ordering::Relaxed)
+    );
+    // The numbers of the lost packets, after the switch before each.
+    let mut lost = String::new();
+    for (way, stream) in [("uplink", &up), ("downlink", &down)] {
+        let arrived = stream.arrived.lock().unwrap();
+        for number in 0..stream.sent.load(Ordering::Relaxed) {
+            if !arrived.contains(&number) {
+                let after = (switches.iter())
+                    .rfind(|(_, up, down)| *if way == "uplink" { up } else { down } <= number);
+                lost += &format!("{way} packet {number}, after {after:?}\n");
+            }
+        }
+    }
+    assert!(lost.is_empty(), "lost:\n{lost}");
 }
 
 /// The programs send from and receive on the GTP-U port only.

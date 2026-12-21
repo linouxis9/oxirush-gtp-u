@@ -431,11 +431,13 @@ pub struct FastPath {
 }
 
 struct Inner {
-    /// The programs and their links, which go before the stage. An attach
-    /// holds this lock alone; whoever takes both takes it first.
+    /// With the stage, which goes before the programs: what is still in it
+    /// needs them.
+    state: Mutex<State>,
+    /// The programs and their links. An attach holds this lock alone;
+    /// whoever takes both takes it first.
     programs: Mutex<Ebpf>,
     options: Options,
-    state: Mutex<State>,
     /// Whether the thread that turns `steer` on and off runs.
     switching: AtomicBool,
     /// The seconds that `steer` steered.
@@ -454,8 +456,15 @@ struct Inner {
 }
 
 impl Drop for Inner {
+    /// Give every TUN back to its reader first: a TUN whose short-cut stays
+    /// on while the programs and the stage go loses what it sends.
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        let state = (self.state.get_mut()).unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tuns: Vec<u32> = state.tuns.keys().copied().collect();
+        for tun in tuns {
+            state.end_shortcut(tun);
+        }
     }
 }
 
