@@ -298,3 +298,39 @@ fn timers_that_send_nothing_are_refused() {
         assert_eq!(gnb.path_timers(), fast(50, 3, 100));
     });
 }
+
+// A program can call `supervise` in another runtime, or in none.
+#[test]
+fn paths_are_checked_in_the_runtime_of_bind() {
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let home = runtime();
+    let (gnb, first, second) = home.block_on(async {
+        let bound = Endpoint::bind("127.0.0.1:0".parse().unwrap()).await;
+        (bound.unwrap().0, peer(0).await, peer(0).await)
+    });
+    gnb.set_path_timers(fast(20, 1, 50)).unwrap();
+    let other = runtime();
+    other.block_on(async { gnb.supervise(first.address).unwrap() });
+    drop(other);
+    gnb.supervise(second.address).unwrap();
+    home.block_on(async {
+        for upf in [first, second] {
+            let checked = async {
+                while upf.requests.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            timeout(WAIT, checked).await.expect("no Echo Request");
+        }
+    });
+    drop(home);
+    let last = "127.0.0.9:2152".parse().unwrap();
+    let error = gnb.supervise(last).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    assert!(gnb.path_state(last).is_none());
+}

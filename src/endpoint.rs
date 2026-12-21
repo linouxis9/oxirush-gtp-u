@@ -293,7 +293,6 @@ struct Shared {
     #[cfg(all(target_os = "linux", feature = "tun"))]
     joined: Arc<Mutex<Option<Joined>>>,
     // The runtime of `bind`, where the tasks of the endpoint run.
-    #[cfg(all(target_os = "linux", feature = "tun"))]
     runtime: tokio::runtime::Handle,
     routes: Arc<RouteTable>,
     paths: Arc<Paths>,
@@ -489,7 +488,6 @@ impl Endpoint {
             steering: Default::default(),
             #[cfg(all(target_os = "linux", feature = "tun"))]
             joined: Default::default(),
-            #[cfg(all(target_os = "linux", feature = "tun"))]
             runtime: tokio::runtime::Handle::current(),
             routes,
             paths,
@@ -1058,10 +1056,6 @@ impl Endpoint {
     /// Returns [`BrokenPipe`](io::ErrorKind::BrokenPipe) if the endpoint is
     /// shut down.
     ///
-    /// # Panics
-    ///
-    /// Panics outside a Tokio runtime.
-    ///
     /// # Examples
     ///
     /// ```
@@ -1089,7 +1083,10 @@ impl Endpoint {
         }
         let (socket, paths) = (self.shared.socket.lend(), self.shared.paths.clone());
         self.shared.paths.supervise(peer, || {
-            tokio::spawn(paths::supervise(socket, paths, peer)).abort_handle()
+            // The caller's runtime may end before the endpoint.
+            (self.shared.runtime)
+                .spawn(paths::supervise(socket, paths, peer))
+                .abort_handle()
         });
         // The endpoint can be shut down meanwhile.
         if !self.is_running() {
