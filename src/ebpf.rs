@@ -129,7 +129,7 @@
 //! RPS.
 
 use std::collections::hash_map::RandomState;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::CStr;
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
@@ -627,8 +627,8 @@ struct State {
     // locks this. Whoever locks both locks `state` first.
     shortcuts: Arc<Mutex<Shortcuts>>,
     stats: PerCpuArray<MapData, u64>,
-    // The interfaces that have `decap`, or are getting it.
-    n3s: HashSet<u32>,
+    // The `decap` of each network interface of a shortcut.
+    n3s: HashMap<u32, DownlinkProgram>,
     tuns: HashMap<u32, Tun>,
     // The number of `add_tun` calls so far.
     added: u64,
@@ -663,6 +663,15 @@ impl Tun {
             "uplink"
         }
     }
+}
+
+enum DownlinkProgram {
+    Waiting,
+    On,
+    // The next shortcut through the interface tries again.
+    Failed(io::ErrorKind, String),
+    // For `rx-gro-list`. It is not tried again.
+    Refused(String),
 }
 
 enum UplinkProgram {
@@ -921,7 +930,7 @@ impl FastPath {
         let state = State {
             shortcuts,
             stats: PerCpuArray::try_from(stats).map_err(io::Error::other)?,
-            n3s: HashSet::new(),
+            n3s: HashMap::new(),
             tuns: HashMap::new(),
             added: 0,
             waiting: 0,
@@ -1058,12 +1067,7 @@ impl FastPath {
                 Some(UplinkProgram::Failed(kind, text)) => {
                     return Err(io::Error::new(*kind, text.clone()));
                 }
-                None => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("TUN {tun} is not on the fast path"),
-                    ));
-                }
+                None => return Err(not_there(tun)),
             }
             changed.await;
         }
@@ -1134,8 +1138,9 @@ impl FastPath {
     /// the tunnels.
     ///
     /// The first shortcut through a network interface attaches its program in
-    /// the background. If this fails, a warning is logged, and userspace carries
-    /// the downlink. The next shortcut through the interface tries again.
+    /// the background. [`downlink_attached`](Self::downlink_attached) waits for
+    /// it. Until then, or if this fails, userspace carries the downlink. The next
+    /// shortcut through the interface tries again.
     ///
     /// # Errors
     ///
@@ -1157,9 +1162,10 @@ impl FastPath {
         let mut state = lock(&self.inner.state);
         let result = state.shortcut(tun, shortcut).and_then(|n3s| {
             for n3 in n3s {
-                if !state.n3s.insert(n3) {
+                if !matches!(state.n3s.get(&n3), None | Some(DownlinkProgram::Failed(..))) {
                     continue;
                 }
+                state.n3s.insert(n3, DownlinkProgram::Waiting);
                 // `encap` redirects every packet to this interface by its index,
                 // and Linux looks it up twice more for the route.
                 crate::netlink::keep_chain(n3);
@@ -1173,38 +1179,69 @@ impl FastPath {
         if result.is_err() {
             state.end_shortcut(tun);
         }
+        drop(state);
+        self.inner.changed.notify_waiters();
         result
     }
 
-    // Attaches `decap` on a thread of its own. After a failure, the next
-    // shortcut through the interface tries again. An interface with
-    // `rx-gro-list` gets a warning and no `decap`, and is not tried again:
-    // `decap` leaves merged datagrams to userspace, and all G-PDUs of a peer
-    // would be merged.
+    // Attaches `decap` on a thread of its own. An interface with `rx-gro-list`
+    // gets none: `decap` leaves merged datagrams to userspace, and all G-PDUs of
+    // a peer would be merged.
     fn attach_decap(&self, n3: u32) -> io::Result<()> {
         let inner = self.inner.clone();
         let attach_it = move || {
-            let name = match name_of(n3) {
+            let attached = match name_of(n3) {
                 Ok(name) if feature_on(&name, MERGES_DATAGRAMS).unwrap_or(false) => {
-                    tracing::warn!(
+                    DownlinkProgram::Refused(format!(
                         "the downlink through interface {name} stays in userspace, because \
                          {MERGES_DATAGRAMS} is on: run `ethtool -K {name} {MERGES_DATAGRAMS} off` \
                          before you load the fast path"
-                    );
-                    return;
+                    ))
                 }
-                name => name,
+                name => match name
+                    .and_then(|name| attach(&mut lock(&inner.programs), "decap", &name))
+                {
+                    Ok(()) => DownlinkProgram::On,
+                    Err(error) => DownlinkProgram::Failed(
+                        error.kind(),
+                        format!("the downlink through interface {n3} stays in userspace: {error}"),
+                    ),
+                },
             };
-            let attached = name.and_then(|name| attach(&mut lock(&inner.programs), "decap", &name));
-            if let Err(error) = attached {
-                tracing::warn!("the downlink through interface {n3} stays in userspace: {error}");
-                lock(&inner.state).n3s.remove(&n3);
+            if let DownlinkProgram::Refused(why) | DownlinkProgram::Failed(_, why) = &attached {
+                tracing::warn!("{why}");
             }
+            lock(&inner.state).n3s.insert(n3, attached);
+            inner.changed.notify_waiters();
         };
         std::thread::Builder::new()
             .name("gtp-u fast path attach".into())
             .spawn(attach_it)
             .map(drop)
+    }
+
+    /// Waits until the program of each network interface of a TUN's shortcut is
+    /// attached.
+    ///
+    /// Without a shortcut, it waits for one.
+    ///
+    /// # Errors
+    ///
+    /// - [`NotFound`](io::ErrorKind::NotFound): the TUN is not on the fast path,
+    ///   or [`remove_tun`](Self::remove_tun) took it off meanwhile.
+    /// - [`Unsupported`](io::ErrorKind::Unsupported): the feature `rx-gro-list`
+    ///   of an interface is on. The fast path does not try again.
+    /// - The error of Linux if a program could not be attached. The next
+    ///   [`shortcut`](Self::shortcut) through the interface tries again.
+    pub async fn downlink_attached(&self, tun: u32) -> io::Result<()> {
+        loop {
+            // Before the look at the TUN, so that no change is missed.
+            let changed = self.inner.changed.notified();
+            if lock(&self.inner.state).downlink_attached(tun)? {
+                return Ok(());
+            }
+            changed.await;
+        }
     }
 
     /// Ends the shortcut of a TUN. Userspace carries its packets until the next
@@ -1241,10 +1278,7 @@ impl State {
         };
         let Some((frames, versions)) = self.tuns.get(&tun).map(|tun| (tun.frames, tun.versions))
         else {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("interface {tun} is not on the fast path"),
-            ));
+            return Err(not_there(tun));
         };
         if shortcut.tunnels.len() > TUNNELS {
             return unsupported(format!(
@@ -1352,6 +1386,36 @@ impl State {
             .is_some_and(|tun| tun.made_here && matches!(tun.uplink, UplinkProgram::On { .. }))
             && lock(&self.shortcuts).tuns.contains_key(&tun)
     }
+
+    // `false` without a shortcut, or while a program is being attached.
+    fn downlink_attached(&self, tun: u32) -> io::Result<bool> {
+        if !self.tuns.contains_key(&tun) {
+            return Err(not_there(tun));
+        }
+        let shortcuts = lock(&self.shortcuts);
+        let Some(resolved) = shortcuts.tuns.get(&tun) else {
+            return Ok(false);
+        };
+        let mut attached = true;
+        for tunnel in &resolved.tunnels {
+            match self.n3s.get(&tunnel.n3) {
+                Some(DownlinkProgram::On) => {}
+                Some(DownlinkProgram::Failed(kind, why)) => {
+                    return Err(io::Error::new(*kind, why.clone()));
+                }
+                Some(DownlinkProgram::Refused(why)) => {
+                    return Err(io::Error::new(io::ErrorKind::Unsupported, why.clone()));
+                }
+                Some(DownlinkProgram::Waiting) | None => attached = false,
+            }
+        }
+        Ok(attached)
+    }
+}
+
+fn not_there(tun: u32) -> io::Error {
+    let what = format!("interface {tun} is not on the fast path");
+    io::Error::new(io::ErrorKind::NotFound, what)
 }
 
 fn target_of(target: shortcut::Target) -> Target {
@@ -2378,19 +2442,34 @@ mod tests {
                 let local = "192.0.2.1:2152".parse().unwrap();
                 fast_path.shortcut(port.index(), &Shortcut::one(local, 2, remote, Some(9)))
             };
-            let index = Netlink::new().unwrap().index_of("n3r").unwrap();
+            let attached = || {
+                runtime.block_on(async {
+                    let long = std::time::Duration::from_secs(20);
+                    let attached = fast_path.downlink_attached(port.index());
+                    tokio::time::timeout(long, attached).await.unwrap()
+                })
+            };
+            let waits = || {
+                runtime.block_on(async {
+                    let short = std::time::Duration::from_millis(100);
+                    let attached = fast_path.downlink_attached(port.index());
+                    tokio::time::timeout(short, attached).await.is_err()
+                })
+            };
+            assert!(waits(), "no short-cut yet");
             ATTACHES.fail_next("n3r");
             n3r(&fast_path).unwrap();
-            until("the failed attach left the interface marked", || {
-                !lock(&fast_path.inner.state).n3s.contains(&index)
-            });
+            let error = attached().expect_err("the attach failed");
+            assert!(error.to_string().contains("n3r"), "{error}");
             assert_eq!(decap_on("n3r"), 0);
+            ATTACHES.close("n3r");
             n3r(&fast_path).unwrap();
-            until(
-                "the short-cut after a failed attach attached no decap",
-                || decap_on("n3r") == 1,
-            );
+            assert!(waits(), "the short-cut tries again");
+            ATTACHES.open("n3r");
+            attached().unwrap();
+            assert_eq!(decap_on("n3r"), 1);
             fast_path.end_shortcut(port.index());
+            assert!(waits(), "the short-cut ended");
 
             // The downlink through loopback, before and after its decap.
             runtime.block_on(async {

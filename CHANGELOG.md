@@ -87,7 +87,7 @@ Test UPF:
 - An endpoint's round trip over loopback takes longer: 23.7 µs, before 18.0 µs. The [benchmark](benches/results/round-trip-0.4.0.md) explains why.
 - `Packet::encode` is faster for a G-PDU without extension headers, or with one PDU Session Container.
 - `ip::checksum` is faster: 480 instructions for 1,400 octets, before 3,300.
-- `FastPath::add_tun` returns before the uplink program is attached. `FastPath::attached` waits for it.
+- `FastPath::add_tun` and `FastPath::shortcut` return before their programs are attached. `FastPath::attached` and `FastPath::downlink_attached` wait for them.
 - The fast path merges the TCP segments of the downlink before the TUN (GRO).
 - The UDP uplink of the fast path is about 13 % faster, with 1,000 TUNs. While the programs carry the uplink of a TUN, its checksum and segmentation offloads are off, as `ethtool -k` shows. Before Linux 6.11, they stay on.
 - Closed TUNs and VRFs are removed in the background, in batches.

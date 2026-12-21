@@ -44,16 +44,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     fast_path.add_tun(tun)?;
     // The endpoint still carries what the programs leave, such as ping replies.
     fast_path.shortcut(tun, &Shortcut::one(local, teid, remote, Some(9)))?;
-    // Until its program is attached, the endpoint carries the packets.
+    // Until its programs are attached, the endpoint carries the packets.
     fast_path.attached(tun).await?;
+    fast_path.downlink_attached(tun).await?;
 
     let socket = tokio::net::UdpSocket::bind((ue, 0)).await?;
     for _ in 0..5 {
         socket.send_to(b"hello", "192.0.2.1:7").await?;
         socket.recv_from(&mut [0; 16]).await?;
     }
-    // `downlink_packets` can be lower than 5: userspace carries the downlink
-    // until the program of the network interface is attached.
     println!("{:?}", fast_path.stats());
     Ok(())
 }

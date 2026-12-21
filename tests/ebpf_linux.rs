@@ -2682,7 +2682,10 @@ async fn an_n3_interface_that_merges_datagrams_gets_no_decap() {
             &Shortcut::one(local.into(), teid, remote, Some(9)),
         )
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let attached = fast_path.downlink_attached(port.index()).await;
+    let error = attached.expect_err("the interface merges datagrams");
+    assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+    assert!(error.to_string().contains("rx-gro-list"), "{error}");
     assert_eq!(ingress_programs("oxn3a"), 0);
 }
 
