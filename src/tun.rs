@@ -71,13 +71,12 @@
 //!
 //! Container engines mount `/proc/sys` read-only by default. A session of
 //! IPv4 works there. A session with IPv6 and a TAP need a writable
-//! `/proc/sys`, and creating their device fails without one. To get it:
+//! `/proc/sys`, and creating their device fails without one. Podman's option
+//! `--security-opt unmask=/proc/sys` makes it writable.
 //!
-//! - Podman: `--security-opt unmask=/proc/sys`
-//! - Docker: `--security-opt systempaths=unconfined`
-//!
-//! Where Linux could not turn IPv6 off, a TUN without IPv6 drops the IPv6
-//! packets that Linux sends into it.
+//! With a read-only `/proc/sys`, Linux keeps IPv6 on for the TUN of an IPv4
+//! session. The crate drops every IPv6 packet sent into that TUN and does not
+//! count it, so a program that uses IPv6 there gets no answer.
 
 use crate::netlink::Netlink;
 use std::fmt;
