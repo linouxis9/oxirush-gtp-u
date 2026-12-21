@@ -136,7 +136,7 @@ use aya::maps::{
     Array, ArrayOfMaps, HashMap as Map, IterableMap, Map as AnyMap, MapData, PerCpuArray,
     ProgramArray,
 };
-use aya::programs::tc::{SchedClassifierLinkId, TcAttachOptions};
+use aya::programs::tc::TcAttachOptions;
 use aya::programs::{LinkOrder, SchedClassifier, TcAttachType};
 use aya::{Ebpf, EbpfLoader, Pod};
 
@@ -542,6 +542,24 @@ fn reclaim(shortcuts: &Mutex<Shortcuts>, retiring: &std::sync::Condvar, stop: &A
     }
 }
 
+// Runs a `command` of bpf(2) that has no pointer in its attributes. The
+// attributes are the start of `union bpf_attr`.
+fn bpf(command: libc::c_long, attributes: &[u32]) -> io::Result<i32> {
+    // SAFETY: the system call reads `attributes`, alive for the call.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_bpf,
+            command,
+            attributes.as_ptr(),
+            size_of_val(attributes),
+        )
+    };
+    match result {
+        0.. => Ok(result as i32),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 // An array of maps with one element. Updating it makes Linux wait for every
 // running eBPF program.
 struct Grace {
@@ -552,40 +570,15 @@ struct Grace {
 impl Grace {
     fn new() -> io::Result<Self> {
         let inner = Array::<MapData, u32>::create(1, 0).map_err(io::Error::other)?;
-        // The start of `union bpf_attr` for `BPF_MAP_CREATE`, up to `inner_map_fd`.
-        #[repr(C)]
-        struct Attributes {
-            map_type: u32,
-            key_size: u32,
-            value_size: u32,
-            max_entries: u32,
-            map_flags: u32,
-            inner_map_fd: u32,
-        }
         const BPF_MAP_CREATE: libc::c_long = 0;
         const BPF_MAP_TYPE_ARRAY_OF_MAPS: u32 = 12;
-        let attributes = Attributes {
-            map_type: BPF_MAP_TYPE_ARRAY_OF_MAPS,
-            key_size: 4,
-            value_size: 4,
-            max_entries: 1,
-            map_flags: 0,
-            inner_map_fd: inner.map().fd().as_fd().as_raw_fd() as u32,
-        };
-        // SAFETY: the system call reads `attributes`, alive for the call.
-        let fd = unsafe {
-            libc::syscall(
-                libc::SYS_bpf,
-                BPF_MAP_CREATE,
-                &raw const attributes,
-                size_of::<Attributes>(),
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        // The type, the sizes of a key and of a value, the number of entries, the
+        // flags, and the inner map.
+        let inner_map = inner.map().fd().as_fd().as_raw_fd() as u32;
+        let attributes = [BPF_MAP_TYPE_ARRAY_OF_MAPS, 4, 4, 1, 0, inner_map];
+        let fd = bpf(BPF_MAP_CREATE, &attributes)?;
         // SAFETY: a descriptor that the system call just opened.
-        let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
         let outer = AnyMap::ArrayOfMaps(MapData::from_fd(fd).map_err(io::Error::other)?);
         Ok(Self { outer, inner })
     }
@@ -641,8 +634,34 @@ impl Tun {
 
 enum UplinkProgram {
     Waiting,
-    On(SchedClassifierLinkId),
+    On { _link: Uplink },
     Failed,
+}
+
+// The TCX link of a program on a TUN. The program leaves the TUN when this drops,
+// or when the process ends.
+struct Uplink(OwnedFd);
+
+impl Uplink {
+    fn attach(program: &SchedClassifier, tun: u32) -> io::Result<Self> {
+        const BPF_LINK_CREATE: libc::c_long = 28;
+        const BPF_TCX_EGRESS: u32 = 47;
+        let program = program.fd().map_err(io::Error::other)?;
+        let program = program.as_fd().as_raw_fd() as u32;
+        // The last number is for flags. Without one, the program comes last.
+        let fd = bpf(BPF_LINK_CREATE, &[program, tun, BPF_TCX_EGRESS, 0])?;
+        // SAFETY: a descriptor that the system call just opened.
+        Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+}
+
+impl Drop for Uplink {
+    // To close the descriptor is not enough: a child process has a copy of it
+    // until it runs its program.
+    fn drop(&mut self) {
+        const BPF_LINK_DETACH: libc::c_long = 34;
+        let _ = bpf(BPF_LINK_DETACH, &[self.0.as_raw_fd() as u32]);
+    }
 }
 
 struct Stage {
@@ -808,8 +827,8 @@ impl FastPath {
         ProgramArray::try_from(frame_programs)
             .and_then(|mut programs| programs.set(0, &encap_frame, 0))
             .map_err(|error| other("load the eBPF programs", error))?;
-        attach(&mut ebpf, "encap", &far, TcAttachType::Ingress)?;
-        attach(&mut ebpf, "deliver", &near, TcAttachType::Ingress)?;
+        attach(&mut ebpf, "encap", &far)?;
+        attach(&mut ebpf, "deliver", &near)?;
         // Last, because the next `load` removes a stage that is up without its
         // program.
         stage.set_up(far_index)?;
@@ -989,7 +1008,7 @@ impl FastPath {
             if !matches!(
                 state.tuns.get(&tun),
                 Some(Tun {
-                    uplink: UplinkProgram::On(_),
+                    uplink: UplinkProgram::On { .. },
                     ..
                 })
             ) {
@@ -1006,23 +1025,14 @@ impl FastPath {
             }
         }
         // Its program is on, and only a remove takes it off.
-        let mut programs = lock(&self.inner.programs);
+        let _programs = lock(&self.inner.programs);
         let removed = {
             let mut state = lock(&self.inner.state);
             state.end_shortcut(tun);
             state.tuns.remove(&tun)
         };
-        if let Some(
-            tun @ Tun {
-                uplink: UplinkProgram::On(_),
-                ..
-            },
-        ) = removed
-            && let Ok(program) = program(&mut programs, tun.program())
-            && let UplinkProgram::On(uplink) = tun.uplink
-        {
-            let _ = program.detach(uplink);
-        }
+        // Detach the program without `state`, and before the next attach.
+        drop(removed);
     }
 
     /// The largest number of tunnels in a [`Shortcut`]: the 11 bearers that a
@@ -1109,14 +1119,7 @@ impl FastPath {
                 }
                 name => name,
             };
-            let attached = name.and_then(|name| {
-                attach(
-                    &mut lock(&inner.programs),
-                    "decap",
-                    &name,
-                    TcAttachType::Ingress,
-                )
-            });
+            let attached = name.and_then(|name| attach(&mut lock(&inner.programs), "decap", &name));
             if let Err(error) = attached {
                 tracing::warn!("the downlink through interface {n3} stays in userspace: {error}");
                 lock(&inner.state).n3s.remove(&n3);
@@ -1478,8 +1481,7 @@ fn attach_uplinks(inner: &Weak<Inner>, to_attach: &std::sync::mpsc::Receiver<(u3
         let Some(name) = waits(&lock(&inner.state)) else {
             continue;
         };
-        let attached = name_of(tun)
-            .and_then(|interface| attach(&mut programs, name, &interface, TcAttachType::Egress));
+        let attached = attach_uplink(&mut programs, name, tun);
         let mut state = lock(&inner.state);
         let waited = waits(&state).is_some();
         if waited {
@@ -1488,15 +1490,13 @@ fn attach_uplinks(inner: &Weak<Inner>, to_attach: &std::sync::mpsc::Receiver<(u3
         match attached {
             Ok(link) if waited => {
                 if let Some(entry) = state.tuns.get_mut(&tun) {
-                    entry.uplink = UplinkProgram::On(link);
+                    entry.uplink = UplinkProgram::On { _link: link };
                 }
             }
             // The program of a TUN that went meanwhile.
             Ok(link) => {
                 drop(state);
-                if let Ok(program) = program(&mut programs, name) {
-                    let _ = program.detach(link);
-                }
+                drop(link);
             }
             Err(_) if !waited => {}
             Err(error) => {
@@ -1514,22 +1514,27 @@ fn attach_uplinks(inner: &Weak<Inner>, to_attach: &std::sync::mpsc::Receiver<(u3
     }
 }
 
-// Attaches with TCX. The link ends with the process.
-fn attach(
-    ebpf: &mut Ebpf,
-    name: &str,
-    interface: &str,
-    direction: TcAttachType,
-) -> io::Result<SchedClassifierLinkId> {
+fn attach_uplink(ebpf: &mut Ebpf, name: &str, tun: u32) -> io::Result<Uplink> {
+    let interface = name_of(tun)?;
+    #[cfg(test)]
+    tests::ATTACHES.pass(&interface)?;
+    Uplink::attach(program(ebpf, name)?, tun)
+        .map_err(|error| context(error, &format!("attach {name} to {interface}")))
+}
+
+// Attaches a program with TCX to the incoming packets of an interface. It stays
+// until `ebpf` drops, or until the process ends.
+fn attach(ebpf: &mut Ebpf, name: &str, interface: &str) -> io::Result<()> {
     #[cfg(test)]
     tests::ATTACHES.pass(interface)?;
     program(ebpf, name)?
         .attach_with_options(
             interface,
-            direction,
+            TcAttachType::Ingress,
             TcAttachOptions::TcxOrder(LinkOrder::default()),
         )
-        .map_err(|error| other(&format!("attach {name} to {interface}"), error))
+        .map_err(|error| other(&format!("attach {name} to {interface}"), error))?;
+    Ok(())
 }
 
 // The far end has the `encap` program.

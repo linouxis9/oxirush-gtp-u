@@ -2875,6 +2875,42 @@ impl Stream {
     }
 }
 
+// A child process has copies of all descriptors until it runs its program.
+// They must not keep the uplink program on the TUN.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn a_tun_comes_back_while_a_child_process_starts() {
+    isolate();
+    let routing = Routing::UePolicy {
+        addresses: Addresses::ipv4(UE),
+        table: 29100,
+        priority: 15100,
+    };
+    let tun = TunPort::create(TunConfig::new("oxu1", routing)).unwrap();
+    let fast_path = FastPath::load().unwrap();
+    add_tun(&fast_path, tun.index());
+    // SAFETY: the child only makes system calls, and the signal of `alarm` ends
+    // it if this test does not.
+    let child = unsafe { libc::fork() };
+    if child == 0 {
+        unsafe {
+            libc::alarm(30);
+            loop {
+                libc::pause();
+            }
+        }
+    }
+    assert!(child > 0);
+    fast_path.remove_tun(tun.index());
+    add_tun(&fast_path, tun.index());
+    // SAFETY: the child of this test, which nothing else waits for.
+    unsafe {
+        libc::kill(child, libc::SIGKILL);
+        libc::waitpid(child, std::ptr::null_mut(), 0);
+    }
+    assert_eq!(fast_path.stats().uplink_attach_failures, 0);
+}
+
 /// A TUN loses no packet, either way, where the fast path takes it from the
 /// threads of its endpoint and where it gives it back.
 #[tokio::test]
