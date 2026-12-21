@@ -7,7 +7,8 @@
 //!
 //! The thread collects devices for `GATHER`, and then removes the TUNs and
 //! after them the VRFs of each network namespace. A removal holds the RTNL
-//! lock, so `TUNS` and `VRFS` limit its size.
+//! lock, so `TUNS` and `VRFS` limit its size. The thread ends when no device is
+//! left, and the next one starts another thread.
 
 use super::vrf::remove_routes;
 use crate::netlink::Netlink;
@@ -163,8 +164,7 @@ fn hurry(mut state: MutexGuard<'_, State>, timeout: Option<Duration>) -> MutexGu
 
 fn run() {
     let group = group();
-    loop {
-        let batch = take();
+    while let Some(batch) = take() {
         // The TUNs first: removing a VRF that still has devices takes longer.
         let mut namespaces: Vec<(u64, Vec<Item>, Vec<Item>)> = Vec::new();
         for item in batch {
@@ -196,11 +196,14 @@ fn run() {
     }
 }
 
-// Waits for `GATHER`, unless a caller is waiting.
-fn take() -> Vec<Item> {
+// Waits for `GATHER`, unless a caller is waiting. Without a device it ends the
+// thread, which would keep the network namespace that it started in.
+fn take() -> Option<Vec<Item>> {
     let mut state = lock(&STATE);
-    while state.waiting.is_empty() {
-        state = WORK.wait(state).unwrap_or_else(PoisonError::into_inner);
+    if state.waiting.is_empty() {
+        state.started = false;
+        state.hurry = false;
+        return None;
     }
     let deadline = Instant::now() + GATHER;
     loop {
@@ -224,7 +227,7 @@ fn take() -> Vec<Item> {
         (item.id, name.clone(), altname.clone(), *table)
     });
     state.removing.extend(taken);
-    batch
+    Some(batch)
 }
 
 // All devices of `chunk` are in one namespace.

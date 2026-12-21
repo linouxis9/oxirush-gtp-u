@@ -210,3 +210,33 @@ async fn a_device_made_again_waits_for_the_one_that_goes() {
     let other = TunPort::create(TunConfig::new("oxrt61", routing).with_altname("ims.1.oxr60"));
     other.unwrap();
 }
+
+// The thread that removes the devices starts in the namespace of the first TUN
+// that closes. The namespace must be free afterwards.
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN"]
+async fn no_thread_stays_in_the_namespace_of_a_removed_tun() {
+    isolate();
+    let home = namespace();
+    isolate();
+    let left = std::fs::read_link("/proc/thread-self/ns/net").unwrap();
+    drop(ue(70, None));
+    enter(&home);
+    let threads = || {
+        std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .filter(|task| {
+                let namespace = task.as_ref().unwrap().path().join("ns/net");
+                std::fs::read_link(namespace).is_ok_and(|namespace| namespace == left)
+            })
+            .count()
+    };
+    let started = std::time::Instant::now();
+    while threads() > 0 {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "a thread stays"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
