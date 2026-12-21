@@ -317,10 +317,7 @@ struct Tables {
 enum Command {
     Socket {
         endpoint: usize,
-        socket: Arc<OwnedFd>,
-        left: channel::Sender<Left>,
-        steering: Arc<reuse::Steering>,
-        fault: Arc<Notify>,
+        member: Member,
     },
     /// Drop the socket of an endpoint, then the sender.
     Leave(usize, channel::Sender<std::convert::Infallible>),
@@ -381,7 +378,8 @@ impl Thread {
 struct Address {
     local: SocketAddr,
     ipv6: bool,
-    /// The sockets of the threads, while they hold them.
+    /// The sockets of the threads, while they hold them: one each, or one
+    /// for all.
     members: Vec<Weak<OwnedFd>>,
     steering: Arc<reuse::Steering>,
 }
@@ -444,8 +442,9 @@ pub(crate) struct Core {
     /// The number of the next TUN. The threads know a TUN by its number:
     /// two network namespaces can have a TUN of the same index.
     next: AtomicU32,
-    /// The queues of the TUNs of `attach_tun`, each a descriptor.
-    queues: AtomicUsize,
+    /// The descriptors of the queues of the TUNs of `attach_tun`, and of the
+    /// threads' sockets.
+    descriptors: AtomicUsize,
 }
 
 impl Core {
@@ -464,7 +463,7 @@ impl Core {
             addresses: Mutex::default(),
             tuns: Mutex::default(),
             next: AtomicU32::new(1),
-            queues: AtomicUsize::new(0),
+            descriptors: AtomicUsize::new(0),
         })
     }
 
@@ -483,8 +482,9 @@ impl Core {
     pub(crate) fn join(&self, endpoint: &Endpoint, fault: &Arc<Notify>) -> io::Result<usize> {
         let local = endpoint.local_addr()?;
         endpoint.share(true)?;
+        let count = self.descriptors_of_next();
         let joined = reuse::beside(endpoint.socket(), || {
-            (0..self.threads.len())
+            (0..count)
                 .map(|_| socket(local).map(Arc::new))
                 .collect::<io::Result<Vec<_>>>()
         })
@@ -504,13 +504,19 @@ impl Core {
             addresses.push(None);
             addresses.len() - 1
         });
-        for (thread, socket) in self.threads.iter().zip(&sockets) {
+        self.descriptors.fetch_add(count, Ordering::Relaxed);
+        for (at, thread) in self.threads.iter().enumerate() {
+            let turn = self.turn(at, index);
             thread.send(Command::Socket {
                 endpoint: index,
-                socket: socket.clone(),
-                left: endpoint.left(),
-                steering: endpoint.steering(),
-                fault: fault.clone(),
+                member: Member {
+                    socket: sockets[turn % count].clone(),
+                    read: turn < count,
+                    alone: count == 1,
+                    left: endpoint.left(),
+                    steering: endpoint.steering(),
+                    fault: fault.clone(),
+                },
             });
         }
         addresses[index] = Some(Address {
@@ -551,6 +557,8 @@ impl Core {
         drop(tables);
         address.stop();
         address.close();
+        self.descriptors
+            .fetch_sub(address.members.len(), Ordering::Relaxed);
         let (held, released) = channel::channel(1);
         // Before the place is free for another endpoint.
         for thread in &self.threads {
@@ -592,6 +600,14 @@ impl Core {
         }
     }
 
+    /// The turn of thread `at` for the sockets or the queues of number
+    /// `number`: where there is one alone, it goes to another thread for
+    /// each number.
+    fn turn(&self, at: usize, number: usize) -> usize {
+        let threads = self.threads.len();
+        (at + threads - number % threads) % threads
+    }
+
     /// Give the threads TUN `port` of number `id`. Every thread writes the
     /// downlink of the TUN to a queue, and the thread of each queue reads
     /// it: the first thread is another one for each TUN, so that the TUNs
@@ -599,10 +615,9 @@ impl Core {
     /// has its queue.
     fn give(&self, id: u32, port: &TunPort, owner: &Owner) -> io::Result<()> {
         let queues = port.queues();
-        let threads = self.threads.len();
         let (taken, has) = mpsc::channel();
         for (at, thread) in self.threads.iter().enumerate() {
-            let turn = (at + threads - id as usize % threads) % threads;
+            let turn = self.turn(at, id as usize);
             thread.send(Command::Tun {
                 id,
                 queue: queues[turn % queues.len()],
@@ -652,9 +667,9 @@ impl Core {
         let frames = matches!(config.routing, crate::tun::Routing::UeEthernet { .. });
         let mut carried = Carried::new(endpoint, ipv6, shortcut, frames)?;
         carried.attached = true;
-        let (port, _) = self.device(config, self.queues_of_next())?;
+        let (port, _) = self.device(config, self.descriptors_of_next())?;
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        self.queues
+        self.descriptors
             .fetch_add(port.queues().len(), Ordering::Relaxed);
         self.tables().uplinks.insert(id, Arc::new(carried));
         let given = self.give(id, &port, &Owner::Endpoint(delivery));
@@ -664,16 +679,17 @@ impl Core {
 
     /// Take TUN `port` of `attach`, of number `id`, off the threads.
     pub(crate) fn detach(&self, id: u32, port: &TunPort) {
-        self.queues
+        self.descriptors
             .fetch_sub(port.queues().len(), Ordering::Relaxed);
         self.take_back(id);
     }
 
-    /// The queues of the next TUN of `attach_tun`: one for each thread, or
-    /// one alone where the queues would take more than a quarter of the
-    /// descriptors that the process may open.
+    /// The queues of the next TUN of `attach_tun`, or the threads' sockets of
+    /// the next endpoint: one for each thread, or one alone where the queues
+    /// and the sockets would take more than a quarter of the descriptors that
+    /// the process may open.
     #[allow(unsafe_code)]
-    fn queues_of_next(&self) -> usize {
+    fn descriptors_of_next(&self) -> usize {
         let threads = self.threads.len();
         let mut limit = libc::rlimit {
             rlim_cur: 0,
@@ -681,8 +697,8 @@ impl Core {
         };
         // SAFETY: a limit, which the call fills.
         unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) };
-        let queues = (self.queues.load(Ordering::Relaxed) + threads) as libc::rlim_t;
-        if queues <= limit.rlim_cur / 4 {
+        let taken = (self.descriptors.load(Ordering::Relaxed) + threads) as libc::rlim_t;
+        if taken <= limit.rlim_cur / 4 {
             threads
         } else {
             1
@@ -1041,14 +1057,20 @@ fn wake(fd: &OwnedFd) {
     let _ = unsafe { libc::write(fd.as_raw_fd(), (&raw const one).cast(), 8) };
 }
 
-/// A thread's socket of an endpoint, where it leaves what it does not
-/// carry, the endpoint's program, and what tells the endpoint of a fault.
-type Member = (
-    Arc<OwnedFd>,
-    channel::Sender<Left>,
-    Arc<reuse::Steering>,
-    Arc<Notify>,
-);
+/// An endpoint that a thread carries.
+struct Member {
+    socket: Arc<OwnedFd>,
+    /// Whether the thread reads the socket. It sends with it in any case.
+    read: bool,
+    /// Whether it is the only socket of the threads for the endpoint.
+    alone: bool,
+    /// Where the thread sends the datagrams that it does not carry.
+    left: channel::Sender<Left>,
+    /// The endpoint's program.
+    steering: Arc<reuse::Steering>,
+    /// Told when the thread ends by a fault.
+    fault: Arc<Notify>,
+}
 
 /// What a thread has: its sockets by endpoint, and its queues by TUN.
 struct Worker {
@@ -1089,11 +1111,11 @@ impl Drop for Worker {
         }
         add(&self.counters.threads_ended, 1);
         // The program of a group is any socket's of it to set.
-        for (socket, _, steering, fault) in self.sockets.iter().flatten() {
-            if let Err(error) = steering.stop(&**socket) {
+        for member in self.sockets.iter().flatten() {
+            if let Err(error) = member.steering.stop(&*member.socket) {
                 warn!("data path thread: {error}");
             }
-            fault.notify_one();
+            member.fault.notify_one();
         }
         error!(
             "a thread of the data path ended: the endpoints get every datagram, and the TUN \
@@ -1301,7 +1323,7 @@ impl Worker {
                 );
             }
             let left = sockets.get(marker.endpoint).and_then(Option::as_ref);
-            if let Some((_, left, ..)) = left {
+            if let Some(Member { left, .. }) = left {
                 let datagram = std::mem::take(&mut marker.datagram.0);
                 match left.try_send((datagram, marker.datagram.1, marker.datagram.2)) {
                     Ok(()) => leaving += 1,
@@ -1348,21 +1370,17 @@ impl Worker {
     fn commands(&mut self) -> bool {
         while let Ok(command) = self.commands.try_recv() {
             match command {
-                Command::Socket {
-                    endpoint,
-                    socket,
-                    left,
-                    steering,
-                    fault,
-                } => {
-                    if let Err(error) = self.watch(socket.as_raw_fd(), endpoint as u64) {
+                Command::Socket { endpoint, member } => {
+                    if member.read
+                        && let Err(error) = self.watch(member.socket.as_raw_fd(), endpoint as u64)
+                    {
                         warn!("data path thread: {error}");
                         continue;
                     }
                     if self.sockets.len() <= endpoint {
                         self.sockets.resize_with(endpoint + 1, || None);
                     }
-                    self.sockets[endpoint] = Some((socket, left, steering, fault));
+                    self.sockets[endpoint] = Some(member);
                 }
                 Command::Leave(endpoint, _held) => {
                     self.markers.retain(|marker| marker.endpoint != endpoint);
@@ -1435,17 +1453,18 @@ impl Worker {
     /// Carry what the socket of `endpoint` received: how many datagrams it
     /// read.
     fn downlink(&mut self, endpoint: usize) -> usize {
-        let Some((socket, left, ..)) = self.sockets.get(endpoint).and_then(Option::as_ref) else {
+        let member = self.sockets.get(endpoint).and_then(Option::as_ref);
+        let Some(member) = member.filter(|member| member.read) else {
             return 0;
         };
-        let fd = socket.as_raw_fd();
-        let left = left.clone();
+        let fd = member.socket.as_raw_fd();
+        let left = member.left.clone();
         let (mut carried, mut leaving, mut errors) = (0, 0, 0);
         let (mut gone, mut read) = (false, 0);
         // The End Markers that wait for the other threads, where others
         // read the socket.
         let mut markers = Vec::new();
-        let drain = self.peers.get().is_some_and(|peers| peers.len() > 1);
+        let drain = !member.alone && self.peers.get().is_some_and(|peers| peers.len() > 1);
         // The queues of TUNs that went while the thread had them.
         let mut went: Vec<RawFd> = Vec::new();
         // The queues that refused packets, each once, and how many.
@@ -1678,8 +1697,8 @@ impl Worker {
             .get(&tun)
             .cloned();
         let socket = carried.and_then(|carried| {
-            let (socket, ..) = self.sockets.get(carried.endpoint)?.as_ref()?;
-            Some((carried, socket.as_raw_fd()))
+            let member = self.sockets.get(carried.endpoint)?.as_ref()?;
+            Some((carried, member.socket.as_raw_fd()))
         });
         let at = HEADER + offload::VNET;
         let Some((carried, socket)) = socket else {
@@ -3748,7 +3767,12 @@ mod tests {
                 let attached = gnb.attach_tun(1, 1, ue_tun(1));
                 REFUSE_QUEUES.set(false);
                 attached.unwrap();
-                assert_eq!(shared().queues.load(Ordering::Relaxed), 1);
+                let core = shared();
+                // The threads' sockets, and one queue.
+                assert_eq!(
+                    core.descriptors.load(Ordering::Relaxed),
+                    core.threads.len() + 1
+                );
                 both_ways(1, gnb.local_addr().unwrap(), teid, &peer).await;
             });
         });

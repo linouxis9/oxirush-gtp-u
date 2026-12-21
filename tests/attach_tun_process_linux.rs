@@ -41,6 +41,17 @@ fn isolate() {
     assert!(up.unwrap().success());
 }
 
+/// Give the process a limit of `files` open files.
+fn most_files(files: libc::rlim_t) {
+    let limit = libc::rlimit {
+        rlim_cur: files,
+        rlim_max: files,
+    };
+    // SAFETY: a limit that outlives the call.
+    let status = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) };
+    assert_eq!(status, 0, "{}", io::Error::last_os_error());
+}
+
 fn descriptors() -> usize {
     std::fs::read_dir("/proc/self/fd").unwrap().count()
 }
@@ -156,13 +167,7 @@ async fn the_tuns_take_no_more_of_the_process_than_they_need() {
     tun::retired(SECOND);
 
     // 200 TUNs fit in the limit of open files that most processes have.
-    let limit = libc::rlimit {
-        rlim_cur: 1024,
-        rlim_max: 1024,
-    };
-    // SAFETY: a limit that outlives the call.
-    let status = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) };
-    assert_eq!(status, 0, "{}", io::Error::last_os_error());
+    most_files(1024);
     let gnb = bind("127.0.0.3:0").await;
     let before = descriptors();
     for number in 1..=200 {
@@ -182,6 +187,39 @@ async fn the_tuns_take_no_more_of_the_process_than_they_need() {
         attach(&gnb, number);
     }
     both_ways(&gnb, &peer, 200).await;
+}
+
+/// 150 endpoints with a TUN each fit in the limit of open files that most
+/// processes have: the first take a socket and a queue for each thread, and
+/// the others one of each, with which every thread carries both ways.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn many_endpoints_with_a_tun_each_fit_in_the_limit_of_files() {
+    let _one = ONE.lock().await;
+    isolate();
+    most_files(1024);
+    let peer = UdpSocket::bind("127.0.0.9:0").await.unwrap();
+    let to = peer.local_addr().unwrap();
+    let before = descriptors();
+    let mut endpoints = Vec::new();
+    for number in 1..=150u16 {
+        let address = SocketAddr::from((Ipv4Addr::new(127, 1, 0, number as u8), 0));
+        let (gnb, received) = Endpoint::bind(address).await.unwrap();
+        let remote = RemoteTunnel::new(to, number.into());
+        gnb.install(number.into(), 1, remote, None, Payload::Ip)
+            .unwrap();
+        if let Err(error) = gnb.attach_tun(number.into(), 1, ue_tun(number)) {
+            panic!("endpoint {number}: {error}");
+        }
+        endpoints.push((gnb, received));
+    }
+    println!("{} descriptors for 150 endpoints", descriptors() - before);
+    // Eight in a row, so that each thread is the one that reads.
+    for number in (1..=2).chain(143..=150) {
+        both_ways(&endpoints[usize::from(number) - 1].0, &peer, number).await;
+    }
+    drop(endpoints);
+    tun::retired(3 * SECOND);
 }
 
 /// The times that the threads which carry TUNs woke up.
