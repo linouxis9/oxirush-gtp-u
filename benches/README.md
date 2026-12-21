@@ -269,10 +269,10 @@ The search and the CPU time take these options:
   the default, 1.5 times what the trial at the generators' full speed
   delivered: a path that delivers less under overload than below its limit
   has its limit above that;
-- `--cpu-rate PPS`: after the search, one trial of `--cpu-trial` seconds at
-  that rate, the same for every variant, gives the CPU time per packet
-  there (`cpu_at_rate`); `--cpu-rate-warmup S` runs the rate S seconds
-  before it;
+- `--cpu-rate PPS,PPS`: after the search, one trial of `--cpu-trial` seconds
+  at each of these rates, the same for every variant, gives the CPU time per
+  packet there (`cpu_at_rates`); `--cpu-rate-warmup S` runs each rate S
+  seconds before it;
 - `--hold-rate PPS` and `--hold-seconds S` (60 by default): after the
   search, the rate is held for S seconds, and the line says the loss and
   what the steering of the downlink did meanwhile (`hold`: its turns, and

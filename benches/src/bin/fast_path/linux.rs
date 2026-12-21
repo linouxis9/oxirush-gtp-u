@@ -183,7 +183,7 @@ struct Args {
     cpu_trial: f64,
     /// A rate at which a trial also measures the CPU time, the same for
     /// every variant.
-    cpu_rate: Option<f64>,
+    cpu_rate: Vec<f64>,
     /// The seconds at `cpu_rate` before its trial, for a fast path that
     /// changes what it does by the load.
     cpu_rate_warmup: f64,
@@ -307,7 +307,7 @@ fn parse() -> Args {
         directions: vec![Direction::Uplink, Direction::Downlink],
         trial: 1.0,
         cpu_trial: 3.0,
-        cpu_rate: None,
+        cpu_rate: Vec::new(),
         cpu_rate_warmup: 0.0,
         hold_rate: None,
         hold_seconds: 60.0,
@@ -379,7 +379,11 @@ fn parse() -> Args {
             }
             "--trial" => args.trial = value().parse().unwrap(),
             "--cpu-trial" => args.cpu_trial = value().parse().unwrap(),
-            "--cpu-rate" => args.cpu_rate = Some(value().parse().unwrap()),
+            "--cpu-rate" => {
+                args.cpu_rate = (value().split(','))
+                    .map(|rate| rate.parse().unwrap())
+                    .collect();
+            }
             "--cpu-rate-warmup" => args.cpu_rate_warmup = value().parse().unwrap(),
             "--hold-rate" => args.hold_rate = Some(value().parse().unwrap()),
             "--hold-seconds" => args.hold_seconds = value().parse().unwrap(),
@@ -455,7 +459,7 @@ fn parse() -> Args {
             || args.far.is_none()
             || args.far_n3.is_none()
             || args.directions.len() != 1
-            || matches!(args.backend, Backend::GoGtp | Backend::Direct)
+            || args.backend == Backend::Direct
             || if args.tcp {
                 args.tuns != 1 || args.streams != 1
             } else {
@@ -479,7 +483,7 @@ fn usage(error: &str) -> ! {
          \x20 [--rtt-samples N] [--rtt-rate PPS] [--dump DIR] [--app-cpus L] [--path-cpus L]\n\
          \x20 [--n3-cpus L] [--far-gen-cpus L] [--far-cpu C] [--reflect-cpu C]\n\
          \x20 [--n3-net A.B.C] [--n3 DEVICE --far HOST --far-n3 DEVICE [--known-hosts FILE]]\n\
-         \x20 [--trial-warmup S] [--search-high PPS] [--cpu-rate PPS [--cpu-rate-warmup S]]\n\
+         \x20 [--trial-warmup S] [--search-high PPS] [--cpu-rate PPS,PPS [--cpu-rate-warmup S]]\n\
          \x20 [--hold-rate PPS [--hold-seconds S]] [--no-steer] [--setup-only] [--udp-segment N]\n\
          \x20 [--filters N] [--tap]"
     );
@@ -1526,7 +1530,7 @@ impl Gnb {
         for index in 0..=args.tuns {
             let peer = if index == args.tuns {
                 peer()
-            } else if args.tcp && index == 0 {
+            } else if args.n3.is_some() || args.tcp && index == 0 {
                 stream_upf()
             } else {
                 sink()
@@ -2412,21 +2416,30 @@ impl Meter<'_> {
                 counters_json(&measured.far_counters)
             );
         }
-        if let Some(rate) = args.cpu_rate {
-            if args.cpu_rate_warmup > 0.0 {
-                run(Some(rate), args.cpu_rate_warmup);
-            }
-            let fixed = run(Some(rate), args.cpu_trial);
-            let _ = write!(
-                line,
-                ",\"cpu_at_rate\":{{\"rate\":{rate:.0},\"pps\":{:.0},\"loss\":{:.6},\"near_ns_per_packet\":{:.1},\"near_cpus_busy\":{:.3},\"far_busiest_cpu\":{:.3},\"cpus\":{}}}",
-                fixed.delivered_rate(),
-                fixed.loss(),
-                fixed.near_busy / fixed.delivered.max(1) as f64,
-                fixed.near_busy / (fixed.window * 1e9),
-                fixed.far_busiest.unwrap_or(0.0),
-                fixed.cpus_json()
-            );
+        let fixed: Vec<String> = (args.cpu_rate.iter())
+            .map(|&rate| {
+                if args.cpu_rate_warmup > 0.0 {
+                    run(Some(rate), args.cpu_rate_warmup);
+                }
+                let fixed = run(Some(rate), args.cpu_trial);
+                let received: Vec<String> = (fixed.cpus.iter())
+                    .filter(|(_, _, received, _)| *received > 0)
+                    .map(|(cpu, _, received, _)| format!("\"{cpu}\":{received}"))
+                    .collect();
+                format!(
+                    "{{\"rate\":{rate:.0},\"pps\":{:.0},\"loss\":{:.6},\"near_ns_per_packet\":{:.1},\"near_cpus_busy\":{:.3},\"far_busiest_cpu\":{:.3},\"cpus\":{},\"received\":{{{}}}}}",
+                    fixed.delivered_rate(),
+                    fixed.loss(),
+                    fixed.near_busy / fixed.delivered.max(1) as f64,
+                    fixed.near_busy / (fixed.window * 1e9),
+                    fixed.far_busiest.unwrap_or(0.0),
+                    fixed.cpus_json(),
+                    received.join(",")
+                )
+            })
+            .collect();
+        if !fixed.is_empty() {
+            let _ = write!(line, ",\"cpu_at_rates\":[{}]", fixed.join(","));
         }
         if let Some(rate) = args.hold_rate {
             let steering = || {
