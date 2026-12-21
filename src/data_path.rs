@@ -1764,7 +1764,7 @@ impl Worker {
             let packet = &self.packets[count][HEADER + offload::VNET..][..length];
             if !queue.uplink.carry(packet) {
                 if let Owner::Program(left) = &queue.owner
-                    && queue.versions.carry(packet)
+                    && queue.versions.carry_sent(packet)
                 {
                     let room = &self.packets[count];
                     leave(
@@ -1929,7 +1929,7 @@ impl Worker {
 }
 
 // Gives the TUN's reader the packet of `length` octets in `room`, cut to
-// packets of normal size.
+// packets of normal size. Each has the tag of the packet.
 fn leave(
     left: &channel::Sender<Vec<u8>>,
     room: &[u8],
@@ -1939,14 +1939,20 @@ fn leave(
     counters: &Counters,
 ) {
     let at = HEADER + offload::VNET;
-    let vnet = offload::Vnet::read(&room[HEADER..at]);
+    let (tag, packet) = {
+        let packet = &room[at..at + length];
+        packet.split_at(crate::tun::tag_of(packet).len())
+    };
+    let vnet = offload::Vnet::read(&room[HEADER..at]).after(tag.len());
     cut.clear();
     lengths.clear();
-    offload::split(vnet, &room[at..at + length], 0, cut, lengths);
+    offload::split(vnet, packet, tag.len(), cut, lengths);
     let mut offset = 0;
     for length in lengths.iter() {
-        let packet = cut[offset..offset + length].to_vec();
-        offset += length;
+        let end = offset + tag.len() + length;
+        let mut packet = cut[offset..end].to_vec();
+        packet[..tag.len()].copy_from_slice(tag);
+        offset = end;
         match left.try_send(packet) {
             Ok(()) => add(&counters.uplink_left, 1),
             Err(_) => add(&counters.uplink_drops, 1),
@@ -3517,6 +3523,49 @@ mod tests {
         packet.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
         packet.extend_from_slice(&[kind, 0, 0, 0, 0, 0, 0, 0]);
         packet
+    }
+
+    // What the reader gets of a packet that a thread leaves.
+    fn left(vnet: [u8; offload::VNET], packet: &[u8]) -> Vec<Vec<u8>> {
+        let room = [&[0; HEADER][..], &vnet, packet].concat();
+        let (reader, mut packets) = channel::channel(8);
+        let (mut cut, mut lengths) = (Vec::new(), Vec::new());
+        let counters = Counters::default();
+        leave(
+            &reader,
+            &room,
+            packet.len(),
+            &mut cut,
+            &mut lengths,
+            &counters,
+        );
+        std::iter::from_fn(|| packets.try_recv().ok()).collect()
+    }
+
+    #[test]
+    fn each_packet_that_a_thread_leaves_has_the_tag_of_the_joined_one() {
+        let mut joined = ip::header([10, 45, 0, 2].into(), [192, 0, 2, 1].into(), 6, 2520);
+        joined.extend_from_slice(&[0x13, 0x88, 0, 9, 0, 0, 0, 1, 0, 0, 0, 1]);
+        joined.extend_from_slice(&[0x50, 0x10, 0xff, 0xff, 0, 0, 0, 0]);
+        joined.extend((0..2500).map(|octet| octet as u8));
+        // Of TCP over IPv4, without its checksum. The offsets of a
+        // `virtio_net_hdr` count the tag.
+        let vnet = |tag: u16| {
+            let mut vnet = [1; offload::VNET];
+            for (at, word) in [(2, tag + 40), (4, 1000), (6, tag + 20), (8, 16)] {
+                vnet[at..at + 2].copy_from_slice(&u16::to_ne_bytes(word));
+            }
+            vnet
+        };
+        let tag = [0, 1, 5, 0];
+        let packets = left(vnet(0), &joined);
+        assert_eq!(packets.len(), 3);
+        let tagged = |packet: &Vec<u8>| [&tag[..], packet].concat();
+        let expected: Vec<_> = packets.iter().map(tagged).collect();
+        assert_eq!(left(vnet(4), &tagged(&joined)), expected);
+        // The first octets of a TAP's frame can look like a tag.
+        let frame = [&[2, 0, 0, 0, 0, 1][..], &[7; 60]].concat();
+        assert_eq!(left([0; offload::VNET], &frame), [frame]);
     }
 
     // Before that, no other socket can have its address (`SO_REUSEPORT`).

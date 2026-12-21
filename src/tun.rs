@@ -400,6 +400,23 @@ impl Versions {
     pub(crate) fn carry(self, packet: &[u8]) -> bool {
         packet.first().is_none_or(|first| self.has(first >> 4))
     }
+
+    // For a packet that Linux sends into the TUN.
+    pub(crate) fn carry_sent(self, packet: &[u8]) -> bool {
+        self.carry(&packet[tag_of(packet).len()..])
+    }
+}
+
+// The length of the tag that `BoundSockets::tagged` puts before a packet.
+pub(crate) const TAG: usize = 4;
+
+// The tag of a packet that Linux sent into a TUN, or nothing. No IP version is
+// 0, as the first four bits of a tag.
+pub(crate) fn tag_of(packet: &[u8]) -> &[u8] {
+    match packet.first() {
+        Some(first) if first >> 4 == 0 => &packet[..packet.len().min(TAG)],
+        _ => &[],
+    }
 }
 
 // The IP versions of each TUN of this process, by the cookie of its network
@@ -594,7 +611,14 @@ impl TunPort {
     /// Waits for a packet that Linux sends into the device, and returns its
     /// length.
     ///
-    /// Packets of an IP version that the session does not have are dropped.
+    /// Packets of an IP version that the session does not have are dropped. A
+    /// packet from a program of
+    #[cfg_attr(
+        fast_path,
+        doc = "[`BoundSockets::tagged`](crate::ebpf::BoundSockets::tagged)"
+    )]
+    #[cfg_attr(not(fast_path), doc = "`BoundSockets::tagged`")]
+    /// begins with its tag.
     ///
     /// A longer packet is cut to the length of `buffer`. 65,535 octets are
     /// always enough, and 1,500 are enough for a TUN with the default MTU. A
@@ -604,7 +628,7 @@ impl TunPort {
         let Some(left) = &self.inner.left else {
             loop {
                 let length = self.inner.device.recv(buffer).await?;
-                if self.versions().carry(&buffer[..length]) {
+                if self.versions().carry_sent(&buffer[..length]) {
                     return Ok(length);
                 }
             }
@@ -731,6 +755,23 @@ pub(crate) fn path_mtu(
 mod tests {
     use super::error::context;
     use super::*;
+
+    #[test]
+    fn the_ip_version_of_a_sent_packet_is_read_behind_its_tag() {
+        let routing = |addresses| Routing::UePolicy {
+            addresses,
+            table: 100,
+            priority: 100,
+        };
+        let ipv4 = Versions::of(&routing(Addresses::ipv4([10, 45, 0, 2].into())));
+        assert!(ipv4.carry_sent(&[0x45, 0]));
+        assert!(!ipv4.carry_sent(&[0x60, 0]));
+        assert!(ipv4.carry_sent(&[0, 1, 5, 0, 0x45, 0]));
+        assert!(!ipv4.carry_sent(&[0, 1, 5, 0, 0x60, 0]));
+        // Neither has an IP version.
+        assert!(ipv4.carry_sent(&[0, 1]));
+        assert!(ipv4.carry_sent(&[0x20, 1, 5, 0, 0x60, 0]));
+    }
 
     #[test]
     fn an_error_with_context_keeps_its_kind_and_names_the_right() {

@@ -59,6 +59,14 @@ impl Vnet {
         }
     }
 
+    // For the packet without its first `octets`, which the offsets count.
+    pub(super) fn after(mut self, octets: usize) -> Self {
+        let octets = octets as u16;
+        self.header_length = self.header_length.saturating_sub(octets);
+        self.csum_start = self.csum_start.saturating_sub(octets);
+        self
+    }
+
     // Whether the packet is several joined packets.
     pub(super) fn gso(&self) -> bool {
         self.gso_type & !GSO_ECN != GSO_NONE
