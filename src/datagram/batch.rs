@@ -13,6 +13,7 @@ pub(crate) const DATAGRAMS: usize = 32;
 const ROOM: usize = 65536;
 /// The receive buffer that a socket asks Linux for: a burst of a few
 /// thousand G-PDUs, which Linux's default of about 200 KiB drops.
+#[cfg(target_os = "linux")]
 pub(crate) const RECEIVE_BUFFER: usize = 8 << 20;
 
 /// The datagrams of the last read: each with its source and its outer ECN
