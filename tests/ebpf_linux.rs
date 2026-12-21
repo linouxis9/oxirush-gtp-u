@@ -2840,26 +2840,38 @@ impl Stream {
     /// Send packets with `send` until `stop`, at most 32 ahead of those that
     /// arrived: no queue on their way overflows.
     fn send(&self, stop: &AtomicBool, send: impl Fn(&[u8])) {
+        self.send_many(stop, 1, |number| send(&number.to_be_bytes()));
+    }
+
+    /// [`send`](Self::send), with `count` packets in each call of `send`,
+    /// which gets the number of the first, and two calls ahead at least.
+    fn send_many(&self, stop: &AtomicBool, count: u64, mut send: impl FnMut(u64)) {
+        let most = (2 * count).max(32);
         let mut stalled = std::time::Instant::now();
         while !stop.load(Ordering::Relaxed) {
             let sent = self.sent.load(Ordering::Relaxed);
             let ahead = sent.saturating_sub(self.last.load(Ordering::Relaxed));
-            if ahead >= 32 && stalled.elapsed() < SECOND {
+            if ahead + count > most && stalled.elapsed() < SECOND {
                 std::thread::sleep(Duration::from_micros(20));
                 continue;
             }
             stalled = std::time::Instant::now();
-            send(&sent.to_be_bytes());
-            self.sent.store(sent + 1, Ordering::Relaxed);
+            send(sent);
+            self.sent.store(sent + count, Ordering::Relaxed);
         }
+    }
+
+    /// Note that packet `number` arrived.
+    fn arrive(&self, number: u64) {
+        self.last.fetch_max(number + 1, Ordering::Relaxed);
+        self.arrived.lock().unwrap().insert(number);
     }
 
     /// Note the packets that `receive` gives, until `stop`.
     fn receive(&self, stop: &AtomicBool, mut receive: impl FnMut() -> Option<u64>) {
         while !stop.load(Ordering::Relaxed) {
             if let Some(number) = receive() {
-                self.last.fetch_max(number + 1, Ordering::Relaxed);
-                self.arrived.lock().unwrap().insert(number);
+                self.arrive(number);
             }
         }
     }
@@ -3043,6 +3055,129 @@ async fn no_packet_is_lost_where_the_fast_path_takes_a_tun_and_gives_it_back() {
         }
     }
     assert!(lost.is_empty(), "lost:\n{lost}");
+}
+
+/// A TUN whose fast path is dropped loses no packet of a large send
+/// (`UDP_SEGMENT`). The stage segments it, so that many packets are in the
+/// stage at any moment.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn no_packet_of_a_large_send_is_lost_where_the_fast_path_is_dropped() {
+    const FLOWS: usize = 8;
+    const SEGMENTS: u64 = 40;
+    const SEGMENT: usize = 1200;
+    const DROPS: usize = 10;
+    isolate();
+    let gnb = bind("127.0.0.1:2152").await;
+    let local = gnb.local_addr().unwrap();
+    let peer = std::net::UdpSocket::bind("127.0.0.9:2152").unwrap();
+    peer.set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    // Room for all that is on its way.
+    set(&peer, libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, 8 << 20);
+    let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x7001);
+    let teid = gnb.install(1, 1, remote, None, Payload::Ip).unwrap();
+    let routing = Routing::UePolicy {
+        addresses: Addresses::ipv4(UE),
+        table: 29100,
+        priority: 15100,
+    };
+    let tun = gnb
+        .attach_tun(1, 1, TunConfig::new("oxu1", routing))
+        .unwrap();
+    let server = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 9);
+    let sockets: Vec<std::net::UdpSocket> = (0..FLOWS as u16)
+        .map(|flow| {
+            let socket = std::net::UdpSocket::bind((UE, 4000 + flow)).unwrap();
+            set(
+                &socket,
+                libc::SOL_UDP,
+                libc::UDP_SEGMENT,
+                SEGMENT as libc::c_int,
+            );
+            socket
+        })
+        .collect();
+
+    let flows: [Stream; FLOWS] = Default::default();
+    let (stop, end) = (AtomicBool::new(false), AtomicBool::new(false));
+    // What each flow had sent before each drop.
+    let mut drops = Vec::new();
+    std::thread::scope(|scope| {
+        for (flow, socket) in flows.iter().zip(&sockets) {
+            let stop = &stop;
+            scope.spawn(move || {
+                let mut octets = vec![0; SEGMENTS as usize * SEGMENT];
+                flow.send_many(stop, SEGMENTS, |first| {
+                    for (number, segment) in (first..).zip(octets.chunks_mut(SEGMENT)) {
+                        segment[..8].copy_from_slice(&number.to_be_bytes());
+                    }
+                    socket.send_to(&octets, server).unwrap();
+                })
+            });
+        }
+        scope.spawn(|| {
+            let mut buffer = [0; 2048];
+            while !end.load(Ordering::Relaxed) {
+                let Ok(size) = peer.recv(&mut buffer) else {
+                    continue;
+                };
+                let g_pdu = Packet::decode(&buffer[..size]).unwrap();
+                let (from, _, payload) = ip::parse_udp(&g_pdu.payload).unwrap();
+                let number = u64::from_be_bytes(payload[..8].try_into().unwrap());
+                flows[usize::from(from.port() - 4000)].arrive(number);
+            }
+        });
+        for _ in 0..DROPS {
+            let fast_path = FastPath::load().unwrap();
+            fast_path.add_tun(tun).unwrap();
+            fast_path
+                .shortcut(tun, &Shortcut::one(local, teid, remote, None))
+                .unwrap();
+            let start = std::time::Instant::now();
+            while fast_path.stats().uplink_packets < 2000 {
+                assert!(start.elapsed() < 10 * SECOND, "{:?}", fast_path.stats());
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            drops.push(
+                flows
+                    .each_ref()
+                    .map(|flow| flow.sent.load(Ordering::Relaxed)),
+            );
+            drop(fast_path);
+        }
+        for flow in &flows {
+            flow.wait(SEGMENTS);
+        }
+        stop.store(true, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(500));
+        end.store(true, Ordering::Relaxed);
+    });
+    let mut lost = String::new();
+    for (at, flow) in flows.iter().enumerate() {
+        let arrived = flow.arrived.lock().unwrap();
+        let sent = 0..flow.sent.load(Ordering::Relaxed);
+        for number in sent.filter(|number| !arrived.contains(number)) {
+            let after = drops.iter().rposition(|sent| sent[at] <= number);
+            lost += &format!("flow {at} packet {number}, after drop {after:?}\n");
+        }
+    }
+    assert!(lost.is_empty(), "lost {}:\n{lost}", lost.lines().count());
+}
+
+/// Set option `name` of `level` of `socket` to `value`.
+fn set(socket: &std::net::UdpSocket, level: libc::c_int, name: libc::c_int, value: libc::c_int) {
+    // SAFETY: an int that outlives the call.
+    let status = unsafe {
+        libc::setsockopt(
+            std::os::fd::AsRawFd::as_raw_fd(socket),
+            level,
+            name,
+            (&raw const value).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(status, 0, "{}", io::Error::last_os_error());
 }
 
 /// The programs send from and receive on the GTP-U port only.
