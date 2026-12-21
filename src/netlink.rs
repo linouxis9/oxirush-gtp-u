@@ -617,7 +617,7 @@ impl Netlink {
             .dump(RouteNetlinkMessage::GetAddress(message))?
             .iter()
             .filter_map(|message| match message {
-                RouteNetlinkMessage::NewAddress(address) => global_ipv6(address),
+                RouteNetlinkMessage::NewAddress(address) => usable_ipv6(address),
                 _ => None,
             })
             .collect();
@@ -737,7 +737,7 @@ fn address_changes(mut datagram: &[u8]) -> Vec<(Ipv6Address, bool)> {
             Ok(NetlinkMessage {
                 payload: NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewAddress(address)),
                 ..
-            }) => global_ipv6(&address).map(|address| (address, true)),
+            }) => usable_ipv6(&address).map(|address| (address, true)),
             Ok(NetlinkMessage {
                 payload: NetlinkPayload::InnerMessage(RouteNetlinkMessage::DelAddress(address)),
                 ..
@@ -867,6 +867,12 @@ fn route_message(family: AddressFamily, table: u32, metric: Option<u32>) -> Rout
     message
 }
 
+// `None` while Linux still checks the address. It announces it again after that.
+fn usable_ipv6(message: &AddressMessage) -> Option<Ipv6Address> {
+    let tentative = (message.header.flags).contains(AddressHeaderFlags::Tentative);
+    global_ipv6(message).filter(|_| !tentative)
+}
+
 fn global_ipv6(message: &AddressMessage) -> Option<Ipv6Address> {
     if message.header.family != AddressFamily::Inet6
         || message.header.scope != AddressScope::Universe
@@ -987,6 +993,26 @@ pub(crate) const CHAIN_ATTEMPTS: usize = 8;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Nothing can be sent from an address that Linux still checks.
+    #[test]
+    fn a_tentative_address_is_not_added_yet() {
+        let announced = |flags: AddressHeaderFlags| {
+            let mut address = AddressMessage::default();
+            address.header.family = AddressFamily::Inet6;
+            address.header.flags = flags;
+            let of = AddressAttribute::Address("2001:db8::1".parse().unwrap());
+            address.attributes.push(of);
+            let payload = RouteNetlinkMessage::NewAddress(address);
+            let mut message = NetlinkMessage::new(NetlinkHeader::default(), payload.into());
+            message.finalize();
+            let mut bytes = vec![0; message.buffer_len()];
+            message.serialize(&mut bytes);
+            address_changes(&bytes).len()
+        };
+        assert_eq!(announced(AddressHeaderFlags::Tentative), 0);
+        assert_eq!(announced(AddressHeaderFlags::empty()), 1);
+    }
 
     // One of the three links has no MTU.
     #[cfg(fast_path)]
