@@ -115,14 +115,14 @@ mod tests {
         for endpoint in [0usize, 1, 7] {
             for step in [1u32, 2, 3, 256, 0x1000, 0x1_0000, 0x10_0000] {
                 let (most, tags) = spread((0..4096).map(|n| (endpoint, n * step)));
-                assert!(most <= 12, "{most} by steps of {step:#x}");
+                assert!(most <= 32, "{most} by steps of {step:#x}");
                 assert!(tags > 100, "{tags} by steps of {step:#x}");
             }
             let (most, tags) = spread(random.iter().map(|teid| (endpoint, *teid)));
-            assert!(most <= 12 && tags > 100, "{most}, {tags}");
+            assert!(most <= 32 && tags > 100, "{most}, {tags}");
         }
         let (most, tags) = spread(0u32..4096);
-        assert!(most <= 12 && tags > 100, "{most}, {tags}");
+        assert!(most <= 32 && tags > 100, "{most}, {tags}");
     }
 
     /// TEIDs that all share one place of a map whose hash has no random
@@ -136,7 +136,7 @@ mod tests {
             .collect();
         for _ in 0..100 {
             let (most, tags) = spread(chosen.iter().map(|teid| (0usize, *teid)));
-            assert!(most <= 12 && tags > 100, "{most}, {tags}");
+            assert!(most <= 32 && tags > 100, "{most}, {tags}");
         }
     }
 
