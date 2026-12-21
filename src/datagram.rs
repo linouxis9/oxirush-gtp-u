@@ -94,6 +94,18 @@ pub(crate) fn receive_options(socket: &impl std::os::fd::AsRawFd, ipv6: bool) ->
     ecn::receive_ecn(socket, ipv6)?;
     let size = batch::receive_buffer(socket)?;
     debug!("GTP-U socket: a receive buffer of {size} octets");
+    // Linux gives twice what a socket asks for.
+    if size < 2 * batch::RECEIVE_BUFFER {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                "the GTP-U sockets have receive buffers of {} octets, not {}, which a burst of \
+                 G-PDUs may overflow: allow more by CAP_NET_ADMIN or net.core.rmem_max",
+                size / 2,
+                batch::RECEIVE_BUFFER
+            );
+        });
+    }
     Ok(())
 }
 
