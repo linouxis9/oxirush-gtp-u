@@ -358,7 +358,7 @@ fn leave(joined: &Mutex<Option<Joined>>, socket: &DatagramSocket) -> Option<Rele
     released
 }
 
-/// What the threads of a data path need of an endpoint for its TUNs.
+/// What the threads of a data path need of an endpoint.
 #[cfg(all(target_os = "linux", feature = "tun"))]
 pub(crate) struct Delivery {
     routes: Arc<RouteTable>,
@@ -370,6 +370,11 @@ pub(crate) struct Delivery {
 impl Delivery {
     pub(crate) fn counters(&self) -> &Counters {
         &self.counters
+    }
+
+    /// Whether the endpoint has a tunnel of `teid`.
+    pub(crate) fn has_tunnel(&self, teid: u32) -> bool {
+        self.routes.session(teid).is_some()
     }
 
     /// Whether an open tap has the G-PDUs of the tunnel of `teid`.
@@ -558,6 +563,16 @@ impl Endpoint {
     #[cfg(all(target_os = "linux", feature = "tun"))]
     pub(crate) fn socket(&self) -> &DatagramSocket {
         &self.shared.socket
+    }
+
+    /// What the threads of a data path need of the endpoint.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    pub(crate) fn delivery(&self) -> Arc<Delivery> {
+        Arc::new(Delivery {
+            routes: self.shared.routes.clone(),
+            tap: self.shared.tap.clone(),
+            counters: self.shared.socket.counters().clone(),
+        })
     }
 
     /// Have the threads of the program's data path `core` read the
@@ -1032,12 +1047,7 @@ impl Endpoint {
                 (core, endpoint)
             }
         };
-        let delivery = Arc::new(Delivery {
-            routes: routes.clone(),
-            tap: self.shared.tap.clone(),
-            counters: self.shared.socket.counters().clone(),
-        });
-        let (id, port) = core.attach(endpoint, config, &shortcut, delivery)?;
+        let (id, port) = core.attach(endpoint, config, &shortcut, self.delivery())?;
         let index = port.index();
         let threads = Arc::downgrade(&core);
         let tun = TunAttachment { port, threads, id };

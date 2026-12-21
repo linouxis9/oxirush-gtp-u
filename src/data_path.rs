@@ -151,6 +151,9 @@ const TAKEN: std::time::Duration = std::time::Duration::from_secs(1);
 /// How long an End Marker waits for the other threads to carry what they
 /// read before it, at most.
 const DRAIN: std::time::Duration = std::time::Duration::from_millis(100);
+/// The End Markers of an endpoint that a thread holds for its next round, at
+/// most.
+const NEXT: usize = 1024;
 /// The room of a packet of a TUN, and of the GTP-U header in front of it.
 const ROOM: usize = 65536;
 const HEADER: usize = 16;
@@ -206,6 +209,9 @@ struct Counters {
     uplink_discards: AtomicU64,
     downlink_drops: AtomicU64,
     threads_ended: AtomicU64,
+    /// The rounds of End Markers, for the tests.
+    #[cfg(test)]
+    rounds: AtomicU64,
 }
 
 fn add(counter: &AtomicU64, count: u64) {
@@ -505,6 +511,7 @@ impl Core {
             addresses.len() - 1
         });
         self.descriptors.fetch_add(count, Ordering::Relaxed);
+        let delivery = endpoint.delivery();
         for (at, thread) in self.threads.iter().enumerate() {
             let turn = self.turn(at, index);
             thread.send(Command::Socket {
@@ -514,6 +521,7 @@ impl Core {
                     read: turn < count,
                     alone: count == 1,
                     left: endpoint.left(),
+                    delivery: delivery.clone(),
                     steering: endpoint.steering(),
                     fault: fault.clone(),
                 },
@@ -1023,14 +1031,17 @@ fn spawn(
 /// and their wake.
 type Peers = std::sync::OnceLock<Vec<(mpsc::Sender<Command>, Arc<OwnedFd>)>>;
 
-/// An End Marker that waits for the other threads to carry what they read
-/// before it.
-struct Marker {
+/// The End Markers of an endpoint that wait for the other threads to carry
+/// what they read before them. A thread has one round for an endpoint at a
+/// time, however many End Markers a peer sends.
+struct Round {
     endpoint: usize,
-    datagram: Left,
+    markers: Vec<Left>,
     /// The threads that have not answered.
     waits: Arc<AtomicUsize>,
     since: std::time::Instant,
+    /// The End Markers that came since, for the round after it.
+    next: Vec<Left>,
 }
 
 /// A socket of a thread on the address `local`.
@@ -1066,6 +1077,7 @@ struct Member {
     alone: bool,
     /// Where the thread sends the datagrams that it does not carry.
     left: channel::Sender<Left>,
+    delivery: Arc<Delivery>,
     /// The endpoint's program.
     steering: Arc<reuse::Steering>,
     /// Told when the thread ends by a fault.
@@ -1100,8 +1112,9 @@ struct Worker {
     stopped: bool,
     index: usize,
     peers: Arc<Peers>,
-    /// The End Markers that the thread holds, in their order.
-    markers: Vec<Marker>,
+    /// The rounds of End Markers that the thread waits for, the oldest
+    /// first.
+    rounds: Vec<Round>,
 }
 
 impl Drop for Worker {
@@ -1206,7 +1219,7 @@ impl Worker {
             stopped: true,
             index,
             peers,
-            markers: Vec::new(),
+            rounds: Vec::new(),
         };
         worker.watch(worker.wake.as_raw_fd(), WAKE)?;
         #[cfg(test)]
@@ -1297,49 +1310,64 @@ impl Worker {
         }
     }
 
-    /// The milliseconds until the first End Marker that the thread holds
-    /// goes without the answers that it waits for, or none (-1).
+    /// The milliseconds until the End Markers of the first round go without
+    /// the answers that they wait for, or none (-1).
     fn timeout(&self) -> libc::c_int {
-        self.markers.first().map_or(-1, |marker| {
-            let left = DRAIN.saturating_sub(marker.since.elapsed());
+        self.rounds.first().map_or(-1, |round| {
+            let left = DRAIN.saturating_sub(round.since.elapsed());
             left.as_millis().max(1) as libc::c_int
         })
     }
 
-    /// Hand the endpoints the End Markers that the other threads answered,
-    /// and those that waited for them long enough.
+    /// Hand the endpoints the End Markers of the rounds that the other
+    /// threads answered, and of those that waited for them long enough.
     fn release(&mut self) {
         let (mut leaving, mut drops) = (0, 0);
-        let sockets = &self.sockets;
-        self.markers.retain_mut(|marker| {
-            let answered = marker.waits.load(Ordering::Acquire) == 0;
-            if !answered && marker.since.elapsed() < DRAIN {
-                return true;
-            }
-            if !answered {
+        let ended = |round: &mut Round| {
+            round.waits.load(Ordering::Acquire) == 0 || round.since.elapsed() >= DRAIN
+        };
+        let ended: Vec<Round> = self.rounds.extract_if(.., ended).collect();
+        for round in ended {
+            if round.waits.load(Ordering::Acquire) != 0 {
                 warn!(
                     "data path thread: an End Marker went after {DRAIN:?} without the \
                      answer of every other thread: it may overtake G-PDUs of its tunnel"
                 );
             }
-            let left = sockets.get(marker.endpoint).and_then(Option::as_ref);
-            if let Some(Member { left, .. }) = left {
-                let datagram = std::mem::take(&mut marker.datagram.0);
-                match left.try_send((datagram, marker.datagram.1, marker.datagram.2)) {
-                    Ok(()) => leaving += 1,
-                    Err(channel::error::TrySendError::Full(_)) => drops += 1,
-                    Err(channel::error::TrySendError::Closed(_)) => {}
+            if let Some(Some(member)) = self.sockets.get(round.endpoint) {
+                for datagram in round.markers {
+                    match member.left.try_send(datagram) {
+                        Ok(()) => leaving += 1,
+                        Err(channel::error::TrySendError::Full(_)) => drops += 1,
+                        Err(channel::error::TrySendError::Closed(_)) => {}
+                    }
                 }
             }
-            false
-        });
+            if !round.next.is_empty() {
+                self.hold(round.endpoint, round.next);
+            }
+        }
         add(&self.counters.downlink_left, leaving);
         add(&self.counters.downlink_drops, drops);
     }
 
-    /// Hold an End Marker of `endpoint` until every other thread carried
-    /// what its socket holds.
-    fn hold(&mut self, endpoint: usize, datagram: Left) {
+    /// Hold End Markers of `endpoint` until every other thread carried what
+    /// its socket holds: in a round of their own, or in the one after that
+    /// of the endpoint.
+    fn hold(&mut self, endpoint: usize, mut markers: Vec<Left>) {
+        let known = (self.rounds.iter_mut()).find(|round| round.endpoint == endpoint);
+        if let Some(round) = known {
+            let room = NEXT.saturating_sub(round.next.len());
+            add(
+                &self.counters.downlink_drops,
+                markers.len().saturating_sub(room) as u64,
+            );
+            markers.truncate(room);
+            round.next.append(&mut markers);
+            return;
+        }
+        #[cfg(test)]
+        add(&self.counters.rounds, 1);
         let peers = self.peers.get().map_or(&[][..], Vec::as_slice);
         let waits = Arc::new(AtomicUsize::new(peers.len().saturating_sub(1)));
         for (at, (commands, wakes)) in peers.iter().enumerate() {
@@ -1358,11 +1386,12 @@ impl Worker {
                 waits.fetch_sub(1, Ordering::AcqRel);
             }
         }
-        self.markers.push(Marker {
+        self.rounds.push(Round {
             endpoint,
-            datagram,
+            markers,
             waits,
             since: std::time::Instant::now(),
+            next: Vec::new(),
         });
     }
 
@@ -1383,7 +1412,7 @@ impl Worker {
                     self.sockets[endpoint] = Some(member);
                 }
                 Command::Leave(endpoint, _held) => {
-                    self.markers.retain(|marker| marker.endpoint != endpoint);
+                    self.rounds.retain(|round| round.endpoint != endpoint);
                     if let Some(member) = self.sockets.get_mut(endpoint) {
                         *member = None;
                     }
@@ -1462,7 +1491,7 @@ impl Worker {
         let (mut carried, mut leaving, mut errors) = (0, 0, 0);
         let (mut gone, mut read) = (false, 0);
         // The End Markers that wait for the other threads, where others
-        // read the socket.
+        // read datagrams of the address.
         let mut markers = Vec::new();
         let drain = !member.alone && self.peers.get().is_some_and(|peers| peers.len() > 1);
         // The queues of TUNs that went while the thread had them.
@@ -1584,8 +1613,15 @@ impl Worker {
                         // that an End Marker comes after the G-PDUs of its
                         // tunnel.
                         self.coalescer.flush(&mut write);
-                        // An End Marker waits for the other threads.
-                        if drain && datagram.get(1) == Some(&0xfe) {
+                        // An End Marker waits for the other threads, but
+                        // for one of no tunnel, which the endpoint discards.
+                        if drain
+                            && end_marker(datagram).is_some_and(|teid| {
+                                self.sockets[endpoint]
+                                    .as_ref()
+                                    .is_some_and(|member| member.delivery.has_tunnel(teid))
+                            })
+                        {
                             markers.push((datagram.to_vec(), from, outer));
                             continue;
                         }
@@ -1642,8 +1678,8 @@ impl Worker {
             self.unwatch(fd);
             self.sockets[endpoint] = None;
         }
-        for marker in markers {
-            self.hold(endpoint, marker);
+        if !markers.is_empty() {
+            self.hold(endpoint, markers);
         }
         if let Some(delivery) = attached.and_then(|tun| self.delivery(tun)) {
             add(&delivery.counters().received_datagrams, received);
@@ -2117,8 +2153,19 @@ fn carried_downlink(datagram: &[u8], outer: u8, frames: bool) -> Option<(u32, us
 
 /// The TEID of `datagram`, for a G-PDU.
 fn teid(datagram: &[u8]) -> Option<u32> {
+    teid_of(datagram, 0xff)
+}
+
+/// The TEID of `datagram`, for an End Marker.
+fn end_marker(datagram: &[u8]) -> Option<u32> {
+    teid_of(datagram, 0xfe)
+}
+
+/// The TEID of `datagram`, for a message of type `kind`.
+#[inline]
+fn teid_of(datagram: &[u8], kind: u8) -> Option<u32> {
     let header = datagram.get(..8)?;
-    (header[0] & 0xf0 == 0x30 && header[1] == 0xff)
+    (header[0] & 0xf0 == 0x30 && header[1] == kind)
         .then(|| u32::from_be_bytes([header[4], header[5], header[6], header[7]]))
 }
 
@@ -2499,6 +2546,58 @@ mod tests {
         packet.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 1, 0x50, 0x10, 0xff, 0xff, 0, 0, 0, 0]);
         packet.extend_from_slice(&index.to_be_bytes());
         packet
+    }
+
+    /// End Markers cost the threads little, however many a peer sends: one
+    /// of no tunnel asks no other thread, and those of a tunnel that come
+    /// together ask them once. The endpoint gets each.
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN"]
+    fn end_markers_ask_the_other_threads_once_at_a_time() {
+        crate::bounded(|| {
+            namespace("link set lo up");
+            runtime().block_on(async {
+                let (gnb, mut received) = Endpoint::bind("127.0.0.1:0".parse().unwrap())
+                    .await
+                    .unwrap();
+                let local = gnb.local_addr().unwrap();
+                let mut tap = gnb.tap();
+                let data_path = DataPath::new().unwrap();
+                assert!(data_path.threads() > 1);
+                data_path.add_endpoint(&gnb).unwrap();
+                let rounds = || data_path.core.counters.rounds.load(Ordering::Relaxed);
+                let peer = std::net::UdpSocket::bind("127.0.0.9:0").unwrap();
+                let send = |teid| {
+                    let marker = Packet::end_marker(teid).encode().unwrap();
+                    peer.send_to(&marker, local).unwrap();
+                };
+                let second = Duration::from_secs(1);
+                let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x3001);
+                let teid = gnb.install(1, 1, remote, None, Payload::Ip).unwrap();
+                for unknown in (1..=100).map(|index| teid ^ index) {
+                    send(unknown);
+                    let tapped = tokio::time::timeout(3 * second, tap.recv()).await;
+                    let tapped = tapped.unwrap().unwrap();
+                    let reason = Disposition::Discarded(Reason::NoTunnel);
+                    assert_eq!(tapped.disposition, reason);
+                }
+                assert_eq!(rounds(), 0);
+                drop(tap);
+
+                // One thread answers late, within the wait of a round.
+                data_path.core.threads[0].send(Command::Pause(Duration::from_millis(50)));
+                for _ in 0..200 {
+                    send(teid);
+                }
+                for _ in 0..200 {
+                    let message = tokio::time::timeout(3 * second, received.recv()).await;
+                    let message = message.unwrap().unwrap();
+                    assert_eq!(message.packet.message_type, crate::MessageType::END_MARKER);
+                }
+                assert!((1..20).contains(&rounds()), "{} rounds", rounds());
+                assert_eq!(data_path.stats().downlink_drops, 0);
+            });
+        });
     }
 
     /// The G-PDUs of the 64 TCP connections of a tunnel, which the threads
