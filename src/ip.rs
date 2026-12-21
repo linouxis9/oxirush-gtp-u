@@ -1,11 +1,11 @@
-//! Inner IPv4 packets, to exercise a tunnel without a TUN: UDP datagrams,
-//! the header of any other protocol, and the Internet checksum. They are
-//! IPv4 only; the codec and the endpoint carry any payload, IPv6 included.
-//! [`icmp`](crate::icmp) has the ICMP Echo messages, and the ICMPv6 messages
-//! of a ping and of Neighbor Discovery in IPv6 packets. [`Reassembly`]
-//! makes whole the datagrams that come in fragments, IPv4 and IPv6, for
-//! what reads a whole datagram, as [`icmp::parse_echo`](crate::icmp::parse_echo)
-//! does.
+//! Builds and parses the inner IP packets of a tunnel.
+//!
+//! Use it to send test traffic without a TUN: [`udp`] builds an IPv4 UDP
+//! packet, and [`parse_udp`] reads one. The [`icmp`](crate::icmp) module has
+//! ICMP and ICMPv6 messages.
+//!
+//! These functions are IPv4 only. [`Reassembly`] joins the fragments of IPv4
+//! and IPv6 packets.
 
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -20,43 +20,41 @@ const HEADER_LEN: usize = 20;
 const UDP_HEADER_LEN: usize = 8;
 const UDP: u8 = 17;
 
-/// What a helper expected of a packet that is something else
-/// ([`Error::UnexpectedPacket`]).
+/// What a function expected of a packet ([`Error::UnexpectedPacket`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Expected {
-    /// IP version 4.
+    /// An IPv4 packet.
     Ipv4,
-    /// A packet that is no fragment.
+    /// A packet that is not a fragment.
     Unfragmented,
-    /// Protocol 17, UDP.
+    /// A UDP datagram.
     Udp,
-    /// Protocol 1, ICMP.
+    /// An ICMP message.
     Icmp,
-    /// An ICMP Echo Request or Echo Reply, of code 0, or the ICMPv6 one.
+    /// An ICMP or ICMPv6 Echo Request or Echo Reply, with code 0.
     Echo,
-    /// IP version 6.
+    /// An IPv6 packet.
     Ipv6,
-    /// Next Header 58, ICMPv6, right after the IPv6 header.
+    /// An ICMPv6 message right after the IPv6 header.
     Icmpv6,
-    /// A Neighbor Discovery message whose Hop Limit is 255, so that it
-    /// cannot come from beyond the link (RFC 4861 §6.1, §7.1).
+    /// A Neighbor Discovery message with a Hop Limit of 255.
     HopLimit255,
-    /// A Router Advertisement from a link-local address (RFC 4861 §6.1.2).
+    /// A Router Advertisement from a link-local address.
     LinkLocalSource,
-    /// A Neighbor Discovery message from no multicast address, which no
-    /// packet comes from (RFC 4291 §2.7).
+    /// A Neighbor Discovery message that is not from a multicast address.
     UnicastSource,
-    /// A Neighbor Solicitation or Advertisement whose Target Address is no
-    /// multicast address (RFC 4861 §7.1).
+    /// A Neighbor Solicitation or Advertisement whose target is not a multicast
+    /// address.
     UnicastTarget,
-    /// A Neighbor Advertisement to a multicast address whose Solicited flag
-    /// is clear (RFC 4861 §7.1.2).
+    /// A Neighbor Advertisement to a multicast address without the Solicited
+    /// flag.
     UnsolicitedToMulticast,
-    /// A Router or Neighbor Solicitation from the unspecified address
-    /// without a Source Link-Layer Address option, and a Neighbor
-    /// Solicitation from it to a solicited-node multicast address (RFC 4861
-    /// §6.1.1, §7.1.1).
+    /// A valid solicitation from the unspecified address (RFC 4861 §6.1.1,
+    /// §7.1.1).
+    ///
+    /// It has no Source Link-Layer Address option. A Neighbor Solicitation goes
+    /// to a solicited-node multicast address.
     UnspecifiedSource,
 }
 
@@ -87,12 +85,19 @@ impl fmt::Display for Expected {
     }
 }
 
-/// Build an IPv4 UDP packet from `source` to `destination`.
+/// Builds an IPv4 UDP packet.
+///
+/// # Errors
+///
+/// Returns [`Error::OutOfRange`] if the packet would be longer than 65,535
+/// octets.
+///
+/// # Examples
 ///
 /// ```
 /// use oxirush_gtp_u::ip;
 ///
-/// // A packet of a UE, and what a receiver reads of it
+/// // Build a packet of a UE, and parse it
 /// let (ue, server) = ("10.45.0.2:4000".parse().unwrap(), "192.0.2.1:7".parse().unwrap());
 /// let packet = ip::udp(ue, server, b"hello")?;
 /// assert_eq!(packet.len(), 20 + 8 + 5);
@@ -120,8 +125,18 @@ pub fn udp(
     Ok(bytes)
 }
 
-/// Parse an IPv4 UDP packet into its source, destination and payload. The
-/// IPv4 header checksum, and the UDP checksum when not 0, must be valid.
+/// Parses an IPv4 UDP packet into its source, destination and payload.
+///
+/// A UDP checksum of 0 means "no checksum" and is accepted.
+///
+/// # Errors
+///
+/// - [`Error::Truncated`] or [`Error::InvalidLength`]: the packet is
+///   incomplete, or a length is wrong.
+/// - [`Error::UnexpectedPacket`]: this is not an unfragmented IPv4 UDP packet.
+/// - [`Error::InvalidChecksum`]: the IPv4 or UDP checksum is wrong.
+///
+/// # Examples
 ///
 /// ```
 /// use oxirush_gtp_u::ip;
@@ -130,7 +145,7 @@ pub fn udp(
 /// let mut packet = ip::udp(ue, server, b"hello")?;
 /// assert_eq!(ip::parse_udp(&packet)?.2, b"hello");
 ///
-/// // An octet changed in transit fails the UDP checksum
+/// // A changed octet fails the checksum
 /// packet[30] ^= 1;
 /// assert!(ip::parse_udp(&packet).is_err());
 /// # Ok::<(), oxirush_gtp_u::Error>(())
@@ -179,16 +194,15 @@ pub fn parse_udp(bytes: &[u8]) -> Result<(SocketAddrV4, SocketAddrV4, &[u8]), Er
     ))
 }
 
-/// The fields of an IPv4 packet the helpers use.
 pub(crate) struct Ipv4Packet<'a> {
     pub source: Ipv4Addr,
     pub destination: Ipv4Addr,
     pub protocol: u8,
-    /// The payload, without link padding after the total length.
+    // Without link padding.
     pub payload: &'a [u8],
 }
 
-/// Parse an unfragmented IPv4 packet with a valid header checksum.
+// Unfragmented, with a valid header checksum.
 pub(crate) fn parse(bytes: &[u8]) -> Result<Ipv4Packet<'_>, Error> {
     let Some(header) = bytes.first_chunk::<HEADER_LEN>() else {
         return Err(truncated(Part::Ipv4Header, HEADER_LEN, bytes));
@@ -234,15 +248,18 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Ipv4Packet<'_>, Error> {
     })
 }
 
-/// An IPv4 header of 20 octets for a packet of `total_length` octets of
-/// `protocol`: no options, a Type of Service and an Identification of zero,
-/// Don't Fragment set, a TTL of 64, and its checksum. The payload goes after
-/// it, in the room that the vector has for the whole packet.
+/// Builds an IPv4 header of 20 octets.
+///
+/// `total_length` is the length of the whole packet in octets. The header has
+/// no options, Don't Fragment set, a TTL of 64 and a valid checksum. Append the
+/// payload to the returned vector.
+///
+/// # Examples
 ///
 /// ```
 /// use oxirush_gtp_u::ip;
 ///
-/// // The header of an SCTP packet of 120 octets, protocol 132
+/// // The header of an SCTP packet of 120 octets
 /// let (source, destination) = ("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap());
 /// let header = ip::header(source, destination, 132, 120);
 /// assert_eq!(header[..10], [0x45, 0, 0, 120, 0, 0, 0x40, 0, 64, 132]);
@@ -260,7 +277,6 @@ pub fn header(source: Ipv4Addr, destination: Ipv4Addr, protocol: u8, total_lengt
     bytes
 }
 
-/// The Total Length of an IPv4 packet of `total` octets.
 pub(crate) fn total_length(total: usize) -> Result<u16, Error> {
     u16::try_from(total).map_err(|_| Error::OutOfRange {
         what: Part::Ipv4Packet,
@@ -269,8 +285,7 @@ pub(crate) fn total_length(total: usize) -> Result<u16, Error> {
     })
 }
 
-/// The pseudo header that the checksum of a UDP datagram of `length` octets
-/// covers before it.
+// The pseudo header of the UDP checksum.
 fn pseudo_header(source: Ipv4Addr, destination: Ipv4Addr, length: usize) -> [u8; 12] {
     let mut header = [0; 12];
     header[..4].copy_from_slice(&source.octets());
@@ -285,14 +300,17 @@ fn udp_checksum(source: Ipv4Addr, destination: Ipv4Addr, udp: &[u8]) -> u16 {
     checksum(&[&pseudo_header(source, destination, udp.len()), udp])
 }
 
-/// The Internet checksum (RFC 1071) of the concatenated `parts`, the last
-/// octet of an odd length padded with a zero: 0 over octets that carry their
-/// checksum. Only the last part may have an odd length.
+/// Computes the Internet checksum (RFC 1071) of the concatenated `parts`.
+///
+/// Only the last part may have an odd length. The result is 0 over data that
+/// includes its own valid checksum.
+///
+/// # Examples
 ///
 /// ```
 /// use oxirush_gtp_u::ip;
 ///
-/// // RFC 1071 §3, in one part and in two
+/// // The example of RFC 1071 §3, in one part and in two
 /// let octets = [0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7];
 /// assert_eq!(ip::checksum(&[&octets]), 0x220d);
 /// assert_eq!(ip::checksum(&[&octets[..2], &octets[2..]]), 0x220d);
@@ -386,9 +404,7 @@ mod tests {
         });
     }
 
-    /// RFC 768: the checksum of a UDP datagram covers the pseudo header, the source
-    /// and destination addresses, a zero, the protocol 17 and the UDP length, then
-    /// the datagram; the sum here was done by hand.
+    // RFC 768. The sum was computed by hand.
     #[test]
     fn the_udp_checksum_covers_the_pseudo_header() {
         crate::bounded(|| {

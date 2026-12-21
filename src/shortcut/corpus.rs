@@ -1,13 +1,10 @@
-//! A corpus of uplink filters and packets, the same for each run, on which
-//! each backend classes as [`Shortcut::target`] does, and one of frames, on
-//! which the eBPF programs class as [`Shortcut::target_frame`] does. Each
-//! has the edges where two readers of the headers could part: IPv4
-//! options, IPv6 extension headers of every type and of several lengths,
-//! more of them than the programs read, transport headers cut short, the
-//! protocols whose ports are read, frames of up to five tags and frames
-//! cut short. The programs leave to the TUN's reader what
-//! [`read_by_the_programs`] and [`frame_read_by_the_programs`] say they do
-//! not read.
+// Filters, packets and frames for the tests, the same in each run. Each backend
+// must classify them as [`Shortcut::target`] and [`Shortcut::target_frame`] do.
+//
+// They have the cases where two parsers can differ: IPv4 options, IPv6
+// extension headers of every type, truncated headers, and frames with up to
+// five tags. [`read_by_the_programs`] and [`frame_read_by_the_programs`] say
+// what the eBPF programs leave to userspace.
 
 use std::net::{Ipv6Addr, SocketAddr};
 
@@ -15,11 +12,10 @@ use crate::RemoteTunnel;
 use crate::filter::{Direction, FilterList, PacketFilter};
 use crate::shortcut::{Shortcut, Target as To, Tunnel};
 
-/// The remote TEIDs of the tunnels of the short-cuts here.
+// The remote TEIDs of the three tunnels.
 pub(crate) const TEIDS: [u32; 3] = [0x100, 0x200, 0x300];
 
-/// A short-cut of the three tunnels of [`TEIDS`], whose uplink goes by
-/// `uplink`.
+// A shortcut with the three tunnels and these uplink filters.
 pub(crate) fn shortcut(uplink: FilterList<To>) -> Shortcut {
     let local: SocketAddr = "127.0.0.1:2152".parse().unwrap();
     let tunnels = (1..).zip(TEIDS).map(|(local_teid, teid)| {
@@ -31,8 +27,6 @@ pub(crate) fn shortcut(uplink: FilterList<To>) -> Shortcut {
     Shortcut::new(local, tunnels.collect(), uplink)
 }
 
-/// An IPv4 packet from `source` to `destination` of protocol `protocol`,
-/// with `transport` after its header.
 #[cfg(fast_path)]
 pub(crate) fn ipv4(
     source: [u8; 4],
@@ -45,8 +39,7 @@ pub(crate) fn ipv4(
     ipv4_with_options(source, destination, protocol, tos, fragment, &[], transport)
 }
 
-/// [`ipv4`] with `options`, of a length that is a multiple of four, in
-/// its header.
+// The length of `options` must be a multiple of four.
 fn ipv4_with_options(
     source: [u8; 4],
     destination: [u8; 4],
@@ -69,8 +62,7 @@ fn ipv4_with_options(
     packet
 }
 
-/// An IPv6 packet, whose extension headers `extensions` (each a type and
-/// its eight octets) come before `transport`, of protocol `protocol`.
+// Each extension header is a type and its eight octets.
 #[cfg(fast_path)]
 pub(crate) fn ipv6(
     source: Ipv6Addr,
@@ -95,8 +87,7 @@ pub(crate) fn ipv6(
     )
 }
 
-/// [`ipv6`] with extension headers of any length, each with its length
-/// field written.
+// As [`ipv6`], with extension headers of any length.
 fn ipv6_with(
     source: Ipv6Addr,
     destination: Ipv6Addr,
@@ -126,8 +117,7 @@ fn ipv6_with(
     packet
 }
 
-/// The first octets of a transport header of protocol `protocol`: the
-/// ports, or the SPI.
+// The ports or the SPI.
 pub(crate) fn transport(protocol: u8, ports: [u16; 2], spi: u32) -> Vec<u8> {
     match protocol {
         50 => [spi.to_be_bytes(), [0, 0, 0, 1]].concat(),
@@ -142,7 +132,7 @@ pub(crate) fn transport(protocol: u8, ports: [u16; 2], spi: u32) -> Vec<u8> {
     }
 }
 
-/// A generator of numbers, the same for each run.
+// A pseudorandom generator with a fixed seed.
 struct Numbers(u64);
 
 impl Numbers {
@@ -252,8 +242,7 @@ fn packet(numbers: &mut Numbers) -> Vec<u8> {
     let class = numbers.pick(&CLASSES);
     if numbers.below(2) == 0 {
         let fragment = if numbers.below(10) == 0 { 100 } else { 0 };
-        // Options: No Operation, Router Alert (RFC 2113), and as many as
-        // the header holds.
+        // No Operation, Router Alert (RFC 2113), or as many as fit.
         let options: &[u8] = match numbers.below(8) {
             0 => &[1, 1, 1, 0],
             1 => &[148, 4, 0, 0],
@@ -270,9 +259,8 @@ fn packet(numbers: &mut Numbers) -> Vec<u8> {
             &transport,
         );
     }
-    // Up to six extension headers, the most that the programs read being
-    // four: of every type that RFC 8200 and its registry give one, of 8, 16
-    // or 24 octets but a fragment header.
+    // Up to six, of every type of the registry and of 8, 16 or 24 octets. The
+    // programs read four.
     let mut extensions = Vec::new();
     for _ in 0..numbers.pick(&[0, 0, 1, 2, 4, 5, 6]) {
         extensions.push(match numbers.below(5) {
@@ -299,11 +287,8 @@ fn packet(numbers: &mut Numbers) -> Vec<u8> {
     )
 }
 
-/// Whether the eBPF programs read the headers of IP packet `packet` that
-/// the filters compare, where the packet is linear: its IP header, at most
-/// four extension headers of IPv6, and the ports or the SPI of its
-/// transport header where its protocol has them. They leave a packet whose
-/// headers they do not read to the TUN's reader.
+// Whether the programs can read all that the filters compare: the IP header, at
+// most four extension headers, and the ports or the SPI.
 #[cfg(fast_path)]
 pub(crate) fn read_by_the_programs(packet: &[u8]) -> bool {
     let transport = |protocol: u8, header: &[u8]| match protocol {
@@ -350,9 +335,8 @@ pub(crate) fn read_by_the_programs(packet: &[u8]) -> bool {
     false
 }
 
-/// The corpus: 80 short-cuts of the three tunnels of [`TEIDS`], each with
-/// 60 packets. The first short-cut has 40 filters, `most` of the uplink at
-/// most.
+// 80 shortcuts, each with 60 packets. The first shortcut has 40 filters, `most`
+// of them uplink filters.
 pub(crate) fn corpus(most: usize) -> Vec<(Shortcut, Vec<Vec<u8>>)> {
     let mut numbers = Numbers(0x9e37_79b9_7f4a_7c15);
     let mut lists = Vec::new();
@@ -381,9 +365,8 @@ pub(crate) fn corpus(most: usize) -> Vec<(Shortcut, Vec<Vec<u8>>)> {
     lists
 }
 
-/// The MAC addresses of the frames here. The last reads as the first
-/// octets of an IPv4 header of Congestion Experienced, which a frame does
-/// not have.
+// The last address looks like the start of an IPv4 header with Congestion
+// Experienced.
 pub(crate) const MACS: [[u8; 6]; 4] = [
     [2, 0, 0, 0, 0, 1],
     [2, 0, 0, 0, 0, 0xfe],
@@ -392,7 +375,7 @@ pub(crate) const MACS: [[u8; 6]; 4] = [
 ];
 const VIDS: [u16; 3] = [7, 100, 4095];
 
-/// A filter of [`filter`] with up to two Ethernet components besides.
+// As [`filter`], with up to two Ethernet components.
 fn frame_filter(numbers: &mut Numbers) -> PacketFilter {
     let mut filter = filter(numbers);
     for _ in 0..numbers.below(3) {
@@ -409,10 +392,9 @@ fn frame_filter(numbers: &mut Numbers) -> PacketFilter {
     filter
 }
 
-/// A frame of every form: with up to five tags of either kind, of an IP
-/// packet whose EtherType says its family or another, of ARP or of LLDP;
-/// and cut short, below the 34 octets of an Ethernet header and an IPv4
-/// header but no shorter than the Ethernet header, as Linux sends a frame.
+// A frame with up to five tags, then IP, ARP or LLDP. Its EtherType can be
+// wrong. Some are truncated, but none is shorter than the Ethernet header,
+// because Linux does not send those.
 fn frame(numbers: &mut Numbers) -> Vec<u8> {
     let mut frame = [numbers.pick(&MACS), numbers.pick(&MACS)].concat();
     for _ in 0..numbers.pick(&[0, 0, 1, 1, 2, 3, 4, 5]) {
@@ -439,12 +421,9 @@ fn frame(numbers: &mut Numbers) -> Vec<u8> {
     frame
 }
 
-/// Whether the eBPF programs read the headers of frame `frame` that the
-/// filters compare, where the frame is linear: its header, its tags up to
-/// the [`TAGS`](crate::filter::matcher::TAGS) that they read, its EtherType
-/// where it has one there, and the headers of the IP packet of an
-/// EtherType of IP, as [`read_by_the_programs`] says. They leave a frame
-/// shorter than 34 octets to the TAP's reader before they read it.
+// Whether the programs can read all that the filters compare: the tags up to
+// [`TAGS`](crate::filter::matcher::TAGS), the EtherType, and the headers of the
+// IP packet. They never read a frame shorter than 34 octets.
 #[cfg(fast_path)]
 pub(crate) fn frame_read_by_the_programs(frame: &[u8]) -> bool {
     use crate::filter::matcher::TAGS;
@@ -467,9 +446,7 @@ pub(crate) fn frame_read_by_the_programs(frame: &[u8]) -> bool {
     false
 }
 
-/// The corpus of frames: 80 short-cuts of the three tunnels of [`TEIDS`],
-/// with filters of every component of IP and of Ethernet, each with 60
-/// frames of every form.
+// 80 shortcuts with IP and Ethernet filters, each with 60 frames.
 pub(crate) fn frame_corpus() -> Vec<(Shortcut, Vec<Vec<u8>>)> {
     let mut numbers = Numbers(0x2545_f491_4f6c_dd1d);
     let mut lists = Vec::new();

@@ -1,9 +1,7 @@
-//! The numbers that say what a message, an extension header, an information
-//! element or a cause is, with the names that the specifications give them.
+//! Numbers of one octet with the names that the specifications give them.
 
 use std::fmt;
 
-/// A type of numbers of one octet, of which some have a name.
 macro_rules! named_numbers {
     (
         $(#[$meta:meta])*
@@ -11,18 +9,16 @@ macro_rules! named_numbers {
         $($(#[$constant_meta:meta])* $constant:ident = $value:literal, $text:literal;)*
     ) => {
         $(#[$meta])*
-        ///
-        /// Any number is a value: one that has no name here is kept, and
-        /// encoded, as it is. `Display` prints the name, or the number;
-        /// `Debug` prints both.
+        /// Every number is valid, also one without a name. `Display` prints the
+        /// name or the number, and `Debug` prints both.
         #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct $name(pub u8);
 
         impl $name {
             $($(#[$constant_meta])* pub const $constant: Self = Self($value);)*
 
-            /// The name that the specification gives the number, for those
-            /// that have a constant here.
+            /// Returns the name in the specification, if the number has a constant
+            /// here.
             pub const fn name(self) -> Option<&'static str> {
                 match self.0 {
                     $($value => Some($text),)*
@@ -73,7 +69,7 @@ named_numbers! {
     /// assert_eq!(response.message_type, MessageType::ECHO_RESPONSE);
     /// assert_eq!(response.message_type.to_string(), "Echo Response");
     /// assert_eq!(format!("{:?}", response.message_type), "Echo Response (2)");
-    /// // A type of another protocol of the GTP family
+    /// // A type without a name
     /// assert_eq!(format!("{:?}", MessageType(16)), "MessageType(16)");
     /// ```
     MessageType, "{}";
@@ -89,17 +85,16 @@ named_numbers! {
     TUNNEL_STATUS = 253, "Tunnel Status";
     /// End Marker (§7.3.2).
     END_MARKER = 254, "End Marker";
-    /// G-PDU: a T-PDU, the user's IP packet, in a tunnel.
+    /// G-PDU, which carries a user packet.
     G_PDU = 255, "G-PDU";
 }
 
 named_numbers! {
-    /// The type of a GTP-U extension header (TS 29.281 figure 5.2.1-3). It is
-    /// printed in hexadecimal, as the specification writes it in binary.
+    /// The type of a GTP-U extension header (TS 29.281 §5.2.1).
     ExtensionHeaderType, "{:#04x}";
-    /// Long PDCP PDU Number, the value that current senders use.
+    /// Long PDCP PDU Number.
     LONG_PDCP_PDU_NUMBER = 0x03, "Long PDCP PDU Number";
-    /// PDU Set Information Container, the value that current senders use.
+    /// PDU Set Information Container.
     PDU_SET_INFORMATION_CONTAINER = 0x04, "PDU Set Information Container";
     /// Service Class Indicator.
     SERVICE_CLASS_INDICATOR = 0x20, "Service Class Indicator";
@@ -107,7 +102,7 @@ named_numbers! {
     UDP_PORT = 0x40, "UDP Port";
     /// RAN Container.
     RAN_CONTAINER = 0x81, "RAN Container";
-    /// Long PDCP PDU Number, as sent by earlier releases.
+    /// Long PDCP PDU Number, in earlier releases.
     LONG_PDCP_PDU_NUMBER_LEGACY = 0x82, "Long PDCP PDU Number";
     /// Xw RAN Container.
     XW_RAN_CONTAINER = 0x83, "Xw RAN Container";
@@ -115,18 +110,24 @@ named_numbers! {
     NR_RAN_CONTAINER = 0x84, "NR RAN Container";
     /// PDU Session Container.
     PDU_SESSION_CONTAINER = 0x85, "PDU Session Container";
-    /// PDU Set Information Container, as sent by earlier versions.
+    /// PDU Set Information Container, in earlier versions.
     PDU_SET_INFORMATION_CONTAINER_LEGACY = 0x86, "PDU Set Information Container";
     /// PDCP PDU Number.
     PDCP_PDU_NUMBER = 0xc0, "PDCP PDU Number";
 }
 
 impl MessageType {
-    /// The kinds of message that this kind answers: an Echo Response
-    /// answers an Echo Request (TS 29.281 §7.2.2), an Error Indication a
-    /// G-PDU of no tunnel (§7.3.1), and a Supported Extension Headers
-    /// Notification a request or a G-PDU with an extension header that the
-    /// node must comprehend and does not (§5.2.1). The others answer none.
+    /// Returns the message types that this type answers.
+    ///
+    /// | Message | Answers |
+    /// |---------|---------|
+    /// | Echo Response | Echo Request |
+    /// | Error Indication | G-PDU |
+    /// | Supported Extension Headers Notification | Echo Request, G-PDU |
+    ///
+    /// Other types return an empty slice.
+    ///
+    /// # Examples
     ///
     /// ```
     /// use oxirush_gtp_u::MessageType;
@@ -146,51 +147,49 @@ impl MessageType {
 }
 
 impl ExtensionHeaderType {
-    /// Whether an endpoint that does not know this type must discard the
-    /// message (bit 8 of the type, TS 29.281 §5.2.1).
+    /// Returns whether a node that does not know this type must discard the
+    /// message (TS 29.281 §5.2.1).
     pub const fn comprehension_required(self) -> bool {
         self.0 & 0x80 != 0
     }
 }
 
 named_numbers! {
-    /// The type of a GTP-U information element (TS 29.281 table 8.1-1).
-    /// Below 128 an element has a fixed length and no length field (TV);
-    /// from 128 it has one (TLV).
+    /// The type of a GTP-U information element (TS 29.281 §8.1).
+    ///
+    /// Elements below 128 have a fixed length. The others have a length field.
     InformationElementType, "{}";
-    /// Cause, a TV element of TS 29.060 §7.7.1.
+    /// Cause.
     CAUSE = 1, "Cause";
-    /// Recovery, a TV element.
+    /// Recovery.
     RECOVERY = 14, "Recovery";
-    /// Tunnel Endpoint Identifier Data I, a TV element.
+    /// Tunnel Endpoint Identifier Data I.
     TEID_DATA_I = 16, "Tunnel Endpoint Identifier Data I";
     /// GTP-U Peer Address.
     GTP_U_PEER_ADDRESS = 133, "GTP-U Peer Address";
-    /// Extension Header Type List, a TLV element with a one-octet length.
+    /// Extension Header Type List.
     EXTENSION_HEADER_TYPE_LIST = 141, "Extension Header Type List";
-    /// GTP-U Tunnel Status Information, kept as
+    /// GTP-U Tunnel Status Information. The crate decodes it as
     /// [`Other`](crate::InformationElement::Other).
     GTP_U_TUNNEL_STATUS_INFORMATION = 230, "GTP-U Tunnel Status Information";
-    /// Recovery Time Stamp, kept as
-    /// [`Other`](crate::InformationElement::Other): the start time of the
-    /// sender, in the first four octets of an NTP timestamp.
+    /// Recovery Time Stamp. The crate decodes it as
+    /// [`Other`](crate::InformationElement::Other).
     RECOVERY_TIME_STAMP = 231, "Recovery Time Stamp";
     /// Private Extension.
     PRIVATE_EXTENSION = 255, "Private Extension";
 }
 
 named_numbers! {
-    /// The value of a Cause information element (TS 29.060 table 38). The
-    /// names here are those of the causes that a GTP-U node can give or
-    /// get; the others of the table are about PDP contexts.
+    /// The value of a Cause information element (TS 29.060 table 38).
+    ///
+    /// Only the causes that a GTP-U node can use have a constant.
     Cause, "{}";
     /// Request accepted.
     REQUEST_ACCEPTED = 128, "Request accepted";
     /// Non-existent.
     NON_EXISTENT = 192, "Non-existent";
-    /// Invalid message format: what an endpoint answers an Echo Request
-    /// whose length or information elements are wrong with (TS 29.060
-    /// §11.1).
+    /// Invalid message format. An endpoint answers a malformed Echo Request
+    /// with it.
     INVALID_MESSAGE_FORMAT = 193, "Invalid message format";
     /// Version not supported.
     VERSION_NOT_SUPPORTED = 198, "Version not supported";
@@ -210,7 +209,6 @@ named_numbers! {
     UNKNOWN_MANDATORY_EXTENSION_HEADER = 214, "Unknown mandatory extension header";
 }
 
-/// A TEID as `Debug` prints it: eight hexadecimal digits.
 pub(crate) struct Teid(pub(crate) u32);
 
 impl fmt::Debug for Teid {
@@ -261,9 +259,6 @@ mod tests {
         assert!(matches!(MessageType(1), MessageType::ECHO_REQUEST));
     }
 
-    /// The values that hold octets print them in hexadecimal, after how many there are:
-    /// the containers of another PDU type, and the new IEs that this release does not
-    /// know. The others print their fields.
     #[test]
     fn the_octets_of_a_value_print_in_hexadecimal() {
         use crate::{
@@ -286,9 +281,6 @@ mod tests {
         );
     }
 
-    /// A response and the two messages that a node sends for what it
-    /// cannot take answer the messages that draw them; the others answer
-    /// none.
     #[test]
     fn a_kind_names_the_kinds_that_it_answers() {
         use MessageType as M;
@@ -309,7 +301,7 @@ mod tests {
         }
     }
 
-    /// Bits 8 and 7 of a type, as figure 5.2.1-2 gives them.
+    // TS 29.281 figure 5.2.1-2.
     #[test]
     fn the_types_of_the_specification_say_who_must_understand_them() {
         for (kind, required) in [

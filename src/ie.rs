@@ -11,13 +11,12 @@ use crate::{Cause, Error, ExtensionHeaderType, InformationElementType, Part};
 
 /// A GTP-U information element (TS 29.281 §8).
 ///
-/// `Debug` prints a TEID and the octets of a value that is kept as received
-/// in hexadecimal.
+/// # Examples
 ///
 /// ```
 /// use oxirush_gtp_u::InformationElement;
 ///
-/// // What an Error Indication says of the G-PDU that triggered it
+/// // An Error Indication names the G-PDU that caused it
 /// let elements = [
 ///     InformationElement::TeidDataI(0x1001),
 ///     InformationElement::GtpUPeerAddress("127.0.0.10".parse().unwrap()),
@@ -33,43 +32,42 @@ use crate::{Cause, Error, ExtensionHeaderType, InformationElementType, Part};
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum InformationElement {
-    /// Cause (TS 29.060 §7.7.1): why a request is refused. GTP-U has it in
-    /// the Echo Response to an Echo Request that is not well formed
-    /// (TS 29.060 §11.1).
+    /// Cause (TS 29.060 §7.7.1): why a node refused a request.
+    ///
+    /// GTP-U uses it in the Echo Response to a malformed Echo Request.
     Cause(Cause),
-    /// Recovery: a restart counter, which GTP-U sends as 0 and ignores.
+    /// Recovery: a restart counter. GTP-U sends 0 and ignores the received
+    /// value.
     Recovery(u8),
-    /// Tunnel Endpoint Identifier Data I: the TEID of the G-PDU that
-    /// triggered an Error Indication.
+    /// Tunnel Endpoint Identifier Data I: the TEID of the G-PDU that caused an
+    /// Error Indication.
     TeidDataI(u32),
-    /// GTP-U Peer Address: the destination address of the G-PDU that
-    /// triggered an Error Indication.
+    /// GTP-U Peer Address: the address that this G-PDU was sent to.
     GtpUPeerAddress(IpAddr),
-    /// Extension Header Type List: the extension header types a node
-    /// supports, at most 255.
+    /// Extension Header Type List: the extension header types that a node
+    /// supports.
+    ///
+    /// Encoding fails with more than 255 types.
     ExtensionHeaderTypeList(Vec<ExtensionHeaderType>),
-    /// Private Extension: vendor or operator specific information.
+    /// Private Extension: vendor-specific information.
     PrivateExtension {
-        /// Extension Identifier, a private enterprise number.
+        /// The Extension Identifier, a private enterprise number.
         identifier: u16,
-        /// Extension Value.
+        /// The Extension Value.
         value: Vec<u8>,
     },
-    /// Any other information element, kept as received, and not one with a
-    /// variant above. Below type 128 it is a TV element of TS 29.060 table
-    /// 37, which GTP-U signalling does not expect and whose fixed length lets
-    /// a receiver skip it (TS 29.060 §11.1.11); from 128 on it is a TLV
-    /// element. A later version may decode more types into variants of
-    /// their own, which the encoder then refuses as `Other`.
+    /// An information element of any other type, kept as received.
+    ///
+    /// A later version of the crate may add a variant for the type. Encoding it
+    /// as `Other` then fails.
     Other {
-        /// Type.
+        /// The type.
         kind: InformationElementType,
-        /// Value: the fixed length of a TV type, any length of a TLV one.
+        /// The value. Types below 128 have a fixed length (TS 29.060 table 37).
         value: Vec<u8>,
     },
 }
 
-// The types with a variant, as the octets that the decoder matches.
 const CAUSE: u8 = InformationElementType::CAUSE.0;
 const RECOVERY: u8 = InformationElementType::RECOVERY.0;
 const TEID_DATA_I: u8 = InformationElementType::TEID_DATA_I.0;
@@ -78,7 +76,7 @@ const EXTENSION_HEADER_TYPE_LIST: u8 = InformationElementType::EXTENSION_HEADER_
 const PRIVATE_EXTENSION: u8 = InformationElementType::PRIVATE_EXTENSION.0;
 
 impl InformationElement {
-    /// The information element type.
+    /// Returns the type of the element.
     pub fn kind(&self) -> InformationElementType {
         match self {
             InformationElement::Cause(_) => InformationElementType::CAUSE,
@@ -95,8 +93,16 @@ impl InformationElement {
         }
     }
 
-    /// Decode a sequence of information elements, such as the payload of
-    /// a signalling message.
+    /// Decodes a sequence of information elements.
+    ///
+    /// [`Packet::information_elements`](crate::Packet::information_elements)
+    /// calls this on the payload of a message.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Truncated`]: the input ends inside an element.
+    /// - [`Error::InvalidLength`]: an element has a wrong length.
+    /// - [`Error::UnknownInformationElement`]: a type below 128 is unknown.
     pub fn decode_all(mut bytes: &[u8]) -> Result<Vec<Self>, Error> {
         let mut elements = Vec::new();
         while let Some((&kind, rest)) = bytes.split_first() {
@@ -201,8 +207,18 @@ impl InformationElement {
         })
     }
 
-    /// Encode a sequence of information elements, in the given order.
-    /// TS 29.281 §8.1 sends them in ascending order of type.
+    /// Encodes a sequence of information elements in the given order.
+    ///
+    /// TS 29.281 §8.1 asks for ascending order of type. The crate does not sort
+    /// them.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::OutOfRange`]: a value is too long.
+    /// - [`Error::InvalidLength`]: an `Other` element of a type below 128 has a
+    ///   wrong length.
+    /// - [`Error::InvalidType`]: the type of an `Other` element is invalid or
+    ///   has its own variant.
     pub fn encode_all(elements: &[Self]) -> Result<Vec<u8>, Error> {
         let mut out = Vec::new();
         for element in elements {
@@ -240,8 +256,6 @@ impl InformationElement {
                     what: Part::InformationElement,
                     kind: kind.0,
                 };
-                // The types with a variant are refused, as a TV type of an
-                // unknown length.
                 match kind.0 {
                     CAUSE
                     | RECOVERY
@@ -299,7 +313,7 @@ impl fmt::Debug for InformationElement {
     }
 }
 
-/// Fixed value lengths of every TV IE in TS 29.060 V19.0.0 table 37.
+// TS 29.060 V19.0.0 table 37.
 fn tv_length(kind: u8) -> Option<usize> {
     match kind {
         1 | 8 | 11 | 13..=15 | 19..=21 | 23 | 24 | 29 => Some(1),
@@ -315,7 +329,7 @@ fn tv_length(kind: u8) -> Option<usize> {
     }
 }
 
-/// Append the two-octet length and the value made of `parts`.
+// A length of two octets, then `parts`.
 fn push_tlv(out: &mut Vec<u8>, parts: &[&[u8]]) -> Result<(), Error> {
     let length = parts.iter().map(|part| part.len()).sum::<usize>();
     let length = u16::try_from(length).map_err(|_| Error::OutOfRange {
@@ -334,9 +348,7 @@ fn push_tlv(out: &mut Vec<u8>, parts: &[&[u8]]) -> Result<(), Error> {
 mod tests {
     use super::*;
 
-    /// A GTP-U Peer Address of another length than an IPv4 or an IPv6 address
-    /// is refused with the length of the one it is nearer: 4 below 10 octets,
-    /// 16 from 10 on.
+    // 4 below 10 octets, 16 from 10 on.
     #[test]
     fn a_peer_address_of_another_length_is_refused_with_the_nearer_one() {
         for (length, expected) in [(0, 4), (5, 4), (9, 4), (10, 16), (15, 16), (17, 16)] {

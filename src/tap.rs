@@ -1,13 +1,22 @@
-//! The tap of a socket: each datagram that it receives, as it received it,
-//! with the tunnel that it names, what the socket did with it and the reply
-//! that it drew.
+//! A tap, which gives you the datagrams that a socket receives.
 //!
 //! [`Endpoint::tap`](crate::Endpoint::tap) and
-//! [`UpfSimulator::tap`](crate::upf_sim::UpfSimulator::tap) open one. A tap
-//! has every datagram that is no G-PDU, the G-PDUs of the tunnels that were
-//! asked for one by one, and the G-PDUs that the socket delivered to no
-//! tunnel and answered. What the tap has is not given to the receiver of
-//! `bind`: one datagram goes to one receiver.
+//! [`UpfSimulator::tap`](crate::upf_sim::UpfSimulator::tap) open one. Each
+//! [`TappedDatagram`] holds the octets, the tunnel, what the socket did with
+//! the datagram, and the reply.
+//!
+//! A tap gets these datagrams:
+//!
+//! - Every datagram except G-PDUs, also if it does not decode.
+//! - The G-PDUs of the tunnels that you add with `tap_tunnel`.
+//! - The G-PDUs that the socket refuses, for example those of unknown tunnels:
+//!   at most 1,000 per second.
+//!
+//! A tapped datagram no longer goes to the receiver of `bind`.
+//!
+//! A tap is a queue of 1,024 datagrams, and drops new ones when it is full. The
+//! last 256 places are not for G-PDUs, so user traffic cannot push out the
+//! other messages. [`TapStats`] counts the drops.
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -20,32 +29,33 @@ use crate::datagram::{Bucket, Whole};
 use crate::path::lock;
 use crate::{Error, Packet};
 
-/// The datagrams that a tap holds before it drops more.
 const PLACES: usize = 1024;
 
-/// The places that a G-PDU leaves free: user data never takes the place of
-/// a signalling message.
+/// Places that G-PDUs cannot take.
 const KEPT: usize = 256;
 
-/// A datagram that a socket received, with what the socket did with it.
+/// A received datagram, and what the socket did with it.
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TappedDatagram<T> {
-    /// The datagram as the socket received it.
+    /// The octets as received.
     pub octets: Vec<u8>,
-    /// Where it came from, IPv4 rather than IPv4-mapped.
+    /// The address of the sender.
     pub from: SocketAddr,
-    /// The tunnel that it names, as the socket had it when the datagram
-    /// came, whatever became of the datagram.
+    /// The tunnel that the datagram names, if the socket has it.
     pub tunnel: Option<T>,
-    /// What the socket did with it.
+    /// What the socket did with the datagram.
     pub disposition: Disposition,
-    /// The reply that it drew; `None` where none was due.
+    /// The reply, or `None` if the datagram needs none.
     pub reply: Option<Reply>,
 }
 
 impl<T> TappedDatagram<T> {
-    /// The message, decoded when asked for, or the codec's error.
+    /// Decodes the message.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Packet::decode`].
     pub fn packet(&self) -> Result<Packet<'_>, Error> {
         Packet::decode(&self.octets)
     }
@@ -67,46 +77,43 @@ impl<T: fmt::Debug> fmt::Debug for TappedDatagram<T> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Disposition {
-    /// The message of its tunnel. The T-PDU of a G-PDU went where the
-    /// tunnel carries it.
+    /// The datagram belongs to a tunnel. The packet of a G-PDU went to its
+    /// usual destination.
     Tunnel,
-    /// Path management, which the socket does itself: an Echo Request, an
-    /// Echo Response to a request of the socket, a Supported Extension
-    /// Headers Notification.
+    /// The socket handled the message itself, for example an Echo Request.
     Path,
-    /// Discarded, for this reason.
+    /// The socket discarded the datagram.
     Discarded(Reason),
 }
 
-/// Why a socket discarded a datagram.
+/// The reason why a socket discarded a datagram.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Reason {
-    /// The octets do not decode as a GTP-U message.
+    /// The datagram is not a valid GTP-U message.
     Undecodable,
-    /// No tunnel has the TEID of the message.
+    /// No tunnel has this TEID.
     NoTunnel,
-    /// The Error Indication names the far end of no tunnel.
+    /// The Error Indication matches no tunnel.
     NamesNoTunnel,
-    /// The Echo Response answers no request of the socket.
+    /// The Echo Response matches no request.
     NoRequest,
-    /// The message is of a type that the socket does not take.
+    /// The message has an unknown type.
     UnknownType,
-    /// The message has an extension header that the socket must comprehend
-    /// and does not (TS 29.281 §5.2.1).
+    /// The message has an unknown extension header that the receiver must
+    /// understand (TS 29.281 §5.2.1).
     ExtensionHeader,
-    /// The information elements of the message are not in the ascending
-    /// order of their types (TS 29.281 §9.1, TS 29.060 §11.1.10).
+    /// The information elements are not in ascending order of type (TS 29.281
+    /// §9.1).
     IesOutOfOrder,
-    /// The message lacks an information element that it must have: a
-    /// Supported Extension Headers Notification without its list.
+    /// A Supported Extension Headers Notification has no list.
     MissingIe,
-    /// The TUN of the tunnel refused the T-PDU.
+    /// Writing the packet to the TUN failed.
     TunWrite,
-    /// The G-PDU was marked Congestion Experienced around an IP packet that
-    /// is not ECN-capable, which a tunnel endpoint drops (RFC 6040 §4.2).
+    /// The network marked the G-PDU Congestion Experienced, but its packet does
+    /// not support ECN (RFC 6040 §4.2).
     NotEcnCapable,
-    /// The T-PDU is of an IP version that its session does not have.
+    /// The session does not carry this IP version.
     OtherFamily,
 }
 
@@ -128,20 +135,20 @@ impl fmt::Display for Reason {
     }
 }
 
-/// The reply that a datagram drew.
+/// The reply to a datagram.
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Reply {
-    /// Sent: its octets, and where it went, IPv4 rather than IPv4-mapped.
+    /// The reply was sent.
     Sent {
-        /// The reply as it was sent.
+        /// The octets of the reply.
         octets: Vec<u8>,
-        /// Where it went.
+        /// The address that the reply was sent to.
         to: SocketAddr,
     },
-    /// Due, and past the socket's limit of replies.
+    /// The reply was not sent because of the limit of 1,000 per second.
     Suppressed,
-    /// Due, and the socket refused the send.
+    /// Sending the reply failed.
     Failed,
 }
 
@@ -159,46 +166,39 @@ impl fmt::Debug for Reply {
     }
 }
 
-/// The datagrams that a tap dropped, by class, since the socket was bound.
+/// Counters of the datagrams that a tap dropped, since the socket was bound.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TapStats {
-    /// G-PDUs of the tunnels that were asked for, which found the tap full
-    /// or with only the places of the other datagrams free.
+    /// G-PDUs of tapped tunnels that were dropped because the tap was full.
     pub tunnel_g_pdu_drops: u64,
-    /// G-PDUs that the socket delivered to no tunnel and answered, which
-    /// found the tap so.
+    /// Refused G-PDUs that were dropped because the tap was full.
     pub undelivered_g_pdu_drops: u64,
-    /// The other datagrams, which found the tap full.
+    /// Other messages that were dropped because the tap was full.
     pub other_drops: u64,
-    /// G-PDUs that the socket delivered to no tunnel and did not answer,
-    /// past the limit of replies, or on TEID 0 past 1,000 a second after a
-    /// burst of 1,000: the tap does not have them.
+    /// Refused G-PDUs that the tap left out because of the limit of 1,000 per
+    /// second.
     pub undelivered_g_pdus_left_out: u64,
 }
 
-/// What a datagram is to a tap: the class of its place and of its drops.
+// Decides which places a datagram can take and which counter counts its drop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Class {
-    /// A G-PDU of a tunnel that was asked for.
     TunnelGPdu,
-    /// A G-PDU that the socket delivered to no tunnel.
     UndeliveredGPdu,
-    /// Any other datagram.
     Other,
 }
 
-/// The tap of a socket, open or not.
 pub(crate) struct Tap<T> {
-    /// Whether a tap is open: what a datagram reads where none is.
+    // Checked for each datagram, so that a closed tap costs one atomic read.
     open: AtomicBool,
     sender: Mutex<Option<mpsc::Sender<TappedDatagram<T>>>>,
     tunnel_g_pdu_drops: AtomicU64,
     undelivered_g_pdu_drops: AtomicU64,
     other_drops: AtomicU64,
     left_out: AtomicU64,
-    /// The undelivered G-PDUs that draw no answer, those of TEID 0, which
-    /// the tap has at the rate of the replies.
+    // Limits the G-PDUs of TEID 0, which get no reply, to the rate of the
+    // replies.
     unanswered: Bucket,
 }
 
@@ -215,7 +215,7 @@ impl<T> Tap<T> {
         }
     }
 
-    /// Open a tap, which ends the one that was open.
+    // Ends the tap that was open.
     pub(crate) fn open(&self) -> mpsc::Receiver<TappedDatagram<T>> {
         let (sender, receiver) = mpsc::channel(PLACES);
         let mut open = lock(&self.sender);
@@ -224,9 +224,7 @@ impl<T> Tap<T> {
         receiver
     }
 
-    /// Whether a tap is open: one atomic read where none is. A tap whose
-    /// receiver was dropped ends here, so the datagram goes as on a socket
-    /// without one.
+    // Also ends a tap whose receiver was dropped.
     pub(crate) fn is_open(&self) -> bool {
         if !self.open.load(Ordering::Relaxed) {
             return false;
@@ -240,8 +238,7 @@ impl<T> Tap<T> {
         false
     }
 
-    /// Give the tap the datagram that `build` makes, of `class`; false
-    /// where it found no place, which is counted in its class.
+    // Returns `false` and counts the datagram if there is no place for it.
     pub(crate) fn give(&self, class: Class, build: impl FnOnce() -> TappedDatagram<T>) -> bool {
         let Some(sender) = lock(&self.sender).clone() else {
             return false;
@@ -265,10 +262,8 @@ impl<T> Tap<T> {
         false
     }
 
-    /// Give the tap a G-PDU that the socket delivered to no tunnel, with
-    /// the reply that it drew: where it was answered, or on TEID 0, which
-    /// draws no answer, within the rate of the replies. The others are
-    /// counted.
+    // Takes a G-PDU that was answered, or one of TEID 0 within the limit.
+    // Counts the others.
     pub(crate) fn give_undelivered(
         &self,
         reply: &Option<Reply>,
@@ -286,9 +281,7 @@ impl<T> Tap<T> {
         }
     }
 
-    /// Give the tap a datagram that the socket delivered to no tunnel: a
-    /// G-PDU as [`give_undelivered`](Self::give_undelivered) does, any
-    /// other datagram.
+    // Takes any datagram of no tunnel.
     pub(crate) fn give_whole(
         &self,
         g_pdu: bool,
@@ -332,8 +325,6 @@ mod tests {
         }
     }
 
-    /// A G-PDU never takes one of the last 256 places, and each drop is
-    /// counted in its class.
     #[tokio::test]
     async fn a_g_pdu_leaves_the_last_places_to_the_other_datagrams() {
         let tap = Tap::new();
@@ -358,15 +349,12 @@ mod tests {
             ),
             ((PLACES - (PLACES - KEPT)) as u64, 1, (PLACES - KEPT) as u64)
         );
-        // A place taken off the queue is a place for a datagram of any class
-        // but a G-PDU, until more than 256 are free.
+        // Until more than 256 places are free.
         receiver.recv().await.unwrap();
         assert!(!tap.give(Class::TunnelGPdu, || datagram(&[4])));
         assert!(tap.give(Class::Other, || datagram(&[5])));
     }
 
-    /// A second tap ends the first, and a tap whose receiver was dropped is
-    /// closed at the next datagram.
     #[tokio::test]
     async fn a_second_tap_ends_the_first() {
         let tap = Tap::new();
@@ -384,8 +372,6 @@ mod tests {
         assert_eq!(third.recv().await.unwrap().octets, [2]);
     }
 
-    /// An undelivered G-PDU is in the tap when it was answered, or within
-    /// the rate of the replies when it draws none, and is counted otherwise.
     #[tokio::test]
     async fn an_undelivered_g_pdu_is_in_the_tap_when_it_was_answered() {
         let tap = Tap::new();

@@ -1,15 +1,13 @@
-//! The benchmark of the fast path: G-PDUs between the TUNs of a gNB and a
-//! peer behind a veth, carried by the eBPF programs or by userspace, as
-//! `benches/README.md` describes. It needs root and Linux 6.6, and moves to
-//! network and mount namespaces of its own, which go with it.
+//! Measures the packets per second that the fast path, userspace and go-gtp
+//! carry between the TUNs of a gNB and its peer.
 //!
 //! ```sh
 //! cargo build --release --bin fast_path
 //! sudo target/release/fast_path --backend ebpf --tuns 1000 > ebpf-1000.jsonl
 //! ```
 //!
-//! It prints one line of JSON a case: the setup, the programs, each
-//! direction and size, and the round trips.
+//! It needs root and Linux 6.6, and prints one line of JSON per result.
+//! `linux.rs` describes the method, the options and the output.
 
 #[cfg(all(
     target_os = "linux",

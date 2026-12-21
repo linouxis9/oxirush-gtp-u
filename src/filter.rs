@@ -1,31 +1,20 @@
-//! Packet filters, and the classification of a UE's uplink packets by them.
+//! Packet filters that pick the QoS flow or the bearer of an uplink packet.
 //!
-//! In 5GS a UE sends an uplink packet of a PDU session with the QFI of the
-//! first QoS rule, in increasing order of precedence, that has a packet
-//! filter for the uplink that the packet matches, and discards a packet
-//! that no rule takes (TS 24.501 §6.2.5.1.3, TS 23.501 §5.7.1.5). In EPS it
-//! sends the packet on the bearer of the first uplink filter of the PDN
-//! connection's TFTs that it matches, in increasing order of evaluation
-//! precedence, else on the bearer that has no uplink filter, and discards
-//! it where every bearer has one (TS 23.401 §4.7.2.1).
+//! A UE compares each uplink packet with its filters, in order of precedence.
+//! The first filter that matches gives the QoS flow or the bearer. A
+//! [`FilterList`] holds the filters in that order, each with its target.
 //!
-//! A [`FilterList`] holds the filters in the order of that walk, each with
-//! its target, a QFI or a bearer, and the target of a packet that matches
-//! none, if it has one. [`FilterList::uplink`] classes a packet, and
-//! [`FilterList::uplink_frame`] a frame of an Ethernet session. A
-//! [`PacketFilter`] has the components of TS 24.501 §9.11.4.13 and TS 24.008
-//! §10.5.6.12 that read an IP packet, but the (S)RTP multiplexed media
-//! identification information (type 0x91 of TS 24.501), and those of
-//! TS 24.501 that read an Ethernet frame; a filter has each component at
-//! most once, and matches a packet that every component that it has
-//! matches.
+//! If no filter matches, a 5G UE discards the packet. A 4G UE sends it on the
+//! bearer without an uplink filter: set this bearer with
+//! [`FilterList::otherwise`].
+//!
+//! # Examples
 //!
 //! ```
 //! use oxirush_gtp_u::filter::{Direction, FilterList, PacketFilter};
 //! use oxirush_gtp_u::ip;
 //!
-//! // QoS flow 5 takes the UE's UDP to port 5060, and the default rule,
-//! // whose filter matches all, takes the rest with QFI 9
+//! // UDP to port 5060 goes to QoS flow 5, and everything else to QoS flow 9
 //! let sip = PacketFilter::new(Direction::Bidirectional)
 //!     .protocol(17)
 //!     .remote_ports(5060, 5060);
@@ -38,11 +27,21 @@
 //! let query = ip::udp(ue, "192.0.2.53:53".parse()?, b"query")?;
 //! assert_eq!(rules.uplink(&query), Some(&9));
 //!
-//! // Without the default rule's filter, the UE discards the query
+//! // Without the last filter, the UE discards the packet
 //! let rules = FilterList::new().with(sip, 5);
 //! assert_eq!(rules.uplink(&query), None);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
+//!
+//! # Limits
+//!
+//! The (S)RTP multiplexed media component of TS 24.501 (type 0x91) is not
+//! supported.
+//!
+//! # Specifications
+//!
+//! TS 24.501 §6.2.5.1.3 and §9.11.4.13 for 5G, TS 23.401 §4.7.2.1 and TS 24.008
+//! §10.5.6.12 for 4G.
 
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -58,24 +57,25 @@ use crate::ethernet::{self, Frame};
 
 pub(crate) mod matcher;
 
-/// The direction of a packet filter: bits 6 and 5 of its first octet
-/// (TS 24.008 §10.5.6.12, TS 24.501 §9.11.4.13).
+/// The direction of a packet filter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Direction {
-    /// 00: a "pre Rel-7 TFT filter" in EPS, reserved in 5GS. It is not
-    /// evaluated for the uplink.
+    /// A 4G filter from before Release 7. It never matches an uplink packet.
     PreRelease7 = 0,
-    /// 01: downlink only, never evaluated for the uplink.
+    /// Downlink only. It never matches an uplink packet.
     Downlink = 1,
-    /// 10: uplink only.
+    /// Uplink only.
     Uplink = 2,
-    /// 11: both directions.
+    /// Uplink and downlink.
     Bidirectional = 3,
 }
 
 impl Direction {
-    /// The direction of the two bits `bits`, as bits 2 and 1 of the value.
+    /// Returns the direction with this value of two bits (TS 24.008
+    /// §10.5.6.12).
+    ///
+    /// The other bits of `bits` are ignored.
     pub fn from_bits(bits: u8) -> Self {
         match bits & 0b11 {
             0 => Self::PreRelease7,
@@ -85,29 +85,28 @@ impl Direction {
         }
     }
 
-    /// Whether a filter of this direction is evaluated for the uplink.
+    /// Returns whether the filter applies to uplink packets.
     pub fn is_uplink(self) -> bool {
         matches!(self, Self::Uplink | Self::Bidirectional)
     }
 }
 
-/// A packet filter of a QoS rule or of a TFT, as its components read an IP
-/// packet or an Ethernet frame. The local address and ports are the UE's,
-/// the remote ones its peer's: an uplink packet's source and destination.
-/// A frame's destination MAC address is the remote end's, and its source
-/// the UE's.
+/// A packet filter of a QoS rule or a TFT.
 ///
-/// A filter without a component matches every packet: it is the filter
-/// whose one component is "match-all". An address component of IPv4, or
-/// of IPv6, restricts the filter to that family, and so does a flow label
-/// to IPv6: a filter with components of both families matches no packet.
-/// A component of IP matches no frame that carries no IP packet, and an
-/// Ethernet component no IP packet of a TUN. A port component matches no
-/// packet whose ports cannot be read, such as a fragment after the first,
-/// and the security parameter index none whose ESP or AH header cannot be.
-/// The structure has a fixed size, with a bit for each component that it
-/// has, and the eBPF fast path compares a packet with it as
-/// [`FilterList::uplink`] does.
+/// Each method adds one component, and a packet must match all of them. A
+/// filter without components matches every packet. Calling a method again
+/// replaces its component.
+///
+/// "Local" is the UE, and "remote" is its peer. For an uplink packet, local is
+/// the source.
+///
+/// Some components never match some packets:
+///
+/// - An IPv4 address never matches an IPv6 packet, and the other way around. A
+///   filter with components of both IPv4 and IPv6 matches no packet.
+/// - Ports never match a fragment after the first one.
+/// - Ethernet components never match an IP packet of a TUN.
+/// - IP components never match an Ethernet frame that carries no IP packet.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PacketFilter {
     ip: Filter,
@@ -115,8 +114,7 @@ pub struct PacketFilter {
 }
 
 impl PacketFilter {
-    /// A filter of direction `direction` without a component, which matches
-    /// all packets.
+    /// Creates a filter without components.
     pub fn new(direction: Direction) -> Self {
         let ip = Filter {
             local_address: [0; 16],
@@ -141,18 +139,19 @@ impl PacketFilter {
         }
     }
 
-    /// The filter's direction.
+    /// Returns the direction.
     pub fn direction(&self) -> Direction {
         Direction::from_bits(self.ip.direction)
     }
 
-    /// Whether the filter has no component, and so matches all packets.
+    /// Returns `true` if the filter has no components, so it matches every
+    /// packet.
     pub fn matches_all(&self) -> bool {
         self.ip.components == 0 && self.ethernet.components == 0
     }
 
-    /// The filter as the eBPF programs compare an IP packet with it: one
-    /// with an Ethernet component matches none.
+    // For the eBPF programs. A filter with an Ethernet component gives one that
+    // matches no IP packet.
     #[cfg_attr(not(fast_path), allow(dead_code))]
     pub(crate) fn ip_filter(&self) -> Filter {
         let mut filter = self.ip;
@@ -162,141 +161,132 @@ impl PacketFilter {
         filter
     }
 
-    /// The filter as the eBPF programs compare a TAP's frame with it: its
-    /// components of IP, which read the frame's IP packet, and those of
-    /// Ethernet.
+    // For the eBPF programs: the IP and the Ethernet components.
     #[cfg_attr(not(fast_path), allow(dead_code))]
     pub(crate) fn frame_filter(&self) -> (Filter, EthernetFilter) {
         (self.ip, self.ethernet)
     }
 
-    /// With the component "IPv4 local address": the UE's address, under
-    /// `mask`.
+    /// Matches the IPv4 address of the UE, under `mask`.
     pub fn local_ipv4(mut self, address: Ipv4Addr, mask: Ipv4Addr) -> Self {
         (self.ip.local_address, self.ip.local_mask) = ipv4(address, mask);
         self.with_family(LOCAL_ADDRESS, IPV4)
     }
 
-    /// With the component "IPv4 remote address": the peer's address, under
-    /// `mask`.
+    /// Matches the IPv4 address of the peer, under `mask`.
     pub fn remote_ipv4(mut self, address: Ipv4Addr, mask: Ipv4Addr) -> Self {
         (self.ip.remote_address, self.ip.remote_mask) = ipv4(address, mask);
         self.with_family(REMOTE_ADDRESS, IPV4)
     }
 
-    /// With the component "IPv6 local address/prefix length": the UE's
-    /// address, of which the first `prefix_length` bits are compared, at
-    /// most 128.
+    /// Matches the first `prefix_length` bits of the IPv6 address of the UE.
+    ///
+    /// A length above 128 counts as 128.
     pub fn local_ipv6(mut self, address: Ipv6Addr, prefix_length: u8) -> Self {
         (self.ip.local_address, self.ip.local_mask) = ipv6(address, prefix_length);
         self.with_family(LOCAL_ADDRESS, IPV6)
     }
 
-    /// With the component "IPv6 remote address/prefix length": the peer's
-    /// address, of which the first `prefix_length` bits are compared, at
-    /// most 128.
+    /// Matches the first `prefix_length` bits of the IPv6 address of the peer.
+    ///
+    /// A length above 128 counts as 128.
     pub fn remote_ipv6(mut self, address: Ipv6Addr, prefix_length: u8) -> Self {
         (self.ip.remote_address, self.ip.remote_mask) = ipv6(address, prefix_length);
         self.with_family(REMOTE_ADDRESS, IPV6)
     }
 
-    /// With the component "IPv6 remote address": the peer's address, under
-    /// `mask`.
+    /// Matches the IPv6 address of the peer, under `mask`.
     pub fn remote_ipv6_mask(mut self, address: Ipv6Addr, mask: Ipv6Addr) -> Self {
         self.ip.remote_mask = mask.octets();
         self.ip.remote_address = masked(&address.octets(), &self.ip.remote_mask);
         self.with_family(REMOTE_ADDRESS, IPV6)
     }
 
-    /// With the component "protocol identifier/next header": the protocol
-    /// of an IPv4 packet; of an IPv6 packet, the Next Header after its
-    /// extension headers of RFC 8200 §4 but AH and ESP, whose SPI the
-    /// component "security parameter index" reads, or the last that can be
-    /// read where the packet ends among them.
+    /// Matches the protocol of an IPv4 packet, or the last Next Header of an
+    /// IPv6 packet.
+    ///
+    /// For example, 6 is TCP and 17 is UDP. In IPv6, the extension headers of
+    /// RFC 8200 are skipped, except AH and ESP.
     pub fn protocol(mut self, protocol: u8) -> Self {
         self.ip.protocol = protocol;
         self.with(PROTOCOL)
     }
 
-    /// With the component "local port range", from `low` to `high`, both
-    /// included; "single local port" where they are equal. It reads the
-    /// source port of TCP, UDP, UDP-Lite, SCTP and DCCP.
+    /// Matches the port of the UE, from `low` to `high` inclusive.
+    ///
+    /// It reads the ports of TCP, UDP, UDP-Lite, SCTP and DCCP.
     pub fn local_ports(mut self, low: u16, high: u16) -> Self {
         self.ip.local_ports = [low, high];
         self.with(LOCAL_PORTS)
     }
 
-    /// With the component "remote port range", from `low` to `high`, both
-    /// included; "single remote port" where they are equal. It reads the
-    /// destination port of TCP, UDP, UDP-Lite, SCTP and DCCP.
+    /// Matches the port of the peer, from `low` to `high` inclusive.
+    ///
+    /// It reads the ports of TCP, UDP, UDP-Lite, SCTP and DCCP.
     pub fn remote_ports(mut self, low: u16, high: u16) -> Self {
         self.ip.remote_ports = [low, high];
         self.with(REMOTE_PORTS)
     }
 
-    /// With the component "security parameter index": the SPI of an ESP
-    /// or an AH header.
+    /// Matches the security parameter index of an ESP or AH header.
     pub fn security_parameter_index(mut self, spi: u32) -> Self {
         self.ip.spi = spi;
         self.with(SPI)
     }
 
-    /// With the component "type of service/traffic class": the bits of
-    /// `mask` of the IPv4 Type of Service or the IPv6 Traffic Class are
-    /// those of `value`.
+    /// Matches the IPv4 Type of Service or the IPv6 Traffic Class, under
+    /// `mask`.
     pub fn traffic_class(mut self, value: u8, mask: u8) -> Self {
         (self.ip.traffic_class, self.ip.traffic_class_mask) = (value & mask, mask);
         self.with(TRAFFIC_CLASS)
     }
 
-    /// With the component "flow label": the 20 bits of the IPv6 Flow Label
-    /// of `label`.
+    /// Matches the IPv6 Flow Label. Only the low 20 bits of `label` count.
     pub fn flow_label(mut self, label: u32) -> Self {
         self.ip.flow_label = label & 0xf_ffff;
         self.with_family(FLOW_LABEL, IPV6)
     }
 
-    /// With the component "destination MAC address": the remote end's.
+    /// Matches the destination MAC address.
     pub fn destination_mac(self, address: [u8; 6]) -> Self {
         self.destination_macs(address, address)
     }
 
-    /// With the component "destination MAC address range", from `low` to
-    /// `high`, both included.
+    /// Matches the destination MAC address, from `low` to `high` inclusive.
     pub fn destination_macs(mut self, low: [u8; 6], high: [u8; 6]) -> Self {
         self.ethernet.destination = [number(low), number(high)];
         self.with_ethernet(DESTINATION_MAC)
     }
 
-    /// With the component "source MAC address": the UE's.
+    /// Matches the source MAC address.
     pub fn source_mac(self, address: [u8; 6]) -> Self {
         self.source_macs(address, address)
     }
 
-    /// With the component "source MAC address range", from `low` to
-    /// `high`, both included.
+    /// Matches the source MAC address, from `low` to `high` inclusive.
     pub fn source_macs(mut self, low: [u8; 6], high: [u8; 6]) -> Self {
         self.ethernet.source = [number(low), number(high)];
         self.with_ethernet(SOURCE_MAC)
     }
 
-    /// With the component "802.1Q C-TAG VID": the 12 bits of `vid`, which
-    /// the outermost C-TAG of a frame has.
+    /// Matches the VLAN ID of the outermost C-TAG. Only the low 12 bits of
+    /// `vid` count.
     pub fn c_tag_vid(mut self, vid: u16) -> Self {
         self.ethernet.c_tag_vid = vid & 0x0fff;
         self.with_ethernet(C_TAG_VID)
     }
 
-    /// With the component "802.1Q S-TAG VID": the 12 bits of `vid`, which
-    /// the outermost S-TAG of a frame has.
+    /// Matches the VLAN ID of the outermost S-TAG. Only the low 12 bits of
+    /// `vid` count.
     pub fn s_tag_vid(mut self, vid: u16) -> Self {
         self.ethernet.s_tag_vid = vid & 0x0fff;
         self.with_ethernet(S_TAG_VID)
     }
 
-    /// With the component "802.1Q C-TAG PCP/DEI" of the outermost C-TAG of
-    /// a frame: the 3 bits of `pcp` and `dei` where both are given, and
-    /// "extended 802.1Q C-TAG PCP/DEI" where one is not.
+    /// Matches the priority (PCP) and the drop eligible indicator (DEI) of the
+    /// outermost C-TAG.
+    ///
+    /// `None` matches any value. Only the low 3 bits of `pcp` count.
     pub fn c_tag_pcp_dei(mut self, pcp: Option<u8>, dei: Option<bool>) -> Self {
         (
             self.ethernet.c_tag_pcp_dei,
@@ -305,9 +295,10 @@ impl PacketFilter {
         self.with_ethernet(C_TAG_PCP_DEI)
     }
 
-    /// With the component "802.1Q S-TAG PCP/DEI" of the outermost S-TAG of
-    /// a frame: the 3 bits of `pcp` and `dei` where both are given, and
-    /// "extended 802.1Q S-TAG PCP/DEI" where one is not.
+    /// Matches the priority (PCP) and the drop eligible indicator (DEI) of the
+    /// outermost S-TAG.
+    ///
+    /// `None` matches any value. Only the low 3 bits of `pcp` count.
     pub fn s_tag_pcp_dei(mut self, pcp: Option<u8>, dei: Option<bool>) -> Self {
         (
             self.ethernet.s_tag_pcp_dei,
@@ -316,15 +307,13 @@ impl PacketFilter {
         self.with_ethernet(S_TAG_PCP_DEI)
     }
 
-    /// With the component "Ethertype": the EtherType of a frame after its
-    /// 802.1Q tags, four at most.
+    /// Matches the EtherType of a frame, after at most four VLAN tags.
     pub fn ethertype(mut self, ethertype: u16) -> Self {
         self.ethernet.ethertype = ethertype;
         self.with_ethernet(ETHERTYPE)
     }
 
-    /// With component `component` of IP, which a frame without an IP
-    /// packet does not have.
+    // Adds an IP component, which a frame without an IP packet cannot match.
     fn with(mut self, component: u16) -> Self {
         self.ip.components |= component;
         self.ip.families &= IPV4 | IPV6;
@@ -349,10 +338,8 @@ impl PacketFilter {
         self.ethernet.components & component != 0
     }
 
-    /// Whether the uplink packet of key `key`, or the frame of keys
-    /// `frame` and `key`, matches the filter, whatever its direction. A
-    /// packet or a frame without a key, whose header cannot be read,
-    /// matches only a filter without a component.
+    // Ignores the direction. Without a key, only a filter without components
+    // matches.
     fn matches(&self, key: Option<&Key>, frame: Option<&EthernetKey>) -> bool {
         match (key, frame) {
             (Some(key), Some(frame)) => self.ip.matches(key) && self.ethernet.matches(frame),
@@ -362,13 +349,12 @@ impl PacketFilter {
     }
 }
 
-/// A MAC address as the number of its 48 bits.
 fn number(address: [u8; 6]) -> u64 {
     let [a, b, c, d, e, f] = address;
     u64::from_be_bytes([0, 0, a, b, c, d, e, f])
 }
 
-/// The value and the mask of the four bits of a tag's PCP and DEI.
+// The value and the mask of PCP and DEI.
 fn pcp_dei(pcp: Option<u8>, dei: Option<bool>) -> (u8, u8) {
     let pcp = pcp.map_or((0, 0), |pcp| ((pcp & 0x07) << 1, 0x0e));
     let dei = dei.map_or((0, 0), |dei| (u8::from(dei), 0x01));
@@ -376,7 +362,7 @@ fn pcp_dei(pcp: Option<u8>, dei: Option<bool>) -> (u8, u8) {
 }
 
 impl fmt::Debug for PacketFilter {
-    /// The direction and the components that the filter has.
+    // Prints only the components that are set.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut debug = f.debug_struct("PacketFilter");
         debug.field("direction", &self.direction());
@@ -470,7 +456,6 @@ impl fmt::Debug for PacketFilter {
     }
 }
 
-/// A MAC address of 48 bits, as `Debug` prints it.
 struct Mac(u64);
 
 impl fmt::Display for Mac {
@@ -484,8 +469,7 @@ impl fmt::Display for Mac {
     }
 }
 
-/// An IPv4 address and its mask as the 16 octets of a filter, the address
-/// masked.
+// The first 4 of 16 octets, with the address masked.
 fn ipv4(address: Ipv4Addr, mask: Ipv4Addr) -> ([u8; 16], [u8; 16]) {
     let (mut wide_address, mut wide_mask) = ([0; 16], [0; 16]);
     wide_mask[..4].copy_from_slice(&mask.octets());
@@ -493,7 +477,7 @@ fn ipv4(address: Ipv4Addr, mask: Ipv4Addr) -> ([u8; 16], [u8; 16]) {
     (masked(&wide_address, &wide_mask), wide_mask)
 }
 
-/// An IPv6 address and the mask of its prefix length, the address masked.
+// With the address masked.
 fn ipv6(address: Ipv6Addr, prefix_length: u8) -> ([u8; 16], [u8; 16]) {
     let length = u32::from(prefix_length.min(128));
     let mask = u128::MAX
@@ -507,14 +491,10 @@ fn masked(address: &[u8; 16], mask: &[u8; 16]) -> [u8; 16] {
     std::array::from_fn(|index| address[index] & mask[index])
 }
 
-/// The packet filters of a session's QoS rules or TFTs in the order in
-/// which a UE evaluates them, each with its target, and the target of a
-/// packet that matches none of them, if any.
+/// The packet filters of a session in order of precedence, each with its
+/// target.
 ///
-/// The filters are in increasing order of the precedence of their QoS rule
-/// in 5GS, and of their evaluation precedence in EPS. A 5GS list has no
-/// target for an unmatched packet, which the UE discards. An EPS list has
-/// the bearer without an uplink filter, where there is one.
+/// The target is any type that names a QoS flow or a bearer, for example a QFI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FilterList<T> {
     entries: Vec<(PacketFilter, T)>,
@@ -531,46 +511,46 @@ impl<T> Default for FilterList<T> {
 }
 
 impl<T> FilterList<T> {
-    /// A list without a filter, which discards every packet.
+    /// Creates an empty list, which discards every packet.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// The list with `filter` at its end, of target `target`.
+    /// Adds `filter` at the end of the list, and returns the list.
     pub fn with(mut self, filter: PacketFilter, target: T) -> Self {
         self.push(filter, target);
         self
     }
 
-    /// Put `filter`, of target `target`, at the end of the list.
+    /// Adds `filter` at the end of the list.
     pub fn push(&mut self, filter: PacketFilter, target: T) {
         self.entries.push((filter, target));
     }
 
-    /// The list with `target` for a packet that matches none of its
-    /// filters: the EPS bearer that has no uplink filter.
+    /// Sets the target of a packet that no filter matches, and returns the
+    /// list.
+    ///
+    /// Use it for the 4G bearer without an uplink filter.
     pub fn otherwise(mut self, target: T) -> Self {
         self.otherwise = Some(target);
         self
     }
 
-    /// The filters with their targets, in the order of the walk.
+    /// Returns the filters and their targets, in order.
     pub fn entries(&self) -> &[(PacketFilter, T)] {
         &self.entries
     }
 
-    /// The target of a packet that matches no filter; `None` where the UE
-    /// discards it.
+    /// Returns the target of a packet that no filter matches, if there is one.
     pub fn unmatched(&self) -> Option<&T> {
         self.otherwise.as_ref()
     }
 
-    /// The target of the uplink IP packet `packet`: that of the first
-    /// filter for the uplink, of direction uplink or both, that it matches,
-    /// else the target of an unmatched packet. `None` where the UE discards
-    /// the packet. A packet whose IP header cannot be read matches only a
-    /// filter without a component, and an IP packet no filter with an
-    /// Ethernet component.
+    /// Returns the target of an uplink IP packet, or `None` if the UE discards
+    /// it.
+    ///
+    /// A packet with an unreadable IP header matches only a filter without
+    /// components.
     pub fn uplink(&self, packet: &[u8]) -> Option<&T> {
         // Most tunnels have no filter: their packets need no key.
         if self.entries.is_empty() {
@@ -579,21 +559,24 @@ impl<T> FilterList<T> {
         self.first(key(packet).as_ref(), None)
     }
 
-    /// The target of the uplink frame `frame` of an Ethernet session, as
-    /// [`uplink`](Self::uplink) gives a packet's. The components of IP read
-    /// the IPv4 or IPv6 packet that the frame carries after its 802.1Q
-    /// tags, four at most. A frame shorter than an Ethernet header matches
-    /// only a filter without a component.
+    /// Returns the target of an uplink Ethernet frame, or `None` if the UE
+    /// discards it.
+    ///
+    /// IP components read the IP packet in the frame, after at most four VLAN
+    /// tags. A frame shorter than an Ethernet header matches only a filter
+    /// without components.
+    ///
+    /// # Examples
     ///
     /// ```
     /// use oxirush_gtp_u::filter::{Direction, FilterList, PacketFilter};
     ///
-    /// // 5G: QFI 5 takes what the UE sends on VLAN 100, QFI 9 the rest
+    /// // VLAN 100 goes to QoS flow 5, and everything else to QoS flow 9
     /// let vlan = PacketFilter::new(Direction::Bidirectional).c_tag_vid(100);
     /// let rules = FilterList::new().with(vlan, 5).otherwise(9);
     /// let mut frame = [0; 46];
-    /// frame[..6].fill(0xff); // to all
-    /// frame[12..18].copy_from_slice(&[0x81, 0x00, 0x00, 100, 0x08, 0x06]); // C-TAG, then ARP
+    /// frame[..6].fill(0xff); // broadcast
+    /// frame[12..18].copy_from_slice(&[0x81, 0x00, 0x00, 100, 0x08, 0x06]); // a C-TAG, then ARP
     /// assert_eq!(rules.uplink_frame(&frame), Some(&5));
     /// frame[15] = 101;
     /// assert_eq!(rules.uplink_frame(&frame), Some(&9));
@@ -617,9 +600,8 @@ impl<T> FilterList<T> {
     }
 }
 
-/// The keys of the frame `frame`: of the IP packet that it carries, of
-/// family [`NOT_IP`] where it carries none that can be read, and of its
-/// Ethernet header. `None` where the frame is shorter than its header.
+// The IP key has the family `NOT_IP` if the frame carries no readable IP
+// packet. `None` for a frame shorter than its header.
 fn frame_keys(frame: &[u8]) -> Option<(Key, EthernetKey)> {
     let frame = Frame::parse(frame)?;
     let mut ethernet = EthernetKey {
@@ -672,8 +654,7 @@ fn frame_keys(frame: &[u8]) -> Option<(Key, EthernetKey)> {
     Some((ip, ethernet))
 }
 
-/// The key of the IP packet `packet`, which its filters compare; `None`
-/// where its IP header cannot be read.
+// `None` if the IP header is unreadable.
 fn key(packet: &[u8]) -> Option<Key> {
     match packet.first()? >> 4 {
         4 => ipv4_key(packet),
@@ -712,8 +693,7 @@ fn ipv4_key(packet: &[u8]) -> Option<Key> {
 fn ipv6_key(packet: &[u8]) -> Option<Key> {
     let header = packet.first_chunk::<40>()?;
     let (mut next, mut at) = (header[6], 40);
-    // The extension headers (RFC 8200 §4) before the transport header,
-    // but AH and ESP, which `transport` reads.
+    // The extension headers of RFC 8200 §4. `transport` reads AH and ESP.
     let mut transport_header = true;
     loop {
         let rest = packet.get(at..).unwrap_or_default();
@@ -758,8 +738,7 @@ fn ipv6_key(packet: &[u8]) -> Option<Key> {
     Some(key)
 }
 
-/// Read into `key` the ports, or the SPI, of the transport header `header`
-/// of the key's protocol, where it is long enough to have them.
+// Reads the ports or the SPI, if the header is long enough.
 fn transport(key: &mut Key, header: &[u8]) {
     let word = |at: usize| {
         header
@@ -807,8 +786,6 @@ mod tests {
         ip::udp(source, SocketAddrV4::new(SERVER, destination_port), b"data").unwrap()
     }
 
-    /// An IPv6 packet of the UE to the server: `extensions` (Next Header,
-    /// octets) after the fixed header, then a header of protocol `protocol`.
     fn ipv6(class: u8, label: u32, extensions: &[(u8, Vec<u8>)], protocol: u8) -> Vec<u8> {
         let mut packet = vec![0x60 | (class >> 4), (class << 4) | (label >> 16) as u8];
         packet.extend_from_slice(&(label as u16).to_be_bytes());
@@ -1064,8 +1041,6 @@ mod tests {
     const UE_MAC: [u8; 6] = [2, 0, 0, 0, 0, 1];
     const PEER_MAC: [u8; 6] = [2, 0, 0, 0, 0, 2];
 
-    /// A frame of the UE to its peer, with `tags` (TPID, TCI) before the
-    /// EtherType `ethertype` and `payload`.
     fn frame(tags: &[(u16, u16)], ethertype: u16, payload: &[u8]) -> Vec<u8> {
         let mut frame = [PEER_MAC, UE_MAC].concat();
         for (kind, control) in tags {
@@ -1077,7 +1052,6 @@ mod tests {
         frame
     }
 
-    /// The TCI of PCP `pcp`, DEI `dei` and VID `vid`.
     fn tci(pcp: u16, dei: u16, vid: u16) -> u16 {
         (pcp << 13) | (dei << 12) | vid
     }

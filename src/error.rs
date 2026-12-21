@@ -3,15 +3,18 @@ use std::fmt;
 use crate::ip::Expected;
 use crate::{InformationElementType, MessageType};
 
-/// Why a GTP-U message, or an inner IP packet, cannot be decoded or encoded.
+/// An error from encoding or decoding a message or an inner IP packet.
 ///
-/// An error names the part of the message that is wrong and has the numbers
-/// that disagree:
+/// It names the [`Part`] that is wrong, and holds the numbers that disagree. It
+/// converts to an [`std::io::Error`] of kind
+/// [`InvalidData`](std::io::ErrorKind::InvalidData).
+///
+/// # Examples
 ///
 /// ```
 /// use oxirush_gtp_u::{Error, Packet, Part};
 ///
-/// // A G-PDU of one octet, whose Length field says nine
+/// // A G-PDU with one octet of payload and a Length field of nine
 /// let error = Packet::decode(&[0x30, 0xff, 0, 9, 0x12, 0x34, 0x56, 0x78, 0x45]).unwrap_err();
 /// assert_eq!(
 ///     error,
@@ -27,91 +30,91 @@ use crate::{InformationElementType, MessageType};
 pub enum Error {
     /// The input ends inside `what`.
     Truncated {
-        /// The part that is cut short.
+        /// The part that is incomplete.
         what: Part,
-        /// The octets that it needs from where it starts, or that the field
-        /// being read needs.
+        /// The number of octets that the part needs.
         needed: usize,
-        /// The octets that are left there.
+        /// The number of octets that are left.
         available: usize,
     },
-    /// `what` has a length that its content, its format or the input does
-    /// not allow.
+    /// `what` has a wrong length.
     InvalidLength {
-        /// The part with that length.
+        /// The part with the wrong length.
         what: Part,
-        /// The length that it has or states, in octets. That of an extension
-        /// header counts its length and next type octets.
+        /// Its length in octets.
+        ///
+        /// For an extension header, this includes the length octet and the next
+        /// type octet.
         length: usize,
-        /// The length that it must have: the one that its content or the
-        /// input gives, or the nearest one that its format allows.
+        /// The length that it must have, or the nearest valid one.
         expected: usize,
     },
-    /// The first octet is not that of a GTPv1-U message: version 1,
-    /// protocol type GTP (not GTP').
+    /// The message is not GTP version 1, or it is GTP'. Holds the first octet.
     UnsupportedVersion(u8),
-    /// `what` holds a value that its encoding cannot carry.
+    /// A value does not fit its field.
     OutOfRange {
-        /// The field, or the part whose length is the value.
+        /// The field, or the part whose length does not fit.
         what: Part,
         /// The value.
         value: u64,
-        /// The largest value that the encoding carries.
+        /// The largest valid value.
         max: u64,
     },
-    /// A value that is kept as octets (`Other`) has a type under which it
-    /// cannot be kept: one that the format does not have, or one that has a
-    /// variant of its own.
+    /// An `Other` value has a type that is invalid, or that has its own
+    /// variant.
     InvalidType {
-        /// What is kept as octets.
+        /// The part that holds the `Other` value.
         what: Part,
         /// Its type.
         kind: u8,
     },
-    /// A field is given without the one that says it is there: the Burst
-    /// Size or the Time To Next Burst of DL PDU Session Information without
-    /// its PPI, whose octet has their flags.
+    /// A field needs another field that is absent.
+    ///
+    /// The Burst Size and the Time To Next Burst of
+    /// [`DownlinkPduSessionInformation`](crate::DownlinkPduSessionInformation)
+    /// need its PPI.
     Missing(Part),
-    /// `what` is not as its format says: the New IE Flags of
-    /// [`UnknownNewIes`](crate::UnknownNewIes).
+    /// The New IE Flags of [`UnknownNewIes`](crate::UnknownNewIes) are
+    /// inconsistent.
     Malformed(Part),
-    /// A chain of more extension headers than a message is decoded or
-    /// encoded with ([`MAX_EXTENSION_HEADERS`](crate::MAX_EXTENSION_HEADERS)).
+    /// The message has more than
+    /// [`MAX_EXTENSION_HEADERS`](crate::MAX_EXTENSION_HEADERS) extension
+    /// headers.
     TooManyExtensionHeaders {
-        /// That limit.
+        /// The limit.
         max: usize,
     },
-    /// The room in front of a payload is shorter than the header that
-    /// [`Packet::encode_header`](crate::Packet::encode_header) writes there.
+    /// The buffer in front of the payload is too short for
+    /// [`Packet::encode_header`](crate::Packet::encode_header).
     NoRoom {
         /// The length of the header.
         needed: usize,
-        /// The octets of room.
+        /// The length of the buffer.
         available: usize,
     },
-    /// A TV information element of unknown type. Its length is not
-    /// encoded, so the rest of the message cannot be parsed.
+    /// The type of an information element is unknown, so its length is unknown
+    /// too.
+    ///
+    /// The rest of the message cannot be decoded.
     UnknownInformationElement(InformationElementType),
-    /// A message of this type has no information elements: a G-PDU
-    /// carries a T-PDU, and nothing else (TS 29.281 §7.1).
+    /// The message is a G-PDU, which has no information elements.
     NoInformationElements(MessageType),
-    /// An IP packet that is not what the helper handles.
+    /// The IP packet is not of the expected kind.
     UnexpectedPacket(Expected),
-    /// A packet is asked for from a source and to a destination of two
-    /// families, IPv4 and IPv6.
+    /// The source and the destination have different IP versions.
     AddressFamilies {
-        /// The source.
+        /// The source address.
         source: std::net::IpAddr,
-        /// The destination.
+        /// The destination address.
         destination: std::net::IpAddr,
     },
     /// A checksum does not match.
     InvalidChecksum {
-        /// What the checksum covers.
+        /// The part that the checksum covers.
         what: Part,
         /// The checksum in the packet.
         received: u16,
-        /// The one that its octets give.
+        /// The correct checksum.
         computed: u16,
     },
 }
@@ -122,12 +125,11 @@ pub enum Error {
 pub enum Part {
     /// The mandatory header, 8 octets (TS 29.281 §5.1).
     Header,
-    /// The message after its mandatory header: what the Length field counts.
+    /// The message after its mandatory header.
     Message,
     /// The Length field of the header, 16 bits.
     Length,
-    /// The Sequence Number, N-PDU Number and Next Extension Header Type,
-    /// which are present together.
+    /// The Sequence Number, N-PDU Number and Next Extension Header Type.
     OptionalHeader,
     /// An extension header (TS 29.281 §5.2.1).
     ExtensionHeader,
@@ -135,8 +137,7 @@ pub enum Part {
     UdpPort,
     /// The PDCP PDU Number extension header.
     PdcpPduNumber,
-    /// The Long PDCP PDU Number extension header, and its number of 18
-    /// bits.
+    /// The Long PDCP PDU Number extension header, 18 bits.
     LongPdcpPduNumber,
     /// The Service Class Indicator extension header.
     ServiceClassIndicator,
@@ -176,28 +177,27 @@ pub enum Part {
     ExtensionHeaderTypeList,
     /// The Private Extension information element.
     PrivateExtension,
-    /// The header of an inner IPv4 packet.
+    /// The header of an IPv4 packet.
     Ipv4Header,
-    /// An inner IPv4 packet: what its Total Length counts.
+    /// An IPv4 packet, up to its Total Length.
     Ipv4Packet,
     /// The header of a UDP datagram.
     UdpHeader,
-    /// A UDP datagram: what its Length counts.
+    /// A UDP datagram, up to its Length.
     UdpDatagram,
-    /// An ICMP message: what its IPv4 packet carries.
+    /// An ICMP message.
     IcmpMessage,
-    /// The header of an IPv6 packet, 40 octets (RFC 8200 §3).
+    /// The header of an IPv6 packet, 40 octets.
     Ipv6Header,
-    /// An IPv6 packet: its header and what its Payload Length counts.
+    /// An IPv6 packet, up to its Payload Length.
     Ipv6Packet,
     /// The Flow Label of an IPv6 header, 20 bits.
     FlowLabel,
-    /// An ICMPv6 message: what its IPv6 packet carries (RFC 4443 §2.1).
+    /// An ICMPv6 message.
     Icmpv6Message,
     /// An option of a Neighbor Discovery message (RFC 4861 §4.6).
     NdOption,
-    /// The Reserved1 field of a Prefix Information option: 4 bits, since
-    /// RFC 6275 §7.2 and RFC 9762 took two of the 6 of RFC 4861 §4.6.2.
+    /// The Reserved1 field of a Prefix Information option, 4 bits.
     Reserved1,
 }
 
@@ -337,15 +337,14 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// As [`InvalidData`](std::io::ErrorKind::InvalidData), so that `?` also
-/// works on the codec's results where an endpoint's are returned.
+/// Converts to an error of kind
+/// [`InvalidData`](std::io::ErrorKind::InvalidData).
 impl From<Error> for std::io::Error {
     fn from(error: Error) -> Self {
         Self::new(std::io::ErrorKind::InvalidData, error)
     }
 }
 
-/// `what` ends before the `needed` octets that `available` should have.
 pub(crate) fn truncated(what: Part, needed: usize, available: &[u8]) -> Error {
     Error::Truncated {
         what,
@@ -354,9 +353,7 @@ pub(crate) fn truncated(what: Part, needed: usize, available: &[u8]) -> Error {
     }
 }
 
-/// The length, counted in octets, of an extension header whose content is
-/// `content` octets long, and the nearest one that the format allows: a
-/// multiple of 4.
+// An extension header with `content` octets, against the nearest multiple of 4.
 pub(crate) fn header_length(what: Part, content: usize) -> Error {
     let length = content + 2;
     Error::InvalidLength {

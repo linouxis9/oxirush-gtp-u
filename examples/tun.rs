@@ -1,14 +1,15 @@
-//! A UE's TUN whose packets cross an N3 tunnel in userspace, to the test
-//! peer and back. It needs Linux and `CAP_NET_ADMIN`, which a user namespace of
-//! its own gives without root, and is best run in a network namespace of its
-//! own:
+//! Sends the packets of a TUN through a tunnel to the test UPF, and back.
+//!
+//! It needs Linux and `CAP_NET_ADMIN`. A user namespace gives this without
+//! root:
 //!
 //! ```sh
 //! cargo build --features tun --example tun
 //! unshare --user --map-root-user --net sh -c 'ip link set lo up && target/debug/examples/tun'
 //! ```
 //!
-//! Where users may not make user namespaces, `sudo unshare --net` does it.
+//! If your distribution does not allow user namespaces, use `sudo unshare
+//! --net`.
 
 #[cfg(target_os = "linux")]
 #[tokio::main(flavor = "current_thread")]
@@ -30,9 +31,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     upf.set_session(Session::new(0x1001, teid, gnb.local_addr()?, 9))?;
 
-    // The tunnel gets a TUN with the UE's address, and a rule that routes
-    // what is sent from that address into it. The endpoint carries the
-    // TUN's packets both ways, and closes the TUN with the tunnel.
+    // The TUN gets the address of the UE. Linux sends every packet from this
+    // address into the TUN. The endpoint closes the TUN with the tunnel.
     let ue = Ipv4Addr::new(10, 45, 0, 2);
     let routing = Routing::UePolicy {
         addresses: Addresses::ipv4(ue),
@@ -41,8 +41,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     gnb.attach_tun(1, 5, TunConfig::new("ue0", routing))?;
 
-    // A socket bound to the UE's address now goes through the tunnel. The
-    // test peer's echo service answers for any destination.
+    // This socket uses the address of the UE, so its packets go through the
+    // tunnel. The test UPF echoes them, whatever their destination.
     let socket = tokio::net::UdpSocket::bind((ue, 0)).await?;
     socket.send_to(b"hello", "192.0.2.1:7").await?;
     let mut reply = [0; 16];

@@ -1,24 +1,22 @@
-//! The ECN field of the packets that a tunnel carries, as RFC 6040 has a
-//! tunnel endpoint carry it in its normal mode: the endpoint that
-//! encapsulates copies the inner packet's field into the outer header
-//! (§4.1), and the endpoint that decapsulates passes Congestion Experienced
-//! down to an inner packet that is ECN-capable and drops one that is not,
-//! and passes ECT(1) down to an ECT(0) packet (§4.2). The ECN field is the
-//! last two bits of the IPv4 TOS octet and of the IPv6 traffic class
-//! (RFC 3168 §5).
+// The ECN field of the packets in a tunnel, as RFC 6040 requires in normal
+// mode. It is the last two bits of the IPv4 TOS octet and of the IPv6 traffic
+// class (RFC 3168 §5).
+//
+// - Encapsulation copies the field of the inner packet to the outer header
+//   (§4.1).
+// - Decapsulation moves Congestion Experienced and ECT(1) to an inner packet
+//   that is ECN-capable. Under Congestion Experienced, it drops a packet that
+//   is not (§4.2).
 
 use crate::{MessageType, Packet};
 
-/// Congestion Experienced.
+// Congestion Experienced.
 pub(crate) const CE: u8 = 0b11;
-/// ECT(1).
 pub(crate) const ECT_1: u8 = 0b01;
-/// ECT(0).
 const ECT_0: u8 = 0b10;
 
-/// The ECN field of an inner packet of field `inner` that leaves a tunnel
-/// in an outer header of field `outer` (RFC 6040 §4.2, Figure 4), or
-/// `None` where the endpoint drops it: a Not-ECT packet under CE.
+// The new ECN field of the inner packet, or `None` to drop it (RFC 6040 §4.2,
+// Figure 4).
 fn decapsulated(outer: u8, inner: u8) -> Option<u8> {
     match (outer, inner) {
         (CE, 0) => None,
@@ -28,8 +26,7 @@ fn decapsulated(outer: u8, inner: u8) -> Option<u8> {
     }
 }
 
-/// The ECN field of IP packet `packet`, or 0 (Not-ECT) for a packet that
-/// is neither IPv4 nor IPv6.
+// 0 (Not-ECT) for a packet that is not IP.
 pub(crate) fn of(packet: &[u8]) -> u8 {
     match (packet.first().map(|first| first >> 4), packet.get(1)) {
         (Some(4), Some(second)) => second & 0b11,
@@ -38,14 +35,9 @@ pub(crate) fn of(packet: &[u8]) -> u8 {
     }
 }
 
-/// Apply RFC 6040 §4.2 to the G-PDU of `datagram`, whose outer ECN field is
-/// `outer`: under Congestion Experienced an inner packet that is ECT(0) or
-/// ECT(1) takes the mark, and under ECT(1) an ECT(0) packet becomes ECT(1),
-/// IPv4 with its header checksum brought up to date (RFC 1624). Whether the
-/// inner packet is IP and not ECN-capable under CE, which the endpoint
-/// drops. A G-PDU of a tunnel whose local TEID `ip` says carries no IP
-/// packets is left as it is: a frame or an unstructured payload has no ECN
-/// field.
+// Updates the ECN field of the inner packet, and the IPv4 header checksum (RFC
+// 1624). Returns whether to drop the G-PDU. `ip` says whether a local TEID
+// carries IP packets: other payloads have no ECN field.
 pub(crate) fn decapsulate(datagram: &mut [u8], outer: u8, ip: impl Fn(u32) -> bool) -> bool {
     // No other outer field changes an inner packet.
     if outer != CE && outer != ECT_1 {
@@ -96,8 +88,7 @@ pub(crate) fn decapsulate(datagram: &mut [u8], outer: u8, ip: impl Fn(u32) -> bo
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{Control, address, ecn, receive, receive_ecn, send};
 
-/// The socket's side: the outer ECN field of what it receives, and of what
-/// it sends, by ancillary data.
+// Reads and writes the outer ECN field, with control messages.
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 mod linux {
@@ -109,8 +100,7 @@ mod linux {
     use tokio::io::Interest;
     use tokio::net::UdpSocket;
 
-    /// Have `socket` give the TOS octet, or the traffic class, of each
-    /// datagram that it receives.
+    // Asks for the TOS octet or traffic class of each datagram.
     pub(crate) fn receive_ecn(socket: &impl AsRawFd, ipv6: bool) -> io::Result<()> {
         let mut options = vec![(libc::IPPROTO_IP, libc::IP_RECVTOS)];
         if ipv6 {
@@ -135,11 +125,10 @@ mod linux {
         Ok(())
     }
 
-    /// Room for one control message of an int, aligned as a header.
+    // Room for a control message with an int, aligned as its header.
     pub(crate) type Control = [u64; 4];
 
-    /// Receive a datagram into `buffer`: its length, its source and its
-    /// outer ECN field.
+    // Returns the length, the source and the outer ECN field.
     pub(crate) async fn receive(
         socket: &UdpSocket,
         buffer: &mut [u8],
@@ -172,7 +161,6 @@ mod linux {
             .await
     }
 
-    /// The ECN field that the control messages of `message` give.
     pub(crate) fn ecn(message: &libc::msghdr) -> u8 {
         let mut ecn = 0;
         // SAFETY: the control messages that recvmsg wrote, within their
@@ -219,9 +207,8 @@ mod linux {
         }
     }
 
-    /// Send `datagram` to `to` with outer ECN field `ecn`: the TOS octet of
-    /// IPv4, also from a socket of IPv6 to an IPv4-mapped address, or the
-    /// traffic class of IPv6.
+    // Sets the TOS octet for an IPv4 or IPv4-mapped address, and the traffic
+    // class for IPv6.
     pub(crate) async fn send(
         socket: &UdpSocket,
         datagram: &[u8],
@@ -329,14 +316,11 @@ mod tests {
         packet
     }
 
-    /// RFC 6040 §4.2, Figure 4: the ECN field of the inner packet that
-    /// leaves a tunnel, by the outer field and its own, or its drop, in
-    /// IPv4, whose checksum still adds up, and in IPv6, whose traffic class
-    /// keeps its other bits.
+    // RFC 6040 §4.2, Figure 4. The IPv4 checksum stays valid, and IPv6 keeps
+    // the other bits of the traffic class.
     #[test]
     fn the_inner_ecn_field_leaves_the_tunnel_as_rfc_6040_has_it() {
-        // By outer field, then inner field: the inner field that leaves,
-        // or `None` for a drop.
+        // Rows: outer field. Columns: inner field. `None` drops the packet.
         let figure_4: [[Option<u8>; 4]; 4] = [
             [Some(0), Some(0b01), Some(0b10), Some(CE)],
             [Some(0), Some(0b01), Some(0b01), Some(CE)],
@@ -361,7 +345,7 @@ mod tests {
 
     #[test]
     fn congestion_goes_down_to_an_ecn_capable_packet_and_drops_another() {
-        // ECT(1) and ECT(0) take the mark, with a checksum that adds up.
+        // Both ECT values take the mark.
         for ecn in [0b01, 0b10] {
             let mut datagram = g_pdu(ipv4(ecn));
             assert!(!decapsulate(&mut datagram, CE, |_| true));
@@ -378,7 +362,7 @@ mod tests {
         assert_eq!(Packet::decode(&datagram).unwrap().payload, ipv6(CE));
         assert!(decapsulate(&mut g_pdu(ipv6(0)), CE, |_| true));
 
-        // Not an IP packet, and not a G-PDU: neither marked nor dropped.
+        // Neither changed nor dropped: not an IP packet, and not a G-PDU.
         let mut other = g_pdu(vec![0x12; 30]);
         let before = other.clone();
         assert!(!decapsulate(&mut other, CE, |_| true));
@@ -387,9 +371,7 @@ mod tests {
         assert!(!decapsulate(&mut echo, CE, |_| true));
     }
 
-    /// A G-PDU of a tunnel that carries no IP packets is left as it is,
-    /// though its payload reads as an IPv4 or an IPv6 header, ECN-capable or
-    /// not.
+    // Even if the payload looks like an IP header.
     #[test]
     fn congestion_leaves_a_payload_that_is_not_ip_as_it_is() {
         for ecn in [0, 0b01, 0b10] {
@@ -405,8 +387,6 @@ mod tests {
         }
     }
 
-    /// Each socket reads the outer ECN field of what it receives, and sends
-    /// the ECN field that it is given, over IPv4 and over IPv6.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn the_socket_sends_and_receives_the_outer_ecn_field() {
@@ -434,9 +414,9 @@ mod tests {
             let to = peer.local_addr().unwrap();
             socket.send(&Packet::echo_request(1), to).await.unwrap();
             assert_eq!(receive(&peer, &mut buffer).await.unwrap().2, 0);
-            // A G-PDU marked CE: its ECT(0) packet takes the mark, its Not-ECT
-            // packet is for the role to drop. A tap has the datagram as it
-            // was received.
+            // A G-PDU with Congestion Experienced: the ECT(0) packet takes the
+            // mark, the Not-ECT packet is to drop. The tap gets the datagram as
+            // received.
             let at = socket.local_addr().unwrap();
             for (inner, not_ect, payload) in [(0b10, false, ipv4(CE)), (0, true, ipv4(0))] {
                 for tapping in [false, true] {

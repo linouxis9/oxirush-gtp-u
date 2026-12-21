@@ -1,45 +1,25 @@
-# Benchmarks of oxirush-gtp-u
+# Benchmarks
 
-A package of its own, which the published crate does not have. It times a
-G-PDU through the codec and through an endpoint with
-[criterion](https://crates.io/crates/criterion), and profiles them with
-[pprof](https://crates.io/crates/pprof).
+These programs measure the codec, an endpoint and the fast path. They are not
+part of the published crate.
 
-```sh
-cargo bench --bench packets                 # every benchmark
-cargo bench --bench packets -- decode       # those whose name has it
+| What | Command, in `benches/` |
+|---|---|
+| [Codec and endpoint](#codec-and-endpoint) | `cargo bench --bench packets` |
+| [Comparison with go-gtp](#comparison-with-go-gtp) | `./compare.sh` |
+| [Packets per second through TUNs](#packets-per-second) | `sudo target/release/fast_path --backend ebpf` |
 
-# Ten seconds of one benchmark under the profiler, then where the time went
-cargo bench --bench packets -- --profile-time 10 endpoint/round-trip/1400
-go tool pprof -top target/criterion/endpoint/round-trip/1400/profile/profile.pb
-```
+## The machine
 
-The profile is one that Go's `pprof` reads. With `PROFILE=flamegraph` in
-the environment it is `flamegraph.svg`, in the same directory.
+All figures are from a KVM guest of an Intel Xeon E5-2680 v4 (Broadwell,
+2.4 GHz), bound to one NUMA node. It ran Linux 7.0, Rust 1.100.0 and Go 1.27.4,
+with the code of 0.4.0, on 2026-12-19. The machine was almost idle before each
+run.
 
-`compare.sh` prints the table that compares the crate with go-gtp:
-`src/bin/compare.rs` and `compare/main.go` run the same operations on the
-same G-PDUs, and `go build` fetches the version of go-gtp that
-`compare/go.mod` pins.
+## Codec and endpoint
 
-```sh
-PERF="sudo -n perf" benches/compare.sh 3    # on core 3
-```
-
-## Figures
-
-On core 2 of an Intel Xeon E5-2680 v4 (Broadwell, 2.4 GHz; a KVM guest bound
-to NUMA node 0; Linux 7.0), with Rust 1.100.0 and glibc 2.43, with the code
-of 0.4.0 on 2026-12-19: the median of five runs, each the median of
-criterion's samples. The five runs of a row were within 12 % of each
-other, but for the round trip (up to 41 %), the copied decodes without an
-extension header (21 %) and with three at 1,400 octets (14 %), and the
-encode of 1,400 octets into a buffer that is used again (17 %). Before each
-run, the rest of the machine was less than 0.3 CPU busy. The G-PDU that is
-encoded is an uplink one with its PDU Session Container, built in the
-timed call; those that are decoded have no extension header, as on S1-U,
-that container, as on N3, or three extension headers, of which one is of a
-type that the crate keeps as octets:
+Each time is the median of five runs. Most runs of a row are within 12 % of each
+other. The round trip varies most, by up to 41 %.
 
 | | 64 octets of payload | 1,400 octets |
 |---|---|---|
@@ -54,29 +34,34 @@ type that the crate keeps as octets:
 | The same, with three extension headers | 122 ns | 221 ns |
 | From an endpoint to the test peer and its echo back, over the loopback interface | 21.1 µs | 23.2 µs |
 
-A decoded message allocates nothing: its payload and its extension headers
-are octets of the datagram. `into_owned` copies the payload, and the
-octets of the extension headers where it has any, each into an allocation
-of its own. The codec is under 2 % of the round trip.
+- **Build and encode** creates an uplink G-PDU with its PDU Session Container.
+- **Decode** neither copies nor allocates. Without an extension header is usual
+  on S1-U, and with the container on N3.
+- `into_owned` copies the payload and the extension headers.
 
-An endpoint finds the tunnel that an Error Indication names, and the tunnels
-of a UE that `remove_ran` removes, by walking through its tunnels: the
-benchmarks `tunnels/unmatched-error-indication` and
-`tunnels/install-remove-ran` time them with 1,000 and 100,000 tunnels.
+To run some of the benchmarks only, give a part of their name:
 
-## Against go-gtp
+```sh
+cargo bench --bench packets -- decode
+```
 
-[go-gtp](https://github.com/wmnsk/go-gtp) v0.8.12 on the same G-PDUs of
-1,400 octets, each program on core 3 of the machine above (Rust 1.100.0,
-Go 1.27.4), with the code of 0.4.0, on 2026-12-19. `src/bin/compare.rs`
-says what each case does. A round runs every case once on each side, and a
-time is the median of ten rounds, beside the lowest and the highest;
-before each round, the rest of the machine was less than one CPU busy.
-Cycles and instructions are per operation, the median of those of `perf
-stat`, user and kernel. Peak memory is that of the whole program. The last
-column says how much slower or faster go-gtp is than this crate: "about
-the same" when the medians are within 10 %, which two builds of the same
-code can differ by, or the ten times overlap.
+To see where the time goes, profile one of them for ten seconds:
+
+```sh
+cargo bench --bench packets -- --profile-time 10 endpoint/round-trip/1400
+go tool pprof -top target/criterion/endpoint/round-trip/1400/profile/profile.pb
+```
+
+`PROFILE=flamegraph` in the environment writes `flamegraph.svg` instead.
+
+## Comparison with go-gtp
+
+[go-gtp](https://github.com/wmnsk/go-gtp) v0.8.12 is a GTP library for Go. Both
+programs handle the same G-PDUs of 1,400 octets, in turn, on one CPU.
+
+Times are medians of ten rounds. Cycles, instructions and allocations are per
+operation. "About the same" means that the medians are within 10 %, or that the
+ranges overlap.
 
 | Operation | | ns | Lowest and highest | Cycles | Instructions | Allocations | Octets allocated | Peak memory | go-gtp against this crate |
 |---|---|---|---|---|---|---|---|---|---|
@@ -97,274 +82,32 @@ code can differ by, or the ten times overlap.
 | Endpoint to endpoint and back, no extension header, loopback | oxirush-gtp-u | 23,708 | 22,287 to 24,782 | 67,240 | 59,149 | 4 | 5,826 | 7.2 MiB | |
 | | go-gtp | 39,398 | 38,154 to 40,086 | 112,164 | 92,254 | 82 | 8,736 | 10.1 MiB | 1.66× slower |
 
-The decode without an extension header changes with whether the compiler
-inlines the drop of the message into the loop of the case, which changes
-with the code around it: 3.2 ns here, 8.7 ns in a build where it does not.
-Before 0.4.0, a decode's time was that of the whole `Result` passed to
-`black_box`, which go-gtp's side does not do: the two sides now read the
-TEID and the length of the payload alone.
+- **On a cache line**: the payload is copied to the start of a cache line, which
+  is faster.
+- **Decode, no extension header** depends on the compiler: 3.2 ns here, but
+  8.7 ns in a build that inlines less.
 
-`benches/compare.sh 3` runs every row on core 3, and fetches go-gtp at the
-version that it pins; perf may need `PERF="sudo -n perf"`.
-
-### Why `Octets` borrows or owns a `Vec`
-
-A payload and the octets of the extension headers are an `Octets`, which
-borrows the datagram or owns a `Vec<u8>`, as a `Cow<[u8]>` does. A form
-that keeps up to 22 owned octets in the message itself, of the same 24
-octets, was tried in its place. It saves an allocation where a decoded
-message is made owned (`into_owned`), which was about as fast with either.
-Its third case costs every read of the octets a branch, and made the decode
-of a G-PDU with a PDU Session Container, as on N3, slower. The crate keeps
-the `Vec`.
-
-## The fast path
-
-`src/bin/fast_path/` measures G-PDUs between the TUNs of a gNB and a peer
-on N3, carried by the eBPF programs of the feature `ebpf` (`--backend
-ebpf`), by an endpoint's tasks in userspace (`userspace`) or by the threads
-of a `DataPath` (`data-path`). It needs root,
-Linux 6.6 and the `ip` tool (`bpftool` too, for the programs' translated
-instructions), and moves to network and mount namespaces of its own, which
-go with it.
+To run it, give the CPU to use. It needs Go, and `perf` for the cycles:
 
 ```sh
-cargo build --release --bin fast_path
-sudo target/release/fast_path --backend ebpf --tuns 1000 --dump DIR > ebpf-1000.jsonl
+PERF="sudo -n perf" ./compare.sh 3
 ```
 
-The backend `go-gtp` carries the same tunnels in userspace with go-gtp's
-`UPlaneConn`, in the program `compare/relay`, which makes the TUNs, or the
-TAPs with `--tap`, and reads them, a goroutine each, and hands what the
-connection receives to them from as many goroutines as the path has CPUs.
-The benchmark gives each of them a VRF, the UE's address and a default
-route, as the endpoint's have. go-gtp sends a G-PDU without a PDU Session
-Container, 8 octets shorter than the endpoint's. It reads a datagram into
-1,500 octets and drops a longer G-PDU: `--tcp` needs `--mtu 1400` with it.
-Its socket gets the receive buffer that an endpoint asks for, 8 MiB: Linux's
-default holds fewer G-PDUs of 1,400 octets than the generators send at once.
+[`src/bin/compare.rs`](src/bin/compare.rs) describes each row.
+[`results/round-trip-0.4.0.md`](results/round-trip-0.4.0.md) explains why the
+round trip is slower than in 0.3.
 
-```sh
-(cd compare && CGO_ENABLED=0 go build -buildvcs=false -o ../target/relay ./relay)
-sudo target/release/fast_path --backend go-gtp --relay target/relay --tuns 1000 > go-gtp-1000.jsonl
-```
+## Packets per second
 
-Two namespaces are joined by a veth with one queue each way, as a network
-card's queue, and RPS spreads what each end receives over the CPUs of its
-side (below). On the near one, `n3`, an endpoint
-at 10.200.0.1 has one tunnel and one TUN for each UE, each TUN in a VRF of
-its own, and the fast path with the backend `ebpf`. A UE's programs are UDP
-sockets bound to its TUN, over IPv4 or, with `--family 6`, over IPv6 (the
-TUN then has an IPv6 address alone); N3 is IPv4 either way. On the far one, `n3peer`, Linux drops the
-G-PDUs of the uplink as soon as it receives them, since their MAC address
-is not its own, on the far CPUs that it spreads them over by their flows;
-a generator sends those of the downlink to every tunnel in turn, as one
-UPF or, with `--upfs N`, as N UPFs at addresses of their own; and a
-reflector sends back, in its tunnel, each packet of one more UE.
+This benchmark connects a gNB and its peer with a veth pair, on one machine. Each
+UE has a TUN in its own VRF. Programs of the UEs send and receive UDP datagrams.
 
-The datagrams of each way are spread over 32 inner flows, or one a TUN.
-`--flows N` gives their number: with `--flows 1`, every generator sends
-the same inner 5-tuple, and one socket of the UE receives it.
-`--udp-segment N` has each message of the uplink carry N datagrams by
-UDP_SEGMENT, which Linux splits before the endpoint or `encap` sees them.
-`--filters N` gives each TUN on the fast path or the data path N filters
-of the uplink that its packets fail at their last component, the traffic
-class, before the target of the rest: what the classes cost `encap` or the
-data path's threads, which run none with `--filters 0`, the default.
+A rate is the highest at which at most 0.1 % of the packets is lost, in millions
+of packets per second. Each figure is the median of three rounds, with the lowest
+and the highest. With a *, the sending programs were the limit: the path carries
+at least this rate.
 
-`--tcp` measures one TCP stream through the first TUN instead of the
-datagrams, each way of `--directions`. A UE's program connects to a server
-of the far side and sends, or receives what the server sends. The server
-is behind a UPF at 10.200.0.4, which is this crate's fast path in the far
-namespace, so that the far side carries the stream in the kernel too; what
-the fast path leaves, the UPF carries in userspace, as a UPF's slow path.
-The TUNs keep Linux's MTU, 1,500, unless `--mtu` gives another: a full
-segment of 1,500 octets does not fit in a G-PDU on a veth of 1,500, and
-goes through userspace on both sides, in G-PDUs that Linux fragments.
-
-`--streams N` has `--tcp` measure N streams through the one tunnel of the
-first TUN, with one host: each from its own port of the UE, so that a data
-path that spreads a tunnel's downlink by flow can give them to several
-threads. The senders and receivers of the streams take the CPUs of the
-UE's programs (`--app-cpus`) and of the far side (`--far-gen-cpus` and
-`--far-cpu`) in turn, one stream on each first. The case gives the total
-goodput and that of each stream (`stream_gbps`), and `far_cpus_busy`
-says whether the far side, rather than the path, was the bound.
-
-With `--tcp --streams 4 --mtu 1400 --rtt-samples 0`, a full segment fits
-in a G-PDU on the veth of 1,500, so the far UPF carries the streams in the
-kernel and the near side is the bound.
-
-The near side's delivery is counted where the far side cannot lose it: the
-uplink as the packets that `n3` transmitted, the downlink as the datagrams
-that reached the UE's sockets, read or dropped there. The backend `direct`
-sends the same datagrams over the veth without a tunnel, from the same
-threads: what it carries is what the generators and the far side can
-carry, which must be more than the tunnels carry.
-
-Each case is one line of JSON:
-
-- `setup`: the time to make the TUNs and their tunnels, and to put them on
-  the fast path (`seconds`), the time until the last TUN's `uplink` was on
-  (`uplinks_seconds`: `add_tun` returns before), and what the host's slab
-  memory grew by meanwhile, per TUN (`slab_kb_per_tun`, from
-  `/proc/meminfo`);
-- `teardown`: the time from the drop of the tunnels and the TUNs to the end
-  of the removal of the TUNs and their VRFs (`tun::retired`);
-- `program`: each program's verified instructions, its translated and
-  compiled sizes in octets, and its helper calls and map lookups;
-- `rate`: for each direction and size, the highest rate that loses at most
-  0.1 % (`no_drop_pps`, `no_drop_bps` of the inner packets), found by
-  bisection under what the generators reach as fast as they can, with the
-  CPU time per packet of each side at that rate and the counters of IP and
-  UDP, of both families, that say where the packets went. `generator_bound` says that the
-  generators could not reach a loss: the rate is then theirs. Each of its
-  `trials` says the rate asked, the rates offered and delivered, the loss,
-  what the CPUs' backlogs dropped, and how many times a CPU ran out of its
-  time or budget for the network cards (`squeezed`, the `time_squeeze` of
-  `/proc/net/softnet_stat`);
-- `round_trip`: the round trips through the reflector at a low rate, their
-  median, 99th and 99.9th percentiles and the highest. The UE's program and
-  the reflector poll their sockets without sleeping: the time is the
-  path's, and not that of a thread that wakes;
-- `tcp`: for each direction, the TCP stream's goodput over `--cpu-trial`
-  seconds after one of start, the segments that `n3` carried each way, the
-  sender's MSS and retransmissions, and the busy share of each CPU.
-
-The threads and the devices' receive work are bound to CPUs by role:
-
-- `--app-cpus`: the UEs' programs, which send the uplink, and whose
-  sending runs the program `uplink`; and the sinks of the downlink. The
-  TCP stream's UE end is on the first;
-- `--path-cpus`: the endpoint's threads, which carry what is not short-cut;
-- `--n3-cpus`: what `n3` receives and the program `decap`, spread over
-  them by RPS, which hashes the outer header of a G-PDU: one UPF's G-PDUs
-  stay on one CPU; with `direct`, the path CPUs instead. Behind `decap`,
-  what Linux does with the packet that the TUN receives, up to the UE's
-  socket, is spread over the path CPUs;
-- `--far-gen-cpus`: the generators of the downlink; with `--far-cpu`, what
-  `n3peer` receives, and what the far side's fast path receives for the TCP
-  stream. The stream's server end is on `--far-cpu`;
-- `--reflect-cpu`: the reflector of the round trips.
-
-The busy time of each side and of each CPU is read from `/proc/stat`,
-without the generators' time in user mode, and each trial counts what the
-CPUs' backlogs dropped (`/proc/net/softnet_stat`). That busy time is the
-user, system and softirq time that Linux counts at the tick, which it stops
-on an idle CPU: a CPU that wakes for a softirq and idles again between
-packets counts less than it works, so the CPU per packet of a path whose
-CPUs idle is too low. The defaults are CPUs 2
-to 17, one NUMA node of the machine below.
-
-The search and the CPU time take these options:
-
-- `--trial S` and `--iterations N`: the seconds of each trial of the
-  search, and the number of its bisections. A trial starts once the path has
-  delivered what the one before left in its queues, and one that still
-  delivers more than it was offered ends the run;
-- `--trial-warmup S`: with two hosts, each trial first runs its rate for S
-  seconds unmeasured, so that a fast path that changes what it does by the
-  load (`steer`) is measured in its steady state;
-- `--search-high PPS`: the upper bound of the bisection, where it is above
-  the default, 1.5 times what the trial at the generators' full speed
-  delivered: a path that delivers less under overload than below its limit
-  has its limit above that;
-- `--cpu-rate PPS,PPS`: after the search, one trial of `--cpu-trial` seconds
-  at each of these rates, the same for every variant, gives the CPU time per
-  packet there (`cpu_at_rates`); `--cpu-rate-warmup S` runs each rate S
-  seconds before it;
-- `--hold-rate PPS` and `--hold-seconds S` (60 by default): after the
-  search, the rate is held for S seconds, and the line says the loss and
-  what the steering of the downlink did meanwhile (`hold`: its turns, and
-  the seconds steered);
-- `--no-steer`: the backend `ebpf` loads the fast path without `steer`
-  (`Options::steer_downlink` off).
-
-### Two hosts
-
-With `--n3 DEVICE --far HOST --far-n3 DEVICE`, N3 is a network card of each
-of two hosts, as a UPF's link: the benchmark takes the near host's device
-into its namespace, with address 1 of N3's network, and gives it back up
-when it ends. It copies its own binary to `/root/oxirush-bench/` of the far
-host and starts it there over ssh (`--far root@HOST`, a key and no
-password; `--known-hosts FILE` gives the far host's key). The far side
-takes its device, with address 4, and is either:
-
-- with `--tcp`, the UPF and the server of one TCP stream through one TUN,
-  in one direction: the uplink's goodput is what the server acknowledged,
-  the octets that the UE's program sent less those that its socket still
-  holds, and the far side says what it received or sent (`far`);
-- or, for the datagrams of one UPF, the UPF's port, which takes the
-  uplink's G-PDUs unread, and the generators of the downlink, on
-  `--far-gen-cpus` of the far host, which this side asks for each trial's
-  rate. The uplink is counted as the packets that the near side's device
-  transmitted, as with one host. The downlink's `rate` line says the share
-  of the far host's busiest CPU in the kernel at the rate found
-  (`far_busiest_cpu`), and `far_bound` where it is over 90 % or the
-  generators offered under 95 % of the rate asked: the far host then bounds
-  the rate, and the line gives no verdict on the path.
-
-`--n3-net A.B.C` gives N3's network, 10.200.0 by default. Where N3 is a
-virtio_net device, the receive interrupts of the near side go to
-`--n3-cpus`, and those of the far side to CPUs that its generators and
-server do not use. The near side's CPU time is that of every CPU that the
-process started on, wherever Linux ran the work: start it with `numactl
---cpunodebind=N --membind=N` for one NUMA node. With `--dump DIR`, the
-near side also writes `ethtool -k` of its device before the fast path is
-loaded, after, and at the end (`ethtool-k-WHEN.txt`): an XDP program in
-driver mode turns some offloads of the card off.
-
-```sh
-sudo numactl --cpunodebind=0 --membind=0 target/release/fast_path --backend ebpf --tuns 1000 \
-  --n3 ens19 --far root@HOST --far-n3 ens19 --n3-net 10.33.0 --far-gen-cpus 1,2 --far-cpu 3 \
-  --directions downlink --sizes 64,1400 --trial 10 --trial-warmup 6 --iterations 6 \
-  --search-high 900000 --cpu-rate 150000 --cpu-rate-warmup 8 > steer-1000.jsonl
-```
-
-### Figures of `steer`
-
-There are no figures of `steer` for this version yet.
-
-Other ways to spread the downlink of one UPF were tried with prototypes
-that this crate does not ship, against `decap` on the CPU of N3's queue,
-and gave `steer` its form:
-
-- RPS on N3 with a flow dissector that reads the inner packet carried less
-  than XDP steering over virtio_net, with 1 or 1,000 UEs.
-- XDP steering over every CPU cost more CPU per packet than over two where
-  one CPU keeps up, by the tick's count of `/proc/stat`, which misses part
-  of the softirqs of idle CPUs: `steer` spreads over two CPUs, and only
-  while one does not keep up.
-- On a veth, whose XDP runs in generic mode, XDP steering carried a
-  fraction of what `decap` carries alone: `steer` is never attached to a
-  veth.
-- Behind XDP steering, the TUNs without RPS carried less: the TUNs keep
-  their RPS.
-
-### Device scale
-
-`--setup-only` makes the TUNs, their VRFs and their tunnels, puts them on
-the fast path with `ebpf`, and removes them, with no traffic in between:
-its lines are `setup`, `program` and `teardown`.
-
-```sh
-sudo target/release/fast_path --backend ebpf --tuns 10000 --setup-only > scale-10000.jsonl
-```
-
-### Figures of the fast path
-
-On a KVM guest of two Intel Xeon E5-2680 v4 (Broadwell, 2.4 GHz, 28 vCPUs a
-NUMA node), on node 0's CPUs and memory, with Linux 7.0 and Rust 1.100.0,
-with the code of 0.4.0 on 2026-12-19, through one host's veth: the median
-of three rounds of IPv4 packets, beside the lowest and the highest. A round
-ran each backend with 1 TUN and with 1,000, in turns, in the reverse order
-every other round; before each run, the machine's other NUMA node was less
-than 0.3 CPU busy. The CPUs are the defaults, but for the generators of the
-downlink, on CPUs 13 to 17, and what `n3peer` receives, on CPU 1
-(`--far-gen-cpus 13-17 --far-cpu 1`). go-gtp is v0.8.12 with Go 1.27.4. A
-rate is the highest at which no more than 0.1 % is lost, in millions of
-packets a second; a * marks one at which the UEs' programs could send no
-faster (`generator_bound`), which the path carries at least:
+With a TUN for each UE:
 
 | 1 tunnel | eBPF | `DataPath` | `Endpoint` | go-gtp |
 |---|---|---|---|---|
@@ -392,26 +135,7 @@ faster (`generator_bound`), which the path carries at least:
 | Round trip of 1,400 octets, median (µs) | 58 (57 to 61) | 99 (84 to 120) | 92 (85 to 95) | 115 (113 to 126) |
 | Setup of the tunnels (s) | 7.8 (7.7 to 8.2) | 2.1 (2.1 to 2.3) | 1.2 (1.2 to 1.2) | 1.3 (1.3 to 1.4) |
 
-The uplink runs in the UEs' programs, on the four application CPUs, from
-their sockets through `uplink` and `encap` to `n3`: with the backend `ebpf`,
-its rates are what those four CPUs send and carry together. The downlink of
-one UPF is received by one CPU, as one queue of a network card has it:
-`decap` and the redirect to the TUN run there, and the rest on the path
-CPUs. A veth runs no `steer`, which spreads that downlink over two CPUs on
-virtio_net or a network card: the eBPF downlink here is that of one CPU
-without it. With 1,000 TUNs that CPU also walks longer chains: Linux finds
-the TUN of a redirect by its index in a hash table of the namespace's
-devices, which has a VRF for each TUN as well, and the program finds the
-tunnel in a map of 1,000. The uplink's redirects find the stage and N3 in
-the same table, on chains that the TUNs and VRFs keep off. `Endpoint`
-carries each packet through the endpoint's tasks, and `DataPath` through the
-threads of a data path. go-gtp's relay lost more than 0.1 % of the downlink
-of 1,400 octets with one TUN at every rate that the search tried: its rate
-is 0.
-
-With a TAP instead of each TUN (`--tap`), for the frames of Ethernet
-sessions, in rounds of their own of the same kind, without go-gtp and
-without the round trips:
+With a TAP for each UE, for Ethernet sessions:
 
 | 1 tunnel | eBPF | `DataPath` | `Endpoint` |
 |---|---|---|---|
@@ -432,3 +156,76 @@ without the round trips:
 | Downlink, 512 octets | 0.70 (0.59 to 0.81) | 0.41 (0.41 to 0.70) | 0.13 (0.09 to 0.14) |
 | Downlink, 1,400 octets | 0.70 (0.50 to 0.72) | 0.45 (0.41 to 0.74) | 0.11 (0.11 to 0.13) |
 | Setup of the tunnels (s) | 9.4 (9.1 to 9.4) | 2.5 (2.4 to 2.9) | 1.8 (1.8 to 1.8) |
+
+
+To read the tables:
+
+- The uplink runs on the four CPUs of the sending programs.
+- The downlink comes from one peer, so one CPU receives it. The fast path does not
+  spread it here, because XDP on a veth breaks the checksums of packets from the
+  same host. See [below](#one-peer-over-virtio_net) for a network card.
+- go-gtp lost more than 0.1 % of the downlink of 1,400 octets with one TUN, at
+  every rate.
+- go-gtp sends no PDU Session Container, so its G-PDUs are 8 octets shorter. Its
+  socket has the receive buffer of an endpoint, 8 MiB.
+
+### Run it
+
+It needs root, Linux 6.6 and the `ip` tool. It works in network namespaces of its
+own, which it removes at the end.
+
+```sh
+cargo build --release --bin fast_path
+sudo target/release/fast_path --backend ebpf --tuns 1000 > ebpf-1000.jsonl
+```
+
+For go-gtp, build its side first:
+
+```sh
+(cd compare && CGO_ENABLED=0 go build -buildvcs=false -o ../target/relay ./relay)
+sudo target/release/fast_path --backend go-gtp --relay target/relay > go-gtp-1.jsonl
+```
+
+The most useful options:
+
+| Option | Effect |
+|---|---|
+| `--backend` | `ebpf`, `data-path`, `userspace`, `go-gtp`, or `direct` for the limit of the senders without a tunnel |
+| `--tuns N` | The number of UEs |
+| `--tap --rtt-samples 0` | A TAP for each UE instead of a TUN |
+| `--sizes 64,1400` | The sizes of the packets |
+| `--directions uplink` | Only one direction |
+| `--tcp --mtu 1400` | One TCP stream instead of UDP. `--streams N` for more |
+| `--family 6` | IPv6 packets of the UEs |
+| `--app-cpus`, `--path-cpus`, `--n3-cpus`, `--far-gen-cpus`, `--far-cpu` | The CPUs of each role. The tables use `--far-gen-cpus 13-17 --far-cpu 1` |
+
+The other options, the method and the output are described in
+[`src/bin/fast_path/linux.rs`](src/bin/fast_path/linux.rs).
+
+### One peer over virtio_net
+
+All G-PDUs of a peer arrive on one CPU. When this CPU is too slow, the XDP
+program `steer` spreads them over two. There are no figures for this version
+yet.
+
+To measure it, with a network card of each host and SSH access to the other:
+
+```sh
+sudo numactl --cpunodebind=0 --membind=0 target/release/fast_path \
+  --backend ebpf --tuns 1000 --directions downlink --sizes 64,1400 \
+  --n3 ens19 --far root@HOST --far-n3 ens19 --n3-net 10.33.0 \
+  --far-gen-cpus 1,2 --far-cpu 3 --trial 10 --trial-warmup 6 --iterations 6 \
+  --search-high 900000 --cpu-rate 150000 --cpu-rate-warmup 8
+```
+
+It copies itself to the other host and takes both network cards while it runs.
+`--no-steer` measures without `steer`.
+
+### Device scale
+
+`--setup-only` creates the TUNs, their VRFs and their tunnels, and removes them.
+It prints the time of each:
+
+```sh
+sudo target/release/fast_path --backend ebpf --tuns 10000 --setup-only
+```

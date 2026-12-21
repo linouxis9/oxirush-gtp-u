@@ -1,6 +1,3 @@
-//! The tree of a GTP-U message: its header, its extension headers and its
-//! information elements, by the names of TS 29.281 and TS 38.415.
-
 use std::net::IpAddr;
 
 use oxirush_utils::tree::{self, ErrorKind, Members, Read, Reading, Refused, Tree, Value};
@@ -12,18 +9,15 @@ use crate::{
     UplinkPduSessionInformation, UplinkTimeStamps,
 };
 
-/// The members of a message.
 const MESSAGE: &[&str] = &["message", "header", "ies", "t-pdu"];
-/// The members of its header.
 const HEADER: &[&str] = &[
     "TEID",
     "Sequence Number",
     "N-PDU Number",
     "Extension Headers",
 ];
-/// The members that an extension header may have: the name of its type
-/// with its value, the crate's `legacy_type`, or the type and the octets of
-/// one of no variant.
+// An extension header has one of these, and `legacy_type`, or `type` with
+// `octets`.
 const EXTENSION_HEADER: &[&str] = &[
     "UDP Port",
     "PDU Session Container",
@@ -38,8 +32,7 @@ const EXTENSION_HEADER: &[&str] = &[
     "type",
     "octets",
 ];
-/// The members of DL PDU SESSION INFORMATION (TS 38.415 figure 5.5.2.1-1),
-/// but for the flags that say which follow.
+// TS 38.415 figure 5.5.2.1-1, without the presence flags.
 const DOWNLINK: &[&str] = &[
     "PDU Type",
     "RQI",
@@ -51,9 +44,8 @@ const DOWNLINK: &[&str] = &[
     "BSSize",
     "TTNB",
 ];
-/// The members of UL PDU SESSION INFORMATION (figure 5.5.2.2-1), but for the
-/// flags that say which follow; `New IE Flags` and `octets` hold the new
-/// IEs that the crate does not decode.
+// TS 38.415 figure 5.5.2.2-1, without the presence flags. `New IE Flags` and
+// `octets` hold the fields of later releases.
 const UPLINK: &[&str] = &[
     "PDU Type",
     "QoS Flow Identifier",
@@ -72,14 +64,10 @@ const UPLINK: &[&str] = &[
     "New IE Flags",
     "octets",
 ];
-/// The members of a container of another PDU type.
 const OTHER_CONTAINER: &[&str] = &["PDU Type", "octets"];
-/// The members of a Private Extension (TS 29.281 §8.6).
 const PRIVATE_EXTENSION: &[&str] = &["Extension Identifier", "Extension Value"];
-/// The member of an information element that the crate keeps as received.
 const OCTETS: &[&str] = &["octets"];
 
-/// The kinds of message that go by their name.
 const MESSAGES: &[MessageType] = &[
     MessageType::ECHO_REQUEST,
     MessageType::ECHO_RESPONSE,
@@ -90,8 +78,6 @@ const MESSAGES: &[MessageType] = &[
     MessageType::G_PDU,
 ];
 
-/// The information elements that go by their name, in the order of their
-/// types.
 const ELEMENTS: &[InformationElementType] = &[
     InformationElementType::CAUSE,
     InformationElementType::RECOVERY,
@@ -103,9 +89,8 @@ const ELEMENTS: &[InformationElementType] = &[
     InformationElementType::PRIVATE_EXTENSION,
 ];
 
-/// The extension header types that go by their name in an Extension Header
-/// Type List: the others, the older values of two types among them, go by
-/// their number.
+// The other types are written as numbers, for example the older value of a
+// type.
 const TYPES: &[ExtensionHeaderType] = &[
     ExtensionHeaderType::LONG_PDCP_PDU_NUMBER,
     ExtensionHeaderType::PDU_SET_INFORMATION_CONTAINER,
@@ -118,7 +103,6 @@ const TYPES: &[ExtensionHeaderType] = &[
     ExtensionHeaderType::PDCP_PDU_NUMBER,
 ];
 
-/// The causes that go by their name.
 const CAUSES: &[Cause] = &[
     Cause::REQUEST_ACCEPTED,
     Cause::NON_EXISTENT,
@@ -133,8 +117,7 @@ const CAUSES: &[Cause] = &[
     Cause::UNKNOWN_MANDATORY_EXTENSION_HEADER,
 ];
 
-/// The member of `ies` of an information element of type N that has no
-/// name: its number.
+// The names of the elements that have only a number.
 const NUMBERS: [&str; 256] = [
     "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",
     "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32",
@@ -157,36 +140,30 @@ const NUMBERS: [&str; 256] = [
     "254", "255",
 ];
 
-/// `{"message": NAME, "header": {"TEID": ..., ...}, "ies": {...}}`, or
-/// `"t-pdu"` in place of `"ies"` for a G-PDU.
+/// Converts to and from a JSON tree with the field names of TS 29.281 and TS
+/// 38.415.
 ///
-/// - `message` is the name of the kind (TS 29.281 table 6.1-1), or the
-///   number of a kind that has none.
-/// - `header` has the `TEID`, the `Sequence Number` and the `N-PDU Number`
-///   where the message has them, and its `Extension Headers`, a list in
-///   their order, where it has some. The E, S and PN flags and the Length
-///   are the encoder's.
-/// - An extension header is `{NAME: VALUE}` by the name of its type, and
-///   one of no variant `{"type": N, "octets": HEX}`. A Long PDCP PDU Number
-///   and a PDU Set Information Container of the older type have the member
-///   `"legacy_type": true`. A PDU Session Container has the members of
-///   TS 38.415 figures 5.5.2.1-1 and 5.5.2.2-1, from `PDU Type` on, but for
-///   the flags that say which follow; one of another PDU type is
-///   `{"PDU Type": N, "octets": HEX}`, its octets from its first one on.
-/// - `ies` is a map of the information elements, by the names of table
-///   8.1-1, each once, in the ascending order of their types: the Private
-///   Extension is a list of `{"Extension Identifier": N, "Extension Value":
-///   HEX}`, and an element that the crate keeps as received is
-///   `{"octets": HEX}`, under its name or, for a type that has none, its
-///   number. Elements that do not decode, or that are out of that order or
-///   repeated, are `{"octets": HEX}` whole.
-/// - `t-pdu` is the payload of a G-PDU in hexadecimal.
+/// | Member | Value |
+/// |--------|-------|
+/// | `message` | The name of the message type, or its number |
+/// | `header` | `TEID`, and `Sequence Number`, `N-PDU Number` and `Extension Headers` if present |
+/// | `t-pdu` | The payload of a G-PDU in hexadecimal |
+/// | `ies` | The information elements of any other message, by name |
 ///
-/// A message and its tree hold the same: each makes the other again, and
-/// a tree that [`Packet::encode`] would refuse is refused. Read from a
-/// tree, a member that is left out is absent, false or empty, but for
-/// `message`, `header` and the `TEID`; the information elements are written
-/// in the order of their types.
+/// An extension header is `{NAME: VALUE}`, or `{"type": N, "octets": HEX}` for
+/// an unknown type. An older type also has `"legacy_type": true`.
+///
+/// A PDU Session Container has the fields of TS 38.415 without the presence
+/// flags. A container of an unknown PDU type is `{"PDU Type": N, "octets":
+/// HEX}`.
+///
+/// In `ies`, an element that the crate keeps as received is `{"octets": HEX}`.
+/// The Private Extension is a list. Elements that are malformed, repeated or
+/// out of order are one `{"octets": HEX}` for the whole payload.
+///
+/// When a tree is read, `message`, `header` and `TEID` are required, and the
+/// elements are written in ascending order of type. Reading fails if
+/// [`Packet::encode`] would fail.
 #[cfg_attr(docsrs, doc(cfg(feature = "tree")))]
 impl Tree for Packet<'_> {
     const NAME: &'static str = "GTP-U message";
@@ -241,7 +218,6 @@ impl Tree for Packet<'_> {
     }
 }
 
-/// The header of `packet`.
 fn header_tree(packet: &Packet<'_>) -> Value {
     let mut members = Members::new();
     members.put("TEID", tree::unsigned(packet.teid.into()));
@@ -263,8 +239,6 @@ fn header_tree(packet: &Packet<'_>) -> Value {
     members.finish()
 }
 
-/// A message of kind `message_type`, without payload, with the header that
-/// `value` writes.
 fn read_header(
     value: &Value,
     reading: &mut Reading,
@@ -289,7 +263,6 @@ fn read_header(
     Ok(packet)
 }
 
-/// The name of the type of `header`, which has a variant.
 fn name_of(header: &ExtensionHeader<'_>) -> &'static str {
     header
         .kind()
@@ -424,7 +397,6 @@ fn read_extension(value: &Value, reading: &mut Reading) -> Result<OwnedExtension
     Ok(header)
 }
 
-/// The refusal of an extension header that does not write one header.
 fn one_header(reading: &mut Reading) -> Refused {
     let why = format!(
         "an extension header is one of {}, with its value, or a type with its octets",
@@ -668,7 +640,6 @@ fn read_container(
     }
 }
 
-/// The tree of the information elements that are `payload`.
 fn elements_tree(payload: &[u8]) -> Value {
     elements_members(payload).unwrap_or_else(|| {
         let mut members = Members::new();
@@ -677,9 +648,8 @@ fn elements_tree(payload: &[u8]) -> Value {
     })
 }
 
-/// The map of the information elements that are `payload`, where they
-/// decode, in the ascending order of their types, each once but the Private
-/// Extension. Elements that decode encode to the same octets.
+// `None` if the elements do not decode, are repeated or are not in ascending
+// order. The Private Extension can repeat.
 fn elements_members(payload: &[u8]) -> Option<Value> {
     let elements = InformationElement::decode_all(payload).ok()?;
     let in_order = elements.windows(2).all(|pair| {
@@ -733,8 +703,7 @@ fn elements_members(payload: &[u8]) -> Option<Value> {
     Some(members.finish())
 }
 
-/// The octets of the information elements that `value` writes, in the
-/// order of their types.
+// Writes the elements in ascending order of type.
 fn read_elements(value: &Value, reading: &mut Reading) -> Result<Vec<u8>, Refused> {
     let Some(object) = value.as_object() else {
         return Err(reading.mismatch("an object", value));
@@ -788,12 +757,10 @@ fn read_elements(value: &Value, reading: &mut Reading) -> Result<Vec<u8>, Refuse
         .map_err(|error| reading.refuse(ErrorKind::Value, error.to_string()))
 }
 
-/// The member of `ies` of an element of type `kind`.
 fn element_name(kind: InformationElementType) -> &'static str {
     kind.name().unwrap_or(NUMBERS[usize::from(kind.0)])
 }
 
-/// Add to `elements` the element of type `kind` that `value` writes.
 fn read_element(
     kind: InformationElementType,
     value: &Value,
@@ -842,8 +809,7 @@ fn read_element(
     Ok(())
 }
 
-/// An extension header type of a list: by its name, or by its number where
-/// it has none or shares it with a newer type.
+// Reads a name, or the number of a type without a name of its own.
 fn read_type(value: &Value, reading: &mut Reading) -> Result<ExtensionHeaderType, Refused> {
     if value.is_number() {
         let kind = ExtensionHeaderType(reading.unsigned(value, 0, 255)? as u8);
@@ -878,7 +844,6 @@ fn read_cause(value: &Value, reading: &mut Reading) -> Result<Cause, Refused> {
     Ok(CAUSES[reading.named(value, &names)?])
 }
 
-/// The kind of message that `message` names.
 fn read_kind(value: &Value, reading: &mut Reading) -> Result<MessageType, Refused> {
     if value.is_number() {
         let kind = MessageType(reading.unsigned(value, 0, 255)? as u8);
@@ -935,15 +900,11 @@ mod tests {
         tree::from_value(value).map_err(|error| error.to_string())
     }
 
-    /// The tree of a message, which makes the message again.
     fn both_ways(packet: &Packet<'_>, written: &Value) {
         assert_eq!(&packet.to_tree(), written);
         assert_eq!(read(written).as_ref(), Ok(packet));
     }
 
-    /// A G-PDU has its header and its T-PDU; an extension header goes by the
-    /// name of its type, and a PDU Session Container has the members of
-    /// TS 38.415.
     #[test]
     fn a_g_pdu_has_its_header_and_its_t_pdu() {
         crate::bounded(|| {
@@ -1015,10 +976,6 @@ mod tests {
         });
     }
 
-    /// The information elements of a signalling message are a map, by the
-    /// names of table 8.1-1: a list for the Private Extension, octets for an
-    /// element that the crate keeps as received, under its name or its
-    /// number.
     #[test]
     fn the_elements_of_a_signalling_message_are_a_map() {
         crate::bounded(|| {
@@ -1117,8 +1074,7 @@ mod tests {
         });
     }
 
-    /// Elements that do not decode, out of the order of their types or
-    /// repeated are their octets, whole, and come back as they were.
+    // They become `octets`, and come back unchanged.
     #[test]
     fn elements_out_of_order_are_their_octets() {
         crate::bounded(|| {
@@ -1144,7 +1100,6 @@ mod tests {
         });
     }
 
-    /// What is not a message is refused, with where and why.
     #[test]
     fn what_is_not_a_message_is_refused() {
         crate::bounded(|| {

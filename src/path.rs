@@ -1,4 +1,4 @@
-//! What TS 29.281 requires of every GTP-U node, whatever its tunnels.
+//! Path management of TS 29.281, for every node.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -14,14 +14,13 @@ use crate::{Cause, ExtensionHeader, InformationElement, MessageType, OwnedPacket
 enum PathAction {
     Forward,
     Discard(Reason),
-    /// An Echo Response, within the limit of replies.
+    // Within the limit of replies.
     Reply {
         packet: OwnedPacket,
         to: SocketAddr,
         discard_reason: Option<Reason>,
     },
-    /// A Supported Extension Headers Notification, within the limit of the
-    /// replies that a peer causes without a tunnel.
+    // Within the limit of replies to messages without a tunnel.
     Notify {
         packet: OwnedPacket,
         to: SocketAddr,
@@ -29,11 +28,8 @@ enum PathAction {
     },
 }
 
-/// Answer an Echo Request, and discard a message with an extension header
-/// that the receiver must understand but does not, answering a request or
-/// G-PDU with a Supported Extension Headers Notification (TS 29.281
-/// §5.2.1). Returns what became of `packet` and its reply, where it needs
-/// nothing else.
+// Handles Echo Requests and unknown extension headers (TS 29.281 §5.2.1).
+// Returns `None` for a message that needs more.
 pub(crate) async fn answer(
     socket: &DatagramSocket,
     packet: &Packet<'_>,
@@ -65,8 +61,8 @@ pub(crate) async fn answer(
     })
 }
 
-/// What [`answer`] sends for `packet` from `from`, and where, and whether the packet
-/// goes no further: for the fuzz targets, which have no socket.
+// For the fuzz targets, which have no socket. The flag says whether the message
+// ends here.
 #[cfg(fuzzing)]
 pub(crate) fn reply(
     packet: &Packet<'_>,
@@ -81,16 +77,14 @@ pub(crate) fn reply(
     }
 }
 
-/// Whether `packet` has an extension header that the receiver must
-/// understand but does not.
+// Whether the receiver must understand an extension header that it does not.
 pub(crate) fn not_understood(packet: &Packet<'_>) -> bool {
     packet.extension_headers.iter().any(|header| {
         matches!(header, ExtensionHeader::Other { .. }) && header.comprehension_required()
     })
 }
 
-/// What `packet` from `from` draws, with `port` the port that a
-/// Notification goes to.
+// `port` is the destination port of a Notification.
 fn classify(packet: &Packet<'_>, from: SocketAddr, port: u16) -> PathAction {
     if not_understood(packet) {
         let reason = Reason::ExtensionHeader;
@@ -98,8 +92,8 @@ fn classify(packet: &Packet<'_>, from: SocketAddr, port: u16) -> PathAction {
             packet.message_type,
             MessageType::ECHO_REQUEST | MessageType::G_PDU
         ) {
-            // The types that the codec has a variant for: a message with
-            // one of them is delivered with it.
+            // The types with a variant. Messages with other optional types are
+            // delivered too.
             let notification =
                 Packet::supported_extension_headers_notification(ExtensionHeader::TYPES);
             return PathAction::Notify {
@@ -110,9 +104,8 @@ fn classify(packet: &Packet<'_>, from: SocketAddr, port: u16) -> PathAction {
         }
         return PathAction::Discard(reason);
     }
-    // TS 29.281 section 9.1 imports TS 29.060 section 11.1.10:
-    // signalling IEs must be in ascending type order. The raw codec keeps
-    // their received order for lossless re-encoding.
+    // TS 29.281 §9.1 and TS 29.060 §11.1.10: ascending order of type. The codec
+    // keeps the received order.
     if packet.message_type != MessageType::G_PDU
         && packet.information_elements().is_ok_and(|elements| {
             elements
@@ -122,9 +115,8 @@ fn classify(packet: &Packet<'_>, from: SocketAddr, port: u16) -> PathAction {
     {
         let reason = Reason::IesOutOfOrder;
         if packet.message_type == MessageType::ECHO_REQUEST {
-            // TS 29.060 section 11.1.10 requires an error response with
-            // Cause 193 (Invalid message format). Retain the mandatory
-            // Recovery IE of the Echo Response (TS 29.281 section 7.2.2).
+            // TS 29.060 §11.1.10 asks for Cause 193. The Echo Response keeps its
+            // mandatory Recovery.
             let response = echo_error_response(packet.sequence.unwrap_or(0));
             return PathAction::Reply {
                 packet: response,
@@ -145,9 +137,8 @@ fn classify(packet: &Packet<'_>, from: SocketAddr, port: u16) -> PathAction {
     PathAction::Forward
 }
 
-/// A complete Echo Request with an inconsistent GTP length still receives
-/// an error response (TS 29.281 section 9.1, TS 29.060 section 11.1.2).
-/// Truncated headers and unsupported versions are silently discarded.
+// Answers a complete Echo Request with a wrong Length (TS 29.060 §11.1.2).
+// Truncated headers and other versions get no reply.
 pub(crate) async fn answer_length_error(
     socket: &DatagramSocket,
     bytes: &[u8],
@@ -190,10 +181,8 @@ fn echo_error_response(sequence: u16) -> OwnedPacket {
     response
 }
 
-/// The Error Indication that answers a G-PDU with TEID `teid` from `from`,
-/// which has no tunnel here (TS 29.281 §7.3.1), and where it goes: `port`
-/// of the sender, 2152 as §4.4.2.4 has it, so it carries the G-PDU's UDP
-/// source port. None for TEID 0, which gets none.
+// The reply to a G-PDU of an unknown tunnel (TS 29.281 §7.3.1), sent to `port`.
+// `None` for TEID 0.
 pub(crate) fn error_indication(
     socket: &UdpSocket,
     teid: u32,
@@ -217,15 +206,12 @@ pub(crate) fn error_indication(
     Some((indication, at_port(from, port)))
 }
 
-/// `address` at `port`, with its flow information and scope: where an Error
-/// Indication and a Supported Extension Headers Notification go, whatever
-/// the source port of what drew them (TS 29.281 §4.4.2.4, §4.4.2.5).
+// Keeps the flow information and the scope of an IPv6 address.
 fn at_port(mut address: SocketAddr, port: u16) -> SocketAddr {
     address.set_port(port);
     address
 }
 
-/// Send the reply `packet` to `to`: what became of it.
 pub(crate) async fn send(socket: &UdpSocket, packet: &Packet<'_>, to: SocketAddr) -> Reply {
     let Ok(octets) = packet.encode() else {
         return Reply::Failed;
@@ -238,8 +224,7 @@ pub(crate) async fn send(socket: &UdpSocket, packet: &Packet<'_>, to: SocketAddr
     Reply::Sent { octets, to }
 }
 
-/// `address` in the family of a socket: IPv4-mapped for an IPv6 socket,
-/// which is how a dual-stack socket reaches IPv4 peers.
+// An IPv6 socket needs an IPv4 address in its mapped form.
 pub(crate) fn destination(ipv6_socket: bool, address: SocketAddr) -> SocketAddr {
     match address.ip() {
         IpAddr::V4(ip) if ipv6_socket => {
@@ -249,8 +234,7 @@ pub(crate) fn destination(ipv6_socket: bool, address: SocketAddr) -> SocketAddr 
     }
 }
 
-/// `address` with an IPv4-mapped IPv6 address, as a dual-stack socket
-/// reports IPv4 peers, turned into the IPv4 address.
+// Turns an IPv4-mapped address into the IPv4 address.
 pub(crate) fn canonical(address: SocketAddr) -> SocketAddr {
     match address.ip().to_canonical() {
         IpAddr::V4(ip) => SocketAddr::new(ip.into(), address.port()),
@@ -258,8 +242,7 @@ pub(crate) fn canonical(address: SocketAddr) -> SocketAddr {
     }
 }
 
-/// Whether a receive error concerns an earlier datagram, as ICMP errors
-/// reported on unconnected sockets by some systems, rather than the socket.
+// Some systems report the ICMP errors of earlier datagrams on a receive.
 pub(crate) fn transient(error: &std::io::Error) -> bool {
     use std::io::ErrorKind::{ConnectionRefused, ConnectionReset, Interrupted};
     matches!(
@@ -268,15 +251,13 @@ pub(crate) fn transient(error: &std::io::Error) -> bool {
     )
 }
 
-/// Whether `qfi` is one that a PDU Session Container carries: an endpoint
-/// and the test peer refuse another where they are given it, with the error
-/// that encoding a G-PDU with it would return.
+// Fails with the error that encoding would give.
 pub(crate) fn qfi(qfi: u8) -> std::io::Result<()> {
     crate::extension::check_qfi(qfi)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))
 }
 
-/// Lock a mutex whose data stays consistent even if a holder panicked.
+// The data stays consistent even if a holder panicked.
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -288,9 +269,6 @@ mod tests {
     use crate::PORT;
     use std::net::{Ipv4Addr, SocketAddrV6};
 
-    /// The errors of a receive that concern an earlier datagram, the ICMP
-    /// errors that some systems report to every UDP socket, and an interrupted
-    /// call are transient. Those of the socket are not.
     #[test]
     fn the_errors_of_an_earlier_datagram_are_transient() {
         use std::io::{Error, ErrorKind};
@@ -313,8 +291,6 @@ mod tests {
         }
     }
 
-    /// An IPv4 peer is reached from an IPv6 socket at its IPv4-mapped address, and
-    /// from an IPv4 socket at its own.
     #[test]
     fn an_ipv6_socket_reaches_an_ipv4_peer_at_its_mapped_address() {
         let peer: SocketAddr = "192.0.2.1:2152".parse().unwrap();
@@ -366,8 +342,6 @@ mod tests {
         ));
     }
 
-    /// IEs of one type, one after the other, are in ascending order: the Echo
-    /// Request that has them is answered as any other.
     #[test]
     fn ies_of_one_type_in_a_row_are_in_order() {
         let from: SocketAddr = "192.0.2.1:2152".parse().unwrap();
@@ -409,8 +383,7 @@ mod tests {
         }
         invalid[0] = 0x52;
         assert!(length_error_response(&invalid).is_none());
-        // Without the optional fields the header is 8 octets, the whole of a
-        // request that says it has more, and the response has sequence number 0
+        // The response has sequence number 0.
         let response = length_error_response(&[0x30, 1, 0, 1, 0, 0, 0, 0]).unwrap();
         assert_eq!(response.sequence, Some(0));
     }

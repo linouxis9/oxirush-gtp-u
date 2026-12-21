@@ -1,24 +1,13 @@
-//! The eBPF fast path of a gNB's or an eNB's tunnels: TCX programs that carry
-//! the packets of a tunnel between its TUN and the network, in the kernel,
-//! and the frames of an Ethernet session's TAP.
+//! Carries tunnel packets in the kernel, with eBPF programs.
 //!
-//! [`FastPath`] knows nothing of an [`Endpoint`](crate::Endpoint): the
-//! program drives it with what it gave the endpoint. [`FastPath::add_tun`]
-//! puts a TUN on the fast path, once, and [`FastPath::shortcut`] gives it
-//! its tunnels and the classes of its uplink ([`Shortcut`]), after
-//! `install`, again after each `install` that changes a tunnel's remote end
-//! or QFI, and at each change of the UE's QoS rules or TFTs. [`FastPath::end_shortcut`] leaves
-//! the tunnels to userspace again, before the endpoint removes them, and
-//! [`FastPath::remove_tun`] takes the TUN off the fast path before it closes.
-//! What the programs leave alone still goes through userspace, the
-//! endpoint's socket and the TUN's reader, which classes it by the same
-//! short-cut once [`Endpoint::shortcut`](crate::Endpoint::shortcut) has it:
-//! give the endpoint each short-cut too, the first before the TUN.
+//! A [`FastPath`] moves packets between a TUN and the network without waking
+//! your program. Give each TUN a [`Shortcut`], which says which tunnel each
+//! packet of the TUN takes.
 //!
-//! [`BoundSockets`] binds the sockets of a program, and of its children, to
-//! a TUN or to the VRF of TUNs, so that a program that knows nothing of
-//! them sends through a tunnel, or spreads them over the TUNs or the VRFs of
-//! several tunnels, in turn.
+//! [`BoundSockets`] makes another program send through a TUN or a VRF, without
+//! a change to that program.
+//!
+//! # Examples
 //!
 //! ```no_run
 //! use oxirush_gtp_u::ebpf::FastPath;
@@ -45,7 +34,7 @@
 //! fast_path.add_tun(tun)?;
 //! fast_path.shortcut(tun, &shortcut)?;
 //!
-//! // When the tunnel goes: its short-cut and its TUN first
+//! // Remove the TUN before its tunnel
 //! fast_path.end_shortcut(tun);
 //! fast_path.remove_tun(tun);
 //! gnb.remove(1, 5);
@@ -53,200 +42,67 @@
 //! # }
 //! ```
 //!
-//! It needs Linux 6.6 (TCX), `CAP_BPF`, `CAP_PERFMON` and `CAP_NET_ADMIN`.
+//! # Requirements
+//!
+//! - Linux 6.6 or later, `CAP_BPF`, `CAP_NET_ADMIN` and `CAP_PERFMON`.
+//!   Otherwise, [`FastPath::load`] returns an error.
+//! - IPv4 and port 2152 for the endpoint and its peers. Otherwise,
+//!   [`FastPath::shortcut`] returns an error. The packets of the UE can be
+//!   IPv6.
+//! - `rx-gro-list` off on the network interface toward the peer. This is the
+//!   default. If it is on, the downlink stays in userspace, and a warning is
+//!   logged. Turn it off before you call `load`: the fast path does not look at
+//!   it again.
+//!
+//! Call every method in the network namespace where you called `load`.
+//!
+//! The programs come prebuilt with the crate.
+//!
+//! # Packets that stay in userspace
+//!
+//! The programs leave some downlink packets to userspace, such as:
+//!
+//! - All packets of a network interface, until the first shortcut through it
+//!   has attached its program.
+//! - Messages other than G-PDUs.
+//! - ICMP Echo Replies and router messages.
+//! - IPv6 packets with an extension header other than Fragment.
+//!
+//! And some uplink packets, such as:
+//!
+//! - All packets of a new TUN, until its program is attached.
+//! - Packets that do not fit the MTU of the network interface.
+//!
+//! The endpoint carries these packets. For this, give it the same shortcut with
+//! [`Endpoint::shortcut`](crate::Endpoint::shortcut), before you attach the
+//! TUN. If you created the TUN with
+//! [`TunPort::create`](crate::tun::TunPort::create), carry these packets
+//! yourself.
+//!
+//! # Changes of a tunnel
+//!
+//! A shortcut has its own copy of the peer's address and TEID. After an
+//! `install` that changes a tunnel, set the shortcut again, on the `FastPath`
+//! and on the endpoint. Otherwise, the uplink still goes to the former peer. Do
+//! the same after a change of the QoS rules.
+//!
+//! # Effects on the host
+//!
+//! [`FastPath::load`] creates a pair of veth interfaces, named `oxs`, eight
+//! hexadecimal digits, and `a` or `b`. Dropping the last clone of the
+//! `FastPath` removes them. If the process is killed, the next `load` in the
+//! same namespace removes them. The programs always end with the process.
+//!
+//! The programs run on the TUNs and on the network interface toward the peer.
+//! If the driver of this interface supports XDP, the fast path adds an XDP
+//! program, which spreads the downlink over two CPUs when one is too slow.
+//! [`Options::steer_downlink`] turns it off.
+//!
+//! The programs send G-PDUs with a UDP checksum of 0, and do not check the UDP
+//! checksum of the G-PDUs that they receive.
+//!
 //! [TUNING.md](https://github.com/linouxis9/oxirush-gtp-u/blob/master/TUNING.md)
-//! says what it sets of the host, and what a user may set for more packets
-//! a second or a lower latency.
-//!
-//! # The programs
-//!
-//! [`FastPath::load`] loads four TCX programs:
-//!
-//! - `uplink`, at the egress of a TUN, hands the IPv4 and IPv6 packets of a
-//!   short-cut tunnel to the stage. The stage is a veth pair without checksum offload,
-//!   so that Linux splits the large segments of the UE's TCP stack and
-//!   completes their checksums before the encapsulation. It has the largest
-//!   MTU: whatever a TUN lets through crosses it.
-//! - `encap`, at the far end of the stage, classes the packet by the
-//!   filters of its TUN, as
-//!   [`FilterList::uplink`](crate::filter::FilterList::uplink) does, into a
-//!   tunnel with a QFI, or discards it. It writes the IPv4, UDP and GTP-U
-//!   headers, with the PDU Session Container of an N3 tunnel, and sends the
-//!   G-PDU out of the N3 interface. The G-PDU is the one the codec encodes.
-//!   Its IPv4 header has DSCP 0, a TTL of 64, Don't Fragment and an
-//!   identification of 0, and its UDP header port 2152 at both ends, as
-//!   what the endpoint's socket sends but for the identification; its mark
-//!   is 0 as theirs, whatever the inner packet's. Its ECN field is the inner
-//!   packet's, as RFC 6040 §4.1 has a tunnel copy it, as the endpoint's
-//!   socket does. Its UDP checksum is 0,
-//!   where the socket's has one: IPv4 allows it, and TS 29.281 §4.4.2.0
-//!   asks for a checksum over IPv6 only.
-//! - `decap`, at the ingress of the N3 interface, delivers the G-PDUs of
-//!   short-cut tunnels to their TUN, and the packets that `steer`
-//!   decapsulated, by their metadata. It checks their IPv4 header as Linux
-//!   does before it delivers a datagram, its checksum and its total length,
-//!   and leaves to Linux one that Linux drops. It leaves to Linux a frame
-//!   for another host's address, which a promiscuous interface receives,
-//!   and a frame of a VLAN, which Linux gives the VLAN's interface. A
-//!   G-PDU marked Congestion Experienced passes the mark down to an inner
-//!   packet that is ECN-capable, ECT(0) or ECT(1), and a G-PDU of ECT(1)
-//!   makes an ECT(0) packet ECT(1), as RFC 6040 §4.2 has a tunnel do, and
-//!   the endpoint in userspace does too. It leaves to
-//!   userspace an inner packet that is not ECN-capable, which the endpoint
-//!   drops. It does not check the UDP
-//!   checksum, which a TCX program cannot: it is not told whether Linux or
-//!   the network card checked it, and that of a G-PDU from a socket of the
-//!   same host, on loopback or a veth, is still to be completed there. The
-//!   inner packet's own checksums are checked where it is delivered:
-//!   removing the headers takes off a card's verdict on the outer one. It
-//!   sends a TCP segment with a payload, but for an IPv4 fragment, through
-//!   the stage the other way, from its far end to its near end, where Linux merges the
-//!   segments of a flow as it merges what a network card receives (GRO):
-//!   the UE's TCP stack then takes one large segment where it took many.
-//!   The near end merges on a queue for each CPU, and the far end has no
-//!   TSO, without which a veth merges nothing. The TUN's index, which the
-//!   packet carries in its Ethernet source address, keeps the flows of two
-//!   TUNs apart. Where Linux refuses these settings, `load` warns, and the
-//!   TCP packets go to their TUN as they come.
-//! - `deliver`, at the ingress of the stage's near end, sends what `decap`
-//!   sent through the stage, merged, to its TUN: a frame whose destination
-//!   address is all zeros and whose source address is `02:00` and the TUN's
-//!   index. The stage's ends have the addresses `02:01:00:00:00:01` and
-//!   `…:02` and no ARP, so that no frame of their own is taken for one of
-//!   `decap`.
-//! - `steer`, XDP in driver mode on an N3 interface whose driver runs it,
-//!   decapsulates each G-PDU of a short-cut tunnel to the interface's own
-//!   address by the rules of `decap`, marks its inner packet as `decap`
-//!   does, and leaves that packet behind an Ethernet header whose
-//!   destination address is all zeros, after metadata that name its TUN.
-//!   Linux makes the packet's sk_buff, and merges the TCP segments of a
-//!   flow (GRO) where a network card receives them: the UE's TCP stack then
-//!   takes one large segment where it took many, without the stage. A
-//!   driver that gives XDP no room for metadata, as ENA, gve, netvsc and
-//!   vmxnet3, keeps the G-PDU whole, for `decap`. On the CPU that received
-//!   it, a G-PDU loses its headers only where no checksum of its inner
-//!   packet can go unchecked: a driver gives the sk_buff the card's verdict
-//!   on the G-PDU's UDP checksum (CHECKSUM_UNNECESSARY, as ixgbe, i40e,
-//!   bnxt, mlx5 and ice but on E830 do after XDP, and virtio_net where the
-//!   host marks the data valid), which Linux would take for the inner TCP
-//!   or UDP checksum. So `steer` decapsulates there a TCP segment or a UDP
-//!   datagram, of the UDP length of its IP payload, whose own checksum
-//!   holds where the G-PDU's does, which the headers alone say (RFC 1071),
-//!   and an IPv4 UDP datagram without a checksum; it leaves any other G-PDU
-//!   whole, for `decap`, which takes the verdict off as it removes the
-//!   headers. While the CPU that runs `decap` does not keep up, `steer`
-//!   hands each G-PDU to a CPU by the flow that it carries (a cpumap),
-//!   where Linux makes its sk_buff and `decap` runs. The G-PDUs of a UPF
-//!   share their addresses and ports, so a network card puts them on one
-//!   queue, whose CPU would otherwise run `decap` for all of them. `steer`
-//!   picks the CPU by the hash that `decap` gives the packet, among two
-//!   CPUs after the first of N3's receive interrupts, as RPS picks one. A
-//!   thread of the loader turns that on and off once a second
-//!   ([`Options::steer_downlink`]). A veth, whose XDP in driver mode would
-//!   lose the partial checksums of the packets of this host, a bond, whose
-//!   slaves would run `steer` under their own indexes, for which it has no
-//!   address, and an interface without a driver, as loopback, have no
-//!   `steer`. No helper gives XDP the driver's verdict on a checksum, so
-//!   two drivers' verdicts fall outside the rule above:
-//!   - ice on E830, whose generic checksum gives CHECKSUM_COMPLETE, the
-//!     card's sum of the frame: after `steer` that sum still covers the
-//!     removed headers, so Linux finds it wrong, logs "hw csum failure"
-//!     once, and checks the inner checksum itself, at the cost of that
-//!     check for each G-PDU. A wrong inner checksum whose error is the
-//!     negative of the removed headers' sum passes, about one in 65,535;
-//!   - a driver that marks a tunnel's inner checksum checked as well,
-//!     `csum_level` 1, as mlx5 and bnxt do for the tunnels that their cards
-//!     recognize: after `steer` that level covers one checksum past the
-//!     inner one, which the card did not check, where the inner packet is
-//!     itself a UDP tunnel with a checksum (VXLAN, or GTP-U in GTP-U).
-//!
-//! The N3 interface of a tunnel is the one Linux routes it through, from the
-//! endpoint's address to the peer's: the loopback interface for a peer on the
-//! same host. The first `shortcut` through an interface has `decap` attached
-//! to it on a thread of its own, which blocks for milliseconds: until it is
-//! there, the downlink through that interface goes through userspace;
-//! `steer` comes after `decap`, on the same thread.
-//! `add_tun` returns at once, and a thread of the fast path attaches
-//! `uplink` to the TUNs, one after another in their order: Linux waits for
-//! RCU readers in each attach while it holds RTNL. Until a TUN has it, the
-//! TUN's reader takes its uplink, while `decap` carries its downlink
-//! ([`FastPathStats::uplinks_waiting`]). Neither attach holds what
-//! `shortcut` and `end_shortcut` wait for, so a task that short-cuts tunnels
-//! never waits for a program being attached.
-//!
-//! The programs leave to userspace: other messages than G-PDUs, unknown
-//! TEIDs, extension headers other than one PDU Session Container, fragmented
-//! G-PDUs, inner packets that are neither IPv4 nor IPv6, G-PDUs longer than
-//! the MTU of N3 (the socket fragments them), and ICMP and ICMPv6 Echo
-//! Replies, which a caller that pings through the endpoint expects on its
-//! receiver. In the uplink they leave a packet that Linux does not let them
-//! make longer: one that is not segmented and is longer than about 16 KiB
-//! (`BPF_SKB_MAX_LEN` less the headers), or one that Linux marks as
-//! encapsulated already, as some packets of a VXLAN or GRE tunnel that the
-//! UE runs over its session are. In IPv6 they leave Router Solicitations and Advertisements
-//! too, which a caller that asks for a prefix expects, and an inner packet
-//! with an extension header (RFC 8200 §4), behind which one of them may be.
-//! A fragment is left only when it is a part of an ICMP or ICMPv6 message,
-//! which a caller reassembles to read ([`ip::Reassembly`](crate::ip::Reassembly)),
-//! or of an IPv6 packet that begins with an extension header: the others go
-//! to the TUN, where Linux reassembles them. What the programs leave also goes on to
-//! the interface's other TCX programs and tc filters (`TC_ACT_UNSPEC`), so
-//! several fast paths or other tools can share an N3 interface.
-//! [`FastPath::stats`] counts the packets carried, returned as too long and
-//! dropped.
-//!
-//! A TAP of an Ethernet session goes on the fast path as a TUN does, and its
-//! G-PDUs carry its frames whole. A VLAN tag that Linux holds beside a
-//! frame, as a VLAN device on the TAP sends it, goes into the frame.
-//! `encap` classes a frame by the components of IP and of Ethernet, as
-//! [`FilterList::uplink_frame`](crate::filter::FilterList::uplink_frame)
-//! does. A frame shorter than 34 octets goes to the TAP's reader, and so do
-//! the segments of a datagram of UDP GSO: through a TAP, which has no
-//! checksum offload, Linux loses their checksum when a program makes room
-//! in front of them. The programs merge no TCP of a TAP's downlink (GRO),
-//! since the frames of two TAPs may share the header by which GRO merges,
-//! and give a frame's G-PDU no ECN field.
-//!
-//! # What it needs and leaves
-//!
-//! The endpoint must be bound to an IPv4 address and port 2152, and a
-//! tunnel's peer must be IPv4 on port 2152 too. An N3 interface where Linux
-//! merges the UDP datagrams of a flow (`rx-gro-list`) gets no `decap`, and
-//! a warning says so: the G-PDUs of a peer share their addresses and ports,
-//! and `decap` would leave to userspace what Linux merged. The endpoint's
-//! socket does not ask for such merges (`UDP_GRO`) either.
-//!
-//! Everything happens in the network namespace `load` was called in. `load`
-//! fails without TCX or the capabilities and then leaves nothing behind. The programs' links go with
-//! the process, whatever ends it. The stage, `oxs` with eight hexadecimal
-//! digits, outlives a killed process; the next `load` in that namespace
-//! removes it, as an `oxs` veth that is up and whose far end has the alias
-//! `oxirush-gtp-u fast path stage` and no program left.
-//!
-//! The programs read a state of each short-cut TUN: its tunnels, its
-//! filters and its own interface. The loader writes a state once and never
-//! changes it: a change of the TUN is a new state, which the TUN's map entry
-//! and those of its tunnels then name, so that a packet reads one state,
-//! whole. A program checks that the state it found is its TUN's, and lists
-//! the tunnel of a G-PDU: an element of a hash map that a program still
-//! reads may be given to another key at once. A thread of `load` deletes
-//! the former states once no program may read them: it makes Linux wait
-//! for the programs that run, by an update of an array of maps of its own,
-//! once for all the states retired meanwhile, and at most once every 10 ms,
-//! as Linux interrupts every CPU for it (`synchronize_rcu_expedited`). A
-//! short-cut never waits for it.
-//!
-//! `load` starts a thread that follows the MTU of the N3 interfaces, which
-//! Linux announces over rtnetlink, and writes it into the short-cuts: a
-//! program cannot read it but through a helper that is for GPL programs
-//! alone, and the programs are Apache-2.0. It follows the Ethernet address
-//! of an N3 interface of `steer` too, for which `steer` decapsulates. The
-//! thread ends within a second of the last clone of the fast path. When it
-//! loses the announcements it asks for each N3 interface again, and when
-//! its socket fails it takes another, once a second at most: a second
-//! failure within the second ends it, with a warning, and
-//! [`FastPath::follows_mtus`] then has the error. From then on the
-//! short-cuts keep the MTU that they have, and `steer` the address.
+//! lists the host settings that make the fast path faster.
 //!
 //! # The CPUs of the downlink
 //!
@@ -320,19 +176,19 @@ use layout::{
     UPLINK_DROPS, UPLINK_OVERSIZED, UPLINK_PACKETS,
 };
 
-/// Built from `ebpf/programs.rs` by the crate in `ebpf/` (`ebpf/build.sh`).
+// Built from `ebpf/programs.rs` by `ebpf/build.sh`.
 static OBJECT: &[u8] = aya::include_bytes_aligned!("ebpf/gtpu.o");
 
-/// The stage is a veth pair `oxs<8 hexadecimal digits>a` and `…b`, with
-/// random digits.
+// The stage is a veth pair `oxs<8 hexadecimal digits>a` and `…b`, with random
+// digits.
 const STAGE: &str = "oxs";
 
-/// How long to wait at most until the stage sends packets. It takes Linux
-/// less than a millisecond on an idle host.
+// The longest wait until the stage sends packets. On an idle host, this takes
+// less than a millisecond.
 const STAGE_WAIT: Duration = Duration::from_secs(1);
 
-/// The alias of the stage's far end: what tells a stage that a killed
-/// process left from an interface of that name that is not one.
+// The alias of the far end. It tells an old stage from another interface with
+// such a name.
 const STAGE_ALIAS: &str = "oxirush-gtp-u fast path stage";
 
 // SAFETY: plain data without implicit padding.
@@ -342,76 +198,61 @@ unsafe impl Pod for DownlinkKey {}
 // SAFETY: as above.
 unsafe impl Pod for FrameFilters {}
 
-/// What the programs did with the packets, summed over the CPUs.
+/// Packet counters of a [`FastPath`], returned by [`FastPath::stats`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct FastPathStats {
-    /// Uplink packets encapsulated and sent out of N3.
+    /// Uplink packets that the programs sent.
     pub uplink_packets: u64,
-    /// Uplink packets too long for N3 once encapsulated, returned to the
-    /// TUN's reader.
+    /// Uplink packets that were too long for the network interface. Userspace
+    /// sends them.
     pub uplink_oversized: u64,
-    /// Uplink packets a program dropped: a helper failed. A packet whose
-    /// short-cut ended after it left the TUN goes to the TUN's reader.
+    /// Uplink packets that the programs dropped because of an error.
     pub uplink_drops: u64,
-    /// Uplink packets that the filters of their TUN discard
-    /// ([`shortcut::Target::Discard`], or no target).
+    /// Uplink packets that the shortcut discards
+    /// ([`shortcut::Target::Discard`], or no matching filter).
     pub uplink_discards: u64,
-    /// Downlink packets decapsulated into their TUN.
+    /// Downlink packets that the programs gave to a TUN.
     pub downlink_packets: u64,
-    /// The seconds that `steer` handed the downlink of N3 to the CPUs of
-    /// its flows ([`Options::steer_downlink`]).
+    /// Seconds in which the downlink was spread over two CPUs
+    /// ([`Options::steer_downlink`]).
     pub steered_seconds: u64,
-    /// The times that `steer` began or stopped to steer.
+    /// How often the spreading of the downlink started or stopped.
     pub steering_turns: u64,
-    /// TUNs on the fast path whose `uplink` program is not on yet
-    /// ([`FastPath::add_tun`]): their readers take their uplink.
+    /// TUNs whose uplink program is not attached yet. Userspace carries their
+    /// uplink.
     pub uplinks_waiting: u64,
-    /// TUNs whose `uplink` program could not be attached: their readers
-    /// take their uplink for as long as they are on the fast path.
+    /// TUNs whose uplink program could not be attached. Userspace carries their
+    /// uplink.
     pub uplink_attach_failures: u64,
-    /// TUNs that [`FastPath::remove_tun`] took off before their `uplink`
-    /// was on: their readers took all their uplink.
+    /// TUNs that were removed before their uplink program was attached.
     pub uplinks_removed_waiting: u64,
 }
 
-/// What [`FastPath::load_with`] sets up besides the programs.
+/// Settings of a [`FastPath`], for [`FastPath::load_with`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Options {
-    /// While the CPU that receives an N3 interface cannot keep up, hand each
-    /// G-PDU of a short-cut tunnel that it receives to one of two CPUs, by
-    /// the flow that it carries, with the program `steer` (XDP in driver
-    /// mode) where the interface's driver runs XDP: Linux then makes its
-    /// sk_buff and `decap` runs there. Otherwise one CPU, that of the queue
-    /// that the G-PDUs of a UPF arrive on, runs `decap` for all of that
-    /// UPF's downlink. On by default.
+    /// Spreads the downlink over two CPUs when one is too slow. On by default.
     ///
-    /// `steer` stays attached, and decapsulates there the G-PDUs of the
-    /// short-cut tunnels to the interface's own address, for `decap`, where
-    /// the driver gives XDP room for metadata: Linux then merges the TCP
-    /// segments of a flow (GRO) where it receives them. It steers nothing
-    /// until the CPU that runs `decap` cannot keep up in two seconds in a
-    /// row: it runs out of
-    /// its time or budget for the network card (`time_squeeze` of
-    /// `/proc/net/softnet_stat`), or is 80 % busy in interrupts and
-    /// softirqs. It steers from then on, until the downlink is under 0.85 of
-    /// the highest rate that one CPU carried before for five seconds in a
-    /// row. At a rate that one
-    /// CPU carries, steering would cost two to four times the CPU per
-    /// packet. A downlink that rises past what one CPU receives loses
-    /// packets for about 2 to 3 seconds before `steer` begins to steer.
-    /// [`FastPathStats::steering_turns`] counts the turns, each of which may
-    /// reorder a few packets of a flow.
+    /// All G-PDUs from one peer usually arrive on one CPU. When this CPU is
+    /// overloaded for two seconds in a row, an XDP program starts to spread the
+    /// packets by flow. Until then, packets are lost. It stops when the rate
+    /// stays low for five seconds. A few packets of a flow can be reordered
+    /// when it starts or stops.
     ///
-    /// A veth, whose XDP in driver mode would lose the partial checksums of
-    /// the packets of this host, and an interface without a driver, as
-    /// loopback, are never steered. Attaching XDP changes what some drivers
-    /// do: virtio_net turns off the offloads that its host gives it on
-    /// receive (merged TCP and UDP segments, and the checksum that the host
-    /// checked), which `ethtool -k` does not show, and takes queues for
-    /// XDP's own sends. [`FastPathStats::steered_seconds`] counts the
-    /// seconds that it steered.
+    /// It needs a network driver with XDP. It does not work on a veth, a bond
+    /// or loopback, where one CPU carries all packets of a peer.
+    ///
+    /// Turn it off if the driver loses too much with XDP. For example,
+    /// virtio_net turns off its receive offloads while an XDP program is
+    /// attached, which `ethtool -k` does not show.
+    ///
+    /// On an Intel E830 card, Linux logs `hw csum failure` once, then checks the
+    /// packets itself.
+    ///
+    /// [`FastPathStats::steered_seconds`] and [`FastPathStats::steering_turns`]
+    /// show when it was active.
     pub steer_downlink: bool,
 }
 
@@ -423,41 +264,41 @@ impl Default for Options {
     }
 }
 
-/// The loaded programs and their stage. Clones share them; dropping the last
-/// one removes them.
+/// The eBPF programs that carry the packets of TUNs.
+///
+/// The [module text](self) has an example, the requirements and the limits.
+///
+/// Clones share the programs. Dropping the last clone removes them, and
+/// userspace carries the packets again.
 #[derive(Clone)]
 pub struct FastPath {
     inner: Arc<Inner>,
 }
 
 struct Inner {
-    /// With the stage, which goes before the programs: what is still in it
-    /// needs them.
+    // Dropped before the programs, because the packets in the stage need them.
     state: Mutex<State>,
-    /// The programs and their links. An attach holds this lock alone;
-    /// whoever takes both takes it first.
+    // An attach only locks this. Whoever locks this and `state` locks this
+    // first.
     programs: Mutex<Ebpf>,
     options: Options,
-    /// Whether the thread that turns `steer` on and off runs.
+    // Whether the thread that turns `steer` on and off runs.
     switching: AtomicBool,
-    /// The seconds that `steer` steered.
     steered_seconds: AtomicU64,
-    /// The times that `steer` began or stopped to steer.
     steering_turns: AtomicU64,
-    /// Tells the thread that follows the MTU of the N3 interfaces to end.
+    // Stops the thread that follows the network interfaces.
     stop: Arc<AtomicBool>,
-    /// The error that ended that thread, if one did.
+    // The error that ended this thread, if any.
     mtus: Arc<Mutex<Option<(io::ErrorKind, String)>>>,
-    /// The TUNs whose `uplink` program the thread of the TUNs' attaches is
-    /// to attach, in their order, each with the number of its `add_tun`.
+    // TUNs for the attaching thread, in order, each with the number of its
+    // `add_tun`.
     uplinks: std::sync::mpsc::Sender<(u32, u64)>,
-    /// The attaches of `uplink` that failed.
     uplink_attach_failures: AtomicU64,
 }
 
 impl Drop for Inner {
-    /// Give every TUN back to its reader first: a TUN whose short-cut stays
-    /// on while the programs and the stage go loses what it sends.
+    // Ends the shortcuts first. A TUN that still has one loses its uplink while
+    // the programs and the stage are removed.
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         let state = (self.state.get_mut()).unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -468,70 +309,62 @@ impl Drop for Inner {
     }
 }
 
-/// The bits of a state's number without those of its TUN.
+// The bits of a state number, without those of its TUN.
 const NUMBER: u32 = NO_IPV6 - 1;
 const _: () = assert!(STATE_NUMBERS <= NUMBER);
 
-/// The maps of the short-cuts, and what they hold in memory: the thread
-/// that follows the MTU of the N3 interfaces looks at them for each link
-/// that Linux announces, which a creation of a TUN is too, and a read of a
-/// map is a system call an entry.
+// The maps, with a copy in memory. The thread that follows the network
+// interfaces needs the copy for each announcement, and reading a map takes one
+// system call per entry.
 struct Shortcuts {
-    /// `UPLINKS`: the state of each short-cut TUN.
+    // `UPLINKS`: the state number of each TUN.
     uplinks: Map<MapData, u32, u32>,
-    /// `DOWNLINKS`: the state of the TUN of each short-cut tunnel.
+    // `DOWNLINKS`: the state number of each tunnel's TUN.
     downlinks: Map<MapData, DownlinkKey, u32>,
-    /// `STATES`: the states, by their number.
+    // `STATES`: the states by number.
     states: Map<MapData, u32, TunState>,
-    /// `FRAME_FILTERS`: the Ethernet components of a TAP's filters, by the
-    /// number of its state.
+    // `FRAME_FILTERS`: the Ethernet filters of a TAP by state number.
     frame_filters: Map<MapData, u32, FrameFilters>,
-    /// The short-cut TUNs.
     tuns: HashMap<u32, Resolved>,
-    /// The TUN of each short-cut tunnel.
+    // The TUN of each tunnel.
     owners: HashMap<DownlinkKey, u32>,
-    /// The N3 interfaces of the tunnels, with their last MTU and the number
-    /// of tunnels through each. A short-cut through one of them reads its
-    /// MTU here: a request to Linux would take the lock of the network
-    /// configuration (RTNL), which each attach of `uplink` holds through a
-    /// grace period.
+    // The MTU of each network interface, and the number of tunnels through it.
+    // Asking Linux again would wait for the RTNL lock, which each attach of
+    // `uplink` holds for a grace period.
     n3s: HashMap<u32, (u16, usize)>,
-    /// `N3_ADDRESSES`: the Ethernet address of each N3 interface for which
-    /// `steer` decapsulates.
+    // `N3_ADDRESSES`: the Ethernet address of each interface where `steer`
+    // decapsulates.
     n3_addresses: Map<MapData, u32, [u8; 8]>,
-    /// The N3 interfaces for which `steer` decapsulates, with the address
-    /// that `n3_addresses` has.
+    // A copy of `n3_addresses`.
     steered: HashMap<u32, [u8; 6]>,
-    /// The numbers below `next` that no state has, without the bits of a TUN.
+    // Unused state numbers below `next`, without the bits of a TUN.
     free: Vec<u32>,
     next: u32,
-    /// The states that no map names any longer, which [`reclaim`] deletes
-    /// once no program reads them.
+    // States that no map names any more. `reclaim` deletes them once no program
+    // reads them.
     retired: Vec<u32>,
-    /// Wakes [`reclaim`] for them.
+    // Wakes `reclaim`.
     retiring: Arc<std::sync::Condvar>,
 }
 
-/// The state of a short-cut TUN, and its number in `STATES`.
+// The state of a TUN, and its number in `STATES`.
 #[derive(Clone)]
 struct Resolved {
-    /// With the bits of its TUN ([`bits`](Self::bits)).
+    // With `bits`.
     number: u32,
-    /// Whether the TUN is a TAP, whose packets are Ethernet frames.
+    // Whether this is a TAP.
     frames: bool,
-    /// The IP versions of the packets that the TUN carries.
     versions: Versions,
-    /// The N3 address of the RAN node, in network order.
+    // The endpoint's address, in network order.
     local: [u8; 4],
     tunnels: Vec<Carried>,
     entries: Vec<Entry>,
-    /// The Ethernet components of a TAP's entries, where one has any.
+    // The Ethernet filters of a TAP, if any.
     ethernet: Option<Box<FrameFilters>>,
     otherwise: Target,
 }
 
 impl Resolved {
-    /// The keys of the tunnels' downlink.
     fn keys(&self) -> Vec<DownlinkKey> {
         (self.tunnels.iter())
             .map(|tunnel| DownlinkKey {
@@ -541,20 +374,19 @@ impl Resolved {
             .collect()
     }
 
-    /// The bits that the TUN adds to the number of its state.
+    // What the TUN adds to its state number.
     fn bits(&self) -> u32 {
         let lacks = |version: u8, bit| if self.versions.has(version) { 0 } else { bit };
         let frames = if self.frames { FRAMES } else { 0 };
         frames | lacks(4, NO_IPV4) | lacks(6, NO_IPV6)
     }
 
-    /// The key of TUN `tun` in `UPLINKS`, and the mark of its packets at
-    /// the stage: its index, with [`FRAMES`] for a TAP.
+    // The TUN's key in `UPLINKS` and the mark of its packets at the stage: its
+    // index, with `FRAMES` for a TAP.
     fn mark(&self, tun: u32) -> u32 {
         if self.frames { tun | FRAMES } else { tun }
     }
 
-    /// The state, for TUN `tun`.
     fn state(&self, tun: u32) -> Box<TunState> {
         // SAFETY: plain data of integers and arrays of them, which zeroes
         // make valid.
@@ -572,10 +404,8 @@ impl Resolved {
 }
 
 impl Shortcuts {
-    /// Give TUN `tun` the state `resolved`, in place of the one it had: a
-    /// new state, then the entries of its tunnels and its own, which name
-    /// it. A TUN that had one of its tunnels goes back to userspace whole.
-    /// On an error `tun` goes back to userspace.
+    // Writes a new state, then the entries that name it. Another TUN that had
+    // one of these tunnels goes back to userspace. So does `tun` on an error.
     fn write(&mut self, tun: u32, resolved: Resolved) -> io::Result<()> {
         let keys = resolved.keys();
         for key in &keys {
@@ -627,10 +457,8 @@ impl Shortcuts {
         result
     }
 
-    /// The writes of [`write`](Self::write), in an order in which a packet
-    /// finds no number of a state that is not there yet, nor a state whose
-    /// Ethernet components are not there yet: of TUN `tun`, whose key in
-    /// `UPLINKS` is `mark`.
+    // Writes in an order in which a packet never finds the number of a state,
+    // or of its Ethernet filters, that is not there yet.
     fn publish(
         &mut self,
         tun: u32,
@@ -659,8 +487,7 @@ impl Shortcuts {
             .map_err(io::Error::other)
     }
 
-    /// Take TUN `tun`'s short-cut, if it has one: its entry, those of its
-    /// tunnels, then its state, once no program reads it.
+    // Removes the entries that name the state, then retires the state.
     fn remove(&mut self, tun: u32) {
         let Some(resolved) = self.tuns.remove(&tun) else {
             return;
@@ -676,7 +503,7 @@ impl Shortcuts {
         self.forget(&resolved.tunnels);
     }
 
-    /// Leave state `number` to [`reclaim`], which no map names any longer.
+    // Leaves the state to `reclaim`. No map may name it any more.
     fn retire(&mut self, number: u32) {
         self.retired.push(number);
         self.retiring.notify_one();
@@ -693,13 +520,11 @@ impl Shortcuts {
         }
     }
 
-    /// The MTU of N3 interface `n3`, if a short-cut goes through it.
     fn mtu_of(&self, n3: u32) -> Option<u16> {
         self.n3s.get(&n3).map(|(mtu, _)| *mtu)
     }
 
-    /// Give the short-cuts through N3 interface `n3` its MTU, `mtu`: a new
-    /// state of each TUN that has a tunnel through it.
+    // Writes a new state for each TUN with a tunnel through `n3`.
     fn apply_mtu(&mut self, n3: u32, mtu: u32) {
         for (tun, resolved) in with_mtu(&self.tuns, n3, mtu) {
             if let Err(error) = self.write(tun, resolved) {
@@ -714,17 +539,13 @@ impl Shortcuts {
         }
     }
 
-    /// Have `steer` decapsulate the G-PDUs that N3 interface `name`
-    /// receives for its own Ethernet address. The address is read under
-    /// this lock, which the thread that follows the links takes for each
-    /// announcement: no change of it goes unseen.
+    // Lets `steer` decapsulate the G-PDUs to the interface's own Ethernet
+    // address. Reads the address under this lock, so that no change is missed.
     fn decapsulate_for(&mut self, name: &str) -> io::Result<()> {
         let (index, address) = address_of(name)?;
         self.decapsulate_to(index, address)
     }
 
-    /// Have `steer` decapsulate the G-PDUs that N3 interface `index`
-    /// receives for Ethernet address `address`.
     fn decapsulate_to(&mut self, index: u32, address: [u8; 6]) -> io::Result<()> {
         if self.steered.get(&index) == Some(&address) {
             return Ok(());
@@ -739,8 +560,7 @@ impl Shortcuts {
     }
 }
 
-/// The states of the TUNs with a tunnel through N3 interface `n3` whose MTU
-/// is not `mtu`, with it.
+// The states that need the new MTU, with it.
 fn with_mtu(tuns: &HashMap<u32, Resolved>, n3: u32, mtu: u32) -> Vec<(u32, Resolved)> {
     let mtu = u16::try_from(mtu).unwrap_or(u16::MAX);
     let mut changed = Vec::new();
@@ -757,27 +577,21 @@ fn with_mtu(tuns: &HashMap<u32, Resolved>, n3: u32, mtu: u32) -> Vec<(u32, Resol
     changed
 }
 
-/// The least time between two waits of [`reclaim`]: each makes Linux
-/// interrupt every CPU.
+// The shortest time between two waits of `reclaim`. Each wait interrupts every
+// CPU.
 const RECLAIM_EVERY: Duration = Duration::from_millis(10);
 
-/// Delete the retired states of `shortcuts` once no program reads them,
-/// and give their numbers back, until `stop`. A program that read a number
-/// before it was retired may still read its state: `reclaim` waits for
-/// each such program to end, by an update of an array of maps of its own,
-/// from which Linux returns once every program that was running then has
-/// ended. One wait serves the states retired before it, at most one each
-/// [`RECLAIM_EVERY`]. Where a wait fails, the states stay, and their
-/// numbers with them.
-///
-/// Nothing else orders the deletion after the programs: it relies on
-/// `maybe_wait_bpf_programs` (kernel/bpf/syscall.c), which waits for a
-/// grace period of RCU after the update of an array or a hash of maps
-/// (`synchronize_rcu`, or `synchronize_rcu_expedited` in Linux 7.0), and on
-/// the programs of TC and XDP running in a read-side section of RCU. A
-/// Linux that no longer waited there would let `reclaim` delete a state
-/// that a program reads. No test tells that wait from none by its time: an
-/// expedited grace period takes about 15 µs on an idle host of Linux 7.0.
+// Deletes the retired states once no program reads them, until `stop`. A
+// program that read a number before it was retired may still read the state, so
+// `reclaim` waits for all running programs first. One wait serves all states
+// retired before it. If a wait fails, the states stay.
+//
+// The wait relies on `maybe_wait_bpf_programs` (kernel/bpf/syscall.c): after an
+// update of an array of maps, Linux waits for an RCU grace period, and TC and
+// XDP programs run inside an RCU read section. If a later Linux did not wait
+// there, `reclaim` could delete a state that a program reads. No test can see
+// this: an expedited grace period takes about 15 µs on an idle host with Linux
+// 7.0.
 fn reclaim(shortcuts: &Mutex<Shortcuts>, retiring: &std::sync::Condvar, stop: &AtomicBool) {
     let mut grace = match Grace::new() {
         Ok(grace) => grace,
@@ -818,8 +632,8 @@ fn reclaim(shortcuts: &Mutex<Shortcuts>, retiring: &std::sync::Condvar, stop: &A
     }
 }
 
-/// An array of maps of one element, whose update makes Linux wait for
-/// every eBPF program that runs.
+// An array of maps with one element. Updating it makes Linux wait for every
+// running eBPF program.
 struct Grace {
     outer: AnyMap,
     inner: Array<MapData, u32>,
@@ -828,8 +642,7 @@ struct Grace {
 impl Grace {
     fn new() -> io::Result<Self> {
         let inner = Array::<MapData, u32>::create(1, 0).map_err(io::Error::other)?;
-        /// The members of `union bpf_attr` that `BPF_MAP_CREATE` reads, up
-        /// to `inner_map_fd`.
+        // The start of `union bpf_attr` for `BPF_MAP_CREATE`, up to `inner_map_fd`.
         #[repr(C)]
         struct Attributes {
             map_type: u32,
@@ -867,7 +680,7 @@ impl Grace {
         Ok(Self { outer, inner })
     }
 
-    /// Wait for every eBPF program that runs to end.
+    // Waits for every running eBPF program to end.
     fn wait(&mut self) -> io::Result<()> {
         let mut outer: ArrayOfMaps<&mut MapData, Array<MapData, u32>> =
             ArrayOfMaps::try_from(&mut self.outer).map_err(io::Error::other)?;
@@ -876,43 +689,39 @@ impl Grace {
 }
 
 struct State {
-    /// Shared with the thread that follows the MTU of the N3 interfaces,
-    /// which takes this lock alone. Whoever takes both takes `state` first.
+    // Shared with the thread that follows the network interfaces, which only
+    // locks this. Whoever locks both locks `state` first.
     shortcuts: Arc<Mutex<Shortcuts>>,
     stats: PerCpuArray<MapData, u64>,
-    /// The N3 interfaces that have the `decap` program, or are getting it.
+    // The interfaces that have `decap`, or are getting it.
     n3s: HashSet<u32>,
-    /// The TUN interfaces on the fast path, with their `uplink` program or
-    /// waiting for it.
     tuns: HashMap<u32, Tun>,
-    /// The `add_tun` calls that put a TUN on.
+    // The number of `add_tun` calls so far.
     added: u64,
-    /// The TUNs of `tuns` whose `uplink` is not on yet.
+    // TUNs whose `uplink` is not attached yet.
     waiting: u64,
-    /// The TUNs that went while they waited.
+    // TUNs that were removed while they waited.
     removed_waiting: u64,
-    /// Whether `/sys` shows this network namespace.
+    // Whether `/sys` shows this network namespace.
     in_sysfs: bool,
-    /// Whether the fast path spreads what its TUNs receive ([`rps::spread`]).
+    // Whether the fast path spreads what its TUNs receive.
     spreads: bool,
-    /// Whether they do so from the start.
+    // Whether they do so from the start.
     _from_the_start: Option<rps::FromTheStart>,
     stage: Stage,
 }
 
 struct Tun {
     uplink: UplinkProgram,
-    /// The number of the `add_tun` that put it on: a TUN that Linux gives
-    /// the index of a former one has another.
+    // The number of its `add_tun`. It tells the TUN from a former one with the
+    // same index.
     added: u64,
-    /// Whether it is a TAP, whose packets are Ethernet frames.
+    // Whether this is a TAP.
     frames: bool,
-    /// The IP versions of the packets that it carries.
     versions: Versions,
 }
 
 impl Tun {
-    /// The program of its egress.
     fn program(&self) -> &'static str {
         if self.frames {
             "uplink_frame"
@@ -922,12 +731,9 @@ impl Tun {
     }
 }
 
-/// The `uplink` program of a TUN.
 enum UplinkProgram {
-    /// The thread of the TUNs' attaches is to attach it.
     Waiting,
     On(SchedClassifierLinkId),
-    /// Its attach failed.
     Failed,
 }
 
@@ -961,7 +767,7 @@ impl Stage {
         Ok((stage, far_index))
     }
 
-    /// Set both ends up, `far` the far one, and wait until they send packets.
+    // Sets both ends up, and waits until they send packets.
     fn set_up(&mut self, far: u32) -> io::Result<()> {
         let ends = [self.index, far];
         for end in ends {
@@ -991,32 +797,30 @@ impl Drop for Stage {
 }
 
 impl FastPath {
-    /// Load the programs and create the stage, a veth pair without checksum
-    /// offload. The UEs' packets cross it before their encapsulation:
-    /// transmitting through it splits the large segments of their TCP stack
-    /// and completes their checksums. The TCP packets of the tunnels cross
-    /// it the other way after their decapsulation, and are merged there.
+    /// Loads the programs, with the default [`Options`].
     ///
-    /// It fails without TCX (Linux 6.6) or without the rights to load eBPF
-    /// programs and create interfaces, and leaves nothing behind then. It
-    /// first removes the stage a killed process left in this network
-    /// namespace: an `oxs` veth that is up and whose far end has the
-    /// stage's alias and no TCX program. Everything else the fast path does must happen in the
-    /// network namespace of this call.
+    /// This call blocks. On a busy host, it can take a second or two, so call it
+    /// on a blocking thread in async code, such as with
+    /// `tokio::task::spawn_blocking`.
     ///
-    /// It steers the downlink of each N3 interface whose driver runs XDP
-    /// ([`Options::steer_downlink`]).
+    /// # Errors
     ///
-    /// The call blocks while Linux loads the programs and sets the stage up,
-    /// which can take a second or two on a busy host.
+    /// Nothing stays on the host after an error.
+    ///
+    /// - [`PermissionDenied`](io::ErrorKind::PermissionDenied): `CAP_BPF`,
+    ///   `CAP_NET_ADMIN` or `CAP_PERFMON` is missing.
+    /// - Any other error of Linux, for example before Linux 6.6.
     pub fn load() -> io::Result<Self> {
         Self::load_with(Options::default())
     }
 
-    /// [`load`](Self::load), with `options`.
+    /// Loads the programs with `options`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`load`](Self::load).
     pub fn load_with(options: Options) -> io::Result<Self> {
-        // Before anything is read of the links: a change of an MTU from
-        // now on is announced to it.
+        // Listen before the first read, so that no change of an MTU is missed.
         let events = LinkEvents::new()?;
         remove_stale_stages(&mut Netlink::new()?);
         let id = RandomState::new().build_hasher().finish() as u32;
@@ -1043,6 +847,8 @@ impl FastPath {
         let index = stage.index;
         // `uplink` redirects every packet to the near end by its index: the
         // TUNs and VRFs made from now on keep off its chain.
+        // `uplink` redirects every packet to the near end by its index. New TUNs
+        // and VRFs keep off its chain.
         crate::netlink::keep_chain(index);
         stage.netlink.set_alias(far_index, STAGE_ALIAS)?;
         for end in [index, far_index] {
@@ -1064,16 +870,14 @@ impl FastPath {
             &mut [ETHTOOL_STXCSUM, 0],
             "disable the stage's checksum offload",
         )?;
-        // Linux's default for a veth. A far end that merged what it receives
-        // would merge the UEs' segments that the near end split, which
-        // `encap` would then find too long for N3.
+        // The default for a veth. If the far end merged packets, it would join the
+        // segments that the near end split, and `encap` would find them too long.
         ethtool(
             &far,
             &mut [ETHTOOL_SGRO, 0],
             "turn GRO off at the stage's far end",
         )?;
-        // Without it the TCP packets of the tunnels go to their TUNs as they
-        // come.
+        // Without merging, each TCP packet goes to its TUN alone.
         let merging = merge_at(&near, &far)
             .inspect_err(|error| {
                 tracing::warn!("the fast path does not merge TCP segments: {error}")
@@ -1100,9 +904,8 @@ impl FastPath {
                 .load()
                 .map_err(|error| other("load the eBPF programs", error))?;
         }
-        // `encap` hands a TAP's frame to `encap_frame`. The map stays with
-        // `ebpf`: Linux empties a map of programs when its last descriptor
-        // in userspace closes.
+        // `encap` calls `encap_frame` for a TAP. `ebpf` keeps the map: Linux
+        // empties a map of programs when its last descriptor closes.
         let encap_frame = program(&mut ebpf, "encap_frame")?
             .fd()
             .map_err(|error| other("load the eBPF programs", error))?
@@ -1119,8 +922,8 @@ impl FastPath {
         }
         attach(&mut ebpf, "encap", &far, TcAttachType::Ingress)?;
         attach(&mut ebpf, "deliver", &near, TcAttachType::Ingress)?;
-        // Up only now: a stage that is up without its program is a dead
-        // process's, which the next load removes.
+        // Last, because the next `load` removes a stage that is up without its
+        // program.
         stage.set_up(far_index)?;
         let mut map = |name| {
             ebpf.take_map(name)
@@ -1202,13 +1005,16 @@ impl FastPath {
         Ok(Self { inner })
     }
 
-    /// Whether the thread that follows the MTU of the N3 interfaces still
-    /// does: the error that ended it otherwise. From then on the short-cuts
-    /// keep the MTU that they have, and a G-PDU that no longer fits a
-    /// smaller one is dropped where Linux would have fragmented it; `steer`
-    /// keeps the Ethernet address of its interface, and after a change
-    /// leaves the G-PDUs to the new one whole, for `decap`. A new `load`
-    /// has a thread of its own.
+    /// Returns an error if the fast path no longer follows the changes of the
+    /// network interfaces.
+    ///
+    /// A background thread reads each new MTU. If this thread fails, shortcuts
+    /// keep the old MTU, and packets that are too long for a smaller one are
+    /// dropped. Load a new `FastPath` to recover.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error that ended the thread.
     pub fn follows_mtus(&self) -> io::Result<()> {
         match &*lock(&self.inner.mtus) {
             None => Ok(()),
@@ -1216,7 +1022,7 @@ impl FastPath {
         }
     }
 
-    /// The packet counters.
+    /// Returns the packet counters. Clones share them.
     pub fn stats(&self) -> FastPathStats {
         let state = lock(&self.inner.state);
         let sum = |counter| {
@@ -1239,16 +1045,16 @@ impl FastPath {
         }
     }
 
-    /// Put TUN interface `tun` on the fast path
-    /// ([`TunPort::index`](crate::tun::TunPort::index), or what
-    /// [`Endpoint::attach_tun`](crate::Endpoint::attach_tun) returns): the
-    /// programs carry its packets once [`shortcut`](Self::shortcut) gives it
-    /// a tunnel. A TAP's packets are its Ethernet frames, which its G-PDUs
-    /// carry whole. It returns at once: a thread of the fast path attaches the
-    /// TUN's `uplink` program, after the TUNs added before it, each in about
-    /// a grace period of RCU (milliseconds). Until then the TUN's reader
-    /// takes its uplink ([`FastPathStats::uplinks_waiting`]). Call it once,
-    /// when the TUN is created.
+    /// Puts a TUN or TAP on the fast path.
+    ///
+    /// `tun` is the interface index, from
+    /// [`Endpoint::attach_tun`](crate::Endpoint::attach_tun) or
+    /// [`TunPort::index`](crate::tun::TunPort::index). Call this once for each
+    /// new TUN. Then call [`shortcut`](Self::shortcut) to give it a tunnel.
+    ///
+    /// This returns before the uplink program is attached, which takes some
+    /// milliseconds per TUN. Until then, userspace carries the uplink.
+    /// [`FastPathStats::uplinks_waiting`] counts the TUNs that wait.
     ///
     /// Without root's rights, create the TUN after [`load`](Self::load), with
     /// this crate: another TUN has its whole downlink on the CPU that
@@ -1256,7 +1062,7 @@ impl FastPath {
     ///
     /// # Errors
     ///
-    /// No device has the index.
+    /// Returns an error if there is no device with this index.
     pub fn add_tun(&self, tun: u32) -> io::Result<()> {
         let name = name_of(tun)?;
         let frames = has_frames(&name)?;
@@ -1281,7 +1087,7 @@ impl FastPath {
             );
             (state.spreads, added)
         };
-        // The thread ends only with the last clone, which this is not.
+        // The thread only ends with the last clone.
         let _ = self.inner.uplinks.send((tun, added));
         if spreads && let Err(error) = rps::spread(&name, tun) {
             tracing::warn!("TUN {name} does not spread the downlink over the CPUs: {error}");
@@ -1289,12 +1095,14 @@ impl FastPath {
         Ok(())
     }
 
-    /// Take TUN interface `tun` off the fast path, with its tunnel's
-    /// short-cut. Call it before the TUN is closed, whose index another
-    /// interface may then get. A TUN whose `uplink` is not on yet goes at
-    /// once, and never gets it; one that has it waits for the attach of
-    /// another TUN that the thread of the attaches is in, and for its own
-    /// detach.
+    /// Takes a TUN off the fast path, and ends its shortcut.
+    ///
+    /// Call this before you close the TUN, because Linux can give its index to
+    /// another interface.
+    ///
+    /// It blocks for some milliseconds while Linux detaches the program. If the
+    /// fast path is attaching the program of another TUN, it waits for that
+    /// first.
     pub fn remove_tun(&self, tun: u32) {
         {
             let mut state = lock(&self.inner.state);
@@ -1337,65 +1145,48 @@ impl FastPath {
         }
     }
 
-    /// The most tunnels of a [`Shortcut`] that the programs carry: the 11
-    /// EPS bearers of a UE.
+    /// The largest number of tunnels in a [`Shortcut`]: the 11 bearers that a
+    /// 4G UE can have.
     pub const TUNNELS: usize = TUNNELS;
 
-    /// The most uplink filters of a [`Shortcut`] that the programs carry,
-    /// of direction uplink or both: twice the 16 that an SMF may assume for
-    /// a PDU session (TS 24.501 §6.4.1.2).
+    /// The largest number of uplink filters in a [`Shortcut`].
     pub const FILTERS: usize = FILTERS;
 
-    /// Carry in the kernel what [`Shortcut`] `shortcut` says through TUN
-    /// interface `tun`, which [`add_tun`](Self::add_tun) put on the fast
-    /// path: the downlink of each of its tunnels into the TUN, and each
-    /// uplink packet of the TUN as [`Shortcut::target`] classes it. A
-    /// packet discarded so is counted in
-    /// [`FastPathStats::uplink_discards`], and one that the programs do not
-    /// carry goes to the TUN's reader: one whose headers they do not read
-    /// far enough (more than four IPv6 extension headers, or headers past
-    /// the first 94 octets of the frame), one that does not fit N3, and
-    /// every packet of a TUN whose short-cut they cannot carry. Give the
-    /// endpoint whose TUN it is
-    /// the same short-cut ([`Endpoint::shortcut`](crate::Endpoint::shortcut)):
-    /// its reader then classes them with the same filters, and the
-    /// downlink that `decap` leaves to the endpoint goes into the TUN.
+    /// Sets the tunnels of a TUN, and carries their packets in the kernel.
     ///
-    /// It replaces at once all that the TUN carried: a packet goes as the
-    /// former short-cut says or as this one does, never by a mix of the
-    /// two. A TUN that had one of the tunnels goes back to userspace whole,
-    /// and the TUN's tunnels that `shortcut` leaves out go back to
-    /// userspace. It asks Linux for the route to each peer and writes a map
-    /// a TUN and an entry a tunnel, and waits for no program being
-    /// attached, nor for the lock of the network configuration (RTNL),
-    /// which an attach holds: only the first short-cut through an N3
-    /// interface takes it, to read the interface's MTU. That first
-    /// short-cut has `decap` attached to it on a thread of its own, and the
-    /// downlink through that interface goes through userspace until it is
-    /// there. If that attach fails, a warning says so, and the next
-    /// short-cut through the interface tries again.
+    /// It replaces the former shortcut of the TUN at once. A tunnel belongs to
+    /// one TUN: if another TUN had one of these tunnels, that TUN goes back to
+    /// userspace.
     ///
-    /// Call it again after an `install` that changes a tunnel's remote end,
-    /// at each change of the UE's QoS rules or TFTs, and
-    /// [`end_shortcut`](Self::end_shortcut) before the endpoint removes the
-    /// tunnels.
+    /// Give the endpoint the same shortcut with
+    /// [`Endpoint::shortcut`](crate::Endpoint::shortcut), for the packets that
+    /// stay in userspace.
+    ///
+    /// Set the shortcut again after an `install` that changes a tunnel, and
+    /// after a change of the QoS rules. Otherwise, the uplink still goes to the
+    /// former peer. Call [`end_shortcut`](Self::end_shortcut) before you remove
+    /// the tunnels.
+    ///
+    /// The first shortcut through a network interface attaches its program in
+    /// the background. If this fails, a warning is logged, and userspace carries
+    /// the downlink. The next shortcut through the interface tries again.
     ///
     /// # Errors
     ///
-    /// On an error the tunnels stay in userspace, and `tun` loses the
-    /// short-cut it had.
+    /// After an error, the TUN has no shortcut, and userspace carries its
+    /// packets.
     ///
     /// - [`InvalidInput`](io::ErrorKind::InvalidInput): `shortcut` has no
-    ///   tunnel, a target of no tunnel, or a QFI above 63.
-    /// - [`Unsupported`](io::ErrorKind::Unsupported): `local` or a peer is
-    ///   not on the GTP-U port or not IPv4, or `shortcut` has more than
-    ///   [`TUNNELS`](Self::TUNNELS) tunnels or more than
-    ///   [`FILTERS`](Self::FILTERS) uplink filters: userspace carries it.
-    /// - [`NotFound`](io::ErrorKind::NotFound): `tun` is not on the fast path.
-    /// - [`OutOfMemory`](io::ErrorKind::OutOfMemory): 65,536 TUNs are
-    ///   short-cut already.
-    /// - Another error: a route lookup or a map write failed, or the thread
-    ///   that attaches `decap` could not start.
+    ///   tunnels, an index out of range, or a QFI above 63.
+    /// - [`Unsupported`](io::ErrorKind::Unsupported): an address is not IPv4 or
+    ///   a port is not 2152, or there are more than [`TUNNELS`](Self::TUNNELS)
+    ///   tunnels or [`FILTERS`](Self::FILTERS) uplink filters.
+    /// - [`NotFound`](io::ErrorKind::NotFound): the TUN is not on the fast
+    ///   path.
+    /// - [`OutOfMemory`](io::ErrorKind::OutOfMemory): too many ended shortcuts
+    ///   wait for their deletion.
+    /// - Any other error of Linux, for example if there is no route to the
+    ///   peer, or if the fast path already has 65,536 TUNs or tunnels.
     pub fn shortcut(&self, tun: u32, shortcut: &Shortcut) -> io::Result<()> {
         let mut state = lock(&self.inner.state);
         let result = state.shortcut(tun, shortcut).and_then(|n3s| {
@@ -1403,8 +1194,8 @@ impl FastPath {
                 if !state.n3s.insert(n3) {
                     continue;
                 }
-                // `encap` redirects every packet to N3 by its index, and
-                // Linux looks N3 up twice more to route it.
+                // `encap` redirects every packet to this interface by its index,
+                // and Linux looks it up twice more for the route.
                 crate::netlink::keep_chain(n3);
                 if let Err(error) = self.attach_decap(n3) {
                     state.n3s.remove(&n3);
@@ -1419,12 +1210,11 @@ impl FastPath {
         result
     }
 
-    /// Attach `decap` to N3 interface `n3` on a thread of its own, which
-    /// takes the programs' lock alone. If the attach fails, the interface
-    /// is left to the next short-cut through it. An interface where Linux
-    /// merges the datagrams of a peer gets no `decap`, with one warning, and
-    /// is not tried again: the G-PDUs of a peer share their addresses and
-    /// ports, and `decap` leaves to userspace what Linux merged.
+    // Attaches `decap` on a thread of its own. After a failure, the next
+    // shortcut through the interface tries again. An interface with
+    // `rx-gro-list` gets a warning and no `decap`, and is not tried again:
+    // `decap` leaves merged datagrams to userspace, and all G-PDUs of a peer
+    // would be merged.
     fn attach_decap(&self, n3: u32) -> io::Result<()> {
         let inner = self.inner.clone();
         let attach_it = move || {
@@ -1471,12 +1261,12 @@ impl FastPath {
             .map(drop)
     }
 
-    /// Leave the tunnel of TUN interface `tun` to userspace again, until its
-    /// next short-cut: before the endpoint removes the tunnel, or when its UE
-    /// leaves for another endpoint. The TUN's reader then carries every
-    /// packet of the TUN, the endpoint's as the short-cut that
-    /// [`Endpoint::shortcut`](crate::Endpoint::shortcut) gave it, which
-    /// this leaves as it is.
+    /// Ends the shortcut of a TUN. Userspace carries its packets until the next
+    /// shortcut.
+    ///
+    /// Call this before you remove the tunnels, or before the UE moves to
+    /// another endpoint. The shortcut of
+    /// [`Endpoint::shortcut`](crate::Endpoint::shortcut) stays.
     pub fn end_shortcut(&self, tun: u32) {
         lock(&self.inner.state).end_shortcut(tun);
     }
@@ -1491,8 +1281,7 @@ impl fmt::Debug for FastPath {
 }
 
 impl State {
-    /// The routes of the tunnels of `shortcut` and its maps: the N3
-    /// interfaces of its tunnels.
+    // Returns the network interfaces of the tunnels.
     fn shortcut(&mut self, tun: u32, shortcut: &Shortcut) -> io::Result<Vec<u32>> {
         shortcut.check()?;
         let unsupported = |what: String| Err(io::Error::new(io::ErrorKind::Unsupported, what));
@@ -1517,8 +1306,8 @@ impl State {
                 shortcut.tunnels.len()
             ));
         }
-        // A filter of the downlink alone is never evaluated for the uplink.
-        // A TAP's has its Ethernet components beside, where one has any.
+        // Downlink filters never match an uplink packet. The Ethernet filters of a
+        // TAP go beside.
         let uplink =
             (shortcut.uplink.entries().iter()).filter(|(filter, _)| filter.direction().is_uplink());
         let mut entries = Vec::new();
@@ -1541,9 +1330,8 @@ impl State {
                 entries.len()
             ));
         }
-        // The MTUs are read with the short-cuts locked: a change of one
-        // that comes meanwhile is applied after, by `follow_mtus`. Linux is
-        // asked only for the first short-cut through an interface.
+        // Read the MTUs under the lock, so that `follow_mtus` applies a change
+        // after it. Only the first shortcut through an interface asks Linux.
         let shortcuts = self.shortcuts.clone();
         let mut shortcuts = lock(&shortcuts);
         let mut tunnels = Vec::with_capacity(shortcut.tunnels.len());
@@ -1589,10 +1377,9 @@ impl State {
         Ok(n3s)
     }
 
-    /// The peer of a tunnel and its N3 interface, the one Linux routes the
-    /// tunnel through. It need not hold `local`, and it is loopback for a
-    /// peer on this host, whatever their addresses: the interface holding
-    /// `local` would lose the uplink there, and never see the downlink.
+    // The peer, and the interface that Linux routes the tunnel through. This is
+    // not always the interface with `local`: for a peer on this host, it is
+    // loopback.
     fn n3(&mut self, local: Ipv4Addr, remote: RemoteTunnel) -> io::Result<(Ipv4Addr, u32)> {
         // The programs send to the GTP-U port of an IPv4 peer.
         let peer = match remote.address.ip().to_canonical() {
@@ -1613,7 +1400,6 @@ impl State {
     }
 }
 
-/// A target as the programs read it.
 fn target_of(target: shortcut::Target) -> Target {
     match target {
         shortcut::Target::Tunnel { index, qfi } => Target {
@@ -1627,24 +1413,19 @@ fn target_of(target: shortcut::Target) -> Target {
     }
 }
 
-/// What the thread that follows the links reads: the announcements of the
-/// links, and the answers to its requests.
+// What `follow_links` reads. A trait for the tests.
 trait Links {
-    /// The links of the next announcement.
+    // The links of the next announcement.
     fn next(&mut self) -> io::Result<Vec<Link>>;
-    /// Listen to the announcements on a new socket.
+    // Opens a new socket.
     fn listen_again(&mut self) -> io::Result<()>;
-    /// Link `index`.
     fn link(&mut self, index: u32) -> io::Result<Link>;
 }
 
-/// What it writes: the short-cuts through each N3 interface, and the
-/// address for which `steer` decapsulates on each.
+// What `follow_links` writes. A trait for the tests.
 trait N3Links {
-    /// The N3 interfaces of the short-cuts and of `steer`.
+    // The network interfaces of the shortcuts and of `steer`.
     fn n3s(&self) -> BTreeSet<u32>;
-    /// Give the short-cuts through each interface of `changed` its MTU,
-    /// and `steer` its Ethernet address.
     fn apply(&self, changed: Vec<Link>);
 }
 
@@ -1692,18 +1473,13 @@ impl N3Links for Mutex<Shortcuts> {
     }
 }
 
-/// Keep the MTU of each short-cut's N3 interface as Linux announces it,
-/// until `stop`: `encap` leaves a G-PDU too long for it to userspace,
-/// whose socket fragments it. A program reads no MTU of its own but
-/// through a helper that is for GPL programs alone, `bpf_check_mtu`. Keep
-/// the Ethernet address of each N3 interface of `steer` too, for which it
-/// decapsulates: a G-PDU to the former address after a change is another
-/// host's.
-///
-/// When announcements were lost it asks for every link again. An error that
-/// the socket does not recover from gives it another, after which it asks
-/// again too; a second such error within a second ends it, with that
-/// error.
+// Follows the MTU and the Ethernet address of each network interface, until
+// `stop`. `encap` needs the MTU, because the helper that reads it
+// (`bpf_check_mtu`) is for GPL programs only. `steer` needs the address,
+// because a G-PDU to another address is for another host.
+//
+// After lost announcements it asks for all links. After another error it opens
+// a new socket. A second error within a second ends it.
 fn follow_links(
     uplinks: &impl N3Links,
     stop: &AtomicBool,
@@ -1733,7 +1509,7 @@ fn follow_links(
     Ok(())
 }
 
-/// Each N3 interface of the short-cuts and of `steer`, asked again.
+// Asks again for each network interface.
 fn ask(uplinks: &impl N3Links, links: &mut impl Links) -> Vec<Link> {
     uplinks
         .n3s()
@@ -1742,7 +1518,6 @@ fn ask(uplinks: &impl N3Links, links: &mut impl Links) -> Vec<Link> {
         .collect()
 }
 
-/// What a fast path that Linux refuses lacks.
 const RIGHTS: &str = " (the fast path needs CAP_BPF, CAP_PERFMON and CAP_NET_ADMIN)";
 
 fn context(error: io::Error, what: &str) -> io::Error {
@@ -1753,10 +1528,9 @@ fn context(error: io::Error, what: &str) -> io::Error {
     io::Error::new(error.kind(), format!("cannot {what}: {error}{rights}"))
 }
 
-/// An aya error with its causes, the kernel's among them, each once: the
-/// text of an error of aya often has that of its cause already. One that
-/// Linux refused for want of a right is `PermissionDenied`, and says which
-/// rights the fast path needs.
+// Turns an aya error into an I/O error that names each cause once. aya often
+// repeats a cause in its own text. A missing privilege gives `PermissionDenied`
+// with the privileges that are needed.
 fn other(what: &str, error: impl std::error::Error) -> io::Error {
     let mut message = format!("cannot {what}: {error}");
     let mut kind = io::ErrorKind::Other;
@@ -1787,7 +1561,6 @@ fn program<'a>(ebpf: &'a mut Ebpf, name: &str) -> io::Result<&'a mut SchedClassi
         .map_err(io::Error::other)
 }
 
-/// XDP program `name`.
 fn xdp<'a>(ebpf: &'a mut Ebpf, name: &str) -> io::Result<&'a mut Xdp> {
     ebpf.program_mut(name)
         .ok_or_else(|| io::Error::other(format!("no eBPF program {name}")))?
@@ -1795,20 +1568,18 @@ fn xdp<'a>(ebpf: &'a mut Ebpf, name: &str) -> io::Result<&'a mut Xdp> {
         .map_err(io::Error::other)
 }
 
-/// Whether the downlink of an N3 interface whose driver is `driver` is
-/// steered, with `options`: a veth, whose XDP in driver mode would lose the
-/// partial checksums of the packets of this host, a bond, which runs XDP on
-/// its slaves, under their indexes, for which `steer` has no address, and
-/// an interface without a driver, as loopback, are not. Another driver
-/// that runs no XDP refuses the attach.
+// Whether to steer the downlink of an interface with this driver. Not on a
+// veth, where XDP loses the partial checksums of this host's packets. Not on a
+// bond, which runs XDP on its slaves, whose addresses `steer` does not have.
+// Not without a driver, as loopback. Other drivers without XDP refuse the
+// attach.
 fn steers(options: &Options, driver: Option<&str>) -> bool {
     options.steer_downlink && driver.is_some_and(|driver| driver != "veth" && driver != "bonding")
 }
 
-/// Steer the downlink of N3 interface `name` with `steer`, in driver mode,
-/// over the CPUs of this thread but those of the interface's receive
-/// interrupts, which run `steer` itself. `ours`: whether `/sys` shows this
-/// network namespace, where those interrupts are read.
+// Spreads the downlink over the CPUs of this thread, except those that take the
+// interface's receive interrupts and run `steer`. `ours` says whether `/sys`
+// shows this network namespace.
 fn steer_downlink(inner: &Arc<Inner>, name: &str, ours: bool) -> io::Result<()> {
     if !steers(&inner.options, driver_of(name).as_deref()) {
         return Ok(());
@@ -1842,8 +1613,7 @@ fn steer_downlink(inner: &Arc<Inner>, name: &str, ours: bool) -> io::Result<()> 
         .attach(name, XdpMode::Driver)
         .map_err(|error| other(&format!("attach steer to {name}"), error))?;
     drop(ebpf);
-    // Until then `steer` finds no address of its interface, and passes
-    // every frame.
+    // Until then, `steer` passes every frame.
     let shortcuts = lock(&inner.state).shortcuts.clone();
     lock(&shortcuts).decapsulate_for(name)?;
     tracing::info!(
@@ -1859,55 +1629,38 @@ fn steer_downlink(inner: &Arc<Inner>, name: &str, ours: bool) -> io::Result<()> 
     Ok(())
 }
 
-/// The seconds in a row in which the CPU that runs `decap` cannot keep up
-/// with what N3 receives before `steer` steers: it runs out of its time or
-/// budget for the card (`time_squeeze` of `/proc/net/softnet_stat`), which
-/// it does in bursts near its limit, or spends [`BUSY`] of the second in
-/// interrupts and softirqs, as it does under a load far past its limit,
-/// where it squeezes no more.
+// Seconds of overload in a row before `steer` starts. The CPU that runs `decap`
+// is overloaded if it ran out of its time or budget for the card
+// (`time_squeeze` in `/proc/net/softnet_stat`), as near its limit, or if it
+// spent `BUSY` of the second in interrupts and softirqs, as far past it.
 const BURST_SECONDS: u32 = 2;
-/// The share of a second in interrupts and softirqs at which the CPU that
-/// runs `decap` cannot keep up.
 const BUSY: f64 = 0.8;
-/// The share of the rate at which `steer` began to steer under which the
-/// downlink must stay for [`QUIET_SECONDS`] for it to stop.
+// `steer` stops when the rate stays under this share of its rate at the start.
 const QUIET_SHARE: f64 = 0.85;
-/// The seconds in a row that the downlink is under [`QUIET_SHARE`] of the
-/// rate at which `steer` began to steer before it stops. Each turn moves the
-/// packets of a flow to another CPU, which may reorder a few of them, so
-/// the turns stay rare.
+// Seconds in a row for this. Each start or stop can reorder a few packets, so
+// they must stay rare.
 const QUIET_SECONDS: u32 = 5;
 
-/// When `steer` steers, from one reading of the load of `decap` a second:
-/// from the second second in a row in which the CPU that ran the most of
-/// it could not keep up ([`BURST_SECONDS`]), until the fifth second in a row
-/// in which the downlink is under [`QUIET_SHARE`] of the rate at that start:
-/// the highest that one CPU carried before it, which a load far past its
-/// limit can lower at the start itself. The receive CPU
-/// cannot keep up in bursts before it is busy: on a virtio N3, the queue
-/// overflows at a rate at which that CPU is a few percent busy. The rate
-/// does not change when the downlink is steered, where the squeezes do:
-/// `decap` then runs on other CPUs.
+// Decides when `steer` runs, with one reading per second. The rate at the start
+// is the highest that one CPU carried before, because an overloaded CPU can
+// carry less. A CPU can lose packets before it is busy: the queue of a virtio
+// card overflows while the CPU is a few percent busy. While `steer` runs, only
+// the rate counts, because `decap` runs on other CPUs.
 #[derive(Debug, Default)]
 struct Switch {
     on: bool,
-    /// The seconds in a row toward a turn.
+    // Seconds in a row toward the next change.
     seconds: u32,
-    /// The highest rate of the downlink while `steer` passed, since it
-    /// last stopped: what one CPU carried.
+    // The highest rate without `steer` since it last stopped.
     peak: f64,
-    /// The downlink's rate when `steer` began to steer: the peak, or the
-    /// rate of that second, whichever is higher.
+    // The peak at the start, or the rate of that second if it is higher.
     rate_on: f64,
-    /// The turns, on and off.
     turns: u64,
 }
 
 impl Switch {
-    /// One second: `squeezed`, whether the CPU that ran the most of `decap`
-    /// ran out of its time or budget for the network card, and `rate`, the
-    /// packets that `decap` carried a second on every CPU. Whether `steer`
-    /// steers from now on.
+    // Takes one reading, and returns whether `steer` runs from now on. `rate`
+    // is in packets per second.
     fn second(&mut self, squeezed: bool, rate: f64) -> bool {
         let toward = if self.on {
             rate < self.rate_on * QUIET_SHARE
@@ -1932,14 +1685,12 @@ impl Switch {
     }
 }
 
-/// What `decap` carried on each CPU, and the times that each CPU ran out of
-/// its time or budget for the network card (`time_squeeze`), at `at`.
+// Packets of `decap` and `time_squeeze` per CPU, at a time.
 struct Load {
     at: Instant,
     packets: Vec<u64>,
     squeezes: HashMap<usize, u64>,
-    /// The clock ticks (`USER_HZ`) that each CPU spent in interrupts and
-    /// softirqs.
+    // Clock ticks (`USER_HZ`) in interrupts and softirqs.
     softirq: HashMap<usize, u64>,
 }
 
@@ -1957,9 +1708,8 @@ impl Load {
         }
     }
 
-    /// Since `before`: whether the CPU that ran the most of `decap` ran out
-    /// of its time or budget for the network card, and the packets that
-    /// `decap` carried a second.
+    // Whether the CPU with the most `decap` work was overloaded, and the rate
+    // in packets per second.
     fn since(&self, before: &Self) -> (bool, f64) {
         let seconds = (self.at - before.at).as_secs_f64().max(0.001);
         let carried: Vec<u64> = (self.packets.iter().enumerate())
@@ -1984,8 +1734,7 @@ impl Load {
     }
 }
 
-/// The clock ticks that each CPU spent in interrupts and softirqs, from
-/// `/proc/stat`.
+// From `/proc/stat`.
 fn softirq(stat: &str) -> HashMap<usize, u64> {
     (stat.lines())
         .filter_map(|line| {
@@ -1998,9 +1747,8 @@ fn softirq(stat: &str) -> HashMap<usize, u64> {
         .collect()
 }
 
-/// The `time_squeeze` of each CPU, the third counter of its line of
-/// `/proc/net/softnet_stat` (in hexadecimal), whose thirteenth counter is
-/// the CPU.
+// The third counter of each line of `/proc/net/softnet_stat`, in hexadecimal.
+// The thirteenth is the CPU.
 fn squeezes(stat: &str) -> HashMap<usize, u64> {
     (stat.lines().enumerate())
         .filter_map(|(line, counters)| {
@@ -2013,8 +1761,7 @@ fn squeezes(stat: &str) -> HashMap<usize, u64> {
         .collect()
 }
 
-/// Turn `steer` on and off once a second ([`Switch`]), and count the
-/// seconds that it steers, until the fast path goes.
+// Runs once a second until the fast path is dropped.
 fn switch(inner: &Weak<Inner>) {
     let mut switch = Switch::default();
     let Some(mut before) = inner.upgrade().map(|inner| Load::read(&inner)) else {
@@ -2051,7 +1798,6 @@ fn switch(inner: &Weak<Inner>) {
     }
 }
 
-/// Have `steer` steer, or pass every frame.
 fn set_steering(inner: &Inner, on: bool) -> io::Result<()> {
     let mut ebpf = lock(&inner.programs);
     let map = (ebpf.map_mut("STEERING")).ok_or_else(|| io::Error::other("no eBPF map STEERING"))?;
@@ -2059,16 +1805,14 @@ fn set_steering(inner: &Inner, on: bool) -> io::Result<()> {
     flag.set(0, u32::from(on), 0).map_err(io::Error::other)
 }
 
-/// The packets that each CPU of `steer` queues before Linux makes their
-/// sk_buff there.
+// Packets that a CPU of `steer` can queue before Linux makes their sk_buff.
 const CPU_QUEUE: u32 = 2048;
 
-/// The driver of interface `name`, as `ethtool -i` names it: none for an
-/// interface that names none, as loopback.
+// As `ethtool -i` names it. `None` for loopback.
 fn driver_of(name: &str) -> Option<String> {
-    // The command, then the driver's name of 32 octets, its version, its
-    // firmware's, the bus, the expansion ROM's (32 octets each), 12 reserved
-    // octets and five counts.
+    // `struct ethtool_drvinfo`: the command, then the driver, version,
+    // firmware, bus and expansion ROM (32 octets each), 12 reserved octets and
+    // five counts.
     let mut info = [0u32; 49];
     info[0] = ETHTOOL_GDRVINFO;
     ethtool(name, &mut info, "read the device's driver").ok()?;
@@ -2080,16 +1824,13 @@ fn driver_of(name: &str) -> Option<String> {
     (!driver.is_empty()).then(|| String::from_utf8_lossy(driver).into_owned())
 }
 
-/// The CPUs that `steer` spreads the downlink over: few, so that each
-/// takes many packets a wake-up (a CPU of a cpumap wakes for each batch).
-/// Two carry much more than one, at about the CPU per packet that one costs
-/// near its limit; four carry little more than two, at more CPU.
+// Two CPUs carry much more than one, at about the same CPU time per packet as
+// one near its limit. Four carry little more than two. With few CPUs, each gets
+// more packets per wake-up.
 const STEER_CPUS: usize = 2;
 
-/// The [`STEER_CPUS`] CPUs that this thread may run on after the first that
-/// takes the receive interrupts of interface `name`, but those that take
-/// them, when others remain; from the first CPU where `/sys` is not of this
-/// network namespace (`ours`).
+// CPUs of this thread, without those that take the receive interrupts if others
+// remain.
 fn targets(name: &str, ours: bool) -> Vec<u32> {
     // SAFETY: the set is plain data, which sched_getaffinity fills.
     let set = unsafe {
@@ -2115,8 +1856,7 @@ fn targets(name: &str, ours: bool) -> Vec<u32> {
     if rest.is_empty() {
         rest = allowed;
     }
-    // Those after the interrupts' first CPU, which are often of its core
-    // and its node.
+    // The next CPUs often share the core and the node.
     let first = interrupts.first().copied().unwrap_or(0);
     let after = rest.iter().position(|&cpu| cpu > first).unwrap_or(0);
     rest.rotate_left(after);
@@ -2125,8 +1865,7 @@ fn targets(name: &str, ours: bool) -> Vec<u32> {
     rest
 }
 
-/// The CPUs of the receive interrupts of interface `name`: those of the
-/// input queues of a virtio device, the MSI interrupts of another.
+// From the input queues of a virtio device, or the MSI interrupts of another.
 fn irq_cpus(name: &str) -> BTreeSet<u32> {
     let Ok(device) = std::fs::read_link(format!("/sys/class/net/{name}/device")) else {
         return BTreeSet::new();
@@ -2162,19 +1901,17 @@ fn irq_cpus(name: &str) -> BTreeSet<u32> {
     cpus
 }
 
-/// The thread of the TUNs' attaches: attach the `uplink` program of each
-/// TUN that `to_attach` names and that waits for it, in their order, until
-/// the fast path goes. Linux waits for a grace period of RCU in each attach
-/// while it holds RTNL, which serializes them whatever the threads.
+// The attaching thread: attaches `uplink` to each waiting TUN in order, until
+// the fast path is dropped. One thread is enough: each attach holds RTNL for a
+// grace period.
 fn attach_uplinks(inner: &Weak<Inner>, to_attach: &std::sync::mpsc::Receiver<(u32, u64)>) {
     while let Ok((tun, added)) = to_attach.recv() {
         let Some(inner) = inner.upgrade() else {
             return;
         };
         let mut programs = lock(&inner.programs);
-        // Whether the TUN of that `add_tun` is on the fast path and waits:
-        // `remove_tun` may take it off meanwhile, and `add_tun` put on
-        // another TUN of the same index.
+        // `remove_tun` can remove the TUN meanwhile, and `add_tun` can add another
+        // one with the same index.
         let waits = |state: &State| {
             (state.tuns.get(&tun))
                 .filter(|tun| tun.added == added && matches!(tun.uplink, UplinkProgram::Waiting))
@@ -2219,8 +1956,7 @@ fn attach_uplinks(inner: &Weak<Inner>, to_attach: &std::sync::mpsc::Receiver<(u3
     }
 }
 
-/// Attach program `name` to `interface` through TCX: the link goes with the
-/// process, whatever ends it.
+// Attaches with TCX. The link ends with the process.
 fn attach(
     ebpf: &mut Ebpf,
     name: &str,
@@ -2238,18 +1974,15 @@ fn attach(
         .map_err(|error| other(&format!("attach {name} to {interface}"), error))
 }
 
-/// Whether `name` is that of a stage's far end, which has the `encap`
-/// program.
+// The far end has the `encap` program.
 fn is_far_end(name: &str) -> bool {
     name.strip_prefix(STAGE)
         .and_then(|name| name.strip_suffix('b'))
         .is_some_and(|id| id.len() == 8 && id.bytes().all(|digit| digit.is_ascii_hexdigit()))
 }
 
-/// Delete the stages of processes that ended without dropping their fast
-/// path: those that are up, whose far end has the stage's alias and has
-/// lost its program, which went with its process. An interface that is
-/// named as a stage is and has not the alias is not one.
+// Deletes the stages of dead processes: they are up, and their far end has the
+// alias but no program.
 fn remove_stale_stages(netlink: &mut Netlink) {
     // SAFETY: the array ends with a zero index and is freed below.
     let list = unsafe { libc::if_nameindex() };
@@ -2296,14 +2029,13 @@ const ETHTOOL_GSSET_INFO: u32 = 0x37;
 const ETHTOOL_GFEATURES: u32 = 0x3a;
 const ETHTOOL_GCHANNELS: u32 = 0x3c;
 const ETHTOOL_SCHANNELS: u32 = 0x3d;
-/// The string set of the features, as `ethtool -k` names them.
+// The string set with the feature names of `ethtool -k`.
 const ETH_SS_FEATURES: u32 = 4;
-/// The feature by which Linux merges the UDP datagrams of a flow that it
-/// receives, whatever the socket asks (`NETIF_F_GRO_FRAGLIST`).
+// Linux merges the UDP datagrams of a flow, whatever the socket asks
+// (`NETIF_F_GRO_FRAGLIST`).
 const MERGES_DATAGRAMS: &str = "rx-gro-list";
 
-/// Run on device `name` the ethtool command whose structure is `data`,
-/// which starts with the command; `what` names it in an error.
+// `data` starts with the command. `what` names it in an error.
 fn ethtool(name: &str, data: &mut [u32], what: &str) -> io::Result<()> {
     const SIOCETHTOOL: libc::Ioctl = 0x8946;
     // SAFETY: ifreq is plain data, for which all zeros is valid.
@@ -2313,11 +2045,11 @@ fn ethtool(name: &str, data: &mut [u32], what: &str) -> io::Result<()> {
     unsafe { interface_ioctl(name, SIOCETHTOOL, &mut request) }.map_err(|e| context(e, what))
 }
 
-/// Run `ioctl` `code` on device `name` with `request`, whose name it sets.
-///
-/// # Safety
-///
-/// What `request` points to must be what `code` reads and writes.
+// Sets the name in `request`, and runs the ioctl `code`.
+//
+// # Safety
+//
+// `request` must point to what `code` reads and writes.
 unsafe fn interface_ioctl(
     name: &str,
     code: libc::Ioctl,
@@ -2341,8 +2073,7 @@ unsafe fn interface_ioctl(
     Ok(())
 }
 
-/// Whether device `name` is a TAP, or another device of Ethernet frames,
-/// in place of a TUN, whose packets are IP packets.
+// Whether this is a TAP, or another Ethernet device.
 fn has_frames(name: &str) -> io::Result<bool> {
     // SAFETY: ifreq is plain data, for which all zeros is valid.
     let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
@@ -2353,7 +2084,6 @@ fn has_frames(name: &str) -> io::Result<bool> {
     Ok(family == libc::ARPHRD_ETHER)
 }
 
-/// The index and the Ethernet address of device `name`.
 fn address_of(name: &str) -> io::Result<(u32, [u8; 6])> {
     let read = |code| {
         // SAFETY: ifreq is plain data, for which all zeros is valid.
@@ -2374,16 +2104,15 @@ fn address_of(name: &str) -> io::Result<(u32, [u8; 6])> {
     Ok((index, address))
 }
 
-/// Whether device `name` has feature `feature` on, by the name that
-/// `ethtool -k` gives it. A feature that Linux does not name is off.
+// By its name in `ethtool -k`. An unknown feature is off.
 fn feature_on(name: &str, feature: &str) -> io::Result<bool> {
     const NAME: usize = 32;
-    // The command, a reserved word, the mask of the sets (64 bits), then
-    // the number of names of each set in it.
+    // The command, a reserved word, the mask of the sets (64 bits), then the
+    // number of names in each set.
     let mut info = [ETHTOOL_GSSET_INFO, 0, 1 << ETH_SS_FEATURES, 0, 0];
     ethtool(name, &mut info, "count the device's features")?;
     let count = info[4] as usize;
-    // The command, the set and the number of names, then the names.
+    // The command, the set, the number of names, then the names.
     let mut names = vec![0u32; 3 + count * NAME / 4];
     names[..3].copy_from_slice(&[ETHTOOL_GSTRINGS, ETH_SS_FEATURES, count as u32]);
     ethtool(name, &mut names, "name the device's features")?;
@@ -2397,8 +2126,8 @@ fn feature_on(name: &str, feature: &str) -> io::Result<bool> {
     else {
         return Ok(false);
     };
-    // The command and the number of blocks, then for each block of 32
-    // features the words available, requested, active and never changed.
+    // The command, the number of blocks, then for each 32 features: available,
+    // requested, active and never changed.
     let blocks = count.div_ceil(32);
     let mut features = vec![0u32; 2 + 4 * blocks];
     features[..2].copy_from_slice(&[ETHTOOL_GFEATURES, blocks as u32]);
@@ -2406,9 +2135,8 @@ fn feature_on(name: &str, feature: &str) -> io::Result<bool> {
     Ok(features[2 + 4 * (index / 32) + 2] & 1 << (index % 32) != 0)
 }
 
-/// Have the near end of the stage `near` and `far` merge what the far end
-/// sends it (GRO), on as many queues as there are CPUs, each with its NAPI.
-/// veth merges only what a device without TSO sends it.
+// Merges what the far end sends to the near end (GRO), with a NAPI per CPU.
+// veth only merges packets from a device without TSO.
 fn merge_at(near: &str, far: &str) -> io::Result<()> {
     ethtool(near, &mut [ETHTOOL_SGRO, 1], "turn GRO on at the stage")?;
     ethtool(far, &mut [ETHTOOL_STSO, 0], "turn TSO off at the stage")?;
@@ -2439,8 +2167,6 @@ mod tests {
     /// What [`RIGHTS`] names.
     const RIGHTS_OF_THE_FAST_PATH: [u32; 3] = [CAP_BPF, CAP_PERFMON, CAP_NET_ADMIN];
 
-    /// The links give the MTU of a link, as the thread that follows them asks
-    /// for it once announcements were lost.
     #[test]
     fn the_links_give_the_mtu_of_a_link() {
         crate::bounded(|| {
@@ -2457,7 +2183,6 @@ mod tests {
         });
     }
 
-    /// Move this thread to a network namespace of its own.
     fn isolate() {
         // SAFETY: unshare only changes this thread's namespace.
         assert_eq!(
@@ -2468,8 +2193,7 @@ mod tests {
         );
     }
 
-    /// Listening again takes a new socket: the announcements that the old
-    /// one held go with it.
+    // The announcements of the old socket are gone.
     #[test]
     #[ignore = "needs CAP_NET_ADMIN"]
     fn listening_again_leaves_what_the_old_socket_held() {
@@ -2488,9 +2212,6 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
     }
 
-    /// A fast path says what ended the thread that follows the MTUs, gives
-    /// that thread the N3 interfaces of its short-cuts, and stops it once
-    /// it is dropped.
     #[test]
     #[ignore = "needs root"]
     fn a_fast_path_gives_its_thread_what_it_follows_and_stops_it() {
@@ -2538,10 +2259,9 @@ mod tests {
         });
     }
 
-    /// Where every attach passes, by the name of its interface: a test
-    /// holds the attaches to an interface, or fails the next one. The tests
-    /// run in parallel, each in a namespace of its own, so each names
-    /// interfaces that no other test holds or fails.
+    // Every attach passes here with the name of its interface, so a test can
+    // hold it or make it fail. The tests run in parallel, and each uses
+    // interfaces that no other test holds.
     pub(super) static ATTACHES: Gate = Gate {
         state: Mutex::new(GateState {
             closed: BTreeSet::new(),
@@ -2556,8 +2276,8 @@ mod tests {
         changed: std::sync::Condvar,
     }
 
-    /// The interfaces whose attaches wait, those whose next attach fails,
-    /// and the interfaces of the attaches that wait.
+    // The held interfaces, those whose next attach fails, and those whose
+    // attach waits.
     struct GateState {
         closed: BTreeSet<String>,
         failing: BTreeSet<String>,
@@ -2565,8 +2285,6 @@ mod tests {
     }
 
     impl Gate {
-        /// Fail if the next attach to `interface` is to fail, and wait while
-        /// its attaches are held.
         pub(super) fn pass(&self, interface: &str) -> io::Result<()> {
             let mut state = lock(&self.state);
             if state.failing.remove(interface) {
@@ -2600,7 +2318,6 @@ mod tests {
             lock(&self.state).failing.insert(interface.to_owned());
         }
 
-        /// Wait until an attach to `interface` waits at the gate.
         fn held(&self, interface: &str) {
             let mut state = lock(&self.state);
             while !state.waiting.iter().any(|waiting| waiting == interface) {
@@ -2609,7 +2326,7 @@ mod tests {
         }
     }
 
-    /// Wait up to two seconds for `done`.
+    // Waits for `done`, for at most two seconds.
     fn until(what: &str, done: impl Fn() -> bool) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while !done() {
@@ -2625,10 +2342,6 @@ mod tests {
             .len()
     }
 
-    /// A short-cut and the end of a short-cut wait for no attach: not for
-    /// the `uplink` program of a TUN that another thread puts on the fast
-    /// path meanwhile, nor, for the first short-cut through an N3 interface,
-    /// for the `decap` program of that interface, which it gets all the same.
     #[test]
     #[ignore = "needs root"]
     fn a_short_cut_waits_for_no_attach() {
@@ -2657,8 +2370,7 @@ mod tests {
                 crate::tun::TunPort::create(crate::tun::TunConfig::new(name, routing)).unwrap()
             };
             let decap = decap_on;
-            // A short-cut of `tun` from `local` to `peer`, and its end, on
-            // another thread: what they return.
+            // Sets and ends a shortcut on another thread, and returns the results.
             let shortcut = |fast_path: &FastPath, tun: u32, local: &str, peer: &str| {
                 let (fast_path, (done, finished)) = (fast_path.clone(), std::sync::mpsc::channel());
                 let local = local.parse().unwrap();
@@ -2709,11 +2421,7 @@ mod tests {
         });
     }
 
-    /// `add_tun` returns before the TUN's `uplink` is on, and until it is,
-    /// the TUN's reader takes what the TUN sends, short-cut or not: then the
-    /// program carries it. A TUN that `remove_tun` takes off while it waits
-    /// goes at once, while another TUN's attach is under way, and never gets
-    /// its program.
+    // Also for a TUN that is removed while it waits: it never gets its program.
     #[test]
     #[ignore = "needs root"]
     fn a_tun_waits_in_userspace_for_its_uplink() {
@@ -2796,10 +2504,6 @@ mod tests {
         });
     }
 
-    /// Until `decap` is on its N3 interface, the downlink of a short-cut
-    /// tunnel comes through the endpoint's socket, and then through the
-    /// kernel. An interface whose attach failed gets `decap` with the next
-    /// short-cut through it.
     #[test]
     #[ignore = "needs root"]
     fn the_downlink_waits_in_userspace_for_its_program_which_a_failed_attach_does_not_lose() {
@@ -2902,8 +2606,7 @@ mod tests {
         });
     }
 
-    /// Links whose announcements are scripted: once they have none left,
-    /// the thread is told to stop.
+    // Scripted announcements. The thread stops after the last one.
     struct Scripted {
         next: std::collections::VecDeque<io::Result<Vec<Link>>>,
         listen_again: std::collections::VecDeque<io::Result<()>>,
@@ -2931,7 +2634,6 @@ mod tests {
         }
     }
 
-    /// A link without an Ethernet address.
     fn link(index: u32, mtu: u32) -> Link {
         Link {
             index,
@@ -2940,8 +2642,7 @@ mod tests {
         }
     }
 
-    /// The short-cuts through N3 interfaces 3 and 7, and the MTUs that were
-    /// applied.
+    // The changes applied to interfaces 3 and 7.
     struct Applied(Mutex<Vec<(u32, u32)>>);
 
     impl N3Links for Applied {
@@ -2968,8 +2669,6 @@ mod tests {
         Err(io::Error::from_raw_os_error(code))
     }
 
-    /// Lost announcements, and a socket that fails once: the thread asks for
-    /// every MTU again, and goes on.
     #[test]
     fn the_thread_that_follows_the_mtus_recovers_what_it_can() {
         let applied = Applied(Mutex::new(Vec::new()));
@@ -2998,8 +2697,6 @@ mod tests {
         );
     }
 
-    /// A socket that fails again at once, or that cannot be had again, ends
-    /// the thread with its error.
     #[test]
     fn the_thread_that_follows_the_mtus_ends_with_an_error_it_cannot_recover_from() {
         let applied = Applied(Mutex::new(Vec::new()));
@@ -3047,8 +2744,6 @@ mod tests {
         }
     }
 
-    /// What a load without the rights says, as aya's errors have it: a
-    /// cause whose text is in that of its error is not said again.
     #[test]
     fn an_error_says_each_of_its_causes_once() {
         #[derive(Debug)]
@@ -3076,7 +2771,6 @@ mod tests {
         );
     }
 
-    /// Linux refuses a load without the rights: the error says which.
     #[test]
     fn an_error_for_want_of_a_right_says_which_rights() {
         #[derive(Debug)]
@@ -3113,8 +2807,6 @@ mod tests {
         );
     }
 
-    /// A tunnel through N3 interface `n3` of MTU `mtu`, of local TEID
-    /// `teid`.
     fn carried(teid: u32, n3: u32, mtu: u16) -> Carried {
         Carried {
             local_teid: teid.to_be_bytes(),
@@ -3126,7 +2818,6 @@ mod tests {
         }
     }
 
-    /// The state of a TUN with `tunnels`, whose uplink goes into the first.
     fn resolved(tunnels: Vec<Carried>) -> Resolved {
         Resolved {
             number: 0,
@@ -3143,25 +2834,23 @@ mod tests {
         }
     }
 
-    /// State `number` of map `STATES`.
     fn state_of(shortcuts: &Mutex<Shortcuts>, number: u32) -> Option<TunState> {
         lock(shortcuts).states.get(&number, 0).ok()
     }
 
-    /// The packets that interface `name` dropped when it was to send them.
+    // The number of packets that interface `name` dropped instead of sending.
     fn dropped(name: &str) -> u64 {
         let devices = std::fs::read_to_string("/proc/thread-self/net/dev").unwrap();
         let counters = (devices.lines())
             .find_map(|line| line.trim().strip_prefix(name)?.strip_prefix(':'))
             .unwrap();
-        // Eight counters of what it received, then those of what it sent.
+        // The eight receive counters come first.
         let counter = counters.split_whitespace().nth(8 + 3).unwrap();
         counter.parse().unwrap()
     }
 
-    /// Both ends of a stage that is up send: Linux drops what they send
-    /// until a work of its own saw their carrier, which waits while other
-    /// devices are made.
+    // Linux drops the packets of a new veth pair until it has seen the carrier.
+    // This takes longer while other devices are created.
     #[test]
     #[ignore = "needs root"]
     fn a_stage_that_is_up_sends() {
@@ -3192,9 +2881,6 @@ mod tests {
         });
     }
 
-    /// An announced link that is no N3 of a short-cut, or whose MTU did not
-    /// change, has nothing written; a TUN with a tunnel through it has the
-    /// MTU in each such tunnel.
     #[test]
     fn a_change_of_mtu_is_for_the_short_cuts_through_its_link() {
         let tuns = HashMap::from([
@@ -3275,9 +2961,6 @@ mod tests {
         });
     }
 
-    /// The downlink of an N3 interface is steered where its driver runs XDP
-    /// in driver mode, never on a veth, a bond or an interface without a
-    /// driver (loopback), and never with the option off.
     #[test]
     fn the_downlink_is_steered_by_the_driver_of_n3_unless_the_option_is_off() {
         let on = Options::default();
@@ -3294,9 +2977,8 @@ mod tests {
         assert!(!steers(&on, None));
     }
 
-    /// Run XDP program `fd` once on `frame` (BPF_PROG_TEST_RUN), received
-    /// on loopback: its verdict, and the frame as it left it, from its
-    /// metadata on.
+    // Runs an XDP program once on loopback (BPF_PROG_TEST_RUN), and returns its
+    // verdict and the frame with its metadata.
     fn test_run(fd: i32, frame: &[u8]) -> (u32, Vec<u8>) {
         let mut out = vec![0; 4096];
         // The fields of `test` in union bpf_attr, up to `batch_size`.
@@ -3317,8 +2999,7 @@ mod tests {
             flags: u32,
             cpu: u32,
             batch_size: u32,
-            /// The kernel refuses an attribute whose octets past the fields
-            /// that it knows are not zero: the padding is written.
+            // The kernel refuses nonzero octets after the fields that it knows.
             padding: u32,
         }
         const BPF_PROG_TEST_RUN: libc::c_long = 10;
@@ -3355,7 +3036,6 @@ mod tests {
         (attr.retval, out)
     }
 
-    /// Write the checksum of IPv4 header `header`, of 20 octets.
     fn set_checksum(header: &mut [u8]) {
         header[10..12].fill(0);
         let sum = header.chunks(2).fold(0u32, |sum, word| {
@@ -3366,9 +3046,8 @@ mod tests {
         header[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
     }
 
-    /// A G-PDU from 192.0.2.2 to 192.0.2.1 for TEID `teid`, around an IPv4
-    /// UDP packet from 198.51.100.7:`port` to the UE; `fragment` sets the
-    /// outer header's More Fragments flag.
+    // An IPv4 UDP packet in a G-PDU. `fragment` sets More Fragments in the
+    // outer header.
     fn g_pdu(teid: u32, port: u16, fragment: bool) -> Vec<u8> {
         let mut inner = vec![
             0x45, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0, 0, 198, 51, 100, 7, 10, 45, 0, 2,
@@ -3395,15 +3074,10 @@ mod tests {
         frame
     }
 
-    /// `steer` decapsulates a G-PDU of a short-cut tunnel to the address of
-    /// its N3 interface: the inner packet goes on behind an Ethernet header
-    /// that names its TUN, after metadata that `decap` reads, and, while the
-    /// steering is on, to a CPU of `TARGETS`. Under Congestion Experienced,
-    /// an ECN-capable inner packet takes the mark, and under ECT(1) an
-    /// ECT(0) packet becomes ECT(1) (RFC 6040 §4.2). Any other frame passes as
-    /// it came: a G-PDU of another TEID, in a fragment, of a VLAN, to
-    /// another port or to another host's address, or around a packet of an IP
-    /// version that the session does not have.
+    // `steer` leaves the inner packet behind metadata and an Ethernet header,
+    // on a CPU of `TARGETS` while it steers. Congestion marks move inside (RFC
+    // 6040 §4.2). Other frames pass unchanged, and so does a packet of an IP
+    // version that the session does not have.
     #[test]
     #[ignore = "needs root"]
     fn steer_decapsulates_the_g_pdus_of_the_short_cut_tunnels() {
@@ -3441,8 +3115,6 @@ mod tests {
             drop(ebpf);
             const XDP_PASS: u32 = 2;
             const XDP_REDIRECT: u32 = 4;
-            // The frame of TUN 9 that `steer` leaves of the inner packet
-            // `inner`, with its verdict.
             let decapsulated = |frame: &[u8], inner: &[u8], verdict: u32| {
                 let (got, out) = test_run(fd, frame);
                 assert_eq!(got, verdict);
@@ -3485,7 +3157,7 @@ mod tests {
                 set_checksum(&mut left[..20]);
                 decapsulated(&ect_1, &left, verdict);
 
-                // An IPv4 packet for a session of IPv6 alone.
+                // An IPv4 packet in an IPv6 session.
                 write(Versions::of(&Routing::UePolicy {
                     addresses: Addresses::ipv6(Ipv6::InterfaceIdentifier(1)),
                     table: 1,
@@ -3509,8 +3181,7 @@ mod tests {
         });
     }
 
-    /// The one's complement sum of `octets` in 16-bit words, the last one
-    /// padded (RFC 1071), folded.
+    // RFC 1071.
     fn sum(octets: &[u8]) -> u32 {
         let sum = octets.chunks(2).fold(0u32, |sum, word| {
             sum + u32::from(u16::from_be_bytes([word[0], *word.get(1).unwrap_or(&0)]))
@@ -3519,8 +3190,7 @@ mod tests {
         (sum & 0xffff) + (sum >> 16)
     }
 
-    /// The checksum of `segment`, of protocol `protocol` between the
-    /// addresses `addresses` (source then destination, IPv4 or IPv6).
+    // Source and destination address, then the segment.
     fn l4_checksum(addresses: &[u8], protocol: u8, segment: &[u8]) -> [u8; 2] {
         let mut pseudo = addresses.to_vec();
         pseudo.extend([0, protocol]);
@@ -3530,9 +3200,8 @@ mod tests {
         (!(sum as u16)).to_be_bytes()
     }
 
-    /// An IPv4 or IPv6 packet from 198.51.100.7 (2001:db8::7) to the UE of
-    /// protocol `protocol` around `segment`, whose checksum, at `checksum`
-    /// in the segment, is written, wrong where `wrong`.
+    // `checksum` is the place of the checksum in the segment. `wrong` makes it
+    // wrong.
     fn inner_packet(
         ipv4: bool,
         protocol: u8,
@@ -3570,8 +3239,6 @@ mod tests {
         packet
     }
 
-    /// A G-PDU from 192.0.2.2 to 192.0.2.1 for TEID 0x1001 around `inner`,
-    /// with a UDP checksum where `checksum`.
     fn g_pdu_around(inner: &[u8], checksum: bool) -> Vec<u8> {
         let mut gtp = vec![0x30, 0xff];
         gtp.extend((inner.len() as u16).to_be_bytes());
@@ -3596,16 +3263,11 @@ mod tests {
         frame
     }
 
-    /// A G-PDU that passes on its CPU loses its headers in `steer` only
-    /// where no checksum of its inner packet can go unchecked: a driver
-    /// gives its sk_buff the card's verdict on the outer UDP checksum, which
-    /// Linux takes for the inner one. A TCP segment or a UDP datagram whose
-    /// checksum holds, in a G-PDU whose UDP checksum holds, and an IPv4 UDP
-    /// datagram without a checksum, lose them; one whose checksum is wrong,
-    /// one in a G-PDU without a UDP checksum or with a wrong one, one that
-    /// the G-PDU does not hold exactly, a UDP datagram whose UDP length is
-    /// not its IP payload's, and another protocol keep them, for `decap`. A G-PDU that goes through the cpumap, whose sk_buff Linux
-    /// makes without a verdict, loses them in each case.
+    // A driver gives the sk_buff the card's verdict on the outer UDP checksum,
+    // and Linux takes it for the inner one. So `steer` only removes the headers
+    // of a G-PDU that stays on its CPU if the inner checksum holds. In a
+    // cpumap, Linux makes the sk_buff without a verdict, so the headers can
+    // always go.
     #[test]
     #[ignore = "needs root"]
     fn steer_decapsulates_a_passing_g_pdu_only_where_its_inner_checksum_holds() {
@@ -3661,8 +3323,6 @@ mod tests {
             for on in [false, true] {
                 set_steering(&fast_path.inner, on).unwrap();
                 let verdict = if on { XDP_REDIRECT } else { XDP_PASS };
-                // The inner packet loses its headers where it may, and keeps
-                // them on its CPU where it may not.
                 let check = |frame: &[u8], holds: bool| {
                     if holds || on {
                         decapsulated(frame, verdict);
@@ -3685,9 +3345,8 @@ mod tests {
                         longer.extend([0, 1]);
                         check(&g_pdu_around(&longer, true), false);
                     }
-                    // A UDP datagram whose UDP length is one octet short of
-                    // its IP payload, with a checksum over the payload:
-                    // Linux checks it over its UDP length, where it fails.
+                    // The UDP length is one octet short. The checksum covers the
+                    // whole payload, so it fails over the UDP length.
                     let mut short = udp.clone();
                     short[5] -= 1;
                     let short = inner_packet(ipv4, 17, &short, 6, false);
@@ -3698,7 +3357,6 @@ mod tests {
                     let icmp = inner_packet(ipv4, protocol, &echo, 2, false);
                     check(&g_pdu_around(&icmp, true), false);
                 }
-                // An IPv4 UDP datagram without a checksum, in a G-PDU without one.
                 let mut plain = inner_packet(true, 17, &udp, 6, false);
                 plain[20 + 6..20 + 8].fill(0);
                 check(&g_pdu_around(&plain, false), true);
@@ -3706,12 +3364,10 @@ mod tests {
         });
     }
 
-    /// Send `frame` out of interface `name`, whose peer receives it.
     fn inject_on(name: &str, frame: &[u8]) {
         inject(Netlink::new().unwrap().index_of(name).unwrap(), frame);
     }
 
-    /// Send `frame` out of interface `index`.
     fn inject(index: u32, frame: &[u8]) {
         // SAFETY: no pointer.
         let socket =
@@ -3744,14 +3400,8 @@ mod tests {
         );
     }
 
-    /// A G-PDU of a short-cut tunnel to the address of an N3 interface that
-    /// runs `steer` reaches its UE, where the fast path, its TUN and the
-    /// programs were made with [`RIGHTS`] alone. `decap` hands the packet that `steer`
-    /// decapsulated to its TUN by its metadata, also where Linux would drop
-    /// it as a frame to another host's address. A G-PDU to another host's
-    /// address, which a promiscuous interface receives, stays as it came,
-    /// and Linux drops it. A veth runs `steer` in driver mode here, which
-    /// the loader does not give it.
+    // Also with metadata for a frame to another host's address. The loader
+    // never puts `steer` on a veth; the test does.
     #[test]
     #[ignore = "needs root"]
     fn decap_hands_what_steer_decapsulated_to_its_tun() {
@@ -3845,8 +3495,8 @@ mod tests {
                 received("to n3x").await;
                 let elsewhere = [2, 0, 0, 0, 0, 9];
                 inject_on("n3x-peer", &frame(elsewhere, b"elsewhere"));
-                // The address of another host, given to `steer` as N3's:
-                // only the metadata take the packet to its TUN.
+                // With the address of another host, only the metadata can bring the
+                // packet to its TUN.
                 (lock(&shortcuts).decapsulate_to(index, elsewhere)).unwrap();
                 inject_on("n3x-peer", &frame(elsewhere, b"by its metadata"));
                 received("by its metadata").await;
@@ -3855,11 +3505,6 @@ mod tests {
         });
     }
 
-    /// `steer` steers from the second second in a row in which the CPU of
-    /// `decap` cannot keep up with N3, and stops at the fifth in a row under
-    /// 0.85 of the rate at which it began: a CPU that the steering relieves,
-    /// or a rate that dips for less than five seconds, does not turn it
-    /// off, and one second of squeezes at a time does not turn it on.
     #[test]
     fn steering_turns_on_after_two_seconds_of_squeezes_and_off_under_the_rate() {
         let mut switch = Switch::default();
@@ -3890,9 +3535,8 @@ mod tests {
             assert_eq!(switch.second(squeezed, rate), on, "second {at}");
         }
         assert_eq!(switch.turns, 2);
-        // A load far past the limit: one CPU carried 200,000 packets a
-        // second, then 150,000 once overrun. Steering stops under 0.85 of
-        // the higher.
+        // One CPU carried 200,000 packets a second, then 150,000 under overload.
+        // The higher rate counts.
         let mut switch = Switch::default();
         for (rate, squeezed, on) in [
             (200e3, false, false),
@@ -3909,9 +3553,6 @@ mod tests {
         }
     }
 
-    /// The load since a reading: the CPU that carried the most of `decap`
-    /// says whether it ran short, squeezed or busy, every CPU gives the
-    /// rate.
     #[test]
     fn the_load_is_that_of_the_cpu_that_carried_the_most_of_decap() {
         let at = Instant::now();
@@ -3944,10 +3585,6 @@ mod tests {
         assert_eq!(squeezes(stat), HashMap::from([(0, 3), (2, 10)]));
     }
 
-    /// `steer` decapsulates for the Ethernet address that its N3 interface
-    /// has now: the thread that follows the links writes a new one, and
-    /// asks for it again once announcements were lost. Another interface's
-    /// address is not `steer`'s.
     #[test]
     #[ignore = "needs root"]
     fn steer_follows_the_ethernet_address_of_its_n3_interface() {
@@ -3998,7 +3635,6 @@ mod tests {
         });
     }
 
-    /// With the option on, a veth N3 is not steered: no XDP program on it.
     #[test]
     #[ignore = "needs root"]
     fn a_veth_n3_is_not_steered() {

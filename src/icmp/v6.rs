@@ -1,8 +1,3 @@
-//! ICMPv6 messages in IPv6 packets: the Echo Request and Reply (RFC 4443
-//! §4), the Router Solicitation and Advertisement and the Neighbor
-//! Solicitation and Advertisement (RFC 4861 §4.1 to §4.4), with the options
-//! of RFC 4861 §4.6 and the Route Information option (RFC 4191 §2.3).
-
 use std::net::{IpAddr, Ipv6Addr};
 
 use super::{Echo, EchoKind};
@@ -10,7 +5,6 @@ use crate::error::truncated;
 use crate::ip::{Expected, checksum};
 use crate::{Error, Part};
 
-/// The Next Header of ICMPv6 (RFC 4443 §1).
 const ICMPV6: u8 = 58;
 const IPV6_HEADER_LEN: usize = 40;
 const ICMPV6_HEADER_LEN: usize = 4;
@@ -20,44 +14,42 @@ const ROUTER_SOLICITATION: u8 = 133;
 const ROUTER_ADVERTISEMENT: u8 = 134;
 const NEIGHBOR_SOLICITATION: u8 = 135;
 const NEIGHBOR_ADVERTISEMENT: u8 = 136;
-/// The Hop Limit of every Neighbor Discovery message, which a receiver
-/// checks so that none comes from beyond the link (RFC 4861 §6.1, §7.1).
+/// Receivers drop a Neighbor Discovery message with a lower Hop Limit, because
+/// a router forwarded it (RFC 4861 §6.1, §7.1).
 const ND_HOP_LIMIT: u8 = 255;
-/// The Hop Limit of the other messages that [`Icmpv6::new`] makes, as Linux
-/// gives its own.
+/// The default of Linux.
 const HOP_LIMIT: u8 = 64;
 const SOURCE_LINK_LAYER_ADDRESS: u8 = 1;
 const TARGET_LINK_LAYER_ADDRESS: u8 = 2;
 const PREFIX_INFORMATION: u8 = 3;
 const MTU: u8 = 5;
 const ROUTE_INFORMATION: u8 = 24;
-/// The content of a Prefix Information option: what follows its Type and
-/// its Length of 4 (RFC 4861 §4.6.2).
+/// The content follows the Type and the Length octets.
 const PREFIX_INFORMATION_LEN: usize = 30;
-/// The content of an MTU option, whose Length is 1 (RFC 4861 §4.6.4).
 const MTU_LEN: usize = 6;
-/// The content of a Route Information option before its Prefix (RFC 4191
-/// §2.3).
+/// The content before the Prefix (RFC 4191 §2.3).
 const ROUTE_INFORMATION_LEN: usize = 6;
-/// The longest option: a Length of 255 units of 8 octets.
+/// The Length octet counts units of 8 octets.
 const MAX_OPTION_LEN: usize = 255 * 8;
 
-/// `ff02::1`, the all-nodes multicast address of the link (RFC 4291
-/// §2.7.1), to which a router sends an advertisement that no solicitation
-/// from a unicast address asked for.
+/// `ff02::1`, the multicast address of all nodes on the link.
+///
+/// A router sends its unsolicited advertisements to it.
 pub const ALL_NODES: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1);
 
-/// `ff02::2`, the all-routers multicast address of the link (RFC 4291
-/// §2.7.1), to which a host sends its Router Solicitation.
+/// `ff02::2`, the multicast address of all routers on the link.
+///
+/// A host sends its Router Solicitation to it.
 pub const ALL_ROUTERS: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 2);
 
-/// An ICMPv6 message in its IPv6 packet: the fields of the IPv6 header
-/// (RFC 8200 §3) and the message.
+/// An ICMPv6 message in its IPv6 packet.
+///
+/// # Examples
 ///
 /// ```
 /// use oxirush_gtp_u::icmp::{Icmpv6, Icmpv6Message, PrefixInformation, RouterAdvertisement};
 ///
-/// // The advertisement of a router of a PDU session, with the session's /64
+/// // The network advertises the /64 prefix of the session
 /// let mut advertisement = RouterAdvertisement::default();
 /// advertisement.router_lifetime = 1800;
 /// advertisement.prefixes.push(PrefixInformation::new("2001:db8:64:1::".parse()?, 64));
@@ -65,7 +57,7 @@ pub const ALL_ROUTERS: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 2);
 /// let ue = "fe80::1111:2222:3333:4444".parse()?;
 /// let packet = Icmpv6::new(router, ue, advertisement).encode()?;
 ///
-/// // What the UE reads of it
+/// // The UE reads the advertisement
 /// let read = Icmpv6::decode(&packet)?;
 /// assert_eq!((read.source, read.hop_limit), (router, 255));
 /// let Icmpv6Message::RouterAdvertisement(advertisement) = &read.message else {
@@ -77,8 +69,7 @@ pub const ALL_ROUTERS: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 2);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 ///
-/// With the feature `tree`, it converts to a tree with the names of the
-/// RFCs, and back:
+/// With the `tree` feature, it converts to and from a JSON tree:
 ///
 /// ```
 /// # #[cfg(feature = "tree")] {
@@ -100,66 +91,62 @@ pub const ALL_ROUTERS: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 2);
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Icmpv6 {
-    /// The Source Address of the IPv6 header.
+    /// The source address.
     pub source: Ipv6Addr,
-    /// Its Destination Address.
+    /// The destination address.
     pub destination: Ipv6Addr,
-    /// Its Hop Limit: 255 for a message of Neighbor Discovery, which a
-    /// receiver checks, and 64 for another from [`Icmpv6::new`].
+    /// The Hop Limit. A Neighbor Discovery message needs 255.
     pub hop_limit: u8,
-    /// Its Traffic Class.
+    /// The Traffic Class.
     pub traffic_class: u8,
-    /// Its Flow Label, 20 bits.
+    /// The Flow Label, 20 bits.
     pub flow_label: u32,
-    /// The ICMPv6 message.
+    /// The message.
     pub message: Icmpv6Message,
 }
 
-/// An ICMPv6 message, by its type (RFC 4443 §2.1).
+/// An ICMPv6 message.
 ///
-/// The Reserved fields of a message and of its options are written as zero
-/// and are not read, as RFC 4861 has a receiver ignore them, and so are the
-/// flags of the later documents that this type has no member for (the H
-/// and P flags of a Router Advertisement). A Prefix Information option
-/// keeps its flags and its Reserved fields, and reads back octet for octet.
+/// Reserved fields are written as zero and are not read. The Reserved fields of
+/// a [`PrefixInformation`] are an exception. The H and P flags of a Router
+/// Advertisement are not read either.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Icmpv6Message {
-    /// Type 128, code 0 (RFC 4443 §4.1).
+    /// An Echo Request (RFC 4443 §4.1).
     EchoRequest(EchoMessage),
-    /// Type 129, code 0 (RFC 4443 §4.2).
+    /// An Echo Reply (RFC 4443 §4.2).
     EchoReply(EchoMessage),
-    /// Type 133, code 0 (RFC 4861 §4.1).
+    /// A Router Solicitation (RFC 4861 §4.1).
     RouterSolicitation(RouterSolicitation),
-    /// Type 134, code 0 (RFC 4861 §4.2).
+    /// A Router Advertisement (RFC 4861 §4.2).
     RouterAdvertisement(RouterAdvertisement),
-    /// Type 135, code 0 (RFC 4861 §4.3).
+    /// A Neighbor Solicitation (RFC 4861 §4.3).
     NeighborSolicitation(NeighborSolicitation),
-    /// Type 136, code 0 (RFC 4861 §4.4).
+    /// A Neighbor Advertisement (RFC 4861 §4.4).
     NeighborAdvertisement(NeighborAdvertisement),
-    /// A message of another type, or of another code: what follows its
-    /// checksum, as received. A type and a code that have a variant of
-    /// their own are refused when it is encoded ([`Error::InvalidType`]).
+    /// A message of any other type or code, kept as received.
+    ///
+    /// Encoding fails if the type and the code have their own variant.
     Other {
-        /// The Type.
+        /// The type.
         kind: u8,
-        /// The Code.
+        /// The code.
         code: u8,
-        /// The Message Body.
+        /// The octets after the checksum.
         body: Vec<u8>,
     },
 }
 
-/// The Identifier, the Sequence Number and the Data of an ICMPv6 Echo
-/// Request or Reply (RFC 4443 §4).
+/// The content of an ICMPv6 Echo Request or Echo Reply.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct EchoMessage {
-    /// The Identifier, which a reply has of its request.
+    /// The Identifier. A reply has the one of its request.
     pub identifier: u16,
-    /// The Sequence Number, which a reply has of its request.
+    /// The Sequence Number. A reply has the one of its request.
     pub sequence: u16,
-    /// The Data, which a reply has of its request.
+    /// The data. A reply has the data of its request.
     pub payload: Vec<u8>,
 }
 
@@ -167,46 +154,46 @@ pub struct EchoMessage {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RouterSolicitation {
-    /// The Source Link-Layer Address option: the address with the padding
-    /// of its option, a multiple of 8 octets less 2. A point-to-point link,
-    /// as a PDU session, has none.
+    /// The Source Link-Layer Address option, with its padding.
+    ///
+    /// The length plus 2 must be a multiple of 8. An IP PDU session has no
+    /// link-layer addresses.
     pub source_link_layer_address: Option<Vec<u8>>,
-    /// The other options, in their order.
+    /// The other options, in order.
     pub other_options: Vec<NdOption>,
 }
 
-/// A Router Advertisement (RFC 4861 §4.2), with its options.
+/// A Router Advertisement (RFC 4861 §4.2).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RouterAdvertisement {
-    /// Cur Hop Limit: the Hop Limit that the hosts give their packets, 0
-    /// for none.
+    /// The Hop Limit that hosts should use, or 0 if unspecified.
     pub cur_hop_limit: u8,
-    /// M, the Managed address configuration flag.
+    /// The Managed address configuration flag (M).
     pub managed: bool,
-    /// O, the Other configuration flag.
+    /// The Other configuration flag (O).
     pub other_configuration: bool,
-    /// Prf, the Default Router Preference (RFC 4191 §2.2).
+    /// The preference of the router (RFC 4191 §2.2).
     pub preference: Preference,
-    /// Router Lifetime, in seconds: 0 for a router that is no default
+    /// The Router Lifetime in seconds. 0 means that this is not a default
     /// router.
     pub router_lifetime: u16,
-    /// Reachable Time, in milliseconds, 0 for none.
+    /// The Reachable Time in milliseconds, or 0 if unspecified.
     pub reachable_time: u32,
-    /// Retrans Timer, in milliseconds, 0 for none.
+    /// The Retrans Timer in milliseconds, or 0 if unspecified.
     pub retrans_timer: u32,
-    /// The Source Link-Layer Address option, as in a
-    /// [`RouterSolicitation`].
+    /// The Source Link-Layer Address option, as in a [`RouterSolicitation`].
     pub source_link_layer_address: Option<Vec<u8>>,
-    /// The MTU option: the MTU of the link.
+    /// The MTU of the link.
     pub mtu: Option<u32>,
-    /// The Prefix Information options, in their order.
+    /// The Prefix Information options, in order.
     pub prefixes: Vec<PrefixInformation>,
-    /// The Route Information options (RFC 4191 §2.3), in their order.
+    /// The Route Information options, in order.
     pub routes: Vec<RouteInformation>,
-    /// The other options, in their order: those of other types, and those
-    /// of the types above whose length is not theirs or that come again
-    /// where the message has one alone.
+    /// The other options, in order.
+    ///
+    /// They also hold options of a known type with a wrong length, and repeated
+    /// ones.
     pub other_options: Vec<NdOption>,
 }
 
@@ -214,12 +201,11 @@ pub struct RouterAdvertisement {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct NeighborSolicitation {
-    /// The Target Address: the address whose link-layer address is asked.
+    /// The address that the solicitation is about.
     pub target: Ipv6Addr,
-    /// The Source Link-Layer Address option, as in a
-    /// [`RouterSolicitation`].
+    /// The Source Link-Layer Address option, as in a [`RouterSolicitation`].
     pub source_link_layer_address: Option<Vec<u8>>,
-    /// The other options, in their order.
+    /// The other options, in order.
     pub other_options: Vec<NdOption>,
 }
 
@@ -227,18 +213,19 @@ pub struct NeighborSolicitation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct NeighborAdvertisement {
-    /// R, the Router flag.
+    /// The Router flag (R).
     pub router: bool,
-    /// S, the Solicited flag: the advertisement answers a solicitation.
+    /// The Solicited flag (S), set in the answer to a solicitation.
     pub solicited: bool,
-    /// O, the Override flag.
+    /// The Override flag (O).
     pub override_flag: bool,
-    /// The Target Address.
+    /// The address that the advertisement is about.
     pub target: Ipv6Addr,
-    /// The Target Link-Layer Address option: the address with the padding
-    /// of its option, a multiple of 8 octets less 2.
+    /// The Target Link-Layer Address option, with its padding.
+    ///
+    /// The length plus 2 must be a multiple of 8.
     pub target_link_layer_address: Option<Vec<u8>>,
-    /// The other options, in their order.
+    /// The other options, in order.
     pub other_options: Vec<NdOption>,
 }
 
@@ -246,29 +233,27 @@ pub struct NeighborAdvertisement {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PrefixInformation {
-    /// Prefix Length: the leading bits of `prefix` that are the prefix.
+    /// The number of bits of `prefix` that are valid.
     pub prefix_length: u8,
-    /// L, the on-link flag.
+    /// The on-link flag (L).
     pub on_link: bool,
-    /// A, the autonomous address-configuration flag: a host makes an
-    /// address of the prefix (RFC 4862 §5.5.3).
+    /// The autonomous flag (A): a host can make its address from the prefix.
     pub autonomous: bool,
-    /// R, the Router Address flag (RFC 6275 §7.2): `prefix` is a whole
-    /// address of the router.
+    /// The Router Address flag (R, RFC 6275 §7.2): `prefix` is the full address
+    /// of the router.
     pub router_address: bool,
-    /// P, the DHCPv6-PD preferred flag (RFC 9762): the network prefers that
-    /// a host asks for a prefix of its own by DHCPv6 Prefix Delegation.
+    /// The DHCPv6-PD preferred flag (P, RFC 9762): a host should ask for its
+    /// own prefix with DHCPv6.
     pub dhcpv6_pd_preferred: bool,
-    /// Reserved1: the four low bits of the flags' octet, which a sender
-    /// sets to zero. A value of more than 4 bits is not encoded.
+    /// The Reserved1 field, 4 bits. Normally 0.
     pub reserved1: u8,
-    /// Valid Lifetime, in seconds; `u32::MAX` is infinity.
+    /// The Valid Lifetime in seconds. `u32::MAX` means infinity.
     pub valid_lifetime: u32,
-    /// Preferred Lifetime, in seconds; `u32::MAX` is infinity.
+    /// The Preferred Lifetime in seconds. `u32::MAX` means infinity.
     pub preferred_lifetime: u32,
-    /// Reserved2, which a sender sets to zero.
+    /// The Reserved2 field. Normally 0.
     pub reserved2: u32,
-    /// Prefix.
+    /// The prefix.
     pub prefix: Ipv6Addr,
 }
 
@@ -276,38 +261,39 @@ pub struct PrefixInformation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RouteInformation {
-    /// Prefix Length.
+    /// The number of bits of `prefix` that are valid.
     pub prefix_length: u8,
-    /// Prf, the preference of the route.
+    /// The preference of the route.
     pub preference: Preference,
-    /// Route Lifetime, in seconds; `u32::MAX` is infinity.
+    /// The Route Lifetime in seconds. `u32::MAX` means infinity.
     pub route_lifetime: u32,
-    /// Prefix: the bits after its length are zero in what a router sends.
+    /// The prefix. The bits after `prefix_length` should be 0.
     pub prefix: Ipv6Addr,
 }
 
-/// An option of a Neighbor Discovery message of a type that has no member
-/// of its own there, or that is not as its member reads it (RFC 4861 §4.6).
+/// A Neighbor Discovery option that the message has no field for, or that is
+/// malformed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct NdOption {
-    /// The Type.
+    /// The type.
     pub kind: u8,
-    /// What follows the Type and the Length: a multiple of 8 octets less 2.
+    /// The octets after the Type and the Length. The length plus 2 must be a
+    /// multiple of 8.
     pub content: Vec<u8>,
 }
 
-/// The two bits of a preference, of a router or of a route (RFC 4191 §2.1).
+/// The preference of a router or a route (RFC 4191 §2.1).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Preference {
-    /// 01.
+    /// Preferred over the others.
     High,
-    /// 00, what a router that does not say has.
+    /// The default.
     #[default]
     Medium,
-    /// 11.
+    /// Used if there is no better one.
     Low,
-    /// 10, which a receiver reads as `Medium`.
+    /// The invalid value 10. A receiver treats it as `Medium`.
     Reserved,
 }
 
@@ -332,7 +318,7 @@ impl Preference {
 }
 
 impl EchoMessage {
-    /// The fields of an Echo Request or Reply.
+    /// Creates the content of an Echo Request or Echo Reply.
     pub fn new(identifier: u16, sequence: u16, payload: &[u8]) -> Self {
         Self {
             identifier,
@@ -343,7 +329,7 @@ impl EchoMessage {
 }
 
 impl NeighborSolicitation {
-    /// A solicitation for `target`, without an option.
+    /// Creates a solicitation for `target` without options.
     pub fn new(target: Ipv6Addr) -> Self {
         Self {
             target,
@@ -354,7 +340,7 @@ impl NeighborSolicitation {
 }
 
 impl NeighborAdvertisement {
-    /// An advertisement of `target`, without a flag and without an option.
+    /// Creates an advertisement of `target` without flags and options.
     pub fn new(target: Ipv6Addr) -> Self {
         Self {
             router: false,
@@ -368,9 +354,10 @@ impl NeighborAdvertisement {
 }
 
 impl PrefixInformation {
-    /// The prefix of `prefix_length` bits of `prefix`, on the link and for
-    /// addresses of its own, with the lifetimes that RFC 4861 §6.2.1 gives
-    /// a router by default: 30 days valid, 7 days preferred.
+    /// Creates an on-link prefix that hosts make addresses from.
+    ///
+    /// It is valid for 30 days and preferred for 7 days, the defaults of RFC
+    /// 4861 §6.2.1.
     pub fn new(prefix: Ipv6Addr, prefix_length: u8) -> Self {
         Self {
             prefix_length,
@@ -388,8 +375,7 @@ impl PrefixInformation {
 }
 
 impl RouteInformation {
-    /// The route to the prefix of `prefix_length` bits of `prefix`, of
-    /// medium preference and of infinite lifetime.
+    /// Creates a route with medium preference and infinite lifetime.
     pub fn new(prefix: Ipv6Addr, prefix_length: u8) -> Self {
         Self {
             prefix_length,
@@ -401,7 +387,7 @@ impl RouteInformation {
 }
 
 impl NdOption {
-    /// An option of type `kind` with `content` after its Length.
+    /// Creates an option of type `kind`.
     pub fn new(kind: u8, content: &[u8]) -> Self {
         Self {
             kind,
@@ -427,7 +413,7 @@ message_from!(
 );
 
 impl Icmpv6Message {
-    /// The Type.
+    /// Returns the type.
     pub fn kind(&self) -> u8 {
         match self {
             Icmpv6Message::EchoRequest(_) => ECHO_REQUEST,
@@ -440,7 +426,7 @@ impl Icmpv6Message {
         }
     }
 
-    /// The Code: 0 but for a message of another type.
+    /// Returns the code. It is 0 except in [`Other`](Self::Other).
     pub fn code(&self) -> u8 {
         match self {
             Icmpv6Message::Other { code, .. } => *code,
@@ -448,14 +434,13 @@ impl Icmpv6Message {
         }
     }
 
-    /// The name that its document gives the message, as "Router
-    /// Advertisement", but for a message of another type.
+    /// Returns the name, such as "Router Advertisement", or `None` for
+    /// [`Other`](Self::Other).
     pub fn name(&self) -> Option<&'static str> {
         typed_name(self.kind(), self.code())
     }
 
-    /// Whether it is a message of Neighbor Discovery, whose Hop Limit is
-    /// 255.
+    /// Returns whether this is a Neighbor Discovery message.
     pub fn is_neighbor_discovery(&self) -> bool {
         matches!(
             self,
@@ -466,7 +451,6 @@ impl Icmpv6Message {
         )
     }
 
-    /// The Hop Limit that [`Icmpv6::new`] gives the message.
     pub(crate) fn default_hop_limit(&self) -> u8 {
         match self.is_neighbor_discovery() {
             true => ND_HOP_LIMIT,
@@ -475,8 +459,6 @@ impl Icmpv6Message {
     }
 }
 
-/// The name of the message of type `kind` and code `code` that has a
-/// variant of its own.
 pub(crate) fn typed_name(kind: u8, code: u8) -> Option<&'static str> {
     if code != 0 {
         return None;
@@ -493,15 +475,17 @@ pub(crate) fn typed_name(kind: u8, code: u8) -> Option<&'static str> {
 }
 
 impl Icmpv6 {
-    /// `message` from `source` to `destination`, with a Hop Limit of 255
-    /// for a message of Neighbor Discovery and of 64 for another, a Traffic
-    /// Class and a Flow Label of 0.
+    /// Creates a packet with a Traffic Class and a Flow Label of 0.
+    ///
+    /// The Hop Limit is 255 for a Neighbor Discovery message and 64 for the
+    /// others.
+    ///
+    /// # Examples
     ///
     /// ```
     /// use oxirush_gtp_u::icmp::{self, Icmpv6, RouterSolicitation};
     ///
-    /// // The Router Solicitation of a UE, from the link-local address of its
-    /// // interface identifier
+    /// // The Router Solicitation of a UE, from its link-local address
     /// let ue = "fe80::1111:2222:3333:4444".parse()?;
     /// let solicitation = Icmpv6::new(ue, icmp::ALL_ROUTERS, RouterSolicitation::default());
     /// let packet = solicitation.encode()?;
@@ -521,15 +505,16 @@ impl Icmpv6 {
         }
     }
 
-    /// The IPv6 packet, with the checksum of the ICMPv6 message (RFC 4443
-    /// §2.3).
+    /// Encodes the IPv6 packet, with the checksum.
     ///
-    /// A Flow Label of more than 20 bits, and a packet longer than its
-    /// Payload Length can say, are [`Error::OutOfRange`]; an option whose
-    /// length is not a multiple of 8 octets is [`Error::InvalidLength`]; a
-    /// message of [`Icmpv6Message::Other`], or an option of
-    /// `other_options`, that would be read as one of a variant or a member
-    /// of its own is [`Error::InvalidType`].
+    /// # Errors
+    ///
+    /// - [`Error::OutOfRange`]: the Flow Label or `reserved1` is too large, an
+    ///   option is longer than 2,040 octets, or the packet is too long.
+    /// - [`Error::InvalidLength`]: the length of an option is not a multiple of
+    ///   8 octets.
+    /// - [`Error::InvalidType`]: an [`Other`](Icmpv6Message::Other) message or
+    ///   one of the `other_options` has its own variant or field.
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
         if self.flow_label > 0xf_ffff {
             return Err(Error::OutOfRange {
@@ -559,16 +544,19 @@ impl Icmpv6 {
         Ok(bytes)
     }
 
-    /// The ICMPv6 message of an IPv6 packet whose Next Header is ICMPv6 and
-    /// whose checksum is valid. What follows the Payload Length, as the
-    /// padding of a link, is not read.
+    /// Decodes an IPv6 packet with an ICMPv6 message.
     ///
-    /// A message of a type of [`Icmpv6Message`] that is shorter than its
-    /// fixed part is [`Error::Truncated`], and so is an option that goes
-    /// past its end; an option of Length 0 is [`Error::InvalidLength`], as
-    /// RFC 4861 §4.6 has a receiver discard its message. The checks of
-    /// RFC 4861 §6.1 and §7.1 on what the message says are
-    /// [`validate`](Self::validate)'s.
+    /// Octets after the Payload Length are ignored. Call
+    /// [`validate`](Self::validate) to check the message like a host does.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Truncated`]: the packet, the message or an option is
+    ///   incomplete.
+    /// - [`Error::InvalidLength`]: an option has a length of 0.
+    /// - [`Error::UnexpectedPacket`]: this is not an IPv6 packet with an ICMPv6
+    ///   message.
+    /// - [`Error::InvalidChecksum`]: the checksum is wrong.
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let packet = parse_ipv6(bytes)?;
         let icmp = icmpv6(&packet)?;
@@ -583,17 +571,22 @@ impl Icmpv6 {
         })
     }
 
-    /// Whether a host takes the message, by the checks of RFC 4861 §6.1.1,
-    /// §6.1.2, §7.1.1 and §7.1.2 that [`decode`](Self::decode) does not
-    /// make, and of RFC 4291 §2.7: a message of Neighbor Discovery has a
-    /// Hop Limit of 255 and comes from no multicast address; a Router
-    /// Advertisement comes from a link-local address; the Target
-    /// Address of a Neighbor Solicitation or Advertisement is no multicast
-    /// address; an advertisement to a multicast address is not solicited; a
-    /// solicitation from the unspecified address has no Source Link-Layer
-    /// Address option, and a Neighbor Solicitation from it goes to a
-    /// solicited-node multicast address. A message of no Neighbor Discovery
-    /// passes.
+    /// Checks a Neighbor Discovery message as a receiving host does (RFC 4861
+    /// §6.1, §7.1).
+    ///
+    /// Other messages always pass.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::UnexpectedPacket`] with the broken rule:
+    /// [`HopLimit255`](Expected::HopLimit255),
+    /// [`UnicastSource`](Expected::UnicastSource),
+    /// [`LinkLocalSource`](Expected::LinkLocalSource),
+    /// [`UnicastTarget`](Expected::UnicastTarget),
+    /// [`UnsolicitedToMulticast`](Expected::UnsolicitedToMulticast) or
+    /// [`UnspecifiedSource`](Expected::UnspecifiedSource).
+    ///
+    /// # Examples
     ///
     /// ```
     /// use oxirush_gtp_u::icmp::{Icmpv6, RouterAdvertisement};
@@ -602,7 +595,7 @@ impl Icmpv6 {
     /// let (router, ue) = ("fe80::1".parse()?, "fe80::2".parse()?);
     /// let mut advertisement = Icmpv6::new(router, ue, RouterAdvertisement::default());
     /// assert_eq!(advertisement.validate(), Ok(()));
-    /// // One that crossed a router
+    /// // A router forwarded this one, so its Hop Limit is lower
     /// advertisement.hop_limit = 254;
     /// assert_eq!(advertisement.validate(), Err(Error::UnexpectedPacket(Expected::HopLimit255)));
     /// # Ok::<(), Box<dyn std::error::Error>>(())
@@ -657,10 +650,9 @@ impl Icmpv6 {
 }
 
 impl Icmpv6Message {
-    /// The message of type `kind` and code `code` that `icmp`, its octets
-    /// from its Type, holds.
+    // `icmp` starts at the Type.
     fn read(kind: u8, code: u8, icmp: &[u8]) -> Result<Self, Error> {
-        // The fixed part of the message, from its Type, and what follows it.
+        // Splits off the fixed part of the message.
         let fixed = |length: usize| match icmp.split_at_checked(length) {
             Some(split) => Ok(split),
             None => Err(truncated(Part::Icmpv6Message, length, icmp)),
@@ -762,7 +754,7 @@ impl Icmpv6Message {
         })
     }
 
-    /// Write what follows the checksum.
+    // Writes the octets after the checksum.
     fn write_body(&self, out: &mut Vec<u8>) -> Result<(), Error> {
         match self {
             Icmpv6Message::EchoRequest(echo) | Icmpv6Message::EchoReply(echo) => {
@@ -827,8 +819,8 @@ impl Icmpv6Message {
 }
 
 impl RouterAdvertisement {
-    /// Take the option of type `kind` and content `content` into the member
-    /// that has it, if it is one, as it is read.
+    // Reads the option into its field. Returns `false` if there is none, or the
+    // option is malformed.
     fn take(&mut self, kind: u8, content: &[u8]) -> bool {
         match kind {
             SOURCE_LINK_LAYER_ADDRESS if self.source_link_layer_address.is_none() => {
@@ -880,8 +872,7 @@ impl RouterAdvertisement {
         true
     }
 
-    /// Write the options: those of the members in the order of RFC 4861
-    /// §4.2, the Route Information options, then the others.
+    // The order of RFC 4861 §4.2, then the routes, then the others.
     fn write_options(&self, out: &mut Vec<u8>) -> Result<(), Error> {
         let link_layer = self.source_link_layer_address.as_deref();
         write_link_layer(out, SOURCE_LINK_LAYER_ADDRESS, link_layer)?;
@@ -910,9 +901,8 @@ impl RouterAdvertisement {
         }
         for route in &self.routes {
             let octets = route.prefix.octets();
-            // The prefix length says the octets of the prefix that the
-            // option has (RFC 4191 §2.3); a bit set after them takes more,
-            // so that the option reads back as it is.
+            // Uses the shortest form that keeps every set bit of the prefix (RFC
+            // 4191 §2.3).
             let needed = match route.prefix_length {
                 0 => 0,
                 1..=64 => 8,
@@ -945,9 +935,8 @@ impl RouterAdvertisement {
     }
 }
 
-/// Whether `content` is that of a Route Information option, as RFC 4191
-/// §2.3 has its Length follow its Prefix Length: 3 for a prefix longer than
-/// 64 bits, 2 or 3 for one of 1 to 64 bits, and 1 to 3 for none.
+// RFC 4191 §2.3: a Length of 3 for a prefix over 64 bits, 2 or 3 for 1 to 64
+// bits, 1 to 3 for 0 bits.
 fn route_information_fits(content: &[u8]) -> bool {
     let Some(&prefix_length) = content.first() else {
         return false;
@@ -960,7 +949,7 @@ fn route_information_fits(content: &[u8]) -> bool {
     }
 }
 
-/// The options of `octets`: the type and the content of each.
+// The type and the content of each option.
 fn options_of(mut octets: &[u8]) -> Result<Vec<(u8, &[u8])>, Error> {
     let mut options = Vec::new();
     while !octets.is_empty() {
@@ -984,8 +973,6 @@ fn options_of(mut octets: &[u8]) -> Result<Vec<(u8, &[u8])>, Error> {
     Ok(options)
 }
 
-/// Write the option of type `kind` whose content is `content`, a multiple
-/// of 8 octets less 2.
 fn write_option(out: &mut Vec<u8>, kind: u8, content: &[u8]) -> Result<(), Error> {
     let length = content.len() + 2;
     if length > MAX_OPTION_LEN {
@@ -1007,7 +994,6 @@ fn write_option(out: &mut Vec<u8>, kind: u8, content: &[u8]) -> Result<(), Error
     Ok(())
 }
 
-/// Write the link-layer address option of type `kind`, if there is one.
 fn write_link_layer(out: &mut Vec<u8>, kind: u8, address: Option<&[u8]>) -> Result<(), Error> {
     match address {
         Some(address) => write_option(out, kind, address),
@@ -1015,8 +1001,7 @@ fn write_link_layer(out: &mut Vec<u8>, kind: u8, address: Option<&[u8]>) -> Resu
     }
 }
 
-/// Write the options of `others` in their order, but one that `typed` says
-/// would be read into a member of the message: [`Error::InvalidType`].
+// Fails with `InvalidType` for an option that `typed` would read into a field.
 fn write_others(
     out: &mut Vec<u8>,
     others: &[NdOption],
@@ -1034,14 +1019,12 @@ fn write_others(
     Ok(())
 }
 
-/// The IPv6 address of the 16 octets `octets`.
 fn address(octets: &[u8]) -> Ipv6Addr {
     let mut address = [0; 16];
     address.copy_from_slice(octets);
     Ipv6Addr::from(address)
 }
 
-/// The fields of an IPv6 packet that the helpers read.
 struct Ipv6Packet<'a> {
     traffic_class: u8,
     flow_label: u32,
@@ -1049,12 +1032,11 @@ struct Ipv6Packet<'a> {
     hop_limit: u8,
     source: Ipv6Addr,
     destination: Ipv6Addr,
-    /// The payload, without the padding of a link after its Payload Length.
+    // Without link padding.
     payload: &'a [u8],
 }
 
-/// The IPv6 packet of `bytes`: version 6, and as long as its Payload Length
-/// says. A jumbogram, whose Payload Length is 0, has no payload here.
+// A jumbogram (Payload Length 0) reads as an empty payload.
 fn parse_ipv6(bytes: &[u8]) -> Result<Ipv6Packet<'_>, Error> {
     let Some(header) = bytes.first_chunk::<IPV6_HEADER_LEN>() else {
         return Err(truncated(Part::Ipv6Header, IPV6_HEADER_LEN, bytes));
@@ -1078,8 +1060,7 @@ fn parse_ipv6(bytes: &[u8]) -> Result<Ipv6Packet<'_>, Error> {
     })
 }
 
-/// The ICMPv6 message of `packet`, from its Type: one of Next Header 58,
-/// of four octets at least, whose checksum is valid.
+// Checks the Next Header and the checksum.
 fn icmpv6<'a>(packet: &Ipv6Packet<'a>) -> Result<&'a [u8], Error> {
     if packet.next_header != ICMPV6 {
         return Err(Error::UnexpectedPacket(Expected::Icmpv6));
@@ -1099,10 +1080,8 @@ fn icmpv6<'a>(packet: &Ipv6Packet<'a>) -> Result<&'a [u8], Error> {
     Ok(icmp)
 }
 
-/// The checksum of the ICMPv6 message `message`, after the pseudo-header of
-/// its IPv6 packet (RFC 8200 §8.1): over the whole message, or with
-/// `without_checksum` over the message without its Checksum field, which
-/// gives the checksum that the message should have.
+// RFC 8200 §8.1. With `without_checksum`, computes the value for the Checksum
+// field.
 fn icmpv6_checksum(
     source: &Ipv6Addr,
     destination: &Ipv6Addr,
@@ -1121,7 +1100,6 @@ fn icmpv6_checksum(
     }
 }
 
-/// The ICMPv6 Echo message of an IPv6 packet, for [`super::parse_echo`].
 pub(super) fn parse_echo(bytes: &[u8]) -> Result<Echo<'_>, Error> {
     let packet = parse_ipv6(bytes)?;
     if packet.next_header != ICMPV6 {
@@ -1153,8 +1131,6 @@ mod tests {
     const UE: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0x1111, 0x2222, 0x3333, 0x4444);
     const ROUTER: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
 
-    /// An advertisement with every member, as a router of a PDU session
-    /// could send it.
     fn advertisement() -> RouterAdvertisement {
         let mut advertisement = RouterAdvertisement {
             cur_hop_limit: 64,

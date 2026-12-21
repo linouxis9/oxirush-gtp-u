@@ -1,4 +1,4 @@
-//! UDP mechanics shared by the RAN endpoint and the simulator.
+// The UDP socket of an endpoint and of the test UPF.
 
 use std::io;
 use std::net::SocketAddr;
@@ -27,31 +27,28 @@ pub(crate) use batch::DATAGRAMS;
 #[cfg(all(target_os = "linux", feature = "tun"))]
 pub(crate) use ecn::{CE, decapsulate, of as ecn_of};
 
-/// A datagram that a socket received, and what the socket did with it.
+// A received datagram, and what the socket did with it.
 pub(crate) struct Taken<'a> {
     pub(crate) whole: Whole<'a>,
     pub(crate) outcome: Outcome<'a>,
 }
 
-/// A datagram that a socket received, whole.
 pub(crate) struct Whole<'a> {
-    /// The datagram, whose inner packet took the outer ECN field as RFC
-    /// 6040 §4.2 has it: Congestion Experienced, and ECT(1) over ECT(0).
+    // After the ECN field of the inner packet was updated (RFC 6040 §4.2).
     pub(crate) datagram: &'a [u8],
-    /// The datagram as it was received, where its outer ECN field may have
-    /// changed it and a tap is open.
+    // The datagram before that update, if a tap is open and the update could
+    // change it.
     pub(crate) received: Option<Vec<u8>>,
-    /// Where it came from, IPv4 rather than IPv4-mapped.
+    // IPv4, not IPv4-mapped.
     pub(crate) from: SocketAddr,
 }
 
 impl Whole<'_> {
-    /// The datagram as it was received.
+    // The datagram as received.
     pub(crate) fn octets(&self) -> Vec<u8> {
         (self.received.clone()).unwrap_or_else(|| self.datagram.to_vec())
     }
 
-    /// The datagram for a tap.
     pub(crate) fn tapped<T>(
         &self,
         tunnel: Option<T>,
@@ -68,18 +65,15 @@ impl Whole<'_> {
     }
 }
 
-/// What the socket did with a datagram.
 pub(crate) enum Outcome<'a> {
-    /// Nothing: its role takes the message.
+    // Nothing: the message is for the endpoint or the UPF.
     Role {
         packet: Packet<'a>,
-        /// A G-PDU marked Congestion Experienced around an IP packet that
-        /// is not ECN-capable, which the role drops once it has found its
-        /// tunnel (RFC 6040 §4.2).
+        // A G-PDU with Congestion Experienced around an IP packet that is not
+        // ECN-capable. It must be dropped once its tunnel is known (RFC 6040 §4.2).
         congested_not_ect: bool,
     },
-    /// All: it answered or discarded the datagram, which is a message
-    /// where it decodes.
+    // The socket answered or discarded it.
     Socket {
         packet: Option<Packet<'a>>,
         disposition: Disposition,
@@ -87,8 +81,8 @@ pub(crate) enum Outcome<'a> {
     },
 }
 
-/// Have `socket` give the outer ECN field of each datagram, and a large
-/// receive buffer.
+// Asks for the outer ECN field of each datagram, and for a large receive
+// buffer.
 #[cfg(target_os = "linux")]
 pub(crate) fn receive_options(socket: &impl std::os::fd::AsRawFd, ipv6: bool) -> io::Result<()> {
     ecn::receive_ecn(socket, ipv6)?;
@@ -109,8 +103,8 @@ pub(crate) fn receive_options(socket: &impl std::os::fd::AsRawFd, ipv6: bool) ->
     Ok(())
 }
 
-/// The socket and protocol processing, without a role's registry or task owner.
-/// Receive tasks may retain this value without retaining their own join handle.
+// The socket and what every GTP-U node does, without tunnels. A receive task
+// can hold it without holding its own join handle.
 pub(crate) struct DatagramSocket {
     socket: UdpSocket,
     ipv6: bool,
@@ -118,15 +112,14 @@ pub(crate) struct DatagramSocket {
     replies: Replies,
 }
 
-/// The replies that a peer can cause without a tunnel (Error Indication,
-/// Supported Extension Headers Notification, Echo Response) that a socket
-/// sends in a second, after a burst of as many: GTP-U has no authentication,
-/// and whoever reaches the socket can send what causes them, from any
-/// address.
+// The most replies per second to messages without a tunnel (Error Indication,
+// Supported Extension Headers Notification, Echo Response), after a burst of as
+// many. GTP-U has no authentication: anybody who reaches the socket can cause
+// them.
 pub(crate) const REPLIES_PER_SECOND: u32 = 1000;
 
-/// The replies of a socket, and the port that its Error Indications and
-/// Notifications go to.
+// The limit of the replies, and the destination port of Error Indications and
+// Notifications.
 struct Replies {
     bucket: Bucket,
     port: AtomicU16,
@@ -141,8 +134,7 @@ impl Replies {
     }
 }
 
-/// [`REPLIES_PER_SECOND`] as a bucket of tokens that refills by one each
-/// millisecond.
+// A token bucket that gets one token per millisecond.
 pub(crate) struct Bucket {
     bucket: Mutex<(u32, Instant)>,
 }
@@ -154,7 +146,7 @@ impl Bucket {
         }
     }
 
-    /// Whether one more goes now, which then takes a token.
+    // Takes a token, if there is one.
     pub(crate) fn take(&self) -> bool {
         self.take_at(Instant::now())
     }
@@ -205,9 +197,8 @@ impl DatagramSocket {
         })
     }
 
-    /// Let the threads of a [`DataPath`](crate::data_path::DataPath) join
-    /// the socket (`SO_REUSEPORT`), or no longer for `false`: a socket of
-    /// its address that has it joins once bound.
+    // Sets `SO_REUSEPORT`, so that the threads of a
+    // [`DataPath`](crate::data_path::DataPath) can bind the same address.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     pub(crate) fn share(&self, shared: bool) -> io::Result<()> {
         let value = libc::c_int::from(shared);
@@ -226,14 +217,8 @@ impl DatagramSocket {
         self.counters.snapshot()
     }
 
-    /// Receive one datagram. Malformed and path-management messages are handled
-    /// here and return `None`; the role handles the remaining message types.
-    /// The payload borrows the caller's buffer until it is forwarded or observed.
-    ///
-    /// The inner packet of a G-PDU that the network marked Congestion
-    /// Experienced takes the mark where it is ECN-capable, and an ECT(0)
-    /// packet of a G-PDU of ECT(1) becomes ECT(1), as RFC 6040 §4.2 has a
-    /// tunnel endpoint do.
+    // Receives one datagram. Answers malformed messages and path management
+    // here, and returns `None` for them. The payload borrows `buffer`.
     pub(crate) async fn receive<'a>(
         &self,
         buffer: &'a mut [u8],
@@ -250,8 +235,8 @@ impl DatagramSocket {
         Ok((self.take(&mut buffer[..size], from, outer, tapping, ip)).await)
     }
 
-    /// Read into `batch` the datagrams that wait, at least one; each then
-    /// goes through [`take`](Self::take).
+    // Reads the waiting datagrams, at least one. Pass each to
+    // [`take`](Self::take).
     pub(crate) async fn read(&self, batch: &mut Batch) -> io::Result<()> {
         loop {
             match batch.read(&self.socket).await {
@@ -262,12 +247,9 @@ impl DatagramSocket {
         }
     }
 
-    /// Take `datagram`, from `from` with outer ECN field `outer`: as
-    /// [`receive`](Self::receive) does after its read. Where `tapping`, the
-    /// datagram as it was received is kept for the tap. `ip` says whether
-    /// the tunnel of a local TEID carries IP packets, which alone have an
-    /// ECN field: it is asked of a G-PDU marked Congestion Experienced or
-    /// ECT(1) alone.
+    // Handles a datagram that was read. `tapping` keeps the datagram as
+    // received for the tap. `ip` says whether a local TEID carries IP packets,
+    // and is only asked if the ECN field of the inner packet might change.
     pub(crate) async fn take<'a>(
         &self,
         datagram: &'a mut [u8],
@@ -321,8 +303,7 @@ impl DatagramSocket {
         })
     }
 
-    /// A datagram into `buffer`: its length, its source and its outer ECN
-    /// field.
+    // Returns the length, the source and the outer ECN field.
     async fn receive_ecn(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr, u8)> {
         #[cfg(target_os = "linux")]
         return ecn::receive(&self.socket, buffer).await;
@@ -330,15 +311,12 @@ impl DatagramSocket {
         return (self.socket.recv_from(buffer).await).map(|(size, from)| (size, from, 0));
     }
 
-    /// Encode `packet` and send it to `to`. A G-PDU's outer ECN field is
-    /// its inner packet's, as RFC 6040 §4.1 has a tunnel endpoint copy it.
+    // A G-PDU copies the ECN field of its inner packet (RFC 6040 §4.1).
     pub(crate) async fn send(&self, packet: &Packet<'_>, to: SocketAddr) -> io::Result<()> {
         self.send_in_tunnel(packet, to, true).await
     }
 
-    /// Send `packet` to `to` as [`send`](Self::send) does, of a tunnel that
-    /// carries IP packets where `ip`: a G-PDU of another payload has no ECN
-    /// field to copy, and is Not-ECT.
+    // As [`send`](Self::send), but Not-ECT if the tunnel does not carry IP.
     pub(crate) async fn send_in_tunnel(
         &self,
         packet: &Packet<'_>,
@@ -355,7 +333,7 @@ impl DatagramSocket {
         self.send_marked(&bytes, ecn, to).await
     }
 
-    /// Send `datagram` to `to` with outer ECN field `ecn`.
+    // Sends with outer ECN field `ecn`.
     pub(crate) async fn send_marked(
         &self,
         datagram: &[u8],
@@ -371,20 +349,17 @@ impl DatagramSocket {
         Ok(())
     }
 
-    /// Send `octets` to `to` as they are.
     pub(crate) async fn send_octets(&self, octets: &[u8], to: SocketAddr) -> io::Result<()> {
         self.socket.send_to(octets, self.destination(to)).await?;
         Ok(())
     }
 
-    /// Count a G-PDU that the role drops for RFC 6040 §4.2
-    /// ([`Outcome::Role`]).
+    // Counts a G-PDU that was dropped for its ECN field.
     pub(crate) fn congested_not_ect(&self) {
         (self.counters.ce_on_not_ect).fetch_add(1, Ordering::Relaxed);
     }
 
-    /// The port that the socket's Error Indications and Supported Extension
-    /// Headers Notifications go to.
+    // The destination port of Error Indications and Notifications.
     pub(crate) fn indication_port(&self) -> u16 {
         self.replies.port.load(Ordering::Relaxed)
     }
@@ -397,9 +372,8 @@ impl DatagramSocket {
         path::destination(self.ipv6, address)
     }
 
-    /// A G-PDU on `teid` from `from`, which has no tunnel here: count it,
-    /// and answer it with an Error Indication within the limit of replies.
-    /// The reply, where one was due.
+    // Counts a G-PDU without a tunnel, and answers with an Error Indication
+    // within the limit.
     pub(crate) async fn unknown_teid(&self, teid: u32, from: SocketAddr) -> Option<Reply> {
         self.counters
             .unknown_teid_g_pdus
@@ -410,8 +384,7 @@ impl DatagramSocket {
         Some(self.send_reply(&indication, to).await)
     }
 
-    /// Send a reply that a peer causes without a tunnel, unless it is past
-    /// the socket's [`REPLIES_PER_SECOND`], where it is counted.
+    // Sends a reply within the limit, or counts it.
     pub(crate) async fn send_reply(&self, packet: &Packet<'_>, to: SocketAddr) -> Reply {
         if self.replies.bucket.take() {
             return path::send(&self.socket, packet, to).await;
@@ -422,7 +395,7 @@ impl DatagramSocket {
         Reply::Suppressed
     }
 
-    /// Reserve first so a dropped observation does not copy its borrowed payload.
+    // Reserves a place first, so that a dropped observation copies no payload.
     pub(crate) fn observe<T>(&self, tx: &Sender<T>, build: impl FnOnce() -> T) {
         match tx.try_reserve() {
             Ok(permit) => {
@@ -455,8 +428,7 @@ mod tests {
         // The burst, and nothing more within the millisecond.
         assert_eq!((0..1500).filter(|_| replies.take_at(start)).count(), 1000);
         assert!(!replies.take_at(at(0)));
-        // A token each millisecond, and the part of one that is not a
-        // whole millisecond is kept.
+        // Fractions of a millisecond are kept.
         assert!(replies.take_at(at(1)));
         assert!(!replies.take_at(at(1)));
         assert!(replies.take_at(start + Duration::from_micros(2500)));
@@ -493,8 +465,7 @@ mod tests {
         assert_eq!(from, peer.local_addr().unwrap());
     }
 
-    /// An error of the socket ends the receive: here that of a socket whose
-    /// runtime has ended, and which nothing can wake.
+    // The runtime of this socket has ended, so nothing can wake it.
     #[test]
     fn a_receive_ends_on_an_error_of_the_socket() {
         let runtime = || {
@@ -505,7 +476,7 @@ mod tests {
         };
         let bound = runtime().block_on(DatagramSocket::bind("127.0.0.1:0".parse().unwrap()));
         let socket = bound.unwrap();
-        // A receive that would not end must not hold up the test
+        // On its own thread, so that a receive that never ends fails the test.
         let (ended, end) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut buffer = [0; 64];

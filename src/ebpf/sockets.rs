@@ -1,11 +1,7 @@
-//! The programs of [`BoundSockets`](crate::ebpf::BoundSockets): they bind
-//! each socket that a process of its cgroup makes to the device `DEVICE`,
-//! as `SO_BINDTODEVICE` binds it, and spread the sockets that connect over
-//! the devices of `DEVICES`, in turn.
+//! The eBPF programs of [`BoundSockets`](crate::ebpf::BoundSockets).
 //!
-//! This file is no module of `oxirush-gtp-u`: the crate in `ebpf/` builds it
-//! for the eBPF target, and `ebpf/build.sh` rebuilds the object the loader
-//! embeds, `sockets.o`.
+//! The crate in `ebpf/` builds this file for the eBPF target. `ebpf/build.sh`
+//! rebuilds `sockets.o`, which the loader embeds.
 #![no_std]
 #![no_main]
 // An atomic add: core's atomic types have none on this target.
@@ -22,28 +18,25 @@ use aya_ebpf::macros::{cgroup_sock, cgroup_sock_addr, map};
 use aya_ebpf::maps::Array;
 use aya_ebpf::programs::{SockAddrContext, SockContext};
 
-/// The index of the device of every socket, which the loader gives: the
-/// first of `DEVICES` where there are several.
+// The interface index of the first device. Set by the loader.
 #[unsafe(no_mangle)]
 static DEVICE: Global<u32> = Global::new(0);
 
-/// How many devices `DEVICES` has, which the loader gives.
+// The number of devices. Set by the loader.
 #[unsafe(no_mangle)]
 static COUNT: Global<u32> = Global::new(0);
 
-/// The indexes of the devices over which the sockets that connect are
-/// spread, in turn, `DEVICE` first. The loader sizes and fills it.
+// The interface indexes, `DEVICE` first. The loader sizes and fills it.
 #[map]
 static DEVICES: Array<u32> = Array::with_max_entries(1, 0);
 
-/// The turn of the next socket that connects.
+// Counts the sockets that took a turn.
 #[map]
 static TURN: Array<u64> = Array::with_max_entries(1, 0);
 
-/// The port of DNS: a socket to it stays on `DEVICE`, and takes no turn.
 const DNS: u16 = 53;
 
-/// Bind the socket to `DEVICE`, and let the process have it.
+// Binds each new socket to `DEVICE`.
 #[cgroup_sock(sock_create)]
 pub fn bind_socket(ctx: SockContext) -> i32 {
     // SAFETY: the socket being made, whose device a program of this attach
@@ -52,21 +45,18 @@ pub fn bind_socket(ctx: SockContext) -> i32 {
     1
 }
 
-/// Bind a socket that connects over IPv4 to the device of its turn.
 #[cgroup_sock_addr(connect4)]
 pub fn spread_connect4(ctx: SockAddrContext) -> i32 {
     spread(&ctx)
 }
 
-/// Bind a socket that connects over IPv6 to the device of its turn.
 #[cgroup_sock_addr(connect6)]
 pub fn spread_connect6(ctx: SockAddrContext) -> i32 {
     spread(&ctx)
 }
 
-/// Bind the socket of `ctx`, which connects, to the device of its turn. A
-/// socket that the process bound to another device than `DEVICE`, and one
-/// to the DNS port, stay where they are.
+// Binds the connecting socket to the next device. Leaves DNS sockets, and
+// sockets that the process bound to another device.
 #[inline(always)]
 fn spread(ctx: &SockAddrContext) -> i32 {
     let count = COUNT.load();

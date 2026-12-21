@@ -1,5 +1,4 @@
-//! The time of a G-PDU through the codec and through an endpoint, and
-//! their CPU profile.
+//! Measures the codec and an endpoint.
 //!
 //! ```sh
 //! cargo bench --bench packets                    # every case
@@ -8,15 +7,11 @@
 //! go tool pprof -top target/criterion/endpoint/round-trip/1400/profile/profile.pb
 //! ```
 //!
-//! A benchmark is `group/case/octets`, the octets being those of the inner
-//! packet: a small one (64) and one that fills an Ethernet frame (1400). The
-//! case of a decoding is the chain of extension headers of the message, as
-//! in `decode/container/64`.
-//! With `--profile-time`, criterion runs the benchmark for that many
-//! seconds under pprof, which samples the program a thousand times a second
-//! and writes `profile.pb`, a profile that `go tool pprof` reads. With
-//! `PROFILE=flamegraph` in the environment it writes `flamegraph.svg`
-//! instead.
+//! A benchmark is named `group/case/octets`, for example `decode/container/64`.
+//! `octets` is the size of the inner packet.
+//!
+//! With `--profile-time`, it writes a profile for `go tool pprof` instead. With
+//! `PROFILE=flamegraph` in the environment, it writes `flamegraph.svg`.
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
@@ -32,8 +27,7 @@ const SIZES: [usize; 2] = [64, 1400];
 const TEID: u32 = 0x1234_5678;
 const QFI: u8 = 9;
 
-/// An uplink G-PDU with its PDU Session Container, as a gNB sends it on N3:
-/// each timed call builds the message and encodes it.
+// Builds and encodes an uplink G-PDU with a PDU Session Container.
 fn encode(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("encode");
     for octets in SIZES {
@@ -51,7 +45,7 @@ fn encode(criterion: &mut Criterion) {
                 Packet::uplink(TEID, QFI, black_box(inner.as_slice())).encode_into(&mut buffer)
             })
         });
-        // The header alone, written in front of the payload where it lies
+        // Only the header, in front of the payload
         let header = Packet::uplink(TEID, QFI, &[][..]);
         let mut room = vec![0; 64];
         room.extend_from_slice(&inner);
@@ -62,9 +56,8 @@ fn encode(criterion: &mut Criterion) {
     group.finish();
 }
 
-/// The datagrams of a G-PDU with the chains of extension headers that a
-/// receiver meets: none, as on S1-U; the PDU Session Container alone, as on
-/// N3; and three, of which one is of a type that the crate keeps as octets.
+// Encoded G-PDUs with no extension header, with a PDU Session Container, and
+// with three extension headers. One of the three is of an unknown type.
 fn chains(octets: usize) -> [(&'static str, Vec<u8>); 3] {
     let mut three = Packet::uplink(TEID, QFI, payload(octets));
     three.extension_headers.push(ExtensionHeader::UdpPort(2152));
@@ -80,9 +73,7 @@ fn chains(octets: usize) -> [(&'static str, Vec<u8>); 3] {
     .map(|(chain, packet)| (chain, packet.encode().expect("the message encodes")))
 }
 
-/// A G-PDU from its octets, the payload and the extension headers left in
-/// the datagram: what a receiver reads of it, its TEID and the length of
-/// its payload.
+// Decodes, and reads the TEID and the length of the payload.
 fn decode(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("decode");
     for octets in SIZES {
@@ -99,8 +90,7 @@ fn decode(criterion: &mut Criterion) {
     group.finish();
 }
 
-/// The same, the message then kept: its payload and extension headers
-/// copied out of the datagram.
+// Decodes, and copies the message out of the datagram.
 fn decode_owned(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("decode-owned");
     for octets in SIZES {
@@ -114,9 +104,7 @@ fn decode_owned(criterion: &mut Criterion) {
     group.finish();
 }
 
-/// An inner packet from a gNB endpoint to the test UPF and its echo back,
-/// over the loopback interface: two G-PDUs, four system calls and the
-/// tasks of both sides.
+// Sends a packet to the test UPF over loopback, which echoes it.
 fn endpoint(criterion: &mut Criterion) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
@@ -153,8 +141,8 @@ fn endpoint(criterion: &mut Criterion) {
                     gnb.send(1, 5, black_box(inner.as_slice()))
                         .await
                         .expect("sent");
-                    // The observer of the test UPF is not read: it drops
-                    // what its queue does not take
+                    // The other receiver is not read: its queue drops what does not
+                    // fit
                     received.recv().await.expect("the echo")
                 })
             })
@@ -163,14 +151,12 @@ fn endpoint(criterion: &mut Criterion) {
     group.finish();
 }
 
-/// What an endpoint with many tunnels does for a datagram that anyone can
-/// send it, and for a UE that leaves. The number in the name is that of its
-/// tunnels, which the endpoint walks through.
-///
-/// - `unmatched-error-indication`: an Error Indication that names no tunnel
-///   of the endpoint, then a G-PDU of one of its tunnels, until the endpoint
-///   delivers it.
-/// - `install-remove-ran`: the tunnel of one more UE, and its removal.
+// Two operations that go through all tunnels of an endpoint. The number in the
+// name is the number of tunnels.
+//
+// - `unmatched-error-indication`: an Error Indication for no tunnel, then a
+//   G-PDU, until the endpoint delivers it.
+// - `install-remove-ran`: adds the tunnel of one more UE, and removes the UE.
 fn tunnels(criterion: &mut Criterion) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()

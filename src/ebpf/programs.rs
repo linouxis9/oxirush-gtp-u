@@ -1,9 +1,8 @@
-//! GTP-U fast path of the N3 endpoint. What these programs leave alone still
-//! goes through userspace: the endpoint's socket and the TUN's reader.
+//! The eBPF programs of the fast path. Userspace carries every packet that they
+//! leave.
 //!
-//! This file is no module of `oxirush-gtp-u`: the crate in `ebpf/` builds it
-//! for the eBPF target, and `ebpf/build.sh` rebuilds the object the loader
-//! embeds, `gtpu.o`.
+//! The crate in `ebpf/` builds this file for the eBPF target. `ebpf/build.sh`
+//! rebuilds `gtpu.o`, which the loader embeds.
 #![no_std]
 #![no_main]
 
@@ -37,22 +36,20 @@ use matcher::{
 };
 
 const ETH: usize = 14;
-/// What `decap` reads of a G-PDU at most: up to the data offset of the TCP
-/// header of an IPv6 packet behind the longest GTP-U header that it handles.
+// The most that `decap` reads: up to the data offset of the TCP header of an
+// IPv6 packet, behind the longest GTP-U header that it takes.
 const LINEAR: usize = ETH + IP + UDP + 16 + IPV6 + 13;
-/// What `decap` reads of a G-PDU of a frame at most: up to the ports of an
-/// IPv6 packet behind the frame's header, which its hash reads.
+// The most that `decap` reads for a frame: up to the ports of an IPv6 packet.
 const LINEAR_FRAME: usize = ETH + IP + UDP + 16 + ETH + IPV6 + 4;
 const ETH_P_IP: u16 = 0x0800;
 const ETH_P_IPV6: u16 = 0x86dd;
-/// The TPIDs of an 802.1Q C-TAG and S-TAG.
+// The TPIDs of the 802.1Q C-TAG and S-TAG.
 const ETH_P_8021Q: u16 = 0x8100;
 const ETH_P_8021AD: u16 = 0x88a8;
-/// The length of a VLAN tag.
 const VLAN: usize = 4;
-/// The shortest frame of a TAP that the programs carry: the stage gives a
-/// frame back to the TAP's reader with `bpf_skb_adjust_room`, which keeps
-/// what it takes for an IPv4 header after the frame's header.
+// The shortest frame that the programs carry. `bpf_skb_adjust_room`, which
+// gives a frame back to userspace, keeps an IPv4 header's length after the
+// Ethernet header.
 const SHORTEST_FRAME: usize = ETH + IP;
 const IP: usize = 20;
 const IPV6: usize = 40;
@@ -66,66 +63,61 @@ const PACKET_HOST: u32 = 0;
 const PACKET_OTHERHOST: u32 = 3;
 const GTPU_PORT: u16 = 2152;
 const G_PDU: u8 = 255;
-/// PDU Session Container extension header, TS 38.415.
+// PDU Session Container (TS 38.415).
 const PSC: u8 = 0x85;
 
-// The fields of a GTP-U header (TS 29.281 §5.1), by their offset.
-/// The flags: the version, the protocol type and the E, S and PN flags.
+// Offsets in the GTP-U header (TS 29.281 §5.1). This one has the version, the
+// protocol type and the E, S and PN flags.
 const GTP_FLAGS: usize = 0;
-/// The message type.
 const GTP_TYPE: usize = 1;
-/// The length of what follows the first 8 octets.
+// The length of what follows the first 8 octets.
 const GTP_LENGTH: usize = 2;
 const GTP_TEID: usize = 4;
-/// The type of the first extension header, the last of the optional fields
-/// that any of the E, S and PN flags brings.
+// The type of the first extension header, the last of the optional fields.
 const GTP_NEXT_TYPE: usize = 11;
-/// The first extension header: its length in words of 4 octets, its
-/// contents, and the type of the next one in its last octet.
+// The first extension header: its length in words of 4 octets, its contents,
+// then the type of the next one.
 const GTP_EXTENSION: usize = 12;
 
-/// The flags of version 1 and the protocol type GTP.
+// Version 1, protocol type GTP.
 const GTP_V1: u8 = 0x30;
-/// The flag of an extension header, which brings the optional fields.
+// An extension header follows.
 const GTP_E: u8 = 0x04;
-/// The E, S and PN flags, any of which brings the optional fields.
+// E, S and PN. Any of them brings all optional fields.
 const GTP_OPTIONAL: u8 = 0x07;
-/// The mark of a packet `encap` returns to its TUN, for the TUN's reader.
+// The mark of a packet that `encap` returns to userspace, through its TUN.
 const TO_READER: u32 = u32::MAX;
-/// What a program does not handle goes on to the next TCX program and to the
-/// tc filters of the interface: `TC_ACT_OK` would end the chain there.
+// Lets the next TCX program or tc filter handle the packet. `TC_ACT_OK` would
+// end the chain.
 const NEXT: i32 = TC_ACT_UNSPEC;
-/// The state of each short-cut TUN, by its interface. A hash map hands an
-/// element that a program still reads to another key at once: the state
-/// that a value read so names must be the TUN's.
+// Interface index of a TUN to its state number. An element can be reused for
+// another key while a program reads it, so the program must check that the
+// state is the TUN's.
 #[map]
 static UPLINKS: HashMap<u32, u32> = HashMap::with_max_entries(SHORTCUTS, 0);
 
-/// The state of the TUN of each short-cut tunnel. As in `UPLINKS`, the
-/// state that a value names must list the tunnel.
+// Tunnel to the state number of its TUN. As with `UPLINKS`, the program must
+// check that the state lists the tunnel.
 #[map]
 static DOWNLINKS: HashMap<DownlinkKey, u32> = HashMap::with_max_entries(SHORTCUTS, 0);
 
-/// The states, by their number. The loader writes a state once and never
-/// changes it: a change of a TUN is a new state, which `UPLINKS` and
-/// `DOWNLINKS` then name, and the loader deletes the former once every
-/// program that may read it has ended. A packet reads one state, whole.
+// States by number. A state never changes. For a change, the loader writes a
+// new state, points `UPLINKS` and `DOWNLINKS` to it, and deletes the old one
+// when no program can read it any more. So each packet sees one consistent
+// state.
 #[map]
 static STATES: HashMap<u32, TunState> = HashMap::with_max_entries(STATE_NUMBERS, BPF_F_NO_PREALLOC);
 
-/// The Ethernet components of the uplink filters of a TAP's state, by the
-/// state's number, for a state whose `ethernet` is 1.
+// The Ethernet filters of a TAP, by state number, if `ethernet` is 1.
 #[map]
 static FRAME_FILTERS: HashMap<u32, FrameFilters> =
     HashMap::with_max_entries(STATE_NUMBERS, BPF_F_NO_PREALLOC);
 
-/// The program that `encap` hands a TAP's frame to: `encap_frame`, at 0.
+// `encap_frame`, at 0.
 #[map]
 static FRAME_PROGRAMS: ProgramArray = ProgramArray::with_max_entries(1, 0);
 
-/// The keys of the frame that `encap_frame` classes, each CPU its own: in a
-/// map, as the program's stack does not hold them, octet by octet as the
-/// compiler keeps them there, with the rest.
+// The keys of the current frame. A map, because they do not fit on the stack.
 #[map]
 static FRAME_KEYS: PerCpuArray<FrameKeys> = PerCpuArray::with_max_entries(1, 0);
 
@@ -138,58 +130,48 @@ struct FrameKeys {
 #[map]
 static STATS: PerCpuArray<u64> = PerCpuArray::with_max_entries(UPLINK_DISCARDS + 1, 0);
 
-/// The CPUs that `steer` sends the G-PDUs of the short-cut tunnels to, each
-/// with its queue. The loader sizes it to the CPUs of the host.
+// A queue for each CPU that `steer` can use. The loader sizes it to the CPUs of
+// the host.
 #[map]
 static CPUS: CpuMap = CpuMap::with_max_entries(1, 0);
 
-/// How many CPUs `steer` spreads over, then each of them, in ascending
-/// order, as RPS lists the CPUs of a mask. The loader sizes it.
+// The number of CPUs that `steer` uses, then the CPUs in ascending order, as in
+// an RPS mask. Sized by the loader.
 #[map]
 static TARGETS: Array<u32> = Array::with_max_entries(1, 0);
 
-/// The Ethernet address of each N3 interface that `steer` is on, by its
-/// index, in the first six of eight octets: `steer` decapsulates only a
-/// frame to that address. A frame for another host's address, which a
-/// promiscuous interface receives, goes on to `decap`, which leaves it to
-/// Linux.
+// The Ethernet address of each interface with `steer`, by index, in the first
+// six octets. `steer` only decapsulates frames to this address. A promiscuous
+// interface also receives frames for other hosts, which `decap` leaves to
+// Linux.
 #[map]
 static N3_ADDRESSES: HashMap<u32, [u8; 8]> = HashMap::with_max_entries(64, 0);
 
-/// 1 while `steer` steers; with 0, what it decapsulates goes on on the CPU
-/// that received it, and what it does not passes. The loader turns it on
-/// when the CPU that runs `decap` is busy, and off when the downlink is
-/// back to half of the rate at which it turned it on.
+// 1 while `steer` spreads packets over CPUs. The loader decides.
 #[map]
 static STEERING: Array<u32> = Array::with_max_entries(1, 0);
 
-/// A veth without checksum offload: the kernel splits the large segments of
-/// the UE's TCP stack and completes their checksums when it transmits
-/// through it.
+// The near end of a veth pair without checksum offload: sending through it
+// makes the kernel split the UE's large TCP segments and complete their
+// checksums.
 #[unsafe(no_mangle)]
 static STAGE: Global<u32> = Global::new(0);
 
-/// The stage's far end, through which `decap` sends the TCP packets of the
-/// tunnels to the near end, which merges them (GRO) before `deliver` hands
-/// them to their TUNs: the TUN's receiver, the UE's TCP stack, then takes
-/// one large segment where it took many.
+// The far end. `decap` sends TCP packets through it, so that the near end
+// merges them (GRO) before `deliver` gives them to the TUN.
 #[unsafe(no_mangle)]
 static FAR: Global<u32> = Global::new(0);
 
-/// The first two octets of the source address that `decap` gives a packet
-/// that it sends through the stage, before the TUN's index.
+// The first octets of the source address of a packet that `decap` sends through
+// the stage. The TUN's index follows.
 const MERGED: [u8; 2] = [0x02, 0x00];
 
-/// What `steer` writes before a packet that it decapsulated (XDP metadata):
-/// [`DECAPSULATED`], the TUN's index and the hash of the inner packet's
-/// flow, three words in the host's order. GRO merges only packets whose
-/// metadata are the same, so the flows of two TUNs stay apart; `decap`
-/// then hands the packet to its TUN.
+// The XDP metadata of a packet that `steer` decapsulated: [`DECAPSULATED`], the
+// TUN's index and the flow hash, in host order. GRO only merges packets with
+// equal metadata, so it keeps TUNs apart.
 const META: usize = 12;
-/// The first word of the metadata of a packet that `steer` decapsulated.
 const DECAPSULATED: u32 = 0x4f58_4755;
 
-/// State `number`.
 #[inline(always)]
 fn state(number: u32) -> Option<&'static TunState> {
     // SAFETY: a map value, which the loader deletes only once no program
@@ -205,29 +187,27 @@ fn count(counter: u32) {
     }
 }
 
-/// `hash` with the four octets at `at` of `octets` mixed in.
+// Mixes the four octets at `at` into `hash`.
 #[inline(always)]
 fn mix(hash: u32, octets: &[u8], at: usize) -> u32 {
     let word = u32::from_be_bytes([octets[at], octets[at + 1], octets[at + 2], octets[at + 3]]);
     (hash ^ word).wrapping_mul(0x9e37_79b1).rotate_left(13)
 }
 
-/// Whether the TCP segment at `offset`, `length` octets with its header, has
-/// a payload. A segment without one, an ACK alone, has nothing for GRO to
-/// merge: the stage would only delay it.
+// Whether the TCP segment at `offset` has a payload. `length` includes its
+// header. GRO cannot merge a pure ACK, so the stage would only delay it.
 #[inline(always)]
 fn has_payload(ctx: &impl Linear, offset: usize, length: u32) -> bool {
     at::<13>(ctx, offset).is_some_and(|tcp| length > u32::from(tcp[12] >> 4) * 4)
 }
 
-/// Whether the transport protocol `protocol` has its ports in the first
-/// four octets of its header.
+// Whether the header starts with two ports.
 #[inline(always)]
 fn has_ports(protocol: u8) -> bool {
     matches!(protocol, IPPROTO_TCP | IPPROTO_UDP | IPPROTO_SCTP)
 }
 
-/// A context whose packet's linear part a program reads where it is.
+// Direct reads of the linear part of a packet.
 trait Linear {
     fn data(&self) -> usize;
     fn data_end(&self) -> usize;
@@ -255,8 +235,7 @@ impl Linear for XdpContext {
     }
 }
 
-/// The `N` octets of the packet at `offset`, read where they are, or
-/// `None` where the packet's linear part ends before them.
+// `None` if the linear part ends before `N` octets.
 #[inline(always)]
 fn at<const N: usize>(ctx: &impl Linear, offset: usize) -> Option<&[u8; N]> {
     let start = ctx.data() + offset;
@@ -268,10 +247,9 @@ fn at<const N: usize>(ctx: &impl Linear, offset: usize) -> Option<&[u8; N]> {
     Some(unsafe { &*(start as *const [u8; N]) })
 }
 
-/// Egress of a UE TUN: hand the IPv4 and IPv6 packets of a short-cut tunnel
-/// over to the stage, as Ethernet frames of their type. Anything else goes
-/// to the TUN's reader, which drops a packet of an IP version that the TUN
-/// does not carry.
+// Egress of a TUN. Gives the packets of a TUN with a shortcut to the stage, as
+// Ethernet frames. Others go to userspace, and so do packets of an IP version
+// that the TUN does not carry.
 #[classifier]
 pub fn uplink(ctx: TcContext) -> i32 {
     let skb = ctx.skb.skb;
@@ -297,12 +275,12 @@ pub fn uplink(ctx: TcContext) -> i32 {
     // SAFETY: helpers on this program's packet. The helper zeroes the
     // header that it adds, whose addresses no one reads.
     unsafe {
-        // A packet that Linux does not let a program make longer, which the
-        // helper leaves as it was, goes to the TUN's reader.
+        // Linux does not allow every packet to grow. The helper left this one
+        // unchanged, so userspace takes it.
         if bpf_skb_change_head(skb, ETH as u32, 0) != 0 {
             return NEXT;
         }
-        // The EtherType, in network order.
+        // The EtherType is in network order already.
         if ctx.store(ETH - 2, &((*skb).protocol as u16), 0).is_err() {
             count(UPLINK_DROPS);
             return TC_ACT_SHOT as i32;
@@ -312,13 +290,13 @@ pub fn uplink(ctx: TcContext) -> i32 {
     }
 }
 
-/// Egress of a UE TAP: hand each frame of a short-cut tunnel over to the
-/// stage, behind a header of the stage's own of type IPv4, which the
-/// helpers of `encap` need. A VLAN tag that Linux holds beside the frame
-/// goes into it after its addresses, where Linux writes it for the TAP's
-/// reader. A frame shorter than [`SHORTEST_FRAME`], one with a tag beside
-/// it and another in it, and a large segment of another protocol than TCP
-/// go to the TAP's reader.
+// Egress of a TAP. Gives the frames of a TAP with a shortcut to the stage,
+// behind another Ethernet header of type IPv4, which the helpers of `encap`
+// need. Linux can hold a VLAN tag beside the frame: it is written into the
+// frame first.
+//
+// These frames go to userspace: shorter than [`SHORTEST_FRAME`], with a tag
+// both beside and in the frame, and large segments other than TCP.
 #[classifier]
 pub fn uplink_frame(ctx: TcContext) -> i32 {
     let skb = ctx.skb.skb;
@@ -346,13 +324,10 @@ pub fn uplink_frame(ctx: TcContext) -> i32 {
     if tagged != 0 && tag_inside {
         return NEXT;
     }
-    // Linux segments a large segment after this program. UDP GSO through a
-    // device without checksum offload, as a TAP is, leaves its checksum to
-    // the segments, and the start of the checksum stays where it was when
-    // the helper below moves the packet to make room: the segmentation
-    // then drops the packet. The TAP's reader takes the segments, which
-    // Linux makes first. TCP's checksum is the device's to complete, and
-    // its start moves with the packet.
+    // Linux segments these after this program. For UDP, the segmentation
+    // completes the checksums, but the helper below moves the packet and not
+    // the start of its checksum, so Linux would drop it. For TCP, the device
+    // completes the checksum, and its start moves with the packet.
     if segment != 0 && !tcp_frame(&ctx, protocol) {
         return NEXT;
     }
@@ -365,8 +340,8 @@ pub fn uplink_frame(ctx: TcContext) -> i32 {
     }
     let mut written = true;
     if tagged != 0 {
-        // The addresses go four octets toward the head, and the tag after
-        // them. `vlan_proto` is in network order, `vlan_tci` in the host's.
+        // Moves the addresses four octets forward and puts the tag behind them.
+        // `vlan_proto` is in network order, `vlan_tci` in host order.
         let tag = [(tag_protocol as u16).to_ne_bytes(), (control as u16).to_be_bytes()];
         written = at::<12>(&ctx, room).copied().is_some_and(|addresses| {
             ctx.store(ETH, &addresses, 0).is_ok()
@@ -388,8 +363,7 @@ pub fn uplink_frame(ctx: TcContext) -> i32 {
     }
 }
 
-/// Whether the frame at the egress of a TAP, of L3 protocol `protocol` in
-/// network order, carries TCP right after its header.
+// Whether TCP follows the Ethernet header. `protocol` is in network order.
 #[inline(always)]
 fn tcp_frame(ctx: &TcContext, protocol: u32) -> bool {
     let next = if protocol == u32::from(ETH_P_IP.to_be()) {
@@ -402,10 +376,9 @@ fn tcp_frame(ctx: &TcContext, protocol: u32) -> bool {
     next.is_some_and(|next| next[0] == IPPROTO_TCP)
 }
 
-/// Send the packet of mark `mark` back to its TUN or TAP, whose reader
-/// takes it: `uplink` and `uplink_frame` leave a packet of mark
-/// [`TO_READER`] alone. Egress of a TUN drops the stage's header; a TAP's
-/// frame, where `frames`, loses it here.
+// Returns the packet to its TUN or TAP, for userspace: `uplink` and
+// `uplink_frame` ignore the mark [`TO_READER`]. A TUN drops the stage's header
+// itself. For a TAP (`frames`), it is removed here.
 #[inline(always)]
 fn to_reader(ctx: &TcContext, mark: u32, frames: bool) -> i32 {
     let skb = ctx.skb.skb;
@@ -420,11 +393,10 @@ fn to_reader(ctx: &TcContext, mark: u32, frames: bool) -> i32 {
     }
 }
 
-/// Take the stage's header off the frame behind it: the frame's header
-/// goes in its place. The segments of a GSO frame keep their length:
-/// Linux would otherwise make each 14 octets longer, and it refuses to
-/// shrink one of UDP. `false` where a helper failed, as for a GSO frame of
-/// neither TCP nor UDP.
+// Removes the stage's header in front of a frame. The segments of a GSO frame
+// must keep their length: otherwise, Linux would make each 14 octets longer,
+// and refuse UDP. `false` if a helper failed, as for a GSO frame of neither TCP
+// nor UDP.
 #[inline(always)]
 fn unstage(ctx: &TcContext) -> bool {
     at::<ETH>(ctx, ETH).copied().is_some_and(|header| {
@@ -434,8 +406,8 @@ fn unstage(ctx: &TcContext) -> bool {
     })
 }
 
-/// Ingress of the stage's far end: encapsulate the packet and route it out
-/// of N3. A TAP's frame goes to `encap_frame`.
+// Ingress of the far end. Encapsulates the packet and sends it to the network.
+// Passes a TAP's frame to `encap_frame`.
 #[classifier]
 pub fn encap(ctx: TcContext) -> i32 {
     let skb = ctx.skb.skb;
@@ -448,20 +420,19 @@ pub fn encap(ctx: TcContext) -> i32 {
         return to_reader(&ctx, mark, true);
     }
     let Some(number) = UPLINKS.get_ptr(&mark) else {
-        // A frame without a mark is one that the stage sends of its own.
+        // Sent by the stage itself.
         if mark == 0 {
             return TC_ACT_SHOT as i32;
         }
-        // Its short-cut ended after it left the TUN: the TUN's reader takes
-        // it, as it takes what `uplink` leaves.
+        // The shortcut ended after the packet left the TUN.
         return to_reader(&ctx, mark, false);
     };
     // SAFETY: a map value, valid for this run of the program.
     let Some(state) = state(unsafe { *number }).filter(|state| state.tun == mark) else {
         return to_reader(&ctx, mark, false);
     };
-    // A packet whose headers are not read far enough here is classed by
-    // the TUN's reader, with the same filters.
+    // Without all headers, userspace classifies the packet with the same
+    // filters.
     let target = if state.filters == 0 {
         state.otherwise
     } else {
@@ -473,8 +444,8 @@ pub fn encap(ctx: TcContext) -> i32 {
     send(&ctx, state, target, mark, false)
 }
 
-/// What `encap` hands a TAP's frame to, with a stack of its own: encapsulate
-/// the frame whole, as `encap` does a packet.
+// As `encap`, for a TAP's frame. A program of its own, because it needs its own
+// stack.
 #[classifier]
 pub fn encap_frame(ctx: TcContext) -> i32 {
     let skb = ctx.skb.skb;
@@ -499,8 +470,7 @@ pub fn encap_frame(ctx: TcContext) -> i32 {
     send(&ctx, state, target, mark, true)
 }
 
-/// Encapsulate the packet of mark `mark`, of a TAP where `frames`, for
-/// `target` of `state`, and route it out of N3.
+// Encapsulates the packet for `target` and sends it to the network.
 #[inline(always)]
 fn send(ctx: &TcContext, state: &TunState, target: Target, mark: u32, frames: bool) -> i32 {
     let skb = ctx.skb.skb;
@@ -512,14 +482,11 @@ fn send(ctx: &TcContext, state: &TunState, target: Target, mark: u32, frames: bo
     if index >= TUNNELS {
         return to_reader(ctx, mark, frames);
     }
-    // The helper gives a frame the inner headers of an IP packet, at the
-    // frame's own header: Linux takes `BPF_F_ADJ_ROOM_ENCAP_L2_ETH` only for
-    // an inner Ethernet header in the room that the helper adds, and a
-    // frame's is in the packet already. Only the segmentation of a GSO
-    // packet reads them, and it would cut a frame as an IP packet: a GSO
-    // frame goes to the TAP's reader, whatever its length. The stage
-    // segments what it carries, so that none comes here.
-    // SAFETY: the context's packet.
+    // Linux would segment a GSO frame as an IP packet: the helper only sets the
+    // inner headers of an IP packet here, because `BPF_F_ADJ_ROOM_ENCAP_L2_ETH`
+    // is for an Ethernet header that the helper adds. The stage has already
+    // segmented what it carries, so this is not expected. SAFETY: the context's
+    // packet.
     if frames && unsafe { (*skb).gso_size } != 0 {
         return to_reader(ctx, mark, frames);
     }
@@ -532,10 +499,9 @@ fn send(ctx: &TcContext, state: &TunState, target: Target, mark: u32, frames: bo
         return to_reader(ctx, mark, frames);
     }
 
-    // The ECN field of the inner packet, which the G-PDU's IPv4 header
-    // copies (RFC 6040 §4.1): the last two bits of the IPv4 TOS octet, or of
-    // the IPv6 traffic class, which spans the first two octets. A frame has
-    // none: its G-PDU is Not-ECT.
+    // The outer header copies the ECN field of the packet (RFC 6040 §4.1): the
+    // last two bits of the IPv4 TOS octet or of the IPv6 traffic class. A frame
+    // has none.
     let ecn = match at::<2>(ctx, ETH) {
         _ if frames => 0,
         Some(first) if first[0] >> 4 == 4 => u32::from(first[1] & 0b11),
@@ -543,12 +509,12 @@ fn send(ctx: &TcContext, state: &TunState, target: Target, mark: u32, frames: bo
         None => 0,
     };
 
-    // The headers as words of 32 bits, each written whole: an array of
-    // octets would be zeroed first, a loop of an instruction an octet.
+    // Words of 32 bits, because the compiler would write an array of octets
+    // twice, octet by octet.
     let local = u32::from_be_bytes(state.local);
     let peer = u32::from_be_bytes(up.peer);
     let ip = [
-        // Version 4, a header of 5 words, DSCP 0 and the inner ECN.
+        // Version 4, five words, DSCP 0, and the ECN field.
         0x45 << 24 | ecn << 16 | (inner + size),
         // Don't fragment.
         0x4000,
@@ -564,8 +530,8 @@ fn send(ctx: &TcContext, state: &TunState, target: Target, mark: u32, frames: bo
     }
     sum = (sum & 0xffff) + (sum >> 16);
     sum = !((sum & 0xffff) + (sum >> 16)) & 0xffff;
-    // TS 29.281 §5.1: version 1, GTP; with the E flag, the three optional
-    // fields and the container: UL PDU SESSION INFORMATION and the QFI.
+    // TS 29.281 §5.1. With the E flag: the optional fields, and a container
+    // with UL PDU SESSION INFORMATION and the QFI.
     let gtp_flags = u32::from(if gtp == 8 { GTP_V1 } else { GTP_V1 | GTP_E });
     let h: [u32; (IP + UDP + 16) / 4] = [
         ip[0].to_be(),
@@ -582,10 +548,9 @@ fn send(ctx: &TcContext, state: &TunState, target: Target, mark: u32, frames: bo
     ];
 
     let flags = u64::from(BPF_F_ADJ_ROOM_ENCAP_L3_IPV4 | BPF_F_ADJ_ROOM_ENCAP_L4_UDP);
-    // A packet that the helper leaves as it was goes to the TUN's reader:
-    // one that Linux does not let a program make longer, or that it marks
-    // as encapsulated already, as a packet of a VXLAN or GRE tunnel that
-    // the UE runs over its session may be.
+    // The helper refuses some packets and leaves them unchanged: those that
+    // Linux does not allow to grow, and those that are already encapsulated,
+    // for example in a VXLAN of the UE. Userspace takes them.
     if ctx.adjust_room(size as i32, BPF_ADJ_ROOM_MAC, flags).is_err() {
         return to_reader(ctx, mark, frames);
     }
@@ -610,14 +575,13 @@ fn send(ctx: &TcContext, state: &TunState, target: Target, mark: u32, frames: bo
     }
 }
 
-/// Ingress of N3: decapsulate the G-PDUs of short-cut tunnels into their
-/// TUN.
+// Ingress of the network interface. Decapsulates the G-PDUs of tunnels with a
+// shortcut, and gives the packets to their TUNs.
 #[classifier]
 pub fn decap(ctx: TcContext) -> i32 {
     let skb = ctx.skb.skb;
     let pass = NEXT;
-    // A packet that `steer` decapsulated, merged or not, goes to its TUN.
-    // SAFETY: the context is this program's packet.
+    // Decapsulated by `steer`. SAFETY: the context is this program's packet.
     let meta = unsafe { (*skb).data_meta } as usize;
     if meta + META <= ctx.data() {
         // SAFETY: within the packet's metadata, as the verifier checks by the
@@ -632,10 +596,8 @@ pub fn decap(ctx: TcContext) -> i32 {
     // SAFETY: the context is this program's packet.
     let (protocol, segments, kind, vlan) =
         unsafe { ((*skb).protocol, (*skb).gso_segs, (*skb).pkt_type, (*skb).vlan_present) };
-    // Linux delivers to no socket of this host a frame for another host's
-    // address, which a promiscuous interface receives, and gives a frame of
-    // a VLAN to the VLAN's interface, whose programs and routes apply: the
-    // TUN would drop the frame as one of a VLAN that it does not have.
+    // Linux drops a frame for another host, and gives a tagged frame to its
+    // VLAN interface.
     if protocol != u32::from(ETH_P_IP.to_be())
         || segments > 1
         || kind == PACKET_OTHERHOST
@@ -643,8 +605,7 @@ pub fn decap(ctx: TcContext) -> i32 {
     {
         return pass;
     }
-    // The headers are read where they are, in the linear part of the
-    // packet, which Linux makes long enough first where it is not.
+    // Makes the headers linear if they are not.
     let want = ctx.len().min(LINEAR as u32);
     if ctx.data() + want as usize > ctx.data_end() && ctx.pull_data(want).is_err() {
         return pass;
@@ -662,17 +623,15 @@ pub fn decap(ctx: TcContext) -> i32 {
     let Some((ipv4, tcp, marked)) = inner_rules(&ctx, ETH + size, outer, number) else {
         return pass;
     };
-    // The hash of the inner packet's flow, for the RPS of the TUN: Linux
-    // would otherwise run its flow dissector for it on this CPU, which
-    // carries all of a UPF's downlink.
+    // The flow hash for the RPS of the TUN. Otherwise, Linux would dissect the
+    // packet on this CPU, which carries the whole downlink of the peer.
     let Some(hash) = flow_hash(&ctx, ETH + size) else {
         return pass;
     };
     if let Some(([first, second], changed)) = marked {
-        // An IPv4 header's checksum follows its TOS octet, and the sum of
-        // the header, which a network card's sum of the packet counts, is
-        // the same. An IPv6 header has no checksum: the card's sum follows
-        // the traffic class.
+        // The IPv4 checksum follows the TOS octet, so the sum of the header, which
+        // is part of the card's sum, stays the same. IPv6 has no checksum: the
+        // card's sum must be updated.
         let at = ETH + size;
         let new = [first, changed];
         let (old, word) = (u16::from_ne_bytes([first, second]), u16::from_ne_bytes(new));
@@ -704,12 +663,11 @@ pub fn decap(ctx: TcContext) -> i32 {
     unsafe { bpf_set_hash(skb, hash) };
     let far = FAR.load();
     if tcp && far != 0 {
-        // Through the stage, to be merged. GRO merges the packets of a flow
-        // whose Ethernet headers are the same: the TUN's index in the
-        // source address keeps the flows of two TUNs apart. The destination
-        // address, all zeros, is not the near end's, so Linux drops there a
-        // packet that `deliver` did not take. A packet whose header could
-        // not be written goes unmerged.
+        // Through the stage, to be merged. GRO only merges packets with the same
+        // Ethernet header, so the TUN's index in the source address keeps TUNs
+        // apart. The destination address is all zeros, so Linux drops a packet that
+        // `deliver` did not take. If the header cannot be written, the packet goes
+        // unmerged.
         let [a, b, c, d] = tun.to_be_bytes();
         let [e, f] = if ipv4 {
             ETH_P_IP.to_be_bytes()
@@ -741,12 +699,11 @@ fn receive(ctx: &TcContext, tun: u32) -> i32 {
     }
 }
 
-/// The G-PDU of `total` octets of a TAP's tunnel, whose frame follows
-/// `size` octets of IPv4, UDP and GTP-U headers: the frame goes to the
-/// TAP's ingress, as Linux takes a frame of an Ethernet interface. A frame
-/// has no ECN field, and is not merged: GRO merges the frames of one
-/// header, which those of two TAPs may share. A frame shorter than
-/// [`SHORTEST_FRAME`], or with octets after the G-PDU, goes to userspace.
+// Gives the frame of a G-PDU to the ingress of its TAP. `size` is the length of
+// the outer headers, `total` that of the G-PDU. No ECN field changes, and
+// nothing is merged, because GRO could merge the frames of two TAPs. Frames
+// shorter than [`SHORTEST_FRAME`], and G-PDUs with octets after them, go to
+// userspace.
 #[inline(always)]
 fn decap_frame(ctx: &TcContext, size: usize, total: u32, tap: u32) -> i32 {
     if ETH as u32 + total != ctx.len() || total < (size + SHORTEST_FRAME) as u32 {
@@ -763,9 +720,9 @@ fn decap_frame(ctx: &TcContext, size: usize, total: u32, tap: u32) -> i32 {
     let Some(hash) = frame_hash(ctx, frame) else {
         return NEXT;
     };
-    // The frame's header in place of the G-PDU's, then the room of the
-    // headers between: a G-PDU that the helper leaves as it was goes to
-    // userspace, whose Ethernet header no one reads any longer.
+    // Writes the frame's Ethernet header over the outer one, then removes what
+    // is between. If the helper fails, userspace takes the G-PDU: nobody reads
+    // its Ethernet header any more.
     if ctx.store(0, &header, 0).is_err()
         || ctx
             .adjust_room(-((size + ETH) as i32), BPF_ADJ_ROOM_MAC, 0)
@@ -779,10 +736,9 @@ fn decap_frame(ctx: &TcContext, size: usize, total: u32, tap: u32) -> i32 {
     receive(ctx, tap)
 }
 
-/// Ingress of the stage's near end: the TCP packets that `decap` sent
-/// through the stage, merged, go to the TUN whose index their source
-/// address holds. Their destination address is all zeros, which no frame
-/// that Linux sends has.
+// Ingress of the near end. Gives the merged TCP packets of `decap` to the TUN
+// whose index is in their source address. Linux never sends a frame with their
+// destination address, all zeros.
 #[classifier]
 pub fn deliver(ctx: TcContext) -> i32 {
     let Some(header) = at::<ETH>(&ctx, 0) else {
@@ -796,17 +752,13 @@ pub fn deliver(ctx: TcContext) -> i32 {
     unsafe { bpf_redirect(tun, u64::from(BPF_F_INGRESS)) as i32 }
 }
 
-/// The rules of `decap` and `steer` for the IPv4, UDP and GTP-U headers of
-/// the G-PDU at `ETH`, in a frame of `length` octets: the IPv4 total length,
-/// and the G-PDU's ECN field. `None` for a
-/// G-PDU that goes on to Linux: a message that is not as long as its header
-/// says, whose decoder in userspace reports it, and a G-PDU that fails the
-/// checks that Linux makes of an IPv4 header before it delivers a datagram
-/// (ip_rcv), which Linux then drops: the header's checksum, and a total
-/// length that the frame holds and that is the UDP datagram's. The UDP
-/// checksum is not checked: a TCX program is not told whether Linux
-/// checked it, and a G-PDU from a socket of this host may still have its
-/// checksum to complete.
+// Checks the IPv4, UDP and GTP-U headers at `ETH`, in a frame of `length`
+// octets. Returns the IPv4 total length and the ECN field.
+//
+// `None` leaves the G-PDU to Linux: its GTP-U length is wrong, which userspace
+// reports, or its IPv4 header would not pass ip_rcv (checksum and total
+// length). The UDP checksum is not checked, because a TCX program cannot know
+// if Linux did, and one from this host may still be incomplete.
 #[inline(always)]
 fn outer_rules(ctx: &impl Linear, length: u32) -> Option<(u32, u8)> {
     let h = at::<{ ETH + IP + UDP + 8 }>(ctx, 0)?;
@@ -831,27 +783,20 @@ fn outer_rules(ctx: &impl Linear, length: u32) -> Option<(u32, u8)> {
     Some((total, h[ip + 1] & 0b11))
 }
 
-/// The rules of `decap` and `steer` for the inner packet at `offset` of a
-/// G-PDU of ECN field `outer`: whether it is IPv4, whether it is a TCP
-/// segment with a payload, and, where its ECN field changes, the first two
-/// octets of its header and its new second octet. The G-PDU's ECN field
-/// goes down to the inner packet as RFC 6040 §4.2 has it: Congestion
-/// Experienced to one that is ECN-capable, and ECT(1) to one that is
-/// ECT(0). `None` for a packet that stays in
-/// userspace, which hands it to the TUN and to the callers of the endpoint
-/// that wait for it:
-/// - a packet of an IP version that the TUN of state `number` does not
-///   carry, which userspace drops and counts;
-/// - an ICMP or ICMPv6 Echo Reply, for a caller that pings through the
-///   endpoint, and every fragment of an ICMP or ICMPv6 message, which
-///   userspace reassembles to read;
-/// - an IPv6 Router Solicitation or Advertisement, for a caller that asks
-///   for a prefix;
-/// - an IPv6 packet with an extension header, behind which one of these
-///   may be, and a fragment of a packet that begins with one;
-/// - under Congestion Experienced, an inner packet that is not
-///   ECN-capable, Not-ECT, which userspace drops, counts and reports once
-///   for its tunnel (RFC 6040 §4.2).
+// Checks the inner packet at `offset`. `outer` is the ECN field of the G-PDU, and
+// `number` the state number of the TUN. Returns whether the packet is IPv4,
+// whether it is a TCP segment with a payload, and, if its ECN field changes (RFC
+// 6040 §4.2), the first two octets of its header and the new second octet.
+//
+// `None` leaves these packets to userspace, where a caller of the endpoint may
+// wait for them:
+//
+// - ICMP and ICMPv6 Echo Replies, and all fragments of ICMP messages.
+// - Router Solicitations and Router Advertisements.
+// - IPv6 packets with another extension header than Fragment, which could hide
+//   one of these.
+// - Packets that are not ECN-capable under Congestion Experienced, and packets of
+//   an IP version that the TUN does not carry. Userspace drops and counts them.
 #[inline(always)]
 fn inner_rules(
     ctx: &impl Linear,
@@ -898,8 +843,8 @@ fn inner_rules(
             // (RFC 8200 §4).
             let extension = |next: u8| matches!(next, 0 | 43 | 44 | 60);
             match protocol {
-                // Every fragment names in its Fragment header the first
-                // header of the packet that it is a part of (RFC 8200 §4.5).
+                // Every fragment names the first header of its packet (RFC 8200
+                // §4.5).
                 44 => {
                     let next = at::<1>(ctx, offset + IPV6);
                     if next.is_none_or(|next| next[0] == IPPROTO_ICMPV6 || extension(next[0])) {
@@ -908,8 +853,8 @@ fn inner_rules(
                 }
                 next if extension(next) => return None,
                 IPPROTO_ICMPV6 => {
-                    // Echo Reply, Router Solicitation and Advertisement
-                    // (RFC 4443 §4.2, RFC 4861 §4.1 and §4.2).
+                    // Echo Reply, Router Solicitation, Router Advertisement (RFC
+                    // 4443 §4.2, RFC 4861 §4.1 and §4.2).
                     let kind = at::<1>(ctx, offset + IPV6);
                     if kind.is_none_or(|kind| matches!(kind[0], 129 | 133 | 134)) {
                         return None;
@@ -919,8 +864,7 @@ fn inner_rules(
             }
             let segment = u32::from(inner[4]) << 8 | u32::from(inner[5]);
             let tcp = protocol == IPPROTO_TCP && has_payload(ctx, offset + IPV6, segment);
-            // The ECN field, the last two bits of the traffic class: the
-            // fifth and sixth bits of the second octet.
+            // The fifth and sixth bits of the second octet.
             let ecn = inner[1] >> 4 & 0b11;
             if congested && ecn == 0 {
                 return None;
@@ -934,14 +878,12 @@ fn inner_rules(
     }
 }
 
-/// The G-PDU whose IPv4 header starts at `ip`: the length of its GTP-U
-/// header, and the key of its tunnel in `DOWNLINKS`. These are the rules of
-/// `decap` and `steer`: an IPv4 header without options, of a UDP
-/// datagram that is not a fragment, to the GTP-U port; version 1, GTP, a
-/// G-PDU. With any of the E, S and PN flags the three optional fields are
-/// present; the only extension header taken is one PDU Session Container
-/// of one word, which no other follows. [`outer_rules`] checks the lengths
-/// and the checksum besides.
+// The G-PDU whose IPv4 header is at `ip`: the length of its GTP-U header, and
+// its key in `DOWNLINKS`.
+//
+// It must have an IPv4 header without options, no fragmentation, the GTP-U
+// port, and either no extension header or one PDU Session Container of one
+// word. [`outer_rules`] checks the lengths and the checksum.
 #[inline(always)]
 fn g_pdu(ctx: &impl Linear, ip: usize) -> Option<(usize, DownlinkKey)> {
     let h = at::<{ IP + UDP + GTP_EXTENSION + 4 }>(ctx, ip)?;
@@ -977,17 +919,15 @@ fn g_pdu(ctx: &impl Linear, ip: usize) -> Option<(usize, DownlinkKey)> {
     Some((gtp, key))
 }
 
-/// The G-PDU of a short-cut tunnel whose IPv4 header starts at `ip`: the
-/// length of its GTP-U header, the TUN of the tunnel, and the number of the
-/// TUN's state.
+// As [`g_pdu`], for a tunnel with a shortcut. Returns the length of the GTP-U
+// header, the TUN, and its state number.
 #[inline(always)]
 fn short_cut(ctx: &impl Linear, ip: usize) -> Option<(usize, u32, u32)> {
     let (gtp, key) = g_pdu(ctx, ip)?;
     // SAFETY: a map value, valid for this run of the program.
     let number = unsafe { *DOWNLINKS.get_ptr(&key)? };
     let state = state(number)?;
-    // The state must list the tunnel: the element of `DOWNLINKS` may be
-    // another key's since it was found.
+    // The element of `DOWNLINKS` may have been reused for another key.
     if state.local != key.local {
         return None;
     }
@@ -1004,14 +944,11 @@ fn short_cut(ctx: &impl Linear, ip: usize) -> Option<(usize, u32, u32)> {
     None
 }
 
-/// The target of the uplink packet that begins at `ETH` by the entries of
-/// `state`: that of the first that it matches, else the state's target of
-/// an unmatched packet. `None` where its headers are not read far enough
-/// here: the TUN's reader then classes it.
+// The target of the packet at `ETH`: that of the first matching entry, or the
+// default. `None` if its headers cannot be read here.
 #[inline(always)]
 fn classify(ctx: &TcContext, state: &TunState) -> Option<Target> {
-    // The headers are read in the linear part of the packet, which Linux
-    // makes long enough first where it is not.
+    // Makes the headers linear if they are not.
     let want = ctx.len().min((ETH + IPV6 + EXTENSIONS * 8 + 8) as u32);
     if ctx.data() + want as usize > ctx.data_end() && ctx.pull_data(want).is_err() {
         return None;
@@ -1032,11 +969,8 @@ fn classify(ctx: &TcContext, state: &TunState) -> Option<Target> {
     Some(state.otherwise)
 }
 
-/// The target of the uplink frame that begins at `ETH` by the entries of
-/// `state`, of number `number`, as [`classify`] gives one of a packet: the
-/// components of IP read the IPv4 or IPv6 packet after the frame's tags,
-/// and the Ethernet components are those of `FRAME_FILTERS`. `None` where
-/// the headers are not read far enough here.
+// As [`classify`], for a frame. The IP filters compare the packet behind the
+// tags, and the Ethernet filters are in `FRAME_FILTERS`.
 #[inline(always)]
 fn classify_frame(ctx: &TcContext, state: &TunState, number: u32) -> Option<Target> {
     let want = ctx.len().min((ETH + ETH + TAGS * VLAN + IPV6 + EXTENSIONS * 8 + 8) as u32);
@@ -1068,7 +1002,7 @@ fn classify_frame(ctx: &TcContext, state: &TunState, number: u32) -> Option<Targ
     if family != 0 {
         read_key(ctx, payload, &mut keys.ip)?;
     }
-    // A frame without an IP packet of its EtherType is of family NOT_IP.
+    // No IP packet of its EtherType.
     if keys.ip.family != family || family == 0 {
         keys.ip.family = matcher::NOT_IP;
     }
@@ -1087,8 +1021,8 @@ fn classify_frame(ctx: &TcContext, state: &TunState, number: u32) -> Option<Targ
         }
         let entry = &state.entry[index];
         if entry.filter.matches(key)
-            // `get`: the compiler does not carry the bound of `index` into
-            // the closure, and would call a panic, which no program may.
+            // `get`, because the compiler does not know in the closure that `index`
+            // is in bounds, and would add a panic, which eBPF does not allow.
             && filters.is_none_or(|filters| {
                 (filters.entry.get(index)).is_some_and(|filter| filter.matches(ethernet))
             })
@@ -1100,11 +1034,9 @@ fn classify_frame(ctx: &TcContext, state: &TunState, number: u32) -> Option<Targ
     Some(state.otherwise)
 }
 
-/// Write into `key` the Ethernet key of the frame at `frame`, as `filter`
-/// reads it: its addresses, the outermost C-TAG and S-TAG of the [`TAGS`]
-/// tags at most before its EtherType, and the EtherType. Where what follows
-/// the EtherType begins, or `None` where the frame's header or a tag is not
-/// in the linear part of the packet.
+// Reads the addresses, the outermost C-TAG and S-TAG of the first [`TAGS`]
+// tags, and the EtherType into `key`. Returns the offset behind the EtherType,
+// or `None` if the linear part ends before it.
 #[inline(always)]
 fn ethernet_key(ctx: &TcContext, frame: usize, key: &mut EthernetKey) -> Option<usize> {
     let header = at::<ETH>(ctx, frame)?;
@@ -1141,7 +1073,7 @@ fn ethernet_key(ctx: &TcContext, frame: usize, key: &mut EthernetKey) -> Option<
             key.read |= HAS_ETHERTYPE;
             return Some(offset + 2);
         }
-        // A tag past the last one read: the frame has no EtherType.
+        // Too many tags: no EtherType.
         if walked == TAGS {
             return Some(offset);
         }
@@ -1161,14 +1093,12 @@ fn ethernet_key(ctx: &TcContext, frame: usize, key: &mut EthernetKey) -> Option<
     None
 }
 
-/// The extension headers of an IPv6 packet that `key_of` reads past, at
-/// most.
+// The most IPv6 extension headers that `key_of` skips.
 const EXTENSIONS: usize = 4;
 
-/// The key of the IP packet at `ip`, as `filter` reads it, or `None` where
-/// its headers are not in the linear part of the packet, or an IPv6 packet
-/// has more than [`EXTENSIONS`] extension headers before its transport
-/// header.
+// The filter key of the IP packet at `ip`. `None` if the linear part ends
+// before the headers, or if there are more than [`EXTENSIONS`] extension
+// headers.
 #[inline(always)]
 fn key_of(ctx: &TcContext, ip: usize) -> Option<Key> {
     let mut key = Key {
@@ -1186,8 +1116,7 @@ fn key_of(ctx: &TcContext, ip: usize) -> Option<Key> {
     Some(key)
 }
 
-/// Read into `key`, whose fields are zeros, the key of the IP packet at
-/// `ip`, as [`key_of`] gives it: `None` where it gives none.
+// As [`key_of`], into a `key` of zeros.
 #[inline(always)]
 fn read_key(ctx: &TcContext, ip: usize, key: &mut Key) -> Option<()> {
     if at::<1>(ctx, ip)?[0] >> 4 == 4 {
@@ -1226,8 +1155,8 @@ fn read_key(ctx: &TcContext, ip: usize, key: &mut Key) -> Option<()> {
         key.destination[octet] = h[24 + octet];
         octet += 1;
     }
-    // The extension headers before the transport header, but AH and ESP,
-    // which `transport` reads (RFC 8200 §4).
+    // Skips the extension headers. AH and ESP are read by `transport` (RFC 8200
+    // §4).
     let (mut next, mut offset) = (h[6], ip + IPV6);
     let mut walked = 0;
     while walked <= EXTENSIONS {
@@ -1258,9 +1187,8 @@ fn read_key(ctx: &TcContext, ip: usize, key: &mut Key) -> Option<()> {
     None
 }
 
-/// Read into `key` the ports, or the SPI, of the transport header at
-/// `offset`, of the key's protocol. `false` where the header is not in the
-/// linear part of the packet.
+// Reads the ports or the SPI into `key`. `false` if the linear part ends before
+// them.
 #[inline(always)]
 fn transport(ctx: &TcContext, offset: usize, key: &mut Key) -> bool {
     match key.protocol {
@@ -1275,8 +1203,8 @@ fn transport(ctx: &TcContext, offset: usize, key: &mut Key) -> bool {
             ];
             key.read |= PORTS;
         }
-        // ESP begins with the SPI (RFC 4303 §2), AH has it after a word
-        // (RFC 4302 §2).
+        // The SPI is first in ESP (RFC 4303 §2), and after one word in AH (RFC 4302
+        // §2).
         50 | 51 => {
             let at_spi = if key.protocol == 50 { offset } else { offset + 4 };
             let Some(spi) = at::<4>(ctx, at_spi) else {
@@ -1290,11 +1218,9 @@ fn transport(ctx: &TcContext, offset: usize, key: &mut Key) -> bool {
     true
 }
 
-/// The hash of the flow of the IPv4 or IPv6 packet at `inner`, which `decap`
-/// gives the packet and `steer` picks its CPU by: its addresses, and the
-/// ports of TCP, UDP and SCTP but in a fragment. A fragment of IPv6 is
-/// hashed on its addresses alone, as one of IPv4 is, so that the fragments
-/// of a packet share a CPU. Never 0, which RPS takes for no hash.
+// The flow hash of the IP packet at `inner`: its addresses, and the ports of
+// TCP, UDP and SCTP. Without ports for all fragments, so that they share a CPU.
+// Never 0, which RPS takes for no hash.
 #[inline(always)]
 fn flow_hash(ctx: &impl Linear, inner: usize) -> Option<u32> {
     let first = at::<1>(ctx, inner)?;
@@ -1328,9 +1254,8 @@ fn flow_hash(ctx: &impl Linear, inner: usize) -> Option<u32> {
     Some((hash ^ hash >> 16) | 1)
 }
 
-/// The hash of the flow of the frame at `frame`, which `decap` gives the
-/// frame and `steer` picks its CPU by: that of the IPv4 or IPv6 packet
-/// right after its header, else of its addresses. Never 0.
+// The flow hash of a frame: that of its IP packet, or of its Ethernet
+// addresses. Never 0.
 #[inline(always)]
 fn frame_hash(ctx: &impl Linear, frame: usize) -> Option<u32> {
     let header = at::<ETH>(ctx, frame)?;
@@ -1344,29 +1269,25 @@ fn frame_hash(ctx: &impl Linear, frame: usize) -> Option<u32> {
     Some((hash ^ hash >> 16) | 1)
 }
 
-/// XDP on an N3 interface: the G-PDUs of the short-cut tunnels to the
-/// interface's own address lose their IPv4, UDP and GTP-U headers here, by
-/// the rules of `decap`, and their metadata name their TUN
-/// (`DECAPSULATED`). Linux then makes the sk_buff of the inner packet and
-/// merges the TCP segments of a flow (GRO) on the CPU that received them,
-/// or, while `STEERING` is on, on the CPU of the flow that they carry, of
-/// those in `TARGETS` (a cpumap): the G-PDUs of a UPF share their
-/// addresses and ports, so a network card puts them on one queue. `decap`
-/// hands each to its TUN. A G-PDU that passes on its CPU loses its headers
-/// only where its inner packet's checksum cannot go unchecked
-/// (`inner_checksum_holds`); another keeps them, for `decap`. A TAP's frame
-/// keeps its G-PDU, for `decap`, and is steered alike. What it does not
-/// take passes. It reads the headers alone, in the first buffer of a
-/// frame: a G-PDU that does not fit there passes, for `decap`.
+// XDP on the network interface. Removes the IPv4, UDP and GTP-U headers of the
+// G-PDUs of tunnels with a shortcut, by the rules of `decap`, and names the TUN
+// in the metadata. `decap` then gives the packet to the TUN.
+//
+// While `STEERING` is on, a cpumap sends each packet to a CPU of `TARGETS` by
+// its flow. A network card puts all G-PDUs of a peer on one queue, because they
+// share their addresses and ports.
+//
+// A G-PDU keeps its headers, for `decap`, if it carries a frame, or if it stays
+// on its CPU and `inner_checksum_holds` is false. A G-PDU whose headers are not
+// in the first buffer passes.
 #[xdp(frags)]
 pub fn steer(ctx: XdpContext) -> u32 {
     let Some(found) = find(&ctx) else {
         return XDP_PASS;
     };
     let verdict = steered(found.hash);
-    // Linux makes the sk_buff of a frame that goes through the cpumap
-    // without a checksum verdict, and that of a frame that passes with the
-    // driver's verdict on the G-PDU's UDP checksum.
+    // Without a cpumap, the driver's verdict on the outer UDP checksum stays
+    // with the packet.
     if found.size != 0
         && (verdict == XDP_REDIRECT || inner_checksum_holds(&ctx, found.size, found.ipv4))
     {
@@ -1375,28 +1296,21 @@ pub fn steer(ctx: XdpContext) -> u32 {
     verdict
 }
 
-/// What `steer` found in a frame of a short-cut tunnel.
+// A frame of a tunnel with a shortcut.
 #[derive(Clone, Copy)]
 struct Found {
-    /// The hash of the flow that the frame carries.
     hash: u32,
-    /// The tunnel's TUN.
     tun: u32,
-    /// The octets of the IPv4, UDP and GTP-U headers that `decapsulate`
-    /// takes off; 0 for a TAP's frame, which keeps them.
+    // The length of the outer headers to remove. 0 for a TAP's frame.
     size: usize,
-    /// Whether the inner packet is IPv4.
     ipv4: bool,
-    /// Where the inner packet's ECN field changes, the first two octets
-    /// of its header and its new second octet (`inner_rules`).
+    // If the ECN field changes: the first two octets of the inner header, and
+    // the new second octet.
     marked: Option<([u8; 2], u8)>,
 }
 
-/// The G-PDU of IP or the TAP's frame of a short-cut tunnel to the N3
-/// interface's own Ethernet address that `decap` would deliver, or `None`
-/// for any other frame, which passes as it came. A frame of a VLAN has
-/// another type, and one to a group or to another host's address goes on
-/// as it came.
+// Finds a G-PDU that `decap` would deliver, in an untagged frame to this
+// interface's own address.
 #[inline(always)]
 fn find(ctx: &XdpContext) -> Option<Found> {
     let ethernet = at::<ETH>(ctx, 0)?;
@@ -1434,9 +1348,8 @@ fn find(ctx: &XdpContext) -> Option<Found> {
     })
 }
 
-/// The verdict on a frame of flow `hash`: while `STEERING` is on, a
-/// redirect to the CPU of `TARGETS` that RPS takes for that hash among
-/// the same CPUs (reciprocal_scale), else `XDP_PASS`.
+// Redirects to the CPU that RPS would pick for `hash` among `TARGETS`
+// (reciprocal_scale) while `STEERING` is on. Otherwise `XDP_PASS`.
 #[inline(always)]
 fn steered(hash: u32) -> u32 {
     if STEERING.get(0) != Some(&1) {
@@ -1452,34 +1365,38 @@ fn steered(hash: u32) -> u32 {
     }
 }
 
-/// Whether the G-PDU that `find` found, whose outer headers take `size`
-/// octets, may lose them before Linux makes its sk_buff on this CPU: then
-/// no checksum of its inner packet goes unchecked. A driver gives the
-/// sk_buff of a frame that XDP passes the card's verdict on its UDP
-/// checksum, CHECKSUM_UNNECESSARY, which Linux takes for the first
-/// checksum after the headers, the inner TCP or UDP one: ixgbe, i40e, bnxt,
-/// mlx5 and ice but on E830 do so, and virtio_net where the host marks the
-/// data valid (src/ebpf.rs says what falls outside this).
-/// So the inner packet is a TCP segment or a UDP datagram, not a fragment,
-/// with an IPv4 header without options or an IPv6 header, which the
-/// G-PDU's UDP payload holds exactly, a UDP datagram whose UDP length is
-/// its IP payload's, and either
-/// - an IPv4 UDP datagram without a checksum, which Linux checks nowhere,
-///   or
-/// - in a G-PDU with a UDP checksum, a packet whose own checksum holds
-///   where that one holds: the sum of the inner segment is then the
-///   negative of the sum of the UDP pseudo-header and of the headers before
-///   the segment, and so the headers alone say whether the inner checksum
-///   holds (RFC 1071). A card that did not check the outer checksum, or
-///   found it wrong, gives no verdict, and Linux checks the inner one.
+// Whether the outer headers can go before Linux makes the sk_buff on this CPU.
+//
+// After XDP, many drivers mark the packet CHECKSUM_UNNECESSARY because the card
+// checked the outer UDP checksum: ixgbe, i40e, bnxt, mlx5, ice except on E830,
+// and virtio_net if the host says so. Without the outer headers, Linux takes
+// this for the inner checksum. So the inner checksum must be known to hold
+// here. That is the case for a whole TCP segment or UDP datagram that fills the
+// G-PDU exactly, without IPv4 options, and with a UDP length that fits, if one
+// of these is true:
+//
+// - It is an IPv4 UDP datagram without a checksum.
+// - The G-PDU has a UDP checksum, and the inner checksum holds whenever the
+//   outer one does. The headers alone show this: the sum of the inner segment
+//   is the negative of the sum of the pseudo-header and the headers before it
+//   (RFC 1071). If the card did not check the outer checksum, Linux checks the
+//   inner one.
+//
+// XDP cannot see the verdict of two drivers:
+//
+// - ice on E830 gives CHECKSUM_COMPLETE for the whole frame. Linux finds it
+//   wrong, logs "hw csum failure" once, and checks the inner checksum itself.
+//   One wrong checksum in 65,535 passes.
+// - mlx5 and bnxt can set `csum_level` 1. Then the checksum of a UDP tunnel
+//   inside the inner packet is not checked.
 #[inline(always)]
 fn inner_checksum_holds(ctx: &XdpContext, size: usize, ipv4: bool) -> bool {
     let Some(outer) = at::<{ IP + UDP }>(ctx, ETH) else {
         return false;
     };
     let offset = ETH + size;
-    // The inner header's length, protocol, total length, and the sums of
-    // its pseudo-header's addresses and of the header.
+    // Inner header length, protocol, total length, and the sums of the
+    // pseudo-header's addresses and of the header.
     let (header, protocol, total, mut pseudo, inner) = if ipv4 {
         let Some(inner) = at::<IP>(ctx, offset) else {
             return false;
@@ -1509,8 +1426,8 @@ fn inner_checksum_holds(ctx: &XdpContext, size: usize, ipv4: bool) -> bool {
         let Some(udp) = at::<UDP>(ctx, offset + header) else {
             return false;
         };
-        // Linux trims a datagram to its UDP length, and checks it over
-        // that length (`__udp4_lib_rcv`, `udp6_csum_init`).
+        // Linux trims a datagram to its UDP length, and checks that length
+        // (`__udp4_lib_rcv`, `udp6_csum_init`).
         let length = u32::from(udp[4]) << 8 | u32::from(udp[5]);
         if length != total - header as u32 {
             return false;
@@ -1540,7 +1457,7 @@ fn inner_checksum_holds(ctx: &XdpContext, size: usize, ipv4: bool) -> bool {
     fold(sum) % 0xffff == fold(pseudo) % 0xffff
 }
 
-/// The sum of the 16-bit words of `octets` from `from` to `to`.
+// The sum of the 16-bit words from `from` to `to`.
 #[inline(always)]
 fn words<const N: usize>(octets: &[u8; N], from: usize, to: usize) -> u32 {
     let mut sum = 0;
@@ -1552,18 +1469,17 @@ fn words<const N: usize>(octets: &[u8; N], from: usize, to: usize) -> u32 {
     sum
 }
 
-/// `sum` with its carries added back, in 16 bits (RFC 1071).
+// Adds the carries back, to 16 bits (RFC 1071).
 #[inline(always)]
 fn fold(sum: u32) -> u32 {
     let sum = (sum & 0xffff) + (sum >> 16);
     (sum & 0xffff) + (sum >> 16)
 }
 
-/// Decapsulate the G-PDU that `find` found: its inner packet with an
-/// Ethernet header whose destination address is all zeros, which Linux
-/// drops where `decap` does not take it, and the metadata that name its
-/// TUN. A driver that gives XDP no room for metadata, as ENA, gve, netvsc
-/// and vmxnet3, keeps the G-PDU whole, for `decap`.
+// Removes the outer headers. Writes an Ethernet header with an all-zero
+// destination, so that Linux drops the packet if `decap` does not take it, and
+// the metadata. Some drivers have no room for metadata (ENA, gve, netvsc,
+// vmxnet3). Their G-PDUs stay whole, for `decap`.
 #[inline(always)]
 fn decapsulate(ctx: &XdpContext, found: &Found) {
     let Found {
@@ -1594,8 +1510,8 @@ fn decapsulate(ctx: &XdpContext, found: &Found) {
         return;
     }
     let start = ctx.data();
-    // Never: `inner_rules` read the inner header within the frame. The
-    // verifier asks for the check.
+    // Never true, because `inner_rules` read the header. The verifier needs the
+    // check.
     if start + ETH + IP > ctx.data_end() {
         return;
     }

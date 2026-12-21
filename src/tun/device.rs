@@ -1,4 +1,4 @@
-//! Descriptor ownership and asynchronous packet I/O for a TUN or a TAP.
+//! The descriptors of a TUN or TAP, and its packet I/O.
 
 use super::error::context;
 use std::fs::{File, OpenOptions};
@@ -9,20 +9,19 @@ use tokio::io::{Interest, unix::AsyncFd};
 
 pub(super) struct TunDevice {
     io: AsyncFd<File>,
-    /// The other queues of a TUN of several (`IFF_MULTI_QUEUE`).
+    // All queues but the first.
     queues: Vec<Arc<OwnedFd>>,
-    /// Whether each packet has a `virtio_net_hdr` (`IFF_VNET_HDR`), and
-    /// whether the TUN takes UDP datagrams joined (`TUN_F_USO4`).
+    // `None` without a `virtio_net_hdr`, else whether the TUN takes joined UDP
+    // datagrams.
     offloads: Option<bool>,
-    /// Whether the device is a TAP.
     tap: bool,
 }
 
-/// The size of a `virtio_net_hdr`.
+// The size of a `virtio_net_hdr`.
 const VNET: usize = 10;
 
-/// Open a queue of TUN `name`, the device itself for the first, with
-/// `flags` besides `IFF_NO_PI`: `IFF_TUN` or `IFF_TAP` among them.
+// Opens the device, or another queue of it. `flags` holds `IFF_TUN` or
+// `IFF_TAP`.
 fn open_queue(name: &str, flags: libc::c_int) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
@@ -52,16 +51,9 @@ fn open_queue(name: &str, flags: libc::c_int) -> io::Result<File> {
 }
 
 impl TunDevice {
-    /// Make TUN `name`, with `queues` queues: more than one makes a TUN of
-    /// several (`IFF_MULTI_QUEUE`), whose queues Linux hands the flows of
-    /// what it routes to the TUN, each flow to one.
-    ///
-    /// With `offloads`, each packet that the TUN gives or takes has a
-    /// `virtio_net_hdr` (`IFF_VNET_HDR`), and Linux gives it the TCP
-    /// segments and UDP datagrams of a flow joined, up to 64 KiB
-    /// (`TUNSETOFFLOAD`): UDP datagrams from Linux 6.2.
-    ///
-    /// With `tap`, the device is a TAP, whose packets are Ethernet frames.
+    // With several queues, Linux gives each flow to one of them. With
+    // `offloads`, each packet starts with a `virtio_net_hdr`, and Linux joins
+    // TCP segments, and UDP datagrams from Linux 6.2 on, up to 64 KiB.
     pub(super) fn create(name: &str, queues: usize, offloads: bool, tap: bool) -> io::Result<Self> {
         let flags = if tap { libc::IFF_TAP } else { libc::IFF_TUN };
         let flags = flags | if queues > 1 { libc::IFF_MULTI_QUEUE } else { 0 };
@@ -71,10 +63,9 @@ impl TunDevice {
         let queues = (1..queues)
             .map(|_| open_queue(name, flags).map(|queue| Arc::new(OwnedFd::from(queue))))
             .collect::<io::Result<_>>()?;
-        // Tokio 1.53.3 deprecates `AsyncFd::new` for a value that may close its
-        // descriptor while it is registered. A `File` keeps it open until the
-        // `AsyncFd` drops it, after the registration. `AsyncFd::register`,
-        // which says so, is not in the versions of Tokio before it.
+        // Tokio 1.53.3 deprecates `AsyncFd::new` for a value that could close its
+        // descriptor while registered. A `File` does not. Older versions of Tokio
+        // have no `AsyncFd::register`.
         let offloads = match offloads {
             true => Some(set_offloads(&file)?),
             false => None,
@@ -89,30 +80,23 @@ impl TunDevice {
         })
     }
 
-    /// Whether each packet has a `virtio_net_hdr`, and whether the TUN
-    /// takes UDP datagrams joined.
     pub(super) fn offloads(&self) -> Option<bool> {
         self.offloads
     }
 
-    /// Whether the device is a TAP, whose packets are Ethernet frames.
     pub(super) fn tap(&self) -> bool {
         self.tap
     }
 
-    /// The TUN's descriptor.
     pub(super) fn fd(&self) -> BorrowedFd<'_> {
         self.io.get_ref().as_fd()
     }
 
-    /// The other queues of a TUN of several, after the first, which
-    /// [`fd`](Self::fd) is.
+    // All queues but the first, which is `fd`.
     pub(super) fn queues(&self) -> &[Arc<OwnedFd>] {
         &self.queues
     }
 
-    /// Read a raw IPv4 or IPv6 packet that Linux routed to the TUN, or a
-    /// frame that Linux sent out of the TAP.
     pub(super) async fn recv(&self, buffer: &mut [u8]) -> io::Result<usize> {
         loop {
             // Error readiness wakes a reader when `close` removes the TUN.
@@ -125,8 +109,6 @@ impl TunDevice {
         }
     }
 
-    /// Hand a raw IPv4 or IPv6 packet, or a TAP's frame, to Linux, as if
-    /// the device received it.
     pub(super) async fn send(&self, packet: &[u8]) -> io::Result<()> {
         let header = [0; VNET];
         let header: &[u8] = if self.offloads.is_some() {
@@ -148,8 +130,7 @@ impl TunDevice {
     }
 }
 
-/// Have Linux give the TUN of `file` the TCP segments and UDP datagrams of
-/// a flow joined: whether it does for UDP, which it does from Linux 6.2.
+// Returns whether Linux also joins UDP datagrams, which needs Linux 6.2.
 fn set_offloads(file: &File) -> io::Result<bool> {
     let tcp = libc::TUN_F_CSUM | libc::TUN_F_TSO4 | libc::TUN_F_TSO6 | libc::TUN_F_TSO_ECN;
     let set = |flags: libc::c_uint| {
@@ -188,8 +169,7 @@ fn set_nonblocking(file: &File) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    /// The descriptor of a TUN does not block: a read with nothing to read waits in the
-    /// runtime, and does not hold its thread. As root, in a network namespace of its own.
+    // A blocking read would hold the thread of the runtime. Needs root.
     #[tokio::test]
     #[ignore = "needs CAP_NET_ADMIN"]
     async fn the_descriptor_of_a_tun_does_not_block() {

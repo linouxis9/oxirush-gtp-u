@@ -1,6 +1,5 @@
-//! The targets that `encap` gives the uplink packets, run on packets of
-//! their own (`BPF_PROG_TEST_RUN`), against [`Shortcut::target`], and those
-//! of a TAP's frames against [`Shortcut::target_frame`].
+// Compares the target that `encap` picks (`BPF_PROG_TEST_RUN`) with
+// [`Shortcut::target`] and [`Shortcut::target_frame`].
 
 use std::net::SocketAddr;
 
@@ -12,33 +11,30 @@ use crate::shortcut::corpus::{
 };
 use crate::shortcut::{Target as To, Tunnel};
 
-/// What `encap` did with a packet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Done {
-    /// A G-PDU to the tunnel of remote TEID `teid`, of QoS flow `qfi`.
+    /// A G-PDU to remote TEID `teid`.
     Sent {
         teid: u32,
         qfi: Option<u8>,
     },
-    /// Handed to the TUN's reader, as it was.
+    // Returned unchanged to the TUN's reader.
     Reader,
     Discarded,
 }
 
 const TC_ACT_SHOT: u32 = 2;
 const TC_ACT_REDIRECT: u32 = 7;
-/// The shortest frame that `uplink_frame` hands to the stage.
+// The shortest frame that `uplink_frame` gives to the stage.
 const SHORTEST_FRAME: usize = 34;
 
-/// Run program `fd` on `frame`, with the mark `mark`: its verdict, the
-/// frame that it left, and the mark.
+// Returns the verdict, the frame and its mark.
 fn run(fd: i32, frame: &[u8], mark: u32) -> (u32, Vec<u8>, u32) {
     run_on(fd, frame, mark, 0, 0).unwrap_or_else(|error| panic!("test run: {error}"))
 }
 
-/// [`run`] on a packet of device `ifindex`, or of none for 0, which Linux
-/// joined of segments of `gso_size` octets, or did not for 0; the error of
-/// a test run that Linux refuses. Linux gives such a packet no GSO type.
+// As [`run`], on a packet of device `ifindex` (0: none) that was merged from
+// segments of `gso_size` octets (0: not merged). Linux gives it no GSO type.
 fn run_on(
     fd: i32,
     frame: &[u8],
@@ -67,9 +63,8 @@ fn run_on(
         padding: u32,
     }
     const BPF_PROG_TEST_RUN: libc::c_long = 10;
-    // `struct __sk_buff` up to `gso_size`: `mark`, `ifindex` and
-    // `gso_size` are given, and Linux refuses a value of most fields
-    // between them.
+    // `struct __sk_buff` up to `gso_size`. Linux refuses values in most other
+    // fields.
     let mut context = [0u32; 45];
     (context[2], context[10], context[44]) = (mark, ifindex, gso_size);
     let mut context_out = [0u32; 64];
@@ -109,7 +104,6 @@ fn run_on(
     Ok((attr.retval, out, context_out[2]))
 }
 
-/// What `encap` does with IP packet `packet` of TUN `tun`.
 fn encap(fast_path: &FastPath, tun: u32, packet: &[u8]) -> Done {
     let fd = {
         let mut ebpf = lock(&fast_path.inner.programs);
@@ -127,8 +121,8 @@ fn encap(fast_path: &FastPath, tun: u32, packet: &[u8]) -> Done {
             Done::Reader
         }
         (TC_ACT_REDIRECT, out, _) => {
-            // Ethernet, IPv4 and UDP, then the GTP-U header: its flags,
-            // its TEID, and with the E flag the container's QFI.
+            // Ethernet, IPv4 and UDP, then flags, TEID and, with the E flag, the
+            // QFI.
             let gtp = 14 + 20 + 8;
             let teid = u32::from_be_bytes(out[gtp + 4..gtp + 8].try_into().unwrap());
             let qfi = (out[gtp] & 0x04 != 0).then(|| out[gtp + 14] & 0x3f);
@@ -138,9 +132,7 @@ fn encap(fast_path: &FastPath, tun: u32, packet: &[u8]) -> Done {
     }
 }
 
-/// What `encap` does with frame `frame` of TAP `tap`, which comes to it
-/// behind the stage's header, as `uplink_frame` writes it. A G-PDU carries
-/// the frame whole.
+// The frame comes behind the stage's header, as `uplink_frame` writes it.
 fn encap_frame(fast_path: &FastPath, tap: u32, frame: &[u8]) -> Done {
     let fd = {
         let mut ebpf = lock(&fast_path.inner.programs);
@@ -175,10 +167,9 @@ fn encap_frame(fast_path: &FastPath, tap: u32, frame: &[u8]) -> Done {
     }
 }
 
-/// Whether `uplink_frame` leaves frame `frame` of TAP `tap` to the TAP's
-/// reader, rather than hand it to the stage. `None` for a frame of an
-/// EtherType of IP shorter than its IP header, which a test run refuses:
-/// the live tests of a TAP send such frames.
+// Whether `uplink_frame` leaves the frame to userspace. `None` if Linux refuses
+// the test run: the EtherType is IP, but the frame is shorter than an IP
+// header.
 fn left_by_uplink_frame(fast_path: &FastPath, tap: u32, frame: &[u8]) -> Option<bool> {
     let fd = {
         let mut ebpf = lock(&fast_path.inner.programs);
@@ -199,8 +190,6 @@ fn left_by_uplink_frame(fast_path: &FastPath, tap: u32, frame: &[u8]) -> Option<
     }
 }
 
-/// What `encap` is to do with `frame` of a TAP by `shortcut`: as userspace
-/// classes it.
 fn expected_frame(shortcut: &Shortcut, frame: &[u8]) -> Done {
     match shortcut.target_frame(frame) {
         To::Tunnel { index, qfi } => Done::Sent {
@@ -211,8 +200,6 @@ fn expected_frame(shortcut: &Shortcut, frame: &[u8]) -> Done {
     }
 }
 
-/// What `encap` is to do with `packet` by `shortcut`: as userspace classes
-/// it.
 fn expected(shortcut: &Shortcut, packet: &[u8]) -> Done {
     match shortcut.target(packet) {
         To::Tunnel { index, qfi } => Done::Sent {
@@ -223,20 +210,18 @@ fn expected(shortcut: &Shortcut, packet: &[u8]) -> Done {
     }
 }
 
-/// A fast path in a namespace of this thread's, with a TUN on it.
+// In a new network namespace, with a TUN.
 fn fast_path() -> (FastPath, crate::tun::TunPort, tokio::runtime::Runtime) {
     fast_path_with(crate::tun::Routing::Upf {
         ue_address: Ipv4Addr::new(10, 45, 0, 2),
     })
 }
 
-/// A fast path in a namespace of this thread's, with a TAP on it.
+// In a new network namespace, with a TAP.
 fn tap_fast_path() -> (FastPath, crate::tun::TunPort, tokio::runtime::Runtime) {
     fast_path_with(crate::tun::Routing::UeEthernet { vrf: None })
 }
 
-/// A fast path in a namespace of this thread's, with a device of
-/// `routing` on it.
 fn fast_path_with(
     routing: crate::tun::Routing,
 ) -> (FastPath, crate::tun::TunPort, tokio::runtime::Runtime) {
@@ -255,10 +240,9 @@ fn fast_path_with(
     (fast_path, port, runtime)
 }
 
-/// Each component classes, in the order of the filters, and a packet that
-/// none matches goes as the list says, or is discarded and counted; a
-/// filter of the downlink alone is never evaluated; a packet whose headers
-/// `encap` does not read far enough goes to the TUN's reader.
+// The first match wins. Without a match, the packet takes the default target,
+// or is discarded and counted. Downlink filters never match. Packets with
+// headers that `encap` cannot read go to userspace.
 #[test]
 #[ignore = "needs root"]
 fn encap_classes_each_packet_by_the_first_filter_that_it_matches() {
@@ -346,8 +330,7 @@ fn encap_classes_each_packet_by_the_first_filter_that_it_matches() {
             encap(&fast_path, tun, &labelled(0x12346, &[])),
             sent(0x100, Some(9))
         );
-        // The ports of UDP after a hop-by-hop and a destination options
-        // header.
+        // UDP after a Hop-by-Hop and a Destination Options header.
         let options = [(0, [0; 8]), (60, [0; 8])];
         let sip6 = ipv6(
             ue6,
@@ -365,8 +348,7 @@ fn encap_classes_each_packet_by_the_first_filter_that_it_matches() {
         let ah = ipv4(ue, server, 51, 0, 0, &transport(51, [0, 0], 0x200));
         assert_eq!(encap(&fast_path, tun, &ah), Done::Discarded);
 
-        // Headers that `encap` does not read: five extension headers, and
-        // UDP without its ports.
+        // Too many extension headers, and UDP without its ports.
         let five = [
             (0, [0; 8]),
             (60, [0; 8]),
@@ -387,8 +369,7 @@ fn encap_classes_each_packet_by_the_first_filter_that_it_matches() {
         let truncated = ipv4(ue, server, 17, 0, 0, &[0x9c, 0x40]);
         assert_eq!(encap(&fast_path, tun, &truncated), Done::Reader);
 
-        // Without a target of its own, a packet that matches none is
-        // discarded.
+        // No default target: a packet without a match is discarded.
         let uplink = FilterList::new().with(
             PacketFilter::new(Direction::Uplink).protocol(17),
             To::Tunnel {
@@ -405,11 +386,8 @@ fn encap_classes_each_packet_by_the_first_filter_that_it_matches() {
     });
 }
 
-/// On lists and packets of every component, both families and every
-/// direction, `encap` gives each packet the target that userspace gives
-/// it, up to 32 filters of the uplink, and leaves to the TUN's reader,
-/// which classes as userspace does, just the packets whose headers it does
-/// not read. A list without a filter of the uplink reads no header.
+// Only the packets whose headers `encap` cannot read go to userspace. A list
+// without uplink filters reads no header.
 #[test]
 #[ignore = "needs root"]
 fn encap_classes_as_userspace_does() {
@@ -437,11 +415,8 @@ fn encap_classes_as_userspace_does() {
     });
 }
 
-/// On lists of every component of IP and of Ethernet and frames of every
-/// form, `encap` gives each frame of a TAP the target that userspace gives
-/// it, and its G-PDU carries the frame whole; it leaves to the TAP's reader
-/// just the frames whose headers it does not read, and `uplink_frame` the
-/// frames shorter than 34 octets.
+// The G-PDU has the whole frame. Only the frames whose headers `encap` cannot
+// read, and those shorter than 34 octets, go to userspace.
 #[test]
 #[ignore = "needs root"]
 fn encap_classes_frames_as_userspace_does() {
@@ -475,9 +450,6 @@ fn encap_classes_frames_as_userspace_does() {
     });
 }
 
-/// A frame whose short-cut is gone goes back to the TAP's reader as it
-/// left the TAP, without the stage's header; with its short-cut it goes
-/// to N3.
 #[test]
 #[ignore = "needs root"]
 fn a_frame_without_its_short_cut_goes_to_the_reader_as_it_left_the_tap() {
@@ -501,15 +473,10 @@ fn a_frame_without_its_short_cut_goes_to_the_reader_as_it_left_the_tap() {
     });
 }
 
-/// A frame that Linux joined of segments (GSO) goes to the TAP's reader
-/// before its length is checked against N3's MTU, so that it is not
-/// counted oversized, and it is not segmented as an IP packet. A test run
-/// gives it no GSO type, of which Linux lets a program take no header off:
-/// such a frame is dropped and counted. One of TCP or UDP, which
-/// `BPF_F_ADJ_ROOM_FIXED_GSO` lets the program take the stage's header off
-/// with its segments' length kept, goes to the reader; no test run makes
-/// one. `uplink_frame` leaves a GSO frame that is not TCP to the reader
-/// before the stage.
+// Such a frame must not count as oversized, and must not be segmented as an IP
+// packet. In a test run it has no GSO type, so Linux refuses to remove its
+// header: it is dropped and counted. A real TCP or UDP one would go to
+// userspace.
 #[test]
 #[ignore = "needs root"]
 fn a_gso_frame_goes_to_the_reader_before_its_length_is_checked() {
@@ -550,12 +517,11 @@ fn a_gso_frame_goes_to_the_reader_before_its_length_is_checked() {
     });
 }
 
-/// A G-PDU from 192.0.2.2 to 127.0.0.1 for TEID `teid`, around `payload`.
+// From 192.0.2.2 to 127.0.0.1.
 fn g_pdu_of(teid: u32, payload: &[u8]) -> Vec<u8> {
     g_pdu_marked(teid, payload, 0)
 }
 
-/// [`g_pdu_of`] with outer ECN field `ecn`.
 fn g_pdu_marked(teid: u32, payload: &[u8], ecn: u8) -> Vec<u8> {
     let mut gtp = vec![0x30, 0xff];
     gtp.extend((payload.len() as u16).to_be_bytes());
@@ -579,10 +545,8 @@ fn g_pdu_marked(teid: u32, payload: &[u8], ecn: u8) -> Vec<u8> {
     [&[0; 6][..], &[2, 0, 0, 0, 0, 2], &[0x08, 0x00], &ip].concat()
 }
 
-/// `decap` hands a TAP the frame of its tunnel's G-PDU, tags and all, and
-/// as it came under Congestion Experienced, which a frame does not take;
-/// it leaves to userspace a frame shorter than the programs carry and a
-/// G-PDU with octets after it.
+// The frame keeps its tags, and takes no congestion mark. A frame that is too
+// short, or with octets after the G-PDU, goes to userspace.
 #[test]
 #[ignore = "needs root"]
 fn decap_hands_a_tap_the_frame_of_its_tunnel() {
@@ -618,7 +582,7 @@ fn decap_hands_a_tap_the_frame_of_its_tunnel() {
             let (verdict, out, _) = run(fd, &g_pdu_of(1, &frame), 0);
             assert_eq!((verdict, out), (TC_ACT_REDIRECT, frame));
         }
-        // To addresses that read as an IPv4 header of Not-ECT and of ECT(1).
+        // These look like IPv4 headers with Not-ECT and ECT(1).
         for destination in [[0x46, 0, 0, 0, 0, 1], [0x46, 1, 0, 0, 0, 1]] {
             let frame = [&destination[..], &MACS[1], &[0x08, 0x00], &packet].concat();
             let (verdict, out, _) = run(fd, &g_pdu_marked(1, &frame, 0b11), 0);
@@ -641,8 +605,7 @@ fn decap_hands_a_tap_the_frame_of_its_tunnel() {
     });
 }
 
-/// `steer` leaves the G-PDU of a TAP's tunnel whole, for `decap`, and
-/// steers it while the steering is on.
+// `decap` removes the headers later. `steer` still spreads it over the CPUs.
 #[test]
 #[ignore = "needs root"]
 fn steer_leaves_a_tap_s_g_pdu_whole() {
@@ -653,8 +616,8 @@ fn steer_leaves_a_tap_s_g_pdu_whole() {
             qfi: None,
         });
         fast_path.shortcut(port.index(), &shortcut(all)).unwrap();
-        // A test run receives its frame on loopback, of index 1, and
-        // `g_pdu_of` sends it to all zeros.
+        // A test run receives on loopback (index 1), and the frame goes to address
+        // zero.
         let shortcuts = lock(&fast_path.inner.state).shortcuts.clone();
         (lock(&shortcuts).decapsulate_to(1, [0; 6])).unwrap();
         let fd = {
@@ -689,8 +652,7 @@ fn steer_leaves_a_tap_s_g_pdu_whole() {
     });
 }
 
-/// More than 11 tunnels, or more than 32 filters of the uplink, are left
-/// to userspace; filters of the downlink alone do not count.
+// Downlink filters do not count.
 #[test]
 #[ignore = "needs root"]
 fn a_short_cut_beyond_the_programs_limits_is_unsupported() {
@@ -742,11 +704,8 @@ fn a_short_cut_beyond_the_programs_limits_is_unsupported() {
     });
 }
 
-/// A short-cut that finds no number of a state left, as when retired
-/// states wait for their grace at 65,536 TUNs, is refused with
-/// `OutOfMemory`, and its TUN goes back to its reader whole: the reader
-/// that the endpoint attached classes the TUN's packets by the endpoint's
-/// short-cut.
+// This happens with 65,536 TUNs while old states wait for their deletion.
+// Userspace then classifies the packets.
 #[test]
 #[ignore = "needs root"]
 fn a_tun_whose_short_cut_finds_no_state_left_goes_to_its_reader_which_classes() {

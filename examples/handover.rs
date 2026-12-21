@@ -1,5 +1,4 @@
-//! What a handover puts in its G-PDUs: the PDCP sequence number of a packet
-//! that the source node forwards, and the container of an End Marker.
+//! Builds the G-PDUs and the End Marker of a handover.
 //!
 //! ```sh
 //! cargo run --example handover
@@ -8,8 +7,8 @@
 use oxirush_gtp_u::{ExtensionHeader, Packet, PduSessionContainer};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // A downlink packet that the source gNB forwards to the target, with
-    // the PDCP sequence number that it had given it
+    // The source gNB forwards a downlink packet to the target, with its PDCP
+    // sequence number
     let mut forwarded = Packet::downlink(0x2001, 9, b"an IP packet");
     let number = ExtensionHeader::PdcpPduNumber(0x0abc);
     forwarded.extension_headers.push(number);
@@ -24,13 +23,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     println!("{:02x?}", &long.encode()?[8..24]);
 
-    // The End Marker of a forwarding tunnel between 5GS and EPS has the PDU
+    // Between 5G and 4G, the End Marker of a forwarding tunnel has a PDU
     // Session Container
     let container = PduSessionContainer::downlink(9);
     let marker = Packet::end_marker(0x2001).with_pdu_session_container(container);
     println!("{:02x?}", marker.encode()?);
 
-    // The target reads the headers of what it receives, in the datagram
+    // The target decodes what it receives
     let datagram = forwarded.encode()?;
     let decoded = Packet::decode(&datagram)?;
     for header in &decoded.extension_headers {

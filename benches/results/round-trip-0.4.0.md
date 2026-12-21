@@ -1,33 +1,28 @@
-# The round trip of an endpoint, from 0.3.0 to 0.4.0
+# Why the round trip is slower than in 0.3
 
-The round trip from an endpoint to the test peer and back, over loopback,
-took 18.0 µs with the code of 0.3.0 and 23.6 µs at e31bc72. These
-runs say which commits of 0.4.0 added instructions to it, and how many.
-The README's table gives the round trip of the release.
+A round trip between two endpoints over loopback took 18.0 µs with the code of
+0.3.0, and 23.6 µs at commit e31bc72. Two changes explain most of the added
+instructions:
 
-## Method
+| Change | Commit | Instructions added per round trip |
+|---|---|---|
+| Linux reports the ECN field of each datagram, so that congestion marks pass through the tunnel | f6b22cb | 4,087 |
+| One system call reads up to 32 datagrams, but must prepare 32 message headers each time | e31bc72 | 5,567 |
 
-`benches/compare.sh` on core 3 of a KVM guest of an Intel Xeon E5-2680 v4
-(Linux 7.0, Rust 1.100.0), with its list of cases cut to `round-trip` and
-`ROUNDS=1`, run once for each build in a round. The builds take turns, in
-an order reversed every other round, and no other benchmark runs beside
-them; each run is followed by a pause of 60 s. A round trip is one G-PDU
-of 1,400 octets each way, the case `round-trip` of `src/bin/compare.rs`.
+The second change saves system calls on a busy endpoint. It costs time when each read
+finds a single datagram, as here.
 
-- The time is the mean of a run of 20,000 round trips.
-- Cycles and instructions per round trip are those of `perf stat`, user
-  and kernel, between a run of 20,000 round trips and one of 40,000, which
-  leaves out the start of the program.
-- The peak memory is the largest resident set of the whole program.
+## How it was measured
 
-Core 3 was idle before each run. go-gtp's round trip, run beside each
-build of the first table, took 37.7 to 42.2 µs and 91,106 to 94,675
-instructions.
+`benches/compare.sh` ran the case `round-trip` for each build in turn: one G-PDU
+of 1,400 octets each way, 20,000 times, on one CPU. Cycles and instructions are
+from `perf stat`, user and kernel, without the start of the program. The machine
+was a KVM guest of an Intel Xeon E5-2680 v4 with Linux 7.0 and Rust 1.100.0.
 
-## Three rounds
+## The main steps
 
-The rest of the machine was 1.1 to 2.2 CPUs busy before 11 of the 12 runs.
-Medians of three rounds, then the three counts of instructions:
+Medians of three rounds. The machine was 1.1 to 2.2 CPUs busy with other work
+before 11 of the 12 runs:
 
 | Commit | Time | Cycles | Instructions | Peak memory | Instructions of each round |
 |---|---|---|---|---|---|
@@ -36,10 +31,10 @@ Medians of three rounds, then the three counts of instructions:
 | e31bc72 | 23.6 µs | 59,953 | 57,109 | 7,380 KiB | 57,086, 57,109, 57,121 |
 | 201c5af | 22.9 µs | 64,160 | 58,795 | 7,388 KiB | 58,795, 58,806, 58,790 |
 
-## One round, between them
+## Every step
 
-The rest of the machine was under 0.8 CPUs busy. One round of the
-commits on both sides of each step:
+One round of the commits before and after each step, on a machine that was less
+than 0.8 CPUs busy with other work:
 
 | Commit | Time | Cycles | Instructions | Peak memory |
 |---|---|---|---|---|
@@ -56,21 +51,15 @@ commits on both sides of each step:
 | edc8ab1 | 21.9 µs | 64,663 | 57,669 | 7,548 KiB |
 | 201c5af | 22.6 µs | 65,582 | 58,777 | 7,376 KiB |
 
-Two commits add instructions: f6b22cb, which asks Linux for the ECN field
-of each datagram received (ancillary data), adds 4,087 a round trip, and
-e31bc72, which prepares 32 message headers for each read, adds 5,719 here
-and 5,567 in the medians of the three rounds. The peak memory doubles at
-e31bc72 too, which 92a20a3 brings back to about 3.9 MiB. In this round
-the time rises by 2.9 µs from e33b367 to 3b7a2ce at the same
-instructions. Between them, from 54f7088 on, the benchmark builds the
-crate with the feature `ebpf` and tokio with `rt-multi-thread`, as Cargo
-unifies the features of its programs, and the program `compare` grows
-from 745 KB to 1.8 MB: the next table measures those features.
+Commit 92a20a3 brings the peak memory back to about 3.9 MiB.
+
+The time also rises by 2.9 µs from e33b367 to 3b7a2ce, with the same number of
+instructions. Between them, the benchmark started to build the crate with more
+features. The next table measures these features.
 
 ## The features of the benchmark
 
-The rest of the machine was under 0.8 CPUs busy. Medians of three
-rounds, then the three times:
+Medians of three rounds, on a machine that was less than 0.8 CPUs busy:
 
 | Build | Time | Instructions | Peak memory | Time of each round |
 |---|---|---|---|---|
@@ -79,6 +68,5 @@ rounds, then the three times:
 | 8ad4171, with the feature `endpoint` alone | 22.0 µs | 51,536 | 3,012 KiB | 18.6, 22.0, 25.7 µs |
 | 8ad4171 | 19.7 µs | 51,566 | 3,752 KiB | 19.5, 19.7, 20.2 µs |
 
-The features of the benchmark add 0.6 µs to the round trip of e33b367 and
-none to that of 8ad4171, within the spread of the rounds: the rise of the
-round trip is in the crate's code.
+They add 0.6 µs at most, which is within the spread of the rounds. So the slower
+round trip comes from the crate itself.

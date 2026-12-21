@@ -1,69 +1,82 @@
-//! Linux TUN devices and their routing, for UE and UPF sessions, and the
-//! TAP of a UE's Ethernet session.
+//! Creates Linux TUN and TAP devices and sets up their routing.
 //!
-//! `Endpoint::attach_tun` and `UpfSimulator::attach_tun` make a TUN and carry
-//! its packets. [`TunPort::create`] makes one for a program that carries them
-//! itself, with [`recv`](TunPort::recv) and [`send`](TunPort::send). Each
-//! takes a [`TunConfig`] with one of four routings, which it sets up over
-//! rtnetlink and needs `CAP_NET_ADMIN` for:
+//! [`Endpoint::attach_tun`](crate::Endpoint::attach_tun) creates a device and
+//! carries its packets through a tunnel.
+//! [`DataPath::create_tun`](crate::data_path::DataPath::create_tun) and
+//! [`TunPort::create`] create a device that you connect yourself.
 //!
-//! - [`Routing::UePolicy`] gives the TUN a UE session's [`Addresses`], and
-//!   rules send what comes from them to a table of its own, whose default
-//!   routes are the TUN.
-//! - [`Routing::UeVrf`] gives the TUN a UE session's addresses and puts it in
-//!   the UE's [`Vrf`], whose table has the TUN as a default route of each
-//!   family that the session has, with the session's metric. The UE's
-//!   sessions share the VRF, and what a program in the VRF sends from a
-//!   session's IPv6 address leaves by that session's TUN.
-//! - [`Routing::Upf`] routes one UE address to the TUN in the main table, so
-//!   that Linux is the network behind the test peer, as N6 is behind a UPF.
-//!   To reach another network, enable IPv4 forwarding and add the routes or
-//!   NAT that network needs.
-//! - [`Routing::UeEthernet`] makes a TAP, whose packets are the Ethernet
-//!   frames of a UE's Ethernet session, with no address, route or rule. It
-//!   joins the UE's VRF if it is given one. What a user gives it then, an
-//!   address or a bridge, is the user's.
+//! Creating a device needs `CAP_NET_ADMIN` and a Tokio runtime.
 //!
-//! A TUN without IPv6 has none, so Linux sends nothing through it unasked,
-//! even on a host that forwards IPv6. A session's IPv6 is one of two
-//! [`Ipv6`]: an interface identifier, from which Linux makes the address
-//! with the prefix of a Router Advertisement, or an address of its own. The
-//! TUN of a session with IPv6 gets, while it is down, the IPv6 settings that
-//! decide what Linux sends through it by itself and how it takes a Router
-//! Advertisement, whatever the host's defaults are:
+//! # Routing
 //!
-//! - it sends no MLD report and joins no group of its own;
-//! - once [`TunPort::add_link_local`] gives it `fe80::IID`, it sends Router
-//!   Solicitations, as a host does by default, until a Router Advertisement
-//!   comes;
-//! - it makes one address, `PREFIX::IID`, from each prefix that the Router
-//!   Advertisement gives, and takes its MTU, but no route of it: the TUN's
-//!   default routes are the routing's.
+//! The [`Routing`] of a [`TunConfig`] says which packets Linux sends into the
+//! device:
 //!
-//! The TUN of a UE session of IPv4 has the loose reverse path filter
-//! (`rp_filter` 2), which Linux takes over a strict one of the host: the
-//! downlink of a session that is not its VRF's default comes from a source
-//! that the VRF routes back by the default session.
+//! | Routing | Use |
+//! |---------|-----|
+//! | [`UePolicy`](Routing::UePolicy) | A UE session. Packets sent from its addresses go to the TUN |
+//! | [`UeVrf`](Routing::UeVrf) | A UE session in the UE's [`Vrf`]. Programs in the VRF use the TUN |
+//! | [`Upf`](Routing::Upf) | A session of the test UPF. Packets sent to the UE go to the TUN |
+//! | [`UeEthernet`](Routing::UeEthernet) | An Ethernet session. The device is a TAP, without addresses or routes |
 //!
-//! [`TunPort::ipv6_addresses`] says which global IPv6 addresses Linux gave
-//! the TUN, once the prefix of each has its rule by source in policy mode,
-//! or, in a VRF with more than one session of IPv6, its default route by
-//! source.
+//! # IPv6
 //!
-//! `recv` and `send` exchange raw IP packets with Linux, or a TAP's Ethernet
-//! frames, without a preamble or a frame check sequence. A TAP gets the
-//! IPv6 settings of a TUN with IPv6, but no link-local address: Linux sends
-//! nothing through it by itself, as through a TUN. A [`TunPort`] is
-//! `Clone`, for a task that reads it and one that writes. `close` removes
-//! the TUN's rules at once and hands the TUN to a thread of the process,
-//! and so does dropping the last clone, which logs what it could not
-//! remove. The thread removes the devices of TUNs and VRFs in batches,
-//! which takes a fraction of the time that removing each alone takes, and
-//! [`retired`] waits for it. Removal happens in the network namespace of
-//! the creation. A process that ends before its devices are removed, or
-//! without running destructors, as on SIGKILL, leaves the rules or the VRF
-//! behind; the TUN goes with the process, and [`Vrf::create`] removes the
-//! VRF that such a process left.
+//! A TUN has IPv6 only if its [`Addresses`] do. [`Ipv6::Address`] gives it a
+//! fixed address. With [`Ipv6::InterfaceIdentifier`], Linux solicits a router
+//! and builds the address from the prefix that the router advertises.
+//! [`TunPort::ipv6_addresses`] reports the addresses.
+//!
+//! [`Endpoint::attach_tun`](crate::Endpoint::attach_tun) starts the
+//! solicitation. For a device that you create yourself, call
+//! [`TunPort::add_link_local`] once something carries its packets. Without this
+//! call, the device gets no IPv6 address.
+//!
+//! The crate sets the IPv6 options of each device, so the defaults of the host
+//! do not matter. Linux sends nothing through a TUN on its own, except these
+//! Router Solicitations.
+//!
+//! # Cleanup
+//!
+//! Dropping the last clone of a [`TunPort`] or a [`Vrf`] removes its device.
+//! The removal runs on a background thread. Call [`retired`] at the end of
+//! `main` to wait for it. Otherwise, VRFs may stay.
+//!
+//! A process that is killed or calls `std::process::exit` leaves its VRFs and
+//! routing rules behind. [`Vrf::create`] replaces an old VRF of the same name.
+//!
+//! Remove the rules with `ip rule del priority N` and
+//! `ip -6 rule del priority N`. Each call removes one rule, so repeat it until
+//! none is left. Until then, creating a TUN with the same IPv4 address, table
+//! and priority fails.
+//!
+//! # Examples
+//!
+//! A TUN for a UE. Programs on this host use it when they send from 10.45.0.2.
+//!
+//! ```no_run
+//! use std::net::Ipv4Addr;
+//! use std::time::Duration;
+//!
+//! use oxirush_gtp_u::tun::{self, Addresses, Routing, TunConfig, TunPort};
+//!
+//! #[tokio::main]
+//! async fn main() -> std::io::Result<()> {
+//!     let routing = Routing::UePolicy {
+//!         addresses: Addresses::ipv4(Ipv4Addr::new(10, 45, 0, 2)),
+//!         table: 100, // each session needs its own table
+//!         priority: 100,
+//!     };
+//!     let port = TunPort::create(TunConfig::new("ue1", routing))?;
+//!
+//!     let mut buffer = vec![0; 1500];
+//!     let length = port.recv(&mut buffer).await?;
+//!     println!("a packet of {length} octets from the UE");
+//!
+//!     drop(port);
+//!     tun::retired(Duration::from_secs(1));
+//!     Ok(())
+//! }
+//! ```
 //!
 //! # Containers
 //!
@@ -98,27 +111,25 @@ pub use retire::retired;
 use routing::RoutingLease;
 pub use vrf::Vrf;
 
-/// Whether Linux refused the TUN device of `error` itself with EINVAL, as
-/// it refuses a TUN of several queues (`TUNSETIFF`) or its offloads
-/// (`TUNSETOFFLOAD`), and not its routing.
+// Whether Linux refused the device itself with EINVAL, and not its routing. It
+// does this for multiple queues or offloads.
 pub(crate) fn refused(error: &io::Error) -> bool {
     error::refused(error)
 }
 
-/// `error` as the creation of a TUN device gives it, with what failed,
-/// `what`.
 #[cfg(test)]
 pub(crate) fn device_error(error: io::Error, what: &str) -> io::Error {
     error::device(error::context(error, what))
 }
 
-/// `error` as the routing of a TUN gives it, with what failed, `what`.
 #[cfg(test)]
 pub(crate) fn routing_error(error: io::Error, what: &str) -> io::Error {
     error::context(error, what)
 }
 
-/// The IPv6 of a UE session.
+/// How the TUN of a UE session gets its IPv6 address.
+///
+/// # Examples
 ///
 /// ```no_run
 /// use std::net::Ipv4Addr;
@@ -126,7 +137,7 @@ pub(crate) fn routing_error(error: io::Error, what: &str) -> io::Error {
 /// use oxirush_gtp_u::Endpoint;
 /// use oxirush_gtp_u::tun::{Addresses, Ipv6, Routing, TunConfig, Vrf};
 ///
-/// // The TUN of session 5 of RAN UE 1, of IPv4 and IPv6, in its UE's VRF
+/// // The TUN of session 5 of UE 1, with IPv4 and IPv6
 /// fn attach(gnb: &Endpoint, vrf: Vrf) -> std::io::Result<()> {
 ///     let identifier = Ipv6::InterfaceIdentifier(0x1111_2222_3333_4444);
 ///     let addresses = Addresses::ipv4v6(Ipv4Addr::new(10, 45, 0, 2), identifier);
@@ -137,31 +148,30 @@ pub(crate) fn routing_error(error: io::Error, what: &str) -> io::Error {
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ipv6 {
-    /// The interface identifier that the network gave the session for its
-    /// link-local address (TS 23.501 §5.8.2.2.3, TS 23.401 §5.3.1.2.2).
-    /// The TUN gets the
-    /// link-local address `fe80::IID` from
-    /// [`TunPort::add_link_local`]; Linux then asks for the prefix with a
-    /// Router Solicitation, and makes `PREFIX::IID` from the Router
-    /// Advertisement.
+    /// Linux builds the address from an advertised prefix and this interface
+    /// identifier.
+    ///
+    /// The network gives the identifier to the UE when it sets up the session.
+    /// [`TunPort::add_link_local`] starts the process: Linux sends a Router
+    /// Solicitation from `fe80::IID`, and the Router Advertisement brings the
+    /// prefix.
     InterfaceIdentifier(u64),
-    /// An address that the TUN gets as it is, without a link-local
-    /// address: Linux sends no Router Solicitation.
+    /// A fixed address. Linux sends no Router Solicitation.
     Address(Ipv6Addr),
 }
 
-/// A UE session's addresses: IPv4, IPv6 or both.
+/// The addresses of a UE session: IPv4, IPv6 or both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Addresses {
-    /// The session's IPv4 address.
+    /// The IPv4 address.
     pub ipv4: Option<Ipv4Addr>,
-    /// The session's IPv6.
+    /// The IPv6 address, or how to get it.
     pub ipv6: Option<Ipv6>,
 }
 
 impl Addresses {
-    /// An IPv4 session's address.
+    /// Creates the addresses of an IPv4 session.
     pub fn ipv4(address: Ipv4Addr) -> Self {
         Self {
             ipv4: Some(address),
@@ -169,7 +179,7 @@ impl Addresses {
         }
     }
 
-    /// An IPv6 session's.
+    /// Creates the addresses of an IPv6 session.
     pub fn ipv6(ipv6: Ipv6) -> Self {
         Self {
             ipv4: None,
@@ -177,7 +187,7 @@ impl Addresses {
         }
     }
 
-    /// An IPv4v6 session's.
+    /// Creates the addresses of a session with IPv4 and IPv6.
     pub fn ipv4v6(ipv4: Ipv4Addr, ipv6: Ipv6) -> Self {
         Self {
             ipv4: Some(ipv4),
@@ -198,89 +208,96 @@ impl From<Ipv6> for Addresses {
     }
 }
 
-/// How Linux routes a TUN's traffic.
+/// Which packets Linux sends into a device.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Routing {
-    /// A UE session: the TUN gets `addresses`, and rules with `priority`
-    /// send what comes from them to `table`, whose default routes are the
-    /// TUN: a rule from the IPv4 address, and one from the prefix of each
-    /// global IPv6 address that Linux gives the TUN.
+    /// A UE session: packets sent from its addresses go to the TUN.
+    ///
+    /// This adds an `ip rule` for the IPv4 address and one for each IPv6
+    /// prefix. The rules look up `table`, which has a default route through the
+    /// TUN.
+    ///
+    /// A process that is killed leaves the rules behind. The [module
+    /// text](self#cleanup) says how to remove them.
     UePolicy {
-        /// The session's addresses.
+        /// The addresses of the session.
         addresses: Addresses,
-        /// The session's routing table, not 0 or 253..=255.
+        /// A routing table for this session only. Not 0 or 253 to 255.
         table: u32,
-        /// The rules' priority, 1..=32765, before the main table's rule.
+        /// The priority of the rules, 1 to 32765.
         priority: u32,
     },
-    /// A UE session: the TUN gets `addresses` and joins the UE's `vrf`,
-    /// whose table routes each family of the session to the TUN, with
-    /// `metric`. The session with the lowest metric of a family is that
-    /// family's default in the VRF. What a socket bound to the VRF sends
-    /// from the session's IPv6 addresses leaves by the TUN, and so does all
-    /// that a socket bound to the TUN sends ([`Vrf`] says how).
+    /// A UE session in the VRF of its UE: programs in the VRF send their
+    /// packets to the TUN.
+    ///
+    /// If the VRF has several sessions, packets take the one with the lowest
+    /// `metric`. In IPv6, packets from the address of another session take that
+    /// session. See [`Vrf`].
     UeVrf {
-        /// The UE's VRF.
+        /// The VRF of the UE.
         vrf: Vrf,
-        /// The session's addresses.
+        /// The addresses of the session.
         addresses: Addresses,
-        /// The metric of the session's default routes, below
-        /// 4,278,198,272, that of the VRF's unreachable defaults.
+        /// The metric of the session's default routes. It must be less than
+        /// 4,278,198,272.
         metric: u32,
     },
-    /// A session of the test peer
-    /// ([`UpfSimulator::attach_tun`](crate::upf_sim::UpfSimulator::attach_tun)):
-    /// the main table routes `ue_address` to the TUN.
+    /// A session of the test UPF: packets sent to `ue_address` go to the TUN.
+    ///
+    /// This adds a route to the main table. To let the UE reach another
+    /// network, enable IPv4 forwarding, and add a route back or NAT.
     Upf {
-        /// The UE's address.
+        /// The IPv4 address of the UE.
         ue_address: Ipv4Addr,
     },
-    /// A UE's Ethernet session (TS 23.501 §5.6.10.2): the device is a TAP,
-    /// whose packets are Ethernet frames, with no address, route or rule.
-    /// With `vrf`, the TAP joins the UE's VRF, whose table gets no route of
-    /// it. The eBPF fast path carries its frames as a TUN's packets.
+    /// An Ethernet session of a UE. The device is a TAP.
+    ///
+    /// The TAP gets no address and no route: add them yourself, or add the TAP
+    /// to a bridge.
+    ///
+    /// # Examples
     ///
     /// ```no_run
     /// use oxirush_gtp_u::Endpoint;
     /// use oxirush_gtp_u::tun::{Routing, TunConfig, Vrf};
     ///
-    /// // The TAP of session 6 of RAN UE 1, whose tunnel is of `Payload::Ethernet`
+    /// // The TAP of session 6 of UE 1
     /// fn attach(gnb: &Endpoint, vrf: Vrf) -> std::io::Result<()> {
     ///     let routing = Routing::UeEthernet { vrf: Some(vrf) };
     ///     gnb.attach_tun(1, 6, TunConfig::new("ue1", routing).with_mtu(1500))?;
-    ///     // Then, for instance: ip address add 192.168.1.2/24 dev ue1
+    ///     // Then, for example: ip address add 192.168.1.2/24 dev ue1
     ///     Ok(())
     /// }
     /// ```
     UeEthernet {
-        /// The UE's VRF, if the UE's sessions have one.
+        /// The VRF of the UE, if the TAP should join one.
         vrf: Option<Vrf>,
     },
 }
 
-/// A TUN device to create, or a TAP for [`Routing::UeEthernet`].
+/// The settings of a device to create.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TunConfig {
     /// The interface name: 1 to 15 ASCII letters, digits, `_` or `-`.
     pub name: String,
-    /// Its routing.
+    /// The routing of the device.
     pub routing: Routing,
-    /// An alternative name, for a human: 1 to 127 octets, without `/`, `:`
-    /// or white space. `ip link show` takes it. Many tools do not
-    /// (`if_nametoindex`, `ping -I`, `tcpdump -i`), and a socket bound to
-    /// a name of 16 octets or more (`SO_BINDTODEVICE`) is bound to the
-    /// device of its first 15, or to none: they take the name.
+    /// An alternative name for people, of 1 to 127 octets, without `/`, `:` or
+    /// white space.
+    ///
+    /// `ip link show` accepts it. Many other tools do not, such as `ping -I`
+    /// and `tcpdump -i`.
     pub altname: Option<String>,
-    /// The link MTU, which Linux gives IPv6 too; `None` keeps Linux's,
-    /// 1,500. A TUN with IPv6 has at least 1,280, the least of IPv6
-    /// (RFC 8200 §5): below it Linux turns IPv6 off on the device.
+    /// The MTU. `None` keeps the default of Linux, 1,500.
+    ///
+    /// A TUN with IPv6 needs at least 1,280.
     pub mtu: Option<u32>,
 }
 
 impl TunConfig {
-    /// A TUN named `name` with `routing`.
+    /// Creates the settings of a device with this name and routing.
     pub fn new(name: impl Into<String>, routing: Routing) -> Self {
         Self {
             name: name.into(),
@@ -290,30 +307,36 @@ impl TunConfig {
         }
     }
 
-    /// The same TUN, with the alternative name `altname`.
+    /// Sets the alternative name.
     pub fn with_altname(mut self, altname: impl Into<String>) -> Self {
         self.altname = Some(altname.into());
         self
     }
 
-    /// The same TUN, with the link MTU `mtu`: that which the network gives
-    /// the session.
+    /// Sets the MTU. Use the one that the network gives the session.
     pub fn with_mtu(mut self, mtu: u32) -> Self {
         self.mtu = Some(mtu);
         self
     }
 }
 
-/// A TUN device that exchanges raw IPv4 and IPv6 packets with Linux.
-/// Clones share the device, as for a task that reads it and one that
-/// writes; dropping the last one removes the TUN and its routing.
+/// A TUN or TAP device that you read and write.
+///
+/// [`recv`](Self::recv) returns the packets that Linux sends into the device,
+/// and [`send`](Self::send) gives Linux packets. They are raw IP packets, or
+/// Ethernet frames for a TAP.
+///
+/// Clones share the device. Dropping the last clone removes the device and its
+/// routing.
+///
+/// # Examples
 ///
 /// ```no_run
 /// use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig, TunPort};
 ///
 /// # #[tokio::main(flavor = "current_thread")]
 /// # async fn main() -> std::io::Result<()> {
-/// // A UE's TUN: Linux routes into it what is sent from the UE's address.
+/// // A TUN of a UE: Linux sends packets from the UE's address into it
 /// let routing = Routing::UePolicy {
 ///     addresses: Addresses::ipv4("10.45.0.2".parse().unwrap()),
 ///     table: 100,
@@ -323,8 +346,7 @@ impl TunConfig {
 ///
 /// let mut packet = vec![0; 65535];
 /// let length = tun.recv(&mut packet).await?;
-/// // `packet[..length]` goes into the UE's tunnel, and what the tunnel
-/// // brings for the UE goes to Linux:
+/// // Send `packet[..length]` in the UE's tunnel, and give Linux the packets that arrive for the UE
 /// # let downlink = &packet[..length];
 /// tun.send(downlink).await?;
 /// # Ok(())
@@ -335,15 +357,14 @@ pub struct TunPort {
     inner: Arc<Inner>,
 }
 
-/// The IP versions of the packets that a TUN carries, both ways: those of
-/// its session, a bit for each number that the first four bits of a packet
-/// can have. What is no IP packet is left to whoever takes the packet, and
-/// so is a TAP's frame.
+// The IP versions that a TUN carries, in both directions. Each value of the
+// first four bits of a packet has a bit here. Only the bits of IPv4 and IPv6 can
+// be off: whoever takes a packet handles any other content.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Versions(u16);
 
 impl Versions {
-    /// Those of a TAP, and of a TUN that this crate did not make.
+    // For a TAP, and for a TUN of another program.
     pub(crate) const ALL: Self = Self(!0);
 
     pub(crate) fn of(routing: &Routing) -> Self {
@@ -357,38 +378,34 @@ impl Versions {
         Self(!(u16::from(!ipv4) << 4 | u16::from(!ipv6) << 6))
     }
 
-    /// Whether the TUN carries packets of IP version `version`.
     pub(crate) fn has(self, version: u8) -> bool {
         self.0 >> version & 1 != 0
     }
 
-    /// Whether the TUN carries `packet`.
     pub(crate) fn carry(self, packet: &[u8]) -> bool {
         packet.first().is_none_or(|first| self.has(first >> 4))
     }
 }
 
-/// The TUNs of this process that do not carry every IP version, by the cookie
-/// of their network namespace and their index: the fast path knows a TUN by
-/// its index alone.
+// The TUNs of this process that do not carry all IP versions, by the cookie of
+// their network namespace and their index. The fast path only knows the index.
 #[cfg(fast_path)]
 static LIMITED: std::sync::Mutex<std::collections::BTreeMap<(u64, u32), Versions>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// The IP versions that TUN `index` of network namespace `namespace` carries.
 #[cfg(fast_path)]
 pub(crate) fn versions_of(namespace: u64, index: u32) -> Versions {
     let limited = crate::path::lock(&LIMITED);
     (limited.get(&(namespace, index)).copied()).unwrap_or(Versions::ALL)
 }
 
-/// A TUN's entry in [`LIMITED`], which goes with it.
+// Removes the entry of a TUN in [`LIMITED`] when it is dropped.
 #[cfg(fast_path)]
 struct Limited(Option<(u64, u32)>);
 
 #[cfg(fast_path)]
 impl Limited {
-    /// Linux without the cookie (before 5.14) has no fast path either.
+    // Linux before 5.14 has no such cookie, and no fast path.
     fn new(netlink: &Netlink, index: u32, versions: Versions) -> Self {
         let key = (versions != Versions::ALL)
             .then(|| netlink.namespace().ok())
@@ -417,8 +434,7 @@ struct Inner {
     device: TunDevice,
     index: u32,
     versions: Versions,
-    /// What a [`DataPath`](crate::data_path::DataPath) that reads the TUN
-    /// leaves to the port's reader.
+    // The packets of a `DataPath`'s TUN that the threads do not carry.
     left: Option<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Vec<u8>>>>,
 }
 
@@ -431,26 +447,37 @@ impl Drop for Inner {
 }
 
 impl TunPort {
-    /// Create the TUN and set up its routing. A name already in use is an
-    /// [`AlreadyExists`](io::ErrorKind::AlreadyExists) error. On any error,
-    /// what was set up is removed. A device of this process that waits to
-    /// be removed, and has the name or the alternative name, or whose
-    /// routes are in the table, goes first. Where the process has a fast
-    /// path, the TUN takes no index on the chains of Linux's table of
-    /// devices that hold the fast path's stage and N3 interfaces: Linux finds
-    /// those for every packet of the uplink.
+    /// Creates a device and sets up its routing.
+    ///
+    /// For a session with [`Ipv6::InterfaceIdentifier`], also call
+    /// [`add_link_local`](Self::add_link_local). Otherwise, the device gets no
+    /// IPv6 address.
+    ///
+    /// If a closed device with the same name or table is not removed yet, this
+    /// waits for its removal. So you can use a name again at once.
+    ///
+    /// # Errors
+    ///
+    /// Nothing of the device stays after an error.
+    ///
+    /// - [`InvalidInput`](io::ErrorKind::InvalidInput): a setting of `config`
+    ///   is invalid.
+    /// - [`AlreadyExists`](io::ErrorKind::AlreadyExists): the name, the
+    ///   alternative name, the table, the metric or the address is in use, or a
+    ///   routing rule of a former process is still there.
+    /// - [`PermissionDenied`](io::ErrorKind::PermissionDenied): the process
+    ///   does not have `CAP_NET_ADMIN`.
+    /// - Any other error of Linux.
     ///
     /// # Panics
     ///
-    /// Outside a Tokio runtime.
+    /// Panics outside a Tokio runtime.
     pub fn create(config: TunConfig) -> io::Result<Self> {
         Self::create_with(config, 1, None, false)
     }
 
-    /// Create the TUN with `queues` queues, whose reader gets the packets of
-    /// `left` in place of the TUN's own, and with `offloads` a
-    /// `virtio_net_hdr` on each packet of its queues, as
-    /// [`create`](Self::create) does.
+    // With `left`, the reader gets these packets instead of the TUN's own. With
+    // `offloads`, each packet of a queue starts with a `virtio_net_hdr`.
     pub(crate) fn create_with(
         config: TunConfig,
         queues: usize,
@@ -471,14 +498,14 @@ impl TunPort {
         };
         let mut device = create()?;
         let mut index = netlink.index_of(&config.name)?;
-        // A TUN on a chain that the fast path keeps goes, and Linux gives
-        // the next one the next free index.
+        // An index on a chain of the fast path would slow down every uplink packet.
+        // Try the next free index.
         for _ in 1..crate::netlink::CHAIN_ATTEMPTS {
             if !crate::netlink::chain_kept(index) {
                 break;
             }
-            // Removed by its index, it goes at once, though a process that
-            // this one starts may hold its descriptor for a while.
+            // Closing the descriptor could remove it later: a child process may
+            // hold a copy for a while.
             netlink.delete_link(index)?;
             drop(device);
             device = create()?;
@@ -501,13 +528,12 @@ impl TunPort {
         })
     }
 
-    /// Whether each packet of the TUN's queues has a `virtio_net_hdr`, and
-    /// whether the TUN takes UDP datagrams joined.
+    // `None` without a `virtio_net_hdr`, else whether the TUN takes joined UDP
+    // datagrams.
     pub(crate) fn offloads(&self) -> Option<bool> {
         self.inner.device.offloads()
     }
 
-    /// The IP versions of the packets that the TUN carries.
     pub(crate) fn versions(&self) -> Versions {
         self.inner.versions
     }
@@ -517,15 +543,17 @@ impl TunPort {
         self.inner.device.tap()
     }
 
-    /// Whether Linux gives the TUN the UDP datagrams of a flow joined, as
-    /// one packet (`TUN_F_USO4`), as it does a TUN of a
-    /// [`DataPath`](crate::data_path::DataPath) from Linux 6.2. Linux then
-    /// counts one drop of the TUN for all the datagrams of such a packet.
+    /// Returns whether Linux joins the UDP datagrams of a flow into one packet
+    /// for this TUN.
+    ///
+    /// This is so for the TUN of a [`DataPath`](crate::data_path::DataPath) on
+    /// Linux 6.2 or later. If Linux drops such a packet, its counters show one
+    /// drop for all the datagrams.
     pub fn takes_joined_udp(&self) -> bool {
         self.offloads() == Some(true)
     }
 
-    /// The descriptors of the TUN's queues, the device's first.
+    // The device's own descriptor is the first.
     pub(crate) fn queues(&self) -> Vec<std::os::fd::RawFd> {
         use std::os::fd::AsRawFd;
         let first = self.inner.device.fd().as_raw_fd();
@@ -538,21 +566,26 @@ impl TunPort {
         std::iter::once(first).chain(others).collect()
     }
 
-    /// The interface name.
+    /// Returns the interface name.
     pub fn name(&self) -> &str {
         self.inner.routing.name()
     }
 
-    /// The interface index, in the network namespace of its creation.
+    /// Returns the interface index, in the network namespace where the device
+    /// was created.
     pub fn index(&self) -> u32 {
         self.inner.index
     }
 
-    /// Read a raw IPv4 or IPv6 packet that Linux routed to the TUN, or a
-    /// frame that Linux sent out of the TAP. A packet longer than `buffer`
-    /// is cut to it: 65,535 bytes hold any, and 1,500 those of a TUN whose
-    /// MTU was not changed. A packet of an IP version that the session does
-    /// not have is dropped.
+    /// Waits for a packet that Linux sends into the device, and returns its
+    /// length.
+    ///
+    /// Packets of an IP version that the session does not have are dropped.
+    ///
+    /// A longer packet is cut to the length of `buffer`. 65,535 octets are
+    /// always enough, and 1,500 are enough for a TUN with the default MTU. A
+    /// TAP also needs 14 octets for the Ethernet header, and 4 for each VLAN
+    /// tag.
     pub async fn recv(&self, buffer: &mut [u8]) -> io::Result<usize> {
         let Some(left) = &self.inner.left else {
             loop {
@@ -568,9 +601,9 @@ impl TunPort {
         Ok(length)
     }
 
-    /// Hand a raw IPv4 or IPv6 packet to Linux, as if the TUN received it,
-    /// or a frame, as if the TAP received it. A packet of an IP version that
-    /// the session does not have is dropped.
+    /// Gives Linux a packet, as if the device received it.
+    ///
+    /// A packet of an IP version that the session does not have is dropped.
     pub async fn send(&self, packet: &[u8]) -> io::Result<()> {
         if !self.versions().carry(packet) {
             return Ok(());
@@ -578,47 +611,61 @@ impl TunPort {
         self.inner.device.send(packet).await
     }
 
-    /// Give the TUN of a session with an interface identifier its
-    /// link-local address `fe80::IID/64`. Linux then sends Router
-    /// Solicitations through the TUN, the first within a second: call it
-    /// once what reads the TUN can carry them, as `Endpoint::attach_tun`
-    /// does. A TUN of another session has nothing to add.
+    /// Adds the link-local address of a session with
+    /// [`Ipv6::InterfaceIdentifier`].
+    ///
+    /// Linux then sends a Router Solicitation through the device, within a
+    /// second. Call this once something carries the packets of the device. For
+    /// any other session, this does nothing.
+    ///
+    /// # Errors
+    ///
+    /// - [`AlreadyExists`](io::ErrorKind::AlreadyExists): the device has the
+    ///   address, from an earlier call or from
+    ///   [`Endpoint::attach_tun`](crate::Endpoint::attach_tun).
+    /// - [`NotConnected`](io::ErrorKind::NotConnected): the device is closed.
+    /// - Any other error of Linux.
     pub fn add_link_local(&self) -> io::Result<()> {
         self.inner.routing.add_link_local()
     }
 
-    /// The TUN's global IPv6 addresses, as Linux gives them and takes them
-    /// back: a written address at once, and the address of a prefix once a
-    /// Router Advertisement gives the prefix. Each is there once, however
-    /// often a Router Advertisement refreshes it. A TUN without IPv6 has
-    /// none, ever.
+    /// Returns a receiver of the device's global IPv6 addresses.
+    ///
+    /// It changes when Linux adds or removes an address, for example after a
+    /// Router Advertisement. An address appears once its routing works.
     pub fn ipv6_addresses(&self) -> watch::Receiver<Vec<Ipv6Addr>> {
         self.inner.routing.ipv6_addresses()
     }
 
-    /// Give the TUN the alternative name `altname` in place of the one that
-    /// it has (`TunConfig::with_altname`), or take its alternative name away
-    /// with `None`: a name for a human that follows what the TUN carries.
-    /// A name that Linux does not take, empty, of 128 bytes or more, `.`,
-    /// `..`, or with `/`, `:` or white space, is an
-    /// [`InvalidInput`](io::ErrorKind::InvalidInput) error, and the TUN keeps
-    /// its name. This blocks while waiting for netlink acknowledgements and
-    /// requires `CAP_NET_ADMIN` in the creation namespace.
+    /// Replaces the alternative name, or removes it with `None`.
+    ///
+    /// It blocks until Linux answers, and needs `CAP_NET_ADMIN` in the network
+    /// namespace of the device.
+    ///
+    /// # Errors
+    ///
+    /// - [`InvalidInput`](io::ErrorKind::InvalidInput): the name is invalid. The
+    ///   device keeps its former name.
+    /// - [`AlreadyExists`](io::ErrorKind::AlreadyExists): another device has the
+    ///   name. The device has lost its former name.
+    /// - [`NotConnected`](io::ErrorKind::NotConnected): the device is closed.
+    /// - Any other error of Linux.
     pub fn set_altname(&self, altname: Option<&str>) -> io::Result<()> {
         self.inner.routing.set_altname(altname)
     }
 
-    /// Remove the TUN's rules, and hand the TUN, with its addresses and
-    /// routes, to the thread that removes the devices of TUNs and VRFs in
-    /// batches ([`retired`]), in the network namespace where it was
-    /// created; its VRF goes with the last of its TUNs and clones. Once the
-    /// TUN is removed, the other clones of the port observe `recv` and
-    /// `send` errors.
+    /// Removes the device and its routing, also if there are other clones.
     ///
-    /// It tries each of them once, and returns the first failure: what
-    /// could not be removed is not tried again. This blocks while waiting
-    /// for netlink acknowledgements and requires `CAP_NET_ADMIN` in the
-    /// creation namespace.
+    /// Dropping the last clone does the same, but only logs an error. The
+    /// removal runs on a background thread: [`retired`] waits for it. After
+    /// that, the other clones return errors.
+    ///
+    /// It blocks until Linux answers, and needs `CAP_NET_ADMIN` in the network
+    /// namespace of the device.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error. Nothing is tried again.
     pub fn close(&self) -> io::Result<()> {
         self.inner.routing.close(self.inner.device.fd())
     }
@@ -632,8 +679,7 @@ impl fmt::Debug for TunPort {
     }
 }
 
-/// The MTU of the path along which Linux routes from `local` to `remote`,
-/// which it tells for a connected socket.
+// Linux tells the MTU of the path for a connected socket.
 pub(crate) fn path_mtu(
     local: std::net::SocketAddr,
     remote: std::net::SocketAddr,

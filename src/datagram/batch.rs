@@ -1,26 +1,23 @@
-//! The datagrams that one read of a socket takes: `recvmmsg` on Linux, so
-//! that a burst costs a system call for many datagrams, and one datagram a
-//! read elsewhere.
+// Reads several datagrams with one system call (`recvmmsg`) on Linux, and one
+// at a time elsewhere.
 
 use std::io;
 use std::net::SocketAddr;
 
 use tokio::net::UdpSocket;
 
-/// Datagrams one read takes at most.
 pub(crate) const DATAGRAMS: usize = 32;
-/// The room of each: the largest UDP datagram.
+// The largest UDP datagram.
 const ROOM: usize = 65536;
-/// The receive buffer that a socket asks Linux for: a burst of a few
-/// thousand G-PDUs, which Linux's default of about 200 KiB drops.
+// Room for a burst of a few thousand G-PDUs. Linux gives about 200 KiB by
+// default.
 #[cfg(target_os = "linux")]
 pub(crate) const RECEIVE_BUFFER: usize = 8 << 20;
 
-/// The datagrams of the last read: each with its source and its outer ECN
-/// field.
+// The datagrams of the last read, with their source and outer ECN field.
 pub(crate) struct Batch {
-    /// `DATAGRAMS` rooms of `ROOM` octets. Linux maps a page of it only once
-    /// a datagram is written there.
+    // `DATAGRAMS` parts of `ROOM` octets. Linux only maps the pages that are
+    // written.
     buffer: Box<[u8]>,
     received: Vec<(usize, SocketAddr, u8)>,
 }
@@ -33,15 +30,15 @@ impl Batch {
         }
     }
 
-    /// The datagrams of the last read, in the order that they came.
+    // In the order of their arrival.
     pub(crate) fn datagrams(&mut self) -> impl Iterator<Item = (&mut [u8], SocketAddr, u8)> {
         (self.buffer.chunks_mut(ROOM))
             .zip(&self.received)
             .map(|(room, &(size, from, ecn))| (&mut room[..size], from, ecn))
     }
 
-    /// Read what socket `fd` has now, without waiting:
-    /// [`WouldBlock`](io::ErrorKind::WouldBlock) for nothing.
+    // Reads without waiting. [`WouldBlock`](io::ErrorKind::WouldBlock) if there
+    // is nothing.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     pub(crate) fn read_now(&mut self, fd: std::os::fd::RawFd) -> io::Result<usize> {
         self.received.clear();
@@ -49,7 +46,7 @@ impl Batch {
         Ok(self.received.len())
     }
 
-    /// Read what the socket has, at least one datagram.
+    // Waits for at least one datagram.
     pub(crate) async fn read(&mut self, socket: &UdpSocket) -> io::Result<usize> {
         self.received.clear();
         #[cfg(target_os = "linux")]
@@ -78,10 +75,9 @@ mod linux {
     use tokio::io::Interest;
     use tokio::net::UdpSocket;
 
-    /// Give `socket` a receive buffer of `RECEIVE_BUFFER` octets: past
-    /// `net.core.rmem_max` where the process may (`CAP_NET_ADMIN`), else up
-    /// to it. Returns the size that Linux gave, which it doubles for its own
-    /// accounting.
+    // Asks for `RECEIVE_BUFFER` octets. Without `CAP_NET_ADMIN`, Linux limits
+    // it to `net.core.rmem_max`. Returns the size that Linux reports, which is
+    // twice the size asked for.
     pub(crate) fn receive_buffer(socket: &impl AsRawFd) -> io::Result<usize> {
         let fd = socket.as_raw_fd();
         let size = super::RECEIVE_BUFFER as libc::c_int;
@@ -118,7 +114,6 @@ mod linux {
         Ok(got as usize)
     }
 
-    /// `recvmmsg` into the rooms of `buffer`, once the socket is readable.
     pub(super) async fn read(
         socket: &UdpSocket,
         buffer: &mut [u8],
@@ -131,26 +126,21 @@ mod linux {
         .await
     }
 
-    /// `read` once the socket is readable, which returns how many datagrams
-    /// it took.
-    ///
-    /// One that took fewer than `DATAGRAMS` has emptied the socket. tokio then
-    /// learns that the socket is not readable, as from a read that finds
-    /// nothing, and the next read waits without such a call. A datagram that
-    /// comes meanwhile is not missed: tokio takes back only the readiness
-    /// that it had before the call.
-    ///
-    /// The socket is not connected and has no `IP_RECVERR`, so it has no
-    /// error of its own to report. On one that has, `recvmmsg` also ends
-    /// early at an error after the first datagram and leaves it for the next
-    /// call, without a wake-up: this function would wait on it, and on the
-    /// datagrams behind it.
+    // Calls `read` once the socket is readable.
+    //
+    // A read of fewer than `DATAGRAMS` has emptied the socket. Returning
+    // `WouldBlock` to tokio then saves a read that finds nothing. tokio only
+    // clears the readiness from before the call, so a datagram that arrives
+    // meanwhile still wakes it.
+    //
+    // This relies on a socket without errors of its own: not connected, and
+    // without `IP_RECVERR`. Otherwise, `recvmmsg` could stop early at an error,
+    // and this would wait although datagrams are left.
     pub(super) async fn once_readable(
         socket: &UdpSocket,
         mut read: impl FnMut() -> io::Result<usize>,
     ) -> io::Result<()> {
-        // As a read of tokio's own does, so that a flood leaves the other
-        // tasks their turn.
+        // As tokio's own reads do, so that a flood does not starve other tasks.
         tokio::task::consume_budget().await;
         let mut count = 0;
         loop {
@@ -173,8 +163,8 @@ mod linux {
         }
     }
 
-    /// `recvmmsg` into the rooms of `buffer` what descriptor `fd` has now:
-    /// [`WouldBlock`](io::ErrorKind::WouldBlock) for nothing.
+    // Reads without waiting. [`WouldBlock`](io::ErrorKind::WouldBlock) if there
+    // is nothing.
     pub(super) fn read_now(
         fd: std::os::fd::RawFd,
         buffer: &mut [u8],
@@ -225,8 +215,7 @@ mod linux {
 mod tests {
     use super::*;
 
-    /// A socket gets the receive buffer that it asks for, or as much of it
-    /// as `net.core.rmem_max` allows a process without `CAP_NET_ADMIN`.
+    // Limited by `net.core.rmem_max` without `CAP_NET_ADMIN`.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_socket_gets_a_large_receive_buffer() {
@@ -246,16 +235,14 @@ mod tests {
         assert!(got >= default.unwrap());
     }
 
-    /// One read takes every datagram that waits, up to `DATAGRAMS`, an empty
-    /// one too, each whole with its source, in the order that they came.
+    // Also an empty datagram.
     #[tokio::test]
     async fn a_read_takes_the_datagrams_that_wait_in_their_order() {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let to = socket.local_addr().unwrap();
-        // macOS takes a datagram of 9,216 octets at most on the loopback
-        // interface (net.inet.udp.maxdgram); Linux takes the largest, which
-        // a G-PDU may be.
+        // macOS limits a datagram on loopback to 9,216 octets
+        // (net.inet.udp.maxdgram).
         let sizes: &[usize] = if cfg!(target_os = "linux") {
             &[1, 1400, 0, 9000, 65507, 3]
         } else {
@@ -298,8 +285,7 @@ mod tests {
         }
     }
 
-    /// A datagram that comes after a read has emptied the socket, before
-    /// tokio learns that, is read next.
+    // The datagram comes before tokio learns that the socket is empty.
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_datagram_that_comes_as_a_read_ends_is_read_next() {

@@ -1,5 +1,4 @@
-//! [`BoundSockets`]: a cgroup whose processes have their sockets bound to
-//! one device, or spread over several.
+// [`BoundSockets`].
 
 use std::fs::File;
 use std::io;
@@ -13,80 +12,101 @@ use aya::maps::Array;
 use aya::programs::{CgroupAttachMode, CgroupSock, CgroupSockAddr};
 use aya::{Ebpf, EbpfLoader};
 
-/// The programs of the cgroup, built from `src/ebpf/sockets.rs`.
+// Built from `src/ebpf/sockets.rs`.
 static OBJECT: &[u8] = aya::include_bytes_aligned!("sockets.o");
 
-/// A cgroup in which each socket that a process makes is bound to one
-/// device, as `SO_BINDTODEVICE` binds it: the TUN of a tunnel, or the VRF
-/// of a UE's TUNs. A program that runs in it, and each of its children,
-/// sends through that device and receives what comes to it there, as under
-/// `ip vrf exec`, without a change of its own.
+/// Binds every socket of a program to a TUN or a VRF.
 ///
-/// The cgroup is made under the caller's own, in its version 2 hierarchy,
-/// and goes with the value, its program first. A process still in it then
-/// keeps it, and the sockets that it makes after are bound to no device.
+/// The program and its children then send and receive through this device only,
+/// without a change of their code. It works like `ip vrf exec`.
+///
+/// `BoundSockets` creates a cgroup under the cgroup of your process, and binds
+/// each socket that is created in it. It needs `CAP_BPF`, `CAP_NET_ADMIN`,
+/// cgroup version 2, and the right to create that cgroup. Root has them.
+///
+/// Keep the value while the program runs. Dropping it removes the cgroup. If a
+/// process is still in the cgroup, the cgroup stays, and the new sockets of
+/// this process are no longer bound.
+///
+/// # Examples
 ///
 /// ```no_run
 /// use std::process::Command;
 /// use oxirush_gtp_u::ebpf::BoundSockets;
+/// use oxirush_gtp_u::tun::Vrf;
 ///
 /// # fn main() -> std::io::Result<()> {
-/// // The index of the VRF of a UE's TUNs.
-/// let vrf = 7;
-/// let bound = BoundSockets::new(vrf)?;
+/// let vrf = Vrf::create("ue-vrf", 100)?;
+/// let bound = BoundSockets::new(vrf.index())?;
+///
 /// let mut ping = Command::new("ping");
 /// ping.args(["-c", "1", "192.0.2.1"]);
 /// let status = bound.enter(&mut ping).status()?;
 /// # Ok(())
 /// # }
 /// ```
-///
-/// [`spread`](Self::spread) gives the sockets of a program several devices,
-/// in turn: each socket that connects, over TCP or UDP, is bound to the
-/// next device. A socket that the program bound to another device stays
-/// there, and a socket to port 53, DNS, stays on the first device and takes
-/// no turn. So the first connection that a program makes, as the control
-/// connection of `iperf3`, goes through the first device, and the next
-/// ones through the others:
-///
-/// ```no_run
-/// use std::process::Command;
-/// use oxirush_gtp_u::ebpf::BoundSockets;
-///
-/// # fn main() -> std::io::Result<()> {
-/// // The indexes of the VRFs of five UEs' TUNs.
-/// let vrfs = [7, 9, 11, 13, 15];
-/// let bound = BoundSockets::spread(&vrfs)?;
-/// let mut iperf3 = Command::new("iperf3");
-/// // The control connection through the first, a stream through each other.
-/// iperf3.args(["-c", "198.18.0.1", "-P", "4"]);
-/// let status = bound.enter(&mut iperf3).status()?;
-/// # Ok(())
-/// # }
-/// ```
-///
-/// It needs `CAP_BPF` and `CAP_NET_ADMIN`, and the right to make a cgroup
-/// under the caller's own, which root has; `spread` needs Linux 5.12.
 pub struct BoundSockets {
     cgroup: PathBuf,
     procs: File,
-    /// The program, attached to the cgroup.
+    // Attached to the cgroup.
     ebpf: Option<Ebpf>,
 }
 
 impl BoundSockets {
-    /// Make a cgroup whose processes have their sockets bound to the device
-    /// of index `device`.
+    /// Creates a cgroup that binds its sockets to one device, by interface
+    /// index.
+    ///
+    /// [`Vrf::index`](crate::tun::Vrf::index) and
+    /// [`TunPort::index`](crate::tun::TunPort::index) return the index.
+    /// [`Endpoint::attach_tun`](crate::Endpoint::attach_tun) returns it too.
+    ///
+    /// # Errors
+    ///
+    /// - [`NotFound`](io::ErrorKind::NotFound): the process is in no cgroup of
+    ///   version 2.
+    /// - Any other error of Linux, for example if the process may not create a
+    ///   cgroup.
     pub fn new(device: u32) -> io::Result<Self> {
         Self::make(&[device])
     }
 
-    /// Make a cgroup whose processes have their sockets spread over the
-    /// devices of indexes `devices`, in turn, from the first.
+    /// Creates a cgroup that spreads its connections over several devices.
+    ///
+    /// Each socket that connects, over TCP or UDP, is bound to the next device
+    /// in turn: the first connection uses the first device, the second
+    /// connection the second device, and so on. Two kinds of sockets take no
+    /// turn:
+    ///
+    /// - A socket that connects to port 53 (DNS) stays on the first device.
+    /// - A socket that the program itself bound to another device stays there.
+    ///
+    /// It needs Linux 5.12.
     ///
     /// # Errors
     ///
-    /// [`InvalidInput`](io::ErrorKind::InvalidInput) for no device.
+    /// Returns [`InvalidInput`](io::ErrorKind::InvalidInput) if `devices` is
+    /// empty, and the errors of [`new`](Self::new).
+    ///
+    /// # Examples
+    ///
+    /// `iperf3` opens a control connection first, and then one connection per
+    /// stream:
+    ///
+    /// ```no_run
+    /// use std::process::Command;
+    /// use oxirush_gtp_u::ebpf::BoundSockets;
+    ///
+    /// # fn main() -> std::io::Result<()> {
+    /// // Interface indexes of the VRFs of five UEs
+    /// let vrfs = [7, 9, 11, 13, 15];
+    /// let bound = BoundSockets::spread(&vrfs)?;
+    ///
+    /// let mut iperf3 = Command::new("iperf3");
+    /// iperf3.args(["-c", "198.18.0.1", "-P", "4"]);
+    /// let status = bound.enter(&mut iperf3).status()?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn spread(devices: &[u32]) -> io::Result<Self> {
         if devices.is_empty() {
             return Err(io::Error::new(
@@ -170,14 +190,17 @@ impl BoundSockets {
         Ok(bound)
     }
 
-    /// The cgroup's directory: a process whose ID is written to its
-    /// `cgroup.procs` joins it.
+    /// Returns the directory of the cgroup.
+    ///
+    /// To add a running process, write its ID to `cgroup.procs` in this
+    /// directory. The sockets that it already has stay as they are.
     pub fn cgroup(&self) -> &Path {
         &self.cgroup
     }
 
-    /// Have the process of `command` join the cgroup before it runs its
-    /// program. The command must be spawned while `self` is kept.
+    /// Makes `command` start in the cgroup.
+    ///
+    /// Spawn the command before you drop `self`.
     pub fn enter<'c>(&self, command: &'c mut Command) -> &'c mut Command {
         let procs = self.procs.as_raw_fd();
         // SAFETY: the closure allocates nothing, and write(2) is safe to
@@ -203,7 +226,7 @@ impl Drop for BoundSockets {
     }
 }
 
-/// The directory of the caller's cgroup in the version 2 hierarchy.
+// The directory of this process's cgroup of version 2.
 fn own_cgroup() -> io::Result<PathBuf> {
     let not_found = |what: &str| io::Error::new(io::ErrorKind::NotFound, what.to_owned());
     let cgroups = std::fs::read_to_string("/proc/self/cgroup")?;
@@ -214,8 +237,8 @@ fn own_cgroup() -> io::Result<PathBuf> {
     mounts
         .lines()
         .find_map(|line| {
-            // ID, parent, device, root, mount point, options, then the
-            // optional fields up to `-`, the type and the source.
+            // ID, parent, device, root, mount point, options, optional fields up to
+            // `-`, type and source.
             let (fields, after) = line.split_once(" - ")?;
             (after.split(' ').next() == Some("cgroup2")).then_some(())?;
             let fields: Vec<&str> = fields.split(' ').collect();

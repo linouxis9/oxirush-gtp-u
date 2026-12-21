@@ -1,7 +1,4 @@
-//! What the benchmarks of `benches/` share.
-
-/// An inner packet of `octets` octets that looks random, the same at every
-/// run.
+/// Returns `octets` octets that look random, the same in every run.
 pub fn payload(octets: usize) -> Vec<u8> {
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
     (0..octets)

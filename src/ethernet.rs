@@ -1,34 +1,27 @@
-//! The header of an Ethernet frame (IEEE 802.3), with its 802.1Q tags, as
-//! a TAP gives a frame: without a preamble or a frame check sequence.
+//! Parses the header of an Ethernet frame and its 802.1Q tags.
 
 use crate::filter::matcher::TAGS;
 
-/// The TPID of an 802.1Q C-TAG.
 pub(crate) const C_TAG: u16 = 0x8100;
-/// The TPID of an 802.1Q S-TAG.
 pub(crate) const S_TAG: u16 = 0x88a8;
 pub(crate) const ETHERTYPE_IPV4: u16 = 0x0800;
 #[cfg(feature = "endpoint")]
 pub(crate) const ETHERTYPE_ARP: u16 = 0x0806;
 pub(crate) const ETHERTYPE_IPV6: u16 = 0x86dd;
 
-/// A frame, read up to its payload.
 pub(crate) struct Frame<'a> {
     pub destination: [u8; 6],
     pub source: [u8; 6],
-    /// The 802.1Q tags before the EtherType, of 4 octets each: the TPID,
-    /// then the TCI.
+    // Four octets each: TPID, then TCI.
     pub tags: &'a [u8],
-    /// The EtherType after the tags; `None` past [`TAGS`] tags, or where
-    /// the frame ends among them.
+    // `None` if there are more than `TAGS` tags, or the frame ends inside them.
     pub ethertype: Option<u16>,
-    /// What follows the EtherType; empty where it was not read.
+    // Empty if the EtherType is `None`.
     pub payload: &'a [u8],
 }
 
 impl<'a> Frame<'a> {
-    /// The frame `frame`; `None` where it is shorter than an Ethernet
-    /// header.
+    // `None` if the frame is shorter than an Ethernet header.
     pub(crate) fn parse(frame: &'a [u8]) -> Option<Self> {
         let header = frame.first_chunk::<14>()?;
         let word = |at: usize| {
@@ -56,15 +49,14 @@ impl<'a> Frame<'a> {
         })
     }
 
-    /// Each tag, as its TPID and its TCI.
+    // The TPID and the TCI of each tag.
     pub(crate) fn tags(&self) -> impl Iterator<Item = (u16, u16)> + '_ {
         let (tags, _) = self.tags.as_chunks::<4>();
         (tags.iter())
             .map(|[a, b, c, d]| (u16::from_be_bytes([*a, *b]), u16::from_be_bytes([*c, *d])))
     }
 
-    /// A frame from `source` to `destination`, with the tags of this one,
-    /// of EtherType `ethertype` and payload `payload`.
+    // A frame with the tags of this one.
     #[cfg(feature = "endpoint")]
     pub(crate) fn answer(
         &self,

@@ -1,5 +1,5 @@
-//! The rtnetlink requests of the TUN module. Each waits for the kernel's
-//! acknowledgement, which comes at once, and a second at most.
+// rtnetlink requests. Each waits for the kernel's answer, for at most one
+// second.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -26,10 +26,9 @@ use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 use netlink_sys::protocols::NETLINK_ROUTE;
 use netlink_sys::{Socket, SocketAddr};
 
-/// The main routing table.
 pub(crate) const MAIN_TABLE: u32 = 254;
 
-/// A policy routing rule: packets from `source/prefix` use `table`.
+// Packets from `source/prefix` use `table`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Rule {
     pub source: IpAddr,
@@ -38,8 +37,7 @@ pub(crate) struct Rule {
     pub priority: u32,
 }
 
-/// A default route of IPv6 by source: what comes from `source/prefix`
-/// leaves by link `index`, in `table`, with `metric`.
+// An IPv6 default route for packets from `source/prefix`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SourceRoute {
     pub source: Ipv6Addr,
@@ -49,12 +47,11 @@ pub(crate) struct SourceRoute {
     pub metric: u32,
 }
 
-/// The highest metric of a route: that of the unreachable default route of
-/// a VRF's table, which every other route of the table goes before
-/// (Documentation/networking/vrf.rst).
+// The highest metric, for the unreachable default route of a VRF's table: every
+// other route goes first (Documentation/networking/vrf.rst).
 pub(crate) const LAST_METRIC: u32 = 4278198272;
 
-/// A global IPv6 address of a link, as Linux announces it.
+// A global IPv6 address of a link.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Ipv6Address {
     pub index: u32,
@@ -62,19 +59,17 @@ pub(crate) struct Ipv6Address {
     pub prefix: u8,
 }
 
-/// How long a request waits for the kernel's answer. The kernel answers
-/// within the request's system call; an answer that does not come, as
-/// when the socket's buffer was full, must not hold the caller for ever:
-/// the calls of an endpoint run in a task of the caller's runtime.
+// How long a request waits. The kernel answers within the system call, but an
+// answer can be lost if the socket's buffer is full. An endpoint calls this
+// from a task of the caller's runtime, so it must not block for ever.
 const ANSWER: Duration = Duration::from_secs(1);
 
-/// A NETLINK_ROUTE socket.
+// A `NETLINK_ROUTE` socket.
 pub(crate) struct Netlink {
     socket: Socket,
     sequence: u32,
 }
 
-/// A socket whose receive waits [`ANSWER`] at most.
 fn socket() -> io::Result<Socket> {
     let socket = Socket::new(NETLINK_ROUTE)?;
     let timeout = libc::timeval {
@@ -97,7 +92,7 @@ fn socket() -> io::Result<Socket> {
     Ok(socket)
 }
 
-/// The next datagram from the kernel into `buffer`, within [`ANSWER`].
+// Reads the next datagram into `buffer`.
 fn receive(socket: &Socket, buffer: &mut Vec<u8>) -> io::Result<()> {
     buffer.clear();
     match socket.recv(buffer, 0) {
@@ -121,8 +116,8 @@ impl Netlink {
         })
     }
 
-    /// Another descriptor of the same socket, which stays in its network
-    /// namespace. Two threads must not exchange on it at once.
+    // A second descriptor of the same socket, which stays in its network
+    // namespace. Two threads must not use the socket at once.
     pub fn try_clone(&self) -> io::Result<Self> {
         // SAFETY: F_DUPFD_CLOEXEC duplicates a live descriptor; the new one
         // is owned by the socket made from it.
@@ -137,8 +132,7 @@ impl Netlink {
         })
     }
 
-    /// The cookie of the socket's network namespace, the same for every
-    /// socket of that namespace (Linux 5.14).
+    // The cookie of the socket's network namespace (Linux 5.14).
     pub fn namespace(&self) -> io::Result<u64> {
         let mut cookie = 0_u64;
         let mut length = size_of::<u64>() as libc::socklen_t;
@@ -158,18 +152,16 @@ impl Netlink {
         Ok(cookie)
     }
 
-    /// The next datagram from the kernel, within [`ANSWER`].
     fn receive(&mut self, buffer: &mut Vec<u8>) -> io::Result<()> {
         receive(&self.socket, buffer)
     }
 
-    /// Send `message` and wait for the kernel's acknowledgement.
+    // Sends `message` and waits for the acknowledgement.
     fn request(&mut self, message: RouteNetlinkMessage, flags: u16) -> io::Result<()> {
         self.exchange(message, flags).map(|_| ())
     }
 
-    /// Send `message` and return what the kernel answers before its
-    /// acknowledgement: the link or the route asked for.
+    // Sends `message` and returns the link or route that Linux answers with.
     fn exchange(
         &mut self,
         message: RouteNetlinkMessage,
@@ -214,8 +206,6 @@ impl Netlink {
         }
     }
 
-    /// Send the dump request `message` and return what the kernel answers,
-    /// up to its end.
     fn dump(&mut self, message: RouteNetlinkMessage) -> io::Result<Vec<RouteNetlinkMessage>> {
         self.sequence = self.sequence.wrapping_add(1);
         let mut header = NetlinkHeader::default();
@@ -252,7 +242,6 @@ impl Netlink {
         }
     }
 
-    /// Resolve a link in the namespace this socket was created in.
     fn get_link(&mut self, message: LinkMessage) -> io::Result<LinkMessage> {
         match self.exchange(RouteNetlinkMessage::GetLink(message), 0)? {
             Some(RouteNetlinkMessage::NewLink(link)) => Ok(link),
@@ -263,8 +252,8 @@ impl Netlink {
         }
     }
 
-    /// The interface through which Linux routes packets from the local
-    /// address `source` to `destination`: loopback when both are this host's.
+    // The interface of the route from `source` to `destination`. Loopback if
+    // both are on this host.
     #[cfg(fast_path)]
     pub fn route_interface(&mut self, source: Ipv4Addr, destination: Ipv4Addr) -> io::Result<u32> {
         let mut message = RouteMessage::default();
@@ -335,10 +324,9 @@ impl Netlink {
         self.request(RouteNetlinkMessage::SetLink(message), 0)
     }
 
-    /// Set device `index` up, its reverse path filter of IPv4 loose
-    /// (`rp_filter` 2) in the same message: Linux filters by the greater
-    /// of the device's setting and that of `all`, so the filter is loose
-    /// whatever the host's settings are.
+    // Sets the device up with `rp_filter` 2 (loose). Linux uses the greater of
+    // this setting and that of `all`, so the filter is loose whatever the host
+    // sets.
     pub fn set_up_with_loose_rp_filter(&mut self, index: u32) -> io::Result<()> {
         let mut message = LinkMessage::default();
         message.header.index = index;
@@ -350,8 +338,8 @@ impl Netlink {
         self.request(RouteNetlinkMessage::SetLink(message), 0)
     }
 
-    /// Give device `index` the root qdisc noqueue. While the device is
-    /// down, Linux then makes no default qdisc for it as it comes up.
+    // On a device that is down, so that Linux creates no default qdisc when it
+    // comes up.
     pub fn set_noqueue(&mut self, index: u32) -> io::Result<()> {
         let mut message = TcMessage::default();
         message.header.index = index as i32;
@@ -372,7 +360,7 @@ impl Netlink {
         self.request(RouteNetlinkMessage::SetLink(message), 0)
     }
 
-    /// Give link `index` no IPv6 addresses, not even a link-local one.
+    // Not even a link-local address.
     pub fn disable_ipv6_addresses(&mut self, index: u32) -> io::Result<()> {
         use netlink_packet_route::link::{AfSpecInet6, AfSpecUnspec, In6AddrGenMode};
         let mut message = LinkMessage::default();
@@ -385,7 +373,6 @@ impl Netlink {
         self.request(RouteNetlinkMessage::SetLink(message), 0)
     }
 
-    /// Make link `index` a port of `controller`, such as a VRF.
     pub fn set_controller(&mut self, index: u32, controller: u32) -> io::Result<()> {
         let mut message = LinkMessage::default();
         message.header.index = index;
@@ -395,8 +382,8 @@ impl Netlink {
         self.request(RouteNetlinkMessage::SetLink(message), 0)
     }
 
-    /// Create VRF `name` for `table` at `index`, or at the index that Linux
-    /// gives where it is 0, and return its index.
+    // Creates the VRF at `index`, or where Linux chooses for 0. Returns its
+    // index.
     pub fn add_vrf(&mut self, name: &str, table: u32, index: u32) -> io::Result<u32> {
         let mut message = LinkMessage::default();
         message.header.index = index;
@@ -414,9 +401,8 @@ impl Netlink {
         self.index_of(name)
     }
 
-    /// Create veth `name` with its other end `peer`, both with the largest
-    /// MTU: whatever enters one end must be let through the other. They
-    /// have no ARP, and the addresses `02:01:00:00:00:01` and `…:02`.
+    // Creates a veth pair with the largest MTU, without ARP, with the addresses
+    // `02:01:00:00:00:01` and `…:02`.
     #[cfg(fast_path)]
     pub fn add_veth(&mut self, name: &str, peer: &str) -> io::Result<()> {
         use netlink_packet_route::link::InfoVeth;
@@ -442,9 +428,8 @@ impl Netlink {
         )
     }
 
-    /// Whether Linux sends the packets of veth `index`, whose two ends are up.
-    /// A moment passes until it does: a work of the kernel has to see the
-    /// carrier first, and Linux drops the packets until then.
+    // Whether Linux sends the packets of veth `index`. It drops them until a
+    // task of the kernel has seen the carrier, a moment after both ends are up.
     #[cfg(fast_path)]
     pub fn sends(&mut self, index: u32) -> io::Result<bool> {
         use netlink_packet_route::link::State;
@@ -454,7 +439,6 @@ impl Netlink {
         Ok(self.get_link(message)?.attributes.contains(&up))
     }
 
-    /// Whether link `index` is a veth that was set up, with `alias`.
     #[cfg(fast_path)]
     pub fn is_up_veth(&mut self, index: u32, alias: &str) -> bool {
         let mut message = LinkMessage::default();
@@ -471,13 +455,11 @@ impl Netlink {
         })
     }
 
-    /// The MTU of link `index`.
     #[cfg(fast_path)]
     pub fn mtu_of(&mut self, index: u32) -> io::Result<u32> {
         self.link(index).map(|link| link.mtu)
     }
 
-    /// Link `index`, with its MTU and its Ethernet address.
     #[cfg(fast_path)]
     pub fn link(&mut self, index: u32) -> io::Result<Link> {
         let mut message = LinkMessage::default();
@@ -490,7 +472,6 @@ impl Netlink {
         })
     }
 
-    /// Give link `index` the alias `alias` (`ip link set … alias`).
     pub fn set_alias(&mut self, index: u32, alias: &str) -> io::Result<()> {
         let mut message = LinkMessage::default();
         message.header.index = index;
@@ -500,9 +481,7 @@ impl Netlink {
         self.request(RouteNetlinkMessage::SetLink(message), 0)
     }
 
-    /// Whether a link has `controller` as its controller (`ip link show
-    /// master CONTROLLER`).
-    /// The VRFs of the network namespace: their index, name and table.
+    // The index, name and table of each VRF.
     pub fn vrfs(&mut self) -> io::Result<Vec<(u32, String, u32)>> {
         let links = self.dump(RouteNetlinkMessage::GetLink(LinkMessage::default()))?;
         Ok(links
@@ -544,7 +523,6 @@ impl Netlink {
         }))
     }
 
-    /// The index and the alias of link `name`, if there is one.
     pub fn alias_of(&mut self, name: &str) -> io::Result<Option<(u32, Option<String>)>> {
         let mut message = LinkMessage::default();
         message
@@ -565,8 +543,6 @@ impl Netlink {
         Ok(Some((link.header.index, alias)))
     }
 
-    /// Give link `index` the alternative name `name` (`ip link property
-    /// add … altname`).
     pub fn add_altname(&mut self, index: u32, name: &str) -> io::Result<()> {
         let mut message = LinkMessage::default();
         message.header.index = index;
@@ -581,8 +557,6 @@ impl Netlink {
         )
     }
 
-    /// Take the alternative name `name` from link `index` (`ip link
-    /// property del … altname`).
     pub fn delete_altname(&mut self, index: u32, name: &str) -> io::Result<()> {
         let mut message = LinkMessage::default();
         message.header.index = index;
@@ -600,8 +574,6 @@ impl Netlink {
         self.request(RouteNetlinkMessage::DelLink(message), 0)
     }
 
-    /// Put link `index` in device group `group` (`ip link set DEV group
-    /// GROUP`).
     pub fn set_group(&mut self, index: u32, group: u32) -> io::Result<()> {
         let mut message = LinkMessage::default();
         message.header.index = index;
@@ -609,16 +581,15 @@ impl Netlink {
         self.request(RouteNetlinkMessage::SetLink(message), 0)
     }
 
-    /// Remove every link of device group `group` at once (`ip link delete
-    /// group GROUP`): a group without a link is an `ENODEV` error.
+    // Deletes all links of the group at once. `ENODEV` for an empty group.
     pub fn delete_group(&mut self, group: u32) -> io::Result<()> {
         let mut message = LinkMessage::default();
         message.attributes.push(LinkAttribute::Group(group));
         self.request(RouteNetlinkMessage::DelLink(message), 0)
     }
 
-    /// Give link `index` the address `address/prefix`; an IPv6 address
-    /// without duplicate address detection, which a TUN does not run.
+    // An IPv6 address gets no duplicate address detection, which a TUN cannot
+    // do.
     pub fn add_address(&mut self, index: u32, address: IpAddr, prefix: u8) -> io::Result<()> {
         let mut message = AddressMessage::default();
         message.header.family = family(address);
@@ -639,7 +610,6 @@ impl Netlink {
         )
     }
 
-    /// The global IPv6 addresses of every link.
     pub fn ipv6_addresses(&mut self) -> io::Result<Vec<Ipv6Address>> {
         let mut message = AddressMessage::default();
         message.header.family = AddressFamily::Inet6;
@@ -654,7 +624,7 @@ impl Netlink {
         Ok(addresses)
     }
 
-    /// Route `destination/32` through link `index` in `table`.
+    // A route to `destination/32`.
     pub fn add_route(&mut self, destination: Ipv4Addr, index: u32, table: u32) -> io::Result<()> {
         let mut message = route_message(AddressFamily::Inet, table, None);
         message.header.destination_prefix_length = 32;
@@ -668,8 +638,6 @@ impl Netlink {
         )
     }
 
-    /// Route everything of IPv4, or of IPv6, through link `index` in
-    /// `table`, with `metric`.
     pub fn add_default_route(
         &mut self,
         ipv6: bool,
@@ -685,10 +653,7 @@ impl Netlink {
         )
     }
 
-    /// Make everything of IPv4, or of IPv6, unreachable in `table`, after
-    /// any other route: [`LAST_METRIC`].
-    /// Add the unreachable default route of `table`: an `EEXIST` error
-    /// when the table has one, unless `replace`.
+    // `EEXIST` if the table already has one, unless `replace`.
     pub fn add_unreachable_default_route(
         &mut self,
         ipv6: bool,
@@ -720,9 +685,7 @@ impl Netlink {
         self.request(RouteNetlinkMessage::DelRule(rule_message(rule)), 0)
     }
 
-    /// Route everything of IPv6 from `source/prefix` through link `index`
-    /// in `table`, with `metric`: a route by source, which a kernel without
-    /// `CONFIG_IPV6_SUBTREES` refuses with `EINVAL`.
+    // `EINVAL` on a kernel without `CONFIG_IPV6_SUBTREES`.
     pub fn add_source_route(&mut self, route: SourceRoute) -> io::Result<()> {
         self.request(
             RouteNetlinkMessage::NewRoute(source_route_message(route)),
@@ -738,8 +701,7 @@ impl Netlink {
     }
 }
 
-/// What Linux announces of the IPv6 addresses of the links of the network
-/// namespace that it was made in (`RTNLGRP_IPV6_IFADDR`).
+// Announcements of IPv6 addresses in this network namespace.
 pub(crate) struct AddressEvents {
     socket: Socket,
     buffer: Vec<u8>,
@@ -756,17 +718,15 @@ impl AddressEvents {
         })
     }
 
-    /// The global IPv6 addresses that the next datagram announces, each
-    /// with whether it was added or removed, within [`ANSWER`]: `TimedOut`
-    /// past it. `ENOBUFS` says that announcements were lost.
+    // The addresses of the next datagram, and whether each was added (or
+    // removed). `TimedOut` after a second. `ENOBUFS`: announcements were lost.
     pub fn next(&mut self) -> io::Result<Vec<(Ipv6Address, bool)>> {
         receive(&self.socket, &mut self.buffer)?;
         Ok(address_changes(&self.buffer))
     }
 }
 
-/// The global IPv6 addresses of the `RTM_NEWADDR` and `RTM_DELADDR`
-/// messages of `datagram`, each with whether it was added.
+// Each address, and whether it was added.
 fn address_changes(mut datagram: &[u8]) -> Vec<(Ipv6Address, bool)> {
     let mut changes = Vec::new();
     while let Some(length) = datagram
@@ -795,8 +755,7 @@ fn address_changes(mut datagram: &[u8]) -> Vec<(Ipv6Address, bool)> {
     changes
 }
 
-/// What Linux announces of the links of the network namespace that it was
-/// made in (`RTNLGRP_LINK`).
+// Announcements of links in this network namespace.
 #[cfg(fast_path)]
 pub(crate) struct LinkEvents {
     socket: Socket,
@@ -815,17 +774,14 @@ impl LinkEvents {
         })
     }
 
-    /// The links whose announcement the next datagram has, within
-    /// [`ANSWER`]: `TimedOut` past it. `ENOBUFS` says that announcements
-    /// were lost.
+    // The links of the next datagram. `TimedOut` after a second. `ENOBUFS`:
+    // announcements were lost.
     pub fn next(&mut self) -> io::Result<Vec<Link>> {
         receive(&self.socket, &mut self.buffer)?;
         Ok(announced(&self.buffer))
     }
 }
 
-/// A link as Linux gives it: its index, its MTU, and its Ethernet address
-/// where it has one.
 #[cfg(fast_path)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Link {
@@ -834,7 +790,7 @@ pub(crate) struct Link {
     pub address: Option<[u8; 6]>,
 }
 
-/// The link of `message`, if it has an MTU.
+// `None` without an MTU.
 #[cfg(fast_path)]
 fn link_of(message: &LinkMessage) -> Option<Link> {
     let (mut mtu, mut address) = (None, None);
@@ -852,12 +808,11 @@ fn link_of(message: &LinkMessage) -> Option<Link> {
     })
 }
 
-/// The links of the `RTM_NEWLINK` messages of `datagram` that have an MTU.
+// The links with an MTU in the `RTM_NEWLINK` messages.
 #[cfg(fast_path)]
 fn announced(mut datagram: &[u8]) -> Vec<Link> {
     let mut links = Vec::new();
-    // Each message starts with its length, which a message that does not
-    // parse still gives.
+    // The length comes first, so a message that does not parse can be skipped.
     while let Some(length) = datagram
         .first_chunk::<4>()
         .map(|length| u32::from_ne_bytes(*length))
@@ -893,7 +848,6 @@ fn family_of(ipv6: bool) -> AddressFamily {
     }
 }
 
-/// A route of `family` to everything, in `table`, with `metric`.
 fn unreachable_default(ipv6: bool, table: u32) -> RouteMessage {
     let mut message = route_message(family_of(ipv6), table, Some(LAST_METRIC));
     message.header.scope = RouteScope::Universe;
@@ -916,7 +870,6 @@ fn route_message(family: AddressFamily, table: u32, metric: Option<u32>) -> Rout
     message
 }
 
-/// The global IPv6 address that `message` gives a link, if it does.
 fn global_ipv6(message: &AddressMessage) -> Option<Ipv6Address> {
     if message.header.family != AddressFamily::Inet6
         || message.header.scope != AddressScope::Universe
@@ -950,10 +903,8 @@ fn rule_message(rule: Rule) -> RuleMessage {
     message
 }
 
-/// `IFLA_AF_SPEC`, whose `AF_INET` has `IFLA_INET_CONF` with
-/// `IPV4_DEVCONF_RP_FILTER` 2 alone (include/uapi/linux/if_link.h and
-/// ip.h): the netlink crate's own form of the configuration writes every
-/// setting.
+// `IFLA_AF_SPEC` with only `IPV4_DEVCONF_RP_FILTER` set to 2. The type of the
+// netlink crate would write every setting.
 fn loose_rp_filter() -> DefaultNla {
     const IFLA_AF_SPEC: u16 = 26;
     const IFLA_INET_CONF: u16 = 1;
@@ -981,37 +932,32 @@ fn source_route_message(route: SourceRoute) -> RouteMessage {
     message
 }
 
-/// The chains of Linux's table of a network namespace's devices by index
-/// (`NETDEV_HASHENTRIES`, net/core/dev.c `dev_index_hash`): Linux finds a
-/// device by its index in the chain of the index's last octet, newest device
-/// first. A device made early, as N3, ends up last in its chain, and every
-/// lookup of it walks the TUNs and VRFs made after it there.
+// Linux finds a device by its index in a hash table of 256 chains
+// (`NETDEV_HASHENTRIES`, `dev_index_hash`), by the last octet of the index,
+// newest device first. An old device, such as the network interface, would be
+// behind all TUNs and VRFs of its chain.
 const CHAINS: u32 = 256;
 
-/// The chains that [`keep_chain`] kept, a bit each.
+// One bit per chain.
 static KEPT_CHAINS: [AtomicU64; (CHAINS / 64) as usize] =
     [const { AtomicU64::new(0) }; (CHAINS / 64) as usize];
 
-/// Keeps the chain of device `index` to it and the devices that it already
-/// has: the TUNs and VRFs that the crate makes from now on take other
-/// chains, so that Linux finds the device in as many steps whatever their
-/// number. The chains are kept for the process, whatever the namespace.
+// Keeps new TUNs and VRFs of this process off the chain of device `index`, so
+// that Linux finds it as fast with many TUNs.
 #[cfg_attr(not(fast_path), allow(dead_code))]
 pub(crate) fn keep_chain(index: u32) {
     let chain = index % CHAINS;
     KEPT_CHAINS[(chain / 64) as usize].fetch_or(1 << (chain % 64), Ordering::Relaxed);
 }
 
-/// Whether device `index` is on a chain that [`keep_chain`] kept.
 pub(crate) fn chain_kept(index: u32) -> bool {
     let chain = index % CHAINS;
     KEPT_CHAINS[(chain / 64) as usize].load(Ordering::Relaxed) & 1 << (chain % 64) != 0
 }
 
-/// The index at which to make a device that the crate makes by netlink, off
-/// every chain that [`keep_chain`] kept: the next of a range of this
-/// process, far above the indexes that Linux gives, which stay for the TUNs.
-/// 0, the index that Linux gives, while no chain is kept.
+// An index for a new device, off the kept chains: the next of a range of this
+// process, far above those that Linux gives. 0 (Linux chooses) while no chain
+// is kept.
 pub(crate) fn free_index() -> u32 {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     if KEPT_CHAINS
@@ -1020,8 +966,8 @@ pub(crate) fn free_index() -> u32 {
     {
         return 0;
     }
-    // A start of its own for each process: two processes in a namespace
-    // seldom ask for the same index.
+    // A different start for each process, so that two processes seldom ask for
+    // the same index.
     use std::hash::{BuildHasher, Hasher};
     let start = 0x2000_0000
         | std::collections::hash_map::RandomState::new()
@@ -1037,17 +983,15 @@ pub(crate) fn free_index() -> u32 {
     }
 }
 
-/// The devices that the crate makes, at most, for one TUN of a chain that
-/// no one kept: Linux gives each the next free index, and the last stays on
-/// its chain whatever it is.
+// How often to create a TUN again until it is off the kept chains. Linux gives
+// each the next free index.
 pub(crate) const CHAIN_ATTEMPTS: usize = 8;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The announcements of three links, one of which has no MTU and one an
-    /// Ethernet address, and of an IP address, in one datagram.
+    // One of the three links has no MTU, and one has an Ethernet address.
     #[cfg(fast_path)]
     #[test]
     fn the_mtu_and_the_address_of_announced_links_are_read() {
@@ -1093,12 +1037,10 @@ mod tests {
         assert_eq!(announced(&datagram[..3]), []);
     }
 
-    /// Linux announces the change of a link's MTU to the socket of the
-    /// links' events, in the namespace that it was made in. In a network
-    /// namespace of its own, as root or in a user namespace:
-    /// `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="unshare --user
-    /// --map-root-user --net --" cargo test --features ebpf --lib -- --ignored
-    /// announced`.
+    // Needs root, or a user namespace:
+    // `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="unshare --user
+    // --map-root-user --net --" cargo test --features ebpf --lib -- --ignored
+    // announced`.
     #[cfg(fast_path)]
     #[test]
     #[ignore = "needs CAP_NET_ADMIN"]
@@ -1130,7 +1072,7 @@ mod tests {
         });
     }
 
-    /// Move this thread to a network namespace of its own.
+    // Moves this thread to a new network namespace.
     fn isolate() {
         // SAFETY: unshare only changes this thread's namespace.
         assert_eq!(
@@ -1141,7 +1083,6 @@ mod tests {
         );
     }
 
-    /// A rule that is there already is refused, rather than added twice.
     #[test]
     #[ignore = "needs CAP_NET_ADMIN"]
     fn a_rule_that_is_there_already_is_refused() {
@@ -1160,8 +1101,7 @@ mod tests {
         });
     }
 
-    /// Announcements that found the socket's buffer full are said to be lost
-    /// (`ENOBUFS`), and not to have taken too long.
+    // `ENOBUFS`, not `TimedOut`.
     #[cfg(fast_path)]
     #[test]
     #[ignore = "needs CAP_NET_ADMIN"]
@@ -1169,8 +1109,7 @@ mod tests {
         crate::bounded(|| {
             isolate();
             let mut events = LinkEvents::new().unwrap();
-            // The smallest buffer that Linux gives a socket: two announcements
-            // overflow it
+            // The smallest buffer that Linux gives. Two announcements overflow it.
             let size: libc::c_int = 0;
             // SAFETY: the option is an int, which `size` is, of its size.
             let set = unsafe {
@@ -1200,8 +1139,6 @@ mod tests {
         });
     }
 
-    /// A request whose answer does not come returns an error, and does not
-    /// hold its caller, a task of the runtime, for ever.
     #[test]
     fn waiting_for_an_answer_that_does_not_come_ends() {
         let (sender, answer) = std::sync::mpsc::channel();
@@ -1218,10 +1155,9 @@ mod tests {
         assert!(waited >= ANSWER / 2, "{waited:?}");
     }
 
-    /// A kept chain holds every index of its last octet, and no other.
     #[test]
     fn a_kept_chain_is_that_of_the_last_octet_of_an_index() {
-        // An index that no other test keeps: the chains are the process's.
+        // An index that no other test keeps: the process has one set of chains.
         keep_chain(4 * 256 + 191);
         assert!(chain_kept(191));
         assert!(chain_kept(70 * 256 + 191));

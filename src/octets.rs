@@ -4,13 +4,12 @@ use std::borrow::Cow;
 use std::fmt;
 use std::ops::Deref;
 
-/// The payload of a message, or the octets of an extension header: borrowed
-/// from the datagram that they were decoded from, or owned.
+/// Octets that are either borrowed or owned.
 ///
-/// A decoder borrows: the payload of a G-PDU is a slice of the datagram,
-/// and reading it allocates nothing. A value that is built owns its octets,
-/// or borrows them from the caller. [`into_owned`](Self::into_owned) makes a
-/// value that borrows nothing, which is kept after the datagram is gone.
+/// The payload of a decoded message borrows the datagram. A message that you
+/// build can own its payload or borrow it. `Octets` dereferences to `[u8]`.
+///
+/// # Examples
 ///
 /// ```
 /// use oxirush_gtp_u::{Octets, OwnedOctets};
@@ -21,52 +20,52 @@ use std::ops::Deref;
 /// let owned = Octets::from(vec![0x45, 0x00, 0x1c]);
 /// assert_eq!(borrowed, owned);
 ///
-/// // It reads as a slice
+/// // Use it as a slice
 /// assert_eq!(borrowed.len(), 3);
 /// assert_eq!(borrowed[0], 0x45);
 /// assert_eq!(borrowed, [0x45, 0x00, 0x1c]);
 ///
-/// // Kept after `received` is gone; Debug prints the length and the octets
+/// // Copy it to keep it. `Debug` prints the length and the octets
 /// let kept: OwnedOctets = borrowed.into_owned();
 /// assert_eq!(format!("{kept:?}"), "3 octets 45001c");
 /// ```
 #[derive(Clone, Default)]
 pub struct Octets<'a>(Cow<'a, [u8]>);
 
-/// Octets that borrow nothing, which a program keeps in a struct or sends to
-/// another task.
+/// [`Octets`] that borrow nothing.
 pub type OwnedOctets = Octets<'static>;
 
 impl<'a> Octets<'a> {
-    /// No octet.
+    /// An empty sequence of octets.
     pub const EMPTY: Self = Self(Cow::Borrowed(&[]));
 
-    /// Octets that are borrowed.
+    /// Borrows a slice.
     #[inline]
     pub const fn borrowed(octets: &'a [u8]) -> Self {
         Self(Cow::Borrowed(octets))
     }
 
-    /// Octets that are owned.
+    /// Takes ownership of a vector.
     #[inline]
     pub const fn owned(octets: Vec<u8>) -> OwnedOctets {
         Octets(Cow::Owned(octets))
     }
 
-    /// The octets.
+    /// Returns the octets as a slice.
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
         &self.0
     }
 
-    /// Whether the octets are borrowed.
+    /// Returns `true` if the octets are borrowed.
     #[inline]
     pub fn is_borrowed(&self) -> bool {
         matches!(self.0, Cow::Borrowed(_))
     }
 
-    /// The octets for as long as what they are borrowed from, when they are
-    /// borrowed: the slice outlives this value.
+    /// Returns the borrowed slice, or `None` if the octets are owned.
+    ///
+    /// The slice can outlive this value.
     #[inline]
     pub fn as_borrowed(&self) -> Option<&'a [u8]> {
         match self.0 {
@@ -75,27 +74,23 @@ impl<'a> Octets<'a> {
         }
     }
 
-    /// The same octets, owned and kept as long as they are needed:
-    /// [`OwnedOctets`] is the type to write in a struct. They are copied
-    /// when they were borrowed.
+    /// Returns octets that borrow nothing, and copies them if needed.
     #[doc(alias("to_owned", "owned", "keep"))]
     #[inline]
     pub fn into_owned(self) -> OwnedOctets {
         Octets(Cow::Owned(self.0.into_owned()))
     }
 
-    /// The octets as a vector: they are copied when they were borrowed.
+    /// Returns the octets as a vector, and copies them if they are borrowed.
     pub fn into_vec(self) -> Vec<u8> {
         self.0.into_owned()
     }
 
-    /// The octets, to change them: they are copied first when they were
-    /// borrowed.
+    /// Returns the octets to change them. Borrowed octets are copied first.
     pub fn to_mut(&mut self) -> &mut Vec<u8> {
         self.0.to_mut()
     }
 
-    /// The octets borrowed from this value.
     pub(crate) fn reborrow(&self) -> Octets<'_> {
         Octets::borrowed(&self.0)
     }
@@ -234,8 +229,7 @@ impl PartialEq<Octets<'_>> for Vec<u8> {
     }
 }
 
-/// The number of octets, then the octets in hexadecimal, in lower case: what
-/// a person compares with a capture.
+/// Prints the number of octets, then the octets in hexadecimal.
 impl fmt::Debug for Octets<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.len() {
@@ -283,7 +277,6 @@ mod tests {
         assert_eq!(changed, [1, 2, 3, 4]);
     }
 
-    /// Debug gives the number of octets, then the octets.
     #[test]
     fn debug_prints_the_length_and_the_octets() {
         assert_eq!(format!("{:?}", Octets::EMPTY), "0 octets");

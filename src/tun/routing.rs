@@ -1,4 +1,4 @@
-//! Namespace-bound ownership of a TUN's routing resources.
+//! The routing of a TUN, and its removal.
 
 use super::error::{context, invalid};
 use super::retire::{self, Device, Kind};
@@ -30,8 +30,7 @@ pub(super) fn validate_name(name: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// An alternative name as Linux takes it (`dev_valid_name`): 1 to 127
-/// octets, not `.` or `..`, without `/`, `:` or white space.
+// The rules of Linux (`dev_valid_name`).
 fn validate_altname(name: &str) -> io::Result<()> {
     if name.is_empty() || name.len() >= 128 || name == "." || name == ".." {
         return Err(invalid(format!(
@@ -110,10 +109,9 @@ pub(super) fn validate(config: &TunConfig) -> io::Result<()> {
     Ok(())
 }
 
-/// The least MTU of a link of IPv6 (RFC 8200 §5).
+// RFC 8200 §5.
 const IPV6_MIN_MTU: u32 = 1280;
 
-/// The IPv6 of a UE session's addresses.
 fn ipv6_of(routing: &Routing) -> Option<Ipv6> {
     match routing {
         Routing::UePolicy { addresses, .. } | Routing::UeVrf { addresses, .. } => addresses.ipv6,
@@ -121,10 +119,9 @@ fn ipv6_of(routing: &Routing) -> Option<Ipv6> {
     }
 }
 
-/// Write `value` into the IPv6 setting `key` of device `name`, in the
-/// network namespace of this thread. A setting that this kernel does not
-/// have is a `NotFound` error. One that has the value already is no error
-/// where /proc/sys is read-only, as in a container.
+// In the network namespace of this thread. `NotFound` if the kernel does not
+// have the setting. With a read-only /proc/sys, as in a container, a setting
+// that has the value already is no error.
 pub(super) fn write_setting(name: &str, key: &str, value: &str) -> io::Result<()> {
     let path = format!("/proc/sys/net/ipv6/conf/{name}/{key}");
     match std::fs::write(&path, value) {
@@ -138,14 +135,12 @@ pub(super) fn write_setting(name: &str, key: &str, value: &str) -> io::Result<()
     }
 }
 
-/// Turn IPv6 off on device `name` of index `index`, which is down. Where the
-/// kernel has no IPv6, there is nothing to do.
-///
-/// Where /proc/sys is read-only, the device gets no IPv6 address instead.
-/// Linux then sends no Router Solicitation through it, but still sends MLD
-/// reports from `::`: for the all-routers group on a host that forwards
-/// IPv6, and for each group that a program joins on the device. The TUN's
-/// [`Versions`](super::Versions) drop them.
+// Does nothing on a kernel without IPv6.
+//
+// With a read-only /proc/sys, the device gets no IPv6 address instead. Linux
+// then sends no Router Solicitation, but it still sends MLD reports from `::`:
+// for the all-routers group on a host that forwards IPv6, and for each group
+// that a program joins on the device. The TUN drops them (`Versions`).
 fn disable_ipv6(name: &str, index: u32, netlink: &mut Netlink) -> io::Result<()> {
     match write_setting(name, "disable_ipv6", "1") {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -156,24 +151,21 @@ fn disable_ipv6(name: &str, index: u32, netlink: &mut Netlink) -> io::Result<()>
     }
 }
 
-/// The IPv6 settings of the TUN of a session with IPv6, in the order in
-/// which they are written. They decide which packets Linux sends through
-/// it by itself, and how it takes a Router Advertisement; a new device has
-/// the host's defaults, which may be any.
+// The IPv6 settings of a TUN, in the order of their writes. They decide what
+// Linux sends on its own, and how it takes a Router Advertisement. A new device
+// has the defaults of the host, which can be anything.
 const IPV6_SETTINGS: [(&str, &str); 17] = [
     ("disable_ipv6", "0"),
     // No link-local address of the kernel's own: `add_link_local` gives it.
     ("addr_gen_mode", "1"),
-    // A host that forwards had the device join the all-routers group, and
-    // would report it once the device is up: 0 leaves the group, in MLDv1
-    // mode (below), where a leave of a group that was never reported is
-    // not reported.
+    // A forwarding host joins the all-routers group and reports it when the
+    // device comes up. 0 leaves the group. In MLDv1 mode (below), leaving a
+    // group that was never reported sends nothing.
     ("forwarding", "0"),
     // Router Advertisements are taken, even if `all.forwarding` changes.
     ("accept_ra", "2"),
-    // The kernel's own Router Solicitations, as include/net/addrconf.h has
-    // them: without one, a core that answers a solicitation alone never
-    // gives the prefix.
+    // Unlimited Router Solicitations (include/net/addrconf.h). Without one, a
+    // core that only answers solicitations never gives the prefix.
     ("router_solicitations", "-1"),
     ("router_solicitation_interval", "4"),
     ("router_solicitation_max_interval", "3600"),
@@ -187,15 +179,14 @@ const IPV6_SETTINGS: [(&str, &str); 17] = [
     ("use_tempaddr", "0"),
     // The MTU of the Router Advertisement is the TUN's IPv6 MTU.
     ("accept_ra_mtu", "1"),
-    // No route of the Router Advertisement: the default routes are the
-    // routing's, and a Route Information option installs nothing.
+    // Take no route from a Router Advertisement: the crate sets the default
+    // routes.
     ("accept_ra_defrtr", "0"),
     ("accept_ra_rt_info_max_plen", "0"),
 ];
 
-/// Write [`IPV6_SETTINGS`] on device `name`, which is down, between
-/// `force_mld_version` 1 and that setting's own value again. A setting
-/// that this kernel does not have is left: it cannot be set wrongly.
+// The device must be down. `force_mld_version` is 1 during the writes. Skips a
+// setting that the kernel does not have.
 fn write_ipv6_settings(name: &str) -> io::Result<()> {
     let path = format!("/proc/sys/net/ipv6/conf/{name}/force_mld_version");
     let version = std::fs::read_to_string(&path).map_err(|error| {
@@ -221,36 +212,31 @@ fn write_ipv6_settings(name: &str) -> io::Result<()> {
     std::fs::write(&path, version.trim())
 }
 
-/// The link-local address of the interface identifier `identifier`.
 fn link_local(identifier: u64) -> Ipv6Addr {
     Ipv6Addr::from((0xfe80_u128 << 112) | u128::from(identifier))
 }
 
 pub(super) struct RoutingLease {
     name: String,
-    /// The interface identifier of the link-local address, which
-    /// `add_link_local` adds.
+    // For `add_link_local`.
     identifier: Option<u64>,
     addresses: watch::Receiver<Vec<Ipv6Addr>>,
     cleanup: Mutex<Cleanup>,
 }
 
-/// What `close` removes. The TUN's addresses, routes and alternative name
-/// go with it.
+// What `close` removes. The addresses, routes and alternative name go with the
+// device.
 struct Cleanup {
-    // A netlink socket remains in its creation namespace even when the
-    // port moves to a task running in another namespace.
+    // A netlink socket stays in its namespace, also if the port moves to a
+    // thread in another one.
     netlink: Netlink,
     index: Option<u32>,
-    /// The table of the TUN's routes; none for a TAP.
+    // `None` for a TAP.
     table: Option<u32>,
-    /// The TUN's alternative name, which `set_altname` replaces.
     altname: Option<String>,
     rule: Option<Rule>,
-    /// The TUN's place with the watcher of its IPv6 addresses, which has the
-    /// rules of their prefixes.
+    // The watcher also holds the rules of the IPv6 prefixes.
     watched: Option<Registration>,
-    /// The TUN's clone of its VRF.
     vrf: Option<Vrf>,
 }
 
@@ -265,8 +251,7 @@ pub(super) fn remove_link(netlink: &mut Netlink, index: u32, name: &str) -> io::
     }
 }
 
-/// The table of the routes of a TUN of `routing`; none for a TAP, which
-/// has no route.
+// `None` for a TAP, which has no routes.
 pub(super) fn table_of(routing: &Routing) -> Option<u32> {
     match routing {
         Routing::UePolicy { table, .. } => Some(*table),
@@ -277,8 +262,7 @@ pub(super) fn table_of(routing: &Routing) -> Option<u32> {
 }
 
 impl RoutingLease {
-    /// Set up the routing of TUN `index`, whose descriptor is `device`. On
-    /// an error, what was set up goes.
+    // Undoes everything on an error.
     pub(super) fn create(
         config: TunConfig,
         netlink: Netlink,
@@ -350,8 +334,8 @@ impl RoutingLease {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let index = index.expect("new TUN has an interface index");
         let name = &self.name;
-        // What the prefix of each IPv6 address gets in policy mode; in a
-        // VRF, the VRF gives it from its second session of IPv6 on.
+        // What the prefix of each IPv6 address gets. In a VRF, only from its second
+        // IPv6 session on.
         let by_source = match &routing {
             Routing::UePolicy {
                 table, priority, ..
@@ -361,8 +345,8 @@ impl RoutingLease {
             }),
             _ => None,
         };
-        // While the TUN is down, the MTU first: a new one gives IPv6 the
-        // link's again.
+        // Set the MTU while the TUN is down, because a new MTU resets the one of
+        // IPv6.
         if let Some(mtu) = mtu {
             netlink
                 .set_mtu(index, mtu)
@@ -377,22 +361,17 @@ impl RoutingLease {
             *watched = Some(registration);
             self.addresses = addresses;
         } else if let Routing::UeEthernet { .. } = routing {
-            // A TAP keeps IPv6 for what a user gives it, but gets no
-            // link-local address of Linux's own: Linux sends no duplicate
-            // address detection, Router Solicitation or MLD report into
-            // the session by itself.
+            // A TAP keeps IPv6 for the addresses that a user adds. It gets no
+            // link-local address, so Linux sends nothing on its own.
             write_ipv6_settings(name)
                 .map_err(|e| context(e, format_args!("set up IPv6 on {name}")))?;
         } else {
-            // The TUN has no IPv6: Linux sends no Router Solicitation through
-            // it, and no MLD report, which a host that forwards IPv6 sends
-            // for a new device as it comes up.
+            // Without IPv6, Linux sends no Router Solicitation, and no MLD report
+            // on a host that forwards IPv6.
             disable_ipv6(name, index, netlink)
                 .map_err(|e| context(e, format_args!("disable IPv6 on {name}")))?;
         }
-        // A UE session's addresses, and the table and the metric of its
-        // default routes; or the UE address of the test peer's session, and
-        // nothing for a TAP.
+        // `None` for a TAP.
         let session = match routing {
             Routing::UePolicy {
                 addresses, table, ..
@@ -441,14 +420,14 @@ impl RoutingLease {
             })?;
         }
         *saved_altname = altname;
-        // A TUN never stops its queue, so a qdisc would hold no packet: the
-        // host's default one (fq_codel takes about 68 KiB) is not made.
+        // A TUN never stops its queue, so a qdisc would never hold a packet. Skip
+        // the default one, which takes memory (about 68 KiB for fq_codel).
         netlink
             .set_noqueue(index)
             .map_err(|e| context(e, format_args!("remove the qdisc of {name}")))?;
-        // A session of IPv4 has the loose reverse path filter: a strict one
-        // drops the downlink of a session of a VRF that is not the VRF's
-        // default, whose source the VRF's table routes back by the default.
+        // Use the loose reverse path filter. The strict one drops the downlink of a
+        // VRF's other sessions, because the route back to its source goes through
+        // the default session.
         if matches!(&session, Ok((addresses, ..)) if addresses.ipv4.is_some()) {
             netlink.set_up_with_loose_rp_filter(index)
         } else {
@@ -464,8 +443,8 @@ impl RoutingLease {
             }
             Err(None) => return Ok(()),
         };
-        // Before the TUN's default route of IPv6: a session that becomes
-        // the VRF's default of IPv6 takes no other session's packets.
+        // Before the default route, so that a new default session does not take the
+        // packets of the others.
         if let (Some(metric), Some(vrf), Some(_)) = (metric, saved_vrf.as_ref(), addresses.ipv6) {
             vrf.add_ipv6_session(netlink, index, metric)
                 .map_err(|e| context(e, format_args!("add the IPv6 source route via {name}")))?;
@@ -508,8 +487,6 @@ impl RoutingLease {
         Ok(())
     }
 
-    /// Give the TUN its link-local address, if its session has an interface
-    /// identifier.
     pub(super) fn add_link_local(&self) -> io::Result<()> {
         let Some(identifier) = self.identifier else {
             return Ok(());
@@ -528,9 +505,8 @@ impl RoutingLease {
             .map_err(|e| context(e, format_args!("add {address}/64 to {}", self.name)))
     }
 
-    /// Give the TUN the alternative name `altname` in place of the one that
-    /// it has, or none. The old name goes first, so that the new one may be
-    /// a name that the TUN had.
+    // Removes the old name first, so that the new one can be a name that the
+    // TUN had.
     pub(super) fn set_altname(&self, altname: Option<&str>) -> io::Result<()> {
         if let Some(altname) = altname {
             validate_altname(altname)?;
@@ -573,10 +549,8 @@ impl RoutingLease {
         Ok(())
     }
 
-    /// Remove the TUN's rules and its watch, once, hand the TUN to the
-    /// retirer with a descriptor of `device`, its own, and drop its VRF:
-    /// what could not be removed is forgotten, and the first failure
-    /// returned. A TUN that the retirer cannot take is removed at once.
+    // Tries each step once and returns the first error. If the background
+    // thread cannot take the TUN, removes it at once.
     pub(super) fn close(&self, device: BorrowedFd<'_>) -> io::Result<()> {
         let mut cleanup = lock(&self.cleanup);
         let Cleanup {
@@ -644,7 +618,6 @@ impl RoutingLease {
 mod tests {
     use super::*;
 
-    /// A name has 1 to 15 octets, each a letter, a digit, `_` or `-`.
     #[test]
     fn a_name_has_letters_digits_underscores_and_hyphens() {
         for name in ["ox", "ox_upf-1", "a23456789012345"] {
@@ -656,9 +629,7 @@ mod tests {
         }
     }
 
-    /// A link that the kernel does not remove, as the loopback interface, is that error:
-    /// one that has gone already (`ENODEV`) alone is none. As root, in a network namespace
-    /// of its own.
+    // `ENODEV` counts as removed. Needs root.
     #[test]
     #[ignore = "needs CAP_NET_ADMIN"]
     fn a_link_that_the_kernel_does_not_remove_is_its_error() {

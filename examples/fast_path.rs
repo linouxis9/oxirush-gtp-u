@@ -1,6 +1,5 @@
-//! The `tun` example with the eBPF fast path: the kernel carries the
-//! tunnel's packets. It needs Linux 6.6 and root, and is best run in a
-//! network namespace of its own:
+//! The `tun` example with the eBPF fast path. It needs Linux 6.6 and root. Run
+//! it in its own network namespace:
 //!
 //! ```sh
 //! cargo build --features ebpf --example fast_path
@@ -28,23 +27,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let teid = gnb.install(1, 5, remote, Some(9), Payload::Ip)?;
     upf.set_session(Session::new(0x1001, teid, gnb.local_addr()?, 9))?;
 
-    // As in the `tun` example, then the TUN goes on the fast path and the
-    // tunnel through it: the kernel carries the tunnel's packets.
+    // As in the `tun` example. Then the fast path carries the packets of the
+    // TUN.
     let ue = Ipv4Addr::new(10, 45, 0, 2);
     let routing = Routing::UePolicy {
         addresses: Addresses::ipv4(ue),
         table: 100,
         priority: 100,
     };
-    // The endpoint sends what the programs leave to the TUN's reader as the
-    // programs would, from the TUN's first packet.
+    // For the packets that the programs leave to the endpoint.
     let shortcut = Shortcut::one(local, teid, remote, Some(9));
     gnb.shortcut(1, 5, &shortcut)?;
     let tun = gnb.attach_tun(1, 5, TunConfig::new("ue0", routing))?;
     fast_path.add_tun(tun)?;
     fast_path.shortcut(tun, &shortcut)?;
-    // `add_tun` returns before the TUN has its program, and the endpoint
-    // carries the TUN's packets until then.
+    // `add_tun` returns before its program is attached. Until then, the
+    // endpoint carries the packets.
     while fast_path.stats().uplinks_waiting > 0 {
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
     }
@@ -54,9 +52,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         socket.send_to(b"hello", "192.0.2.1:7").await?;
         socket.recv_from(&mut [0; 16]).await?;
     }
-    // What the programs carried: the Echo Replies of the echo service are
-    // left to userspace, and so is the downlink of the first round trips
-    // while `decap` is being attached to N3.
+    // `downlink_packets` can be lower than 5: userspace carries the downlink
+    // until the program of the network interface is attached.
     println!("{:?}", fast_path.stats());
     Ok(())
 }

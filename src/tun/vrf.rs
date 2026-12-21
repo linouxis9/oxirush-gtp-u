@@ -1,5 +1,3 @@
-//! A UE's VRF, which the TUNs of its sessions share.
-
 use super::error::context;
 use super::retire::{self, Device, Kind};
 use super::routing::{remove_link, validate_name, validate_table, write_setting};
@@ -11,44 +9,35 @@ use std::io;
 use std::net::Ipv6Addr;
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// What the alias of a VRF of this crate starts with, before the ID of the
-/// process that made it.
+// The alias of a VRF starts with this, and ends with the ID of the process.
 const ALIAS: &str = "oxirush-gtp-u UE";
 
-/// A UE's VRF: an L3 master device for a routing table, which the TUNs of
-/// the UE's sessions join ([`Routing::UeVrf`](super::Routing::UeVrf)). A
-/// program bound to it (`ip vrf exec`, `SO_BINDTODEVICE`) sends, of each
-/// family, from the address of the UE's default session, the one with the
-/// lowest metric.
+/// A Linux VRF for the sessions of one UE.
 ///
-/// While the VRF has more than one session of IPv6, each prefix of IPv6 of
-/// each session has a default route from that prefix through its TUN in the
-/// VRF's table, so that what the program sends from a session's IPv6
-/// address leaves by that session's TUN. These routes need a kernel with
-/// `CONFIG_IPV6_SUBTREES`: without it, the VRF's second session of IPv6 is
-/// an `Unsupported` error, and a UE with one session of IPv6 needs nothing
-/// of it. What the program sends from the IPv4 address of a session that is
-/// not the default leaves by the default session's TUN.
+/// The TUNs of the UE join it with [`Routing::UeVrf`](super::Routing::UeVrf). A
+/// program that you run in it, for example with `ip vrf exec NAME ping ...`,
+/// uses the UE's sessions and no other network of the host.
 ///
-/// Its table has an unreachable default route for IPv4 and one for IPv6,
-/// after any other route (Documentation/networking/vrf.rst): a family that
-/// none of the UE's sessions has is refused in the VRF ("No route to
-/// host"), and never carried by the host's own routes. The table is the
-/// VRF's own: no other VRF may have it, and its two routes go with the VRF.
+/// If the UE has several sessions, a packet takes the one with the lowest
+/// metric. In IPv6, a packet from the address of another session takes that
+/// session. In IPv4 it does not. To use another IPv4 session, bind the socket to
+/// its TUN, for example with `ping -I NAME`.
 ///
-/// Clones share the VRF, and each TUN in it holds one: the last clone to go
-/// hands it to the thread that removes the devices of TUNs and VRFs in
-/// batches, in the network namespace of its creation
-/// ([`retired`](super::retired)). A UE that keeps a clone while it has a
-/// TUN, and drops it with its last TUN, has its VRF as long as it has a
-/// TUN.
+/// A second IPv6 session needs a kernel with `CONFIG_IPV6_SUBTREES`. Without
+/// it, adding the session fails with
+/// [`Unsupported`](io::ErrorKind::Unsupported).
+///
+/// Clones share the VRF, and each of its TUNs holds a clone. Dropping the last
+/// clone removes the VRF. [`retired`](super::retired) waits for the removal.
+///
+/// # Examples
 ///
 /// ```no_run
 /// use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig, TunPort, Vrf};
 ///
 /// # #[tokio::main(flavor = "current_thread")]
 /// # async fn main() -> std::io::Result<()> {
-/// // The VRF of a UE, named by its IMSI, and the TUN of its first session.
+/// // The VRF of a UE, named by its IMSI, and the TUN of its first session
 /// let vrf = Vrf::create("208930000000001", 1001)?;
 /// let routing = Routing::UeVrf {
 ///     vrf: vrf.clone(),
@@ -70,59 +59,49 @@ struct Inner {
     table: u32,
     // A netlink socket stays in the namespace of its creation.
     netlink: Mutex<Netlink>,
-    /// The sessions of IPv6 in the VRF.
     ipv6: Mutex<Vec<Ipv6Session>>,
 }
 
-/// A session of IPv6 in a VRF.
 struct Ipv6Session {
-    /// Its TUN's index.
+    // The index of the TUN.
     index: u32,
-    /// The metric of its default routes.
     metric: u32,
-    /// Whether its prefixes have their routes by source.
+    // Whether its prefixes have routes by source.
     routed: bool,
 }
 
 impl Vrf {
-    /// Create VRF `name`, 1 to 15 ASCII letters, digits, `_` or `-` (an
-    /// IMSI's digits), for `table`, which is not 0 or 253..=255. Its alias
-    /// is `oxirush-gtp-u UE PID`, with this process's ID. It needs
-    /// `CAP_NET_ADMIN`, and blocks while it waits for the kernel's
-    /// acknowledgements.
+    /// Creates a VRF.
     ///
-    /// A VRF of that name that a process of this crate left, when it ended
-    /// without removing it, is removed first: its alias names a process that
-    /// no longer exists, and no device is in it, since the TUNs of a process
-    /// go with it. Any other device of that name is an
-    /// [`AlreadyExists`](io::ErrorKind::AlreadyExists) error: a device of
-    /// another program, or the VRF of a process that runs, whose ID the
-    /// error gives. A process ID that another process has taken since keeps
-    /// the VRF: the error then names that process. The processes are those
-    /// that this process sees: the VRF of a process in another PID
-    /// namespace is kept while a device is in it, but between its creation
-    /// and its first TUN it is taken for an ended process's. The routes of
-    /// the table of such a VRF go with it.
+    /// - `name` has 1 to 15 ASCII letters, digits, `_` or `-`.
+    /// - `table` is a routing table for this VRF only. It must not be 0 or 253
+    ///   to 255.
     ///
-    /// A table that another VRF has is an
-    /// [`AlreadyExists`](io::ErrorKind::AlreadyExists) error, which names
-    /// that VRF. The unreachable routes that a table has without a VRF, which
-    /// a process that ended while it removed its VRF left, are replaced.
+    /// If a former process of this crate left a VRF of the same name, this
+    /// replaces it. A process in another PID namespace can look like a former
+    /// one: its VRF is replaced too, if it has no TUN yet.
     ///
-    /// A device of that name, or a VRF of that table, that this process
-    /// left and that waits to be removed goes first. Where the process has a
-    /// fast path, the VRF takes an index of its own, far above those that
-    /// Linux gives, and none on the chains of the fast path's stage and N3
-    /// interfaces, as a [`TunPort`](super::TunPort) takes none there.
+    /// It blocks until Linux answers, and needs `CAP_NET_ADMIN`. If a dropped
+    /// VRF of the same name or table is not removed yet, it waits for that too.
+    ///
+    /// # Errors
+    ///
+    /// - [`InvalidInput`](io::ErrorKind::InvalidInput): `name` or `table` is
+    ///   invalid.
+    /// - [`AlreadyExists`](io::ErrorKind::AlreadyExists): another device has
+    ///   the name, another running process has a VRF of this name, or another
+    ///   VRF has the table.
+    /// - [`PermissionDenied`](io::ErrorKind::PermissionDenied): the process
+    ///   does not have `CAP_NET_ADMIN`.
+    /// - Any other error of Linux.
     pub fn create(name: impl Into<String>, table: u32) -> io::Result<Self> {
         let name = name.into();
         validate_name(&name)?;
         validate_table(table)?;
         retire::clear(&[&name], Some(table));
         let mut netlink = Netlink::new()?;
-        // Off the chains that the fast path keeps, at an index that another
-        // device may have: Linux then refuses it as it refuses a name that
-        // another device has.
+        // Another device can have the chosen index. Linux gives the same error as
+        // for a name in use.
         let add = |netlink: &mut Netlink| loop {
             let at = crate::netlink::free_index();
             match netlink.add_vrf(&name, table, at) {
@@ -145,7 +124,7 @@ impl Vrf {
             let _ = netlink.delete_link(index);
             return Err(error);
         }
-        // From here on, dropping it removes the VRF and its table's routes.
+        // Dropping `vrf` cleans up from here on.
         let vrf = Self {
             inner: Arc::new(Inner {
                 name,
@@ -171,8 +150,7 @@ impl Vrf {
         netlink
             .set_alias(*index, &alias)
             .map_err(|e| context(e, format_args!("set the alias of VRF {name}")))?;
-        // A host that turns IPv6 off by default turns it off on the VRF too,
-        // which then carries no IPv6 of a socket bound to it.
+        // A host that disables IPv6 by default also disables it on the VRF.
         write_setting(name, "disable_ipv6", "0")
             .map_err(|e| context(e, format_args!("enable IPv6 on VRF {name}")))?;
         netlink
@@ -180,28 +158,25 @@ impl Vrf {
             .map_err(|e| context(e, format_args!("set VRF {name} up")))
     }
 
-    /// The VRF's name.
+    /// Returns the interface name.
     pub fn name(&self) -> &str {
         &self.inner.name
     }
 
-    /// The VRF's interface index, in the network namespace of its
-    /// creation.
+    /// Returns the interface index, in the network namespace where the VRF was
+    /// created.
     pub fn index(&self) -> u32 {
         self.inner.index
     }
 
-    /// The VRF's routing table.
+    /// Returns the routing table.
     pub fn table(&self) -> u32 {
         self.inner.table
     }
 
-    /// Take the session of IPv6 of TUN `index`, whose metric is `metric`,
-    /// with `netlink`. From the VRF's second session of IPv6 on, the
-    /// prefixes of each session have their default routes by source: those
-    /// of the sessions that were there get theirs before the new session's
-    /// default route may take their packets. On a kernel without
-    /// `CONFIG_IPV6_SUBTREES`, a second session is an `Unsupported` error.
+    // From the second IPv6 session on, each prefix gets a default route by
+    // source. The older sessions get theirs before the new default route can
+    // take their packets.
     pub(super) fn add_ipv6_session(
         &self,
         netlink: &mut Netlink,
@@ -231,18 +206,14 @@ impl Vrf {
         Ok(())
     }
 
-    /// Forget the session of IPv6 of TUN `index`, if it has one: its routes
-    /// go with its device.
+    // Its routes go with the TUN.
     pub(super) fn remove_ipv6_session(&self, index: u32) {
         lock(&self.inner.ipv6).retain(|session| session.index != index);
     }
 }
 
-/// Whether this kernel routes IPv6 by source (`CONFIG_IPV6_SUBTREES`), as a
-/// VRF needs for its second session of IPv6: asked once for the process,
-/// with a route of the discard prefix (RFC 6666) through TUN `index` in
-/// `table`, which goes at once. A kernel without refuses such a route as
-/// invalid.
+// Checks once per process for `CONFIG_IPV6_SUBTREES`, with a route from the
+// discard prefix (RFC 6666). Linux refuses it as invalid without the option.
 fn check_routes_by_source(netlink: &mut Netlink, index: u32, table: u32) -> io::Result<()> {
     static ROUTES_BY_SOURCE: OnceLock<bool> = OnceLock::new();
     #[cfg(test)]
@@ -283,15 +254,12 @@ fn check_routes_by_source(netlink: &mut Netlink, index: u32, table: u32) -> io::
 
 #[cfg(test)]
 thread_local! {
-    /// Set by a test of a kernel without `CONFIG_IPV6_SUBTREES`: on its
-    /// thread, the kernel then has no routes by source.
+    // Set by a test.
     static WITHOUT_SUBTREES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Give `table`, VRF `name`'s, its two unreachable routes. A table that has
-/// one already is another VRF's, which is an error, or has the routes that a
-/// process left while it removed its VRF, which are replaced. Only then are
-/// the VRFs listed: a fleet's VRFs are made without a list each.
+// Adds the two unreachable routes. If the table already has one, it belongs to
+// another VRF (an error) or to a process that ended (replaced).
 fn own_table(netlink: &mut Netlink, index: u32, name: &str, table: u32) -> io::Result<()> {
     let mut added = Vec::new();
     let result = [false, true].into_iter().try_for_each(|ipv6| {
@@ -333,8 +301,8 @@ fn own_table(netlink: &mut Netlink, index: u32, name: &str, table: u32) -> io::R
     result
 }
 
-/// Remove device `name` if it is a VRF that a process of this crate left:
-/// any other is an `AlreadyExists` error.
+// Fails with `AlreadyExists` if the device is not a VRF that a former process
+// left.
 fn remove_stale(netlink: &mut Netlink, name: &str) -> io::Result<()> {
     let in_use = |whose: String| {
         io::Error::new(
@@ -363,8 +331,8 @@ fn remove_stale(netlink: &mut Netlink, name: &str) -> io::Result<()> {
     if !gone {
         return Err(in_use(format!("the VRF of process {process}, which runs")));
     }
-    // The TUNs of a process go with it: a VRF with a device in it is that
-    // of a process that this one does not see, in another PID namespace.
+    // The TUNs of a process go with it. A VRF that still has one belongs to a
+    // process in another PID namespace.
     if netlink.has_ports(index)? {
         return Err(in_use(format!(
             "the VRF of process {process}, which still has a device"
@@ -394,7 +362,6 @@ fn remove_stale(netlink: &mut Netlink, name: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Remove the unreachable routes of `table`, VRF `name`'s.
 pub(super) fn remove_routes(netlink: &mut Netlink, table: u32, name: &str) {
     for ipv6 in [false, true] {
         match netlink.delete_unreachable_default_route(ipv6, table) {
@@ -436,7 +403,7 @@ impl Drop for Inner {
 }
 
 impl PartialEq for Vrf {
-    /// The same VRF: clones of one [`Vrf::create`].
+    // Clones are equal.
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
@@ -459,9 +426,6 @@ mod tests {
     use super::*;
     use crate::tun::{Addresses, Ipv6, Routing, TunConfig, TunPort};
 
-    /// Where the fast path keeps a chain, a VRF whose index another device
-    /// has is made at the next index of its own, and a VRF whose name the
-    /// device of another program has is an `AlreadyExists` error.
     #[test]
     #[ignore = "needs CAP_NET_ADMIN"]
     fn an_index_or_a_name_that_another_device_has() {
@@ -472,7 +436,7 @@ mod tests {
             "a network namespace of its own: {}",
             io::Error::last_os_error()
         );
-        // The chain that the tests of the chains keep: they are the process's.
+        // The chains are shared by the process, so all tests use this one.
         crate::netlink::keep_chain(4 * 256 + 191);
         // The next two indexes that the crate would ask for.
         let next = |after: u32| {
@@ -499,10 +463,6 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
     }
 
-    /// A UE with one session of IPv6 needs no route by source: on a kernel
-    /// without `CONFIG_IPV6_SUBTREES`, its session sets up with none, and
-    /// the VRF's second session of IPv6 is an `Unsupported` error that says
-    /// so, after which the first has still no route by source.
     #[test]
     #[ignore = "needs CAP_NET_ADMIN"]
     fn one_session_of_ipv6_needs_no_routes_by_source() {

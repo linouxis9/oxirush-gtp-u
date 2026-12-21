@@ -1,16 +1,10 @@
-//! The data path in userspace: threads that carry the packets of a tunnel
-//! between its TUN and N3 without the program's tasks, as the eBPF fast
-//! path does in the kernel.
+//! Carries tunnel packets between TUNs and the network on dedicated threads.
 //!
-//! [`DataPath`] knows nothing of a UE or of a program's steps: the program
-//! drives it with what it gave its endpoints, as it drives
-//! [`ebpf::FastPath`](crate::ebpf::FastPath), with the same calls.
-//! [`DataPath::add_endpoint`] has its threads read an endpoint's address
-//! beside it, [`DataPath::create_tun`] makes a TUN that its threads read,
-//! [`DataPath::shortcut`] gives a TUN tunnels of an endpoint and the
-//! classes of its uplink among them, [`DataPath::end_shortcut`] leaves the
-//! TUN to its reader again, and
-//! [`DataPath::remove_tun`] takes the TUN off before it closes.
+//! A [`DataPath`] is the userspace alternative to
+//! [`ebpf::FastPath`](crate::ebpf::FastPath). It works without eBPF.
+//!
+//! Give it an endpoint, create TUNs with it, and give each TUN a [`Shortcut`],
+//! which names the tunnels that the TUN carries.
 //!
 //! ```no_run
 //! use oxirush_gtp_u::data_path::DataPath;
@@ -35,7 +29,7 @@
 //! let tun = data_path.create_tun(TunConfig::new("ue0", routing))?;
 //! data_path.shortcut(tun.index(), &Shortcut::one(local, teid, remote, Some(9)))?;
 //!
-//! // When the tunnel goes: its short-cut and its TUN first
+//! // Remove the TUN before its tunnel
 //! data_path.end_shortcut(tun.index());
 //! data_path.remove_tun(tun.index());
 //! tun.close()?;
@@ -44,72 +38,36 @@
 //! # }
 //! ```
 //!
-//! # The threads
+//! # Threads
 //!
-//! A data path has a thread for each CPU that the process may run on, eight
-//! at most. Each thread has a socket of each endpoint's address, which
-//! joins the endpoint's own (`SO_REUSEPORT`), and a queue of each TUN (a
-//! TUN of several queues, `IFF_MULTI_QUEUE`), and carries both ways: what
-//! its socket receives to its queue of the TUN, and what its queues give to
-//! its socket. A program on the sockets of each address picks the socket of
-//! each datagram: the endpoint's for a message other than a G-PDU, an End
-//! Marker or a Tunnel Status, and for those the socket of a thread. The
-//! G-PDU of a tunnel of IP ([`Payload::Ip`](crate::Payload)) whose packet
-//! is plain IPv4 or IPv6 goes by the packet's flow, so that the flows of
-//! one tunnel share the threads: a TCP segment or a UDP datagram by its
-//! addresses and ports, any other packet and every fragment by its
-//! addresses alone, as Linux picks the queue of a TUN that the same UE's
-//! uplink goes out of, so that both ways order a flow alike. The fragments
-//! of a datagram keep to one thread. A UDP flow is not kept in one order
-//! where its packets go both ways of the hash: between a datagram that
-//! came in fragments and one that came whole, and, in IPv6, between a
-//! datagram with an extension header and one without. The G-PDU of a
-//! tunnel of Ethernet goes so by the flow of its frame's packet, behind
-//! the Ethernet header or one VLAN tag: a frame keeps its order with the
-//! other frames of its packet's flow, not with every frame of its tunnel.
-//! Every other G-PDU, an End Marker and a Tunnel Status go by their TEID,
-//! in their order: those of an Unstructured tunnel, a frame that is not
-//! IPv4 or IPv6 behind one tag at most or that ends before its packet's
-//! ports, a G-PDU with a sequence number or with an extension header other
-//! than one of 4 octets, and every G-PDU of an endpoint that has more than
-//! 200 tunnels that do not carry IP. A thread passes what it leaves of
-//! them to the endpoint through one queue. An End Marker waits until each other thread
-//! has carried what its socket held when it came, 100 ms at most, so that
-//! it comes after the G-PDUs of its tunnel, short-cut or not. Linux hands a
-//! flow's uplink to the queue that its downlink came to, so both ways of a
-//! flow keep to one thread. Each queue of a TUN is a descriptor: a process
-//! that makes many TUNs raises its limit of open files.
+//! A `DataPath` starts one thread per available CPU, up to eight. Packets are
+//! spread over the threads by flow, so one busy tunnel can use several CPUs.
 //!
-//! A TAP of an Ethernet session
-//! ([`Routing::UeEthernet`](crate::tun::Routing::UeEthernet)) has a queue
-//! for each thread too, but no offloads: Linux cuts what it sends into
-//! frames before a thread reads them, and a thread writes each frame of the
-//! downlink alone, where it joins the TCP segments and UDP datagrams of a
-//! TUN's flow. It still reads and sends 32 at a time.
+//! Packets of one flow stay in order. The exception is a UDP flow that mixes
+//! whole and fragmented datagrams: those can be reordered.
 //!
-//! # What it leaves
+//! Each TUN uses one file descriptor per thread. Raise the limit of open files
+//! if you create many TUNs.
 //!
-//! It leaves what the eBPF programs leave, the same way. To the endpoint,
-//! whose receiver gets them: messages other than G-PDUs, G-PDUs on a TEID
-//! that no TUN short-cuts, with extension headers other than one PDU
-//! Session Container, or whose length is not their datagram's, and inner
-//! packets that are neither IPv4 nor IPv6, ICMP and ICMPv6 Echo Replies,
-//! every fragment of an ICMP or ICMPv6 message, ICMPv6 Router Solicitations
-//! and Advertisements, and an IPv6 packet with an extension header, or a
-//! fragment of one that begins with an extension header. A G-PDU marked
-//! Congestion Experienced passes the mark down to an inner packet that is
-//! ECN-capable, and one of ECT(1) makes an ECT(0) packet ECT(1) (RFC 6040
-//! §4.2); a Not-ECT packet under CE goes to the endpoint, which drops it. To the TUN's reader
-//! ([`TunPort::recv`]): every packet of a TUN that short-cuts no tunnel.
-//! Unlike the programs, it carries a packet of any length, and classes
-//! every uplink packet itself, with [`Shortcut::target`], or
-//! [`Shortcut::target_frame`] for a TAP's frame, however many tunnels and
-//! filters its short-cut has.
+//! # Packets that the threads do not carry
 //!
-//! Into a TAP it carries the frame of a G-PDU of 34 octets or more, an
-//! Ethernet and an IPv4 header, as `decap` does, and leaves a shorter one
-//! to the endpoint. A frame has no ECN field: it goes into the TAP as it
-//! came under any outer field, and its uplink G-PDU is Not-ECT.
+//! The threads leave some downlink messages to the endpoint, which handles them
+//! as it does without a data path:
+//!
+//! - Messages other than G-PDUs.
+//! - G-PDUs of a tunnel that is in no shortcut.
+//! - G-PDUs with an extension header other than one PDU Session Container.
+//! - ICMP and ICMPv6 Echo Replies, and fragments of ICMP and ICMPv6 messages.
+//! - ICMPv6 Router Solicitations and Router Advertisements.
+//! - IPv6 packets with an extension header other than Fragment.
+//! - Ethernet frames shorter than 34 octets.
+//!
+//! The receiver of [`Endpoint::bind`] gets the messages of a tunnel. If the UE
+//! needs their packets, write them to the TUN with [`TunPort::send`]. A `ping`
+//! through the TUN, for example, sees no reply until you do.
+//!
+//! In the uplink, [`TunPort::recv`] returns the packets of a TUN that has no
+//! shortcut.
 
 use std::collections::HashMap;
 use std::io;

@@ -1,6 +1,3 @@
-//! The tree of an ICMPv6 message: its fields and its options by the names
-//! of RFC 8200, RFC 4443, RFC 4861 and RFC 4191.
-
 use std::net::Ipv6Addr;
 
 use oxirush_utils::tree::{self, ErrorKind, Members, Read, Reading, Refused, Tree, Value};
@@ -11,7 +8,7 @@ use super::{
     Preference, PrefixInformation, RouteInformation, RouterAdvertisement, RouterSolicitation,
 };
 
-/// The names of the messages that have a variant, in the order of [`Kind`].
+/// In the order of `Kind`.
 const MESSAGES: &[&str] = &[
     "Echo Request",
     "Echo Reply",
@@ -21,8 +18,7 @@ const MESSAGES: &[&str] = &[
     "Neighbor Advertisement",
 ];
 
-/// The members of every message: its name and the fields of its IPv6
-/// header.
+// The members of every message.
 macro_rules! members {
     ($($name:literal),*) => {
         &[
@@ -83,7 +79,6 @@ const ROUTE_INFORMATION: &[&str] = &["Prefix Length", "Prf", "Route Lifetime", "
 const OPTION: &[&str] = &["type", "octets"];
 const PREFERENCES: &[&str] = &["High", "Medium", "Low", "Reserved"];
 
-/// The message that the member `message` names.
 #[derive(Clone, Copy)]
 enum Kind {
     EchoRequest,
@@ -92,26 +87,26 @@ enum Kind {
     RouterAdvertisement,
     NeighborSolicitation,
     NeighborAdvertisement,
-    /// A message of no variant, by its type.
+    // The number of a type without a variant.
     Other(u8),
 }
 
-/// `{"message": NAME, "Source Address": ..., "Destination Address": ...,
-/// FIELD: ..., OPTION: ...}`: the name of the message, or the number of a
-/// type that has no variant; the fields of the IPv6 header, the Traffic
-/// Class, the Flow Label and the Hop Limit where they are not what
-/// [`Icmpv6::new`] writes; then the fields of the message and its options.
+/// Converts to and from a JSON tree with the field names of the RFCs.
 ///
-/// A field of the message is always written, an option where the message
-/// has it: the Source or Target Link-Layer Address and the MTU as their
-/// values, the Prefix Information and the Route Information options as a
-/// list, and the others as `Other Options`, a list of `{"type": N,
-/// "octets": HEX}`. A message of no variant has its `Code` where it is not
-/// 0, and the octets after its checksum as `octets`.
+/// | Member | Value |
+/// |--------|-------|
+/// | `message` | The name of the message, or the number of an unknown type |
+/// | `Source Address`, `Destination Address` | Required |
+/// | `Traffic Class`, `Flow Label`, `Hop Limit` | Written if they differ from the defaults of [`Icmpv6::new`] |
+/// | `Source Link-Layer Address`, `Target Link-Layer Address`, `MTU` | Written if there is one |
+/// | `Prf` | Written if it is not `Medium` |
+/// | Other fields of the message | Always written |
+/// | `Prefix Information`, `Route Information` | A list, if there are any |
+/// | `Other Options` | A list of `{"type": N, "octets": HEX}`, if there are any |
+/// | `Code`, `octets` | An unknown message only. `Code` is written if it is not 0 |
 ///
-/// Read from a tree, the addresses, the prefixes and their lengths are
-/// required; another member that is left out is zero, false, `Medium` or
-/// empty.
+/// When a tree is read, prefixes and their lengths are required too. Any other
+/// missing member is zero, false, `Medium` or empty.
 #[cfg_attr(docsrs, doc(cfg(feature = "tree")))]
 impl Tree for Icmpv6 {
     const NAME: &'static str = "ICMPv6 message";
@@ -176,7 +171,7 @@ impl Tree for Icmpv6 {
     }
 
     fn from_tree(value: &Value, reading: &mut Reading) -> Result<Self, Refused> {
-        // The message first, which says the members that the tree may have.
+        // The name decides which members are valid.
         let written = (value.as_object()).and_then(|object| tree::member(object, "message"));
         let kind = match written {
             Some((_, written)) => reading.within("message", written, read_kind)?,
@@ -256,7 +251,6 @@ impl Tree for Icmpv6 {
     }
 }
 
-/// The members of a Router Advertisement.
 fn advertisement_tree(members: &mut Members, advertisement: &RouterAdvertisement) {
     let number = |value: u32| tree::unsigned(value.into());
     members.put("Cur Hop Limit", number(advertisement.cur_hop_limit.into()));
@@ -280,8 +274,7 @@ fn advertisement_tree(members: &mut Members, advertisement: &RouterAdvertisement
             members.put("Prefix Length", number(prefix.prefix_length.into()));
             members.put("L", Value::Bool(prefix.on_link));
             members.put("A", Value::Bool(prefix.autonomous));
-            // The flags of the later RFCs and the Reserved fields, where
-            // they are set.
+            // Written only if they are set.
             if prefix.router_address {
                 members.put("R", Value::Bool(true));
             }
@@ -317,7 +310,6 @@ fn advertisement_tree(members: &mut Members, advertisement: &RouterAdvertisement
     others(members, &advertisement.other_options);
 }
 
-/// The Router Advertisement of the members `read`.
 fn read_advertisement(
     read: &Read<'_>,
     reading: &mut Reading,
@@ -388,7 +380,6 @@ fn read_echo(read: &Read<'_>, reading: &mut Reading) -> Result<EchoMessage, Refu
     })
 }
 
-/// The members `Other Options` of a message, where it has some.
 fn others(members: &mut Members, options: &[NdOption]) {
     if options.is_empty() {
         return;
@@ -462,13 +453,13 @@ fn octets(value: &Value, reading: &mut Reading) -> Result<Vec<u8>, Refused> {
     reading.octets(value)
 }
 
-/// The flag `name`, false where it is left out.
+// `false` if the member is missing.
 fn flag(read: &Read<'_>, reading: &mut Reading, name: &'static str) -> Result<bool, Refused> {
     let flag = reading.optional(read, name, |value, reading| reading.boolean(value))?;
     Ok(flag.unwrap_or(false))
 }
 
-/// The number `name`, from 0 to `most`, and 0 where it is left out.
+// 0 if the member is missing.
 fn number(
     read: &Read<'_>,
     reading: &mut Reading,

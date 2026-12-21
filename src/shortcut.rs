@@ -1,17 +1,18 @@
-//! What a TUN carries when a backend short-cuts it, past the TUN's reader:
-//! [`FastPath`](crate::ebpf::FastPath) in the kernel and
-//! [`DataPath`](crate::data_path::DataPath) in threads of its own. A
-//! [`Shortcut`] has the tunnels of one endpoint whose downlink goes into the
-//! TUN, and the classes of the TUN's uplink packets among them, by the
-//! packet filters of the UE's QoS rules or TFTs.
+//! Tells a [`DataPath`](crate::data_path::DataPath) or a
+//! [`FastPath`](crate::ebpf::FastPath) which tunnel each packet of a TUN takes.
+//!
+//! A [`Shortcut`] lists the tunnels of a TUN, and the packet filters that pick
+//! one of them for an uplink packet. The downlink of every listed tunnel goes
+//! into the TUN.
+//!
+//! # Examples
 //!
 //! ```
 //! use oxirush_gtp_u::RemoteTunnel;
 //! use oxirush_gtp_u::filter::{Direction, FilterList, PacketFilter};
 //! use oxirush_gtp_u::shortcut::{Shortcut, Target, Tunnel};
 //!
-//! // A PDN connection with its default bearer and a dedicated bearer for the
-//! // UE's UDP to port 5060, whose downlink both go into one TUN
+//! // A 4G session with a default bearer and a dedicated bearer, which carries UDP to port 5060
 //! let (enb, sgw) = ("10.33.0.2:2152".parse()?, "10.33.0.4:2152".parse()?);
 //! let tunnels = vec![
 //!     Tunnel::new(0x0101, RemoteTunnel::new(sgw, 0x2001)),
@@ -38,59 +39,54 @@ use crate::filter::FilterList;
 #[cfg(test)]
 pub(crate) mod corpus;
 
-/// Where an uplink packet of a short-cut TUN goes.
+/// The destination of an uplink packet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
-    /// In the tunnel of index `index` of [`Shortcut::tunnels`], with a PDU
-    /// Session Container of QoS flow `qfi`, or none for `None` (S1-U).
+    /// Sends the packet into a tunnel.
     Tunnel {
-        /// The tunnel's index.
+        /// The index of the tunnel in [`Shortcut::tunnels`].
         index: usize,
-        /// The QFI of the packet.
+        /// The QoS flow, or `None` for a 4G tunnel.
         qfi: Option<u8>,
     },
-    /// Nowhere: the UE discards it, as where its rules give it a class that
-    /// its node has no resource for. A backend counts it.
+    /// Discards the packet.
     Discard,
 }
 
-/// A tunnel of a short-cut TUN: the local TEID of its downlink, and the
-/// remote end of its uplink.
+/// A tunnel of a [`Shortcut`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Tunnel {
-    /// The endpoint's TEID of the tunnel.
+    /// The TEID of the downlink, which the endpoint assigned.
     pub local_teid: u32,
-    /// The peer's end.
+    /// The peer's address and TEID, for the uplink.
     pub remote: RemoteTunnel,
 }
 
 impl Tunnel {
-    /// The tunnel of local TEID `local_teid` toward `remote`.
+    /// Creates a tunnel.
     pub fn new(local_teid: u32, remote: RemoteTunnel) -> Self {
         Self { local_teid, remote }
     }
 }
 
-/// What a short-cut TUN carries: tunnels of the endpoint at `local`, whose
-/// downlink goes into the TUN, and its uplink, each packet of which goes as
-/// [`target`](Self::target) says.
+/// The tunnels of a TUN, and the rules that pick one for each uplink packet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Shortcut {
-    /// The endpoint's address.
+    /// The address of the endpoint.
     pub local: SocketAddr,
-    /// The tunnels.
+    /// The tunnels. Their downlink goes into the TUN.
     pub tunnels: Vec<Tunnel>,
-    /// The targets of the uplink packets: the filters of the UE's QoS rules
-    /// or TFTs in the order of its walk, and the target of a packet that
-    /// matches none, if any.
+    /// The filters that pick the destination of an uplink packet.
+    ///
+    /// A packet that no filter matches is discarded, unless
+    /// [`FilterList::otherwise`] sets a target.
     pub uplink: FilterList<Target>,
 }
 
 impl Shortcut {
-    /// What a TUN carries: `tunnels`, of the endpoint at `local`, and the
-    /// uplink as `uplink` classes it.
+    /// Creates a shortcut.
     pub fn new(local: SocketAddr, tunnels: Vec<Tunnel>, uplink: FilterList<Target>) -> Self {
         Self {
             local,
@@ -99,9 +95,9 @@ impl Shortcut {
         }
     }
 
-    /// One tunnel, which takes every uplink packet with QoS flow `qfi`: a
-    /// session whose one uplink filter matches all, or that no rule
-    /// classes.
+    /// Creates a shortcut with one tunnel for every packet.
+    ///
+    /// `qfi` is the QoS flow, or `None` for a 4G tunnel.
     pub fn one(local: SocketAddr, local_teid: u32, remote: RemoteTunnel, qfi: Option<u8>) -> Self {
         Self::new(
             local,
@@ -110,8 +106,7 @@ impl Shortcut {
         )
     }
 
-    /// The target of the TUN's uplink IP packet `packet`: that of
-    /// [`FilterList::uplink`], or [`Target::Discard`] where it has none.
+    /// Returns the destination of an uplink IP packet.
     pub fn target(&self, packet: &[u8]) -> Target {
         self.uplink
             .uplink(packet)
@@ -119,9 +114,7 @@ impl Shortcut {
             .unwrap_or(Target::Discard)
     }
 
-    /// The target of a TAP's uplink frame `frame`: that of
-    /// [`FilterList::uplink_frame`], or [`Target::Discard`] where it has
-    /// none.
+    /// Returns the destination of an uplink Ethernet frame.
     pub fn target_frame(&self, frame: &[u8]) -> Target {
         self.uplink
             .uplink_frame(frame)
@@ -129,9 +122,8 @@ impl Shortcut {
             .unwrap_or(Target::Discard)
     }
 
-    /// This short-cut without the tunnels whose local TEIDs `taken` says
-    /// another short-cut took: the packets that it would send in one of
-    /// them are discarded.
+    // Removes the tunnels that another shortcut took. Their uplink packets are
+    // discarded.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     pub(crate) fn without(&self, taken: impl Fn(u32) -> bool) -> Self {
         let kept = |target: &Target| match *target {
@@ -152,9 +144,8 @@ impl Shortcut {
         Self::new(self.local, self.tunnels.clone(), uplink)
     }
 
-    /// What both backends refuse, with
-    /// [`InvalidInput`](io::ErrorKind::InvalidInput): no tunnel, a target of
-    /// no tunnel, a QFI above 63.
+    // Refuses a shortcut without tunnels, an index out of range, and a QFI
+    // above 63.
     pub(crate) fn check(&self) -> io::Result<()> {
         let invalid = |what: String| Err(io::Error::new(io::ErrorKind::InvalidInput, what));
         if self.tunnels.is_empty() {
@@ -191,9 +182,6 @@ mod tests {
         Shortcut::new("127.0.0.1:2152".parse().unwrap(), tunnels.collect(), uplink)
     }
 
-    /// Both backends refuse a short-cut without a tunnel, a target of no
-    /// tunnel, and a QFI above 63, in a filter's target as in the target of
-    /// a packet that matches none.
     #[test]
     fn a_short_cut_without_its_tunnels_or_with_a_wrong_qfi_is_refused() {
         let to = |index, qfi| Target::Tunnel { index, qfi };
@@ -218,8 +206,6 @@ mod tests {
         accepted.check().unwrap();
     }
 
-    /// A packet that matches no filter and has no target of its own is
-    /// discarded.
     #[test]
     fn a_packet_without_a_target_is_discarded() {
         let udp = PacketFilter::new(Direction::Uplink).protocol(17);

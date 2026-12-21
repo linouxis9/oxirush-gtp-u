@@ -7,8 +7,8 @@ use crate::error::{header_length, truncated};
 use crate::octets::Octets;
 use crate::{Error, ExtensionHeaderType, MAX_EXTENSION_HEADERS, Part};
 
-// The same serializer counts validated bytes before writing them. This avoids
-// maintaining separate length and field-validation implementations.
+// Implemented by a buffer and by a counter, so one encoder writes a message and
+// measures it.
 pub(crate) trait EncodeBuffer {
     fn len(&self) -> usize;
     fn push(&mut self, byte: u8);
@@ -47,15 +47,17 @@ impl EncodeBuffer for EncodedLength {
     fn set(&mut self, _: usize, _: u8) {}
 }
 
-/// A GTP-U extension header (TS 29.281 §5.2).
+/// A GTP-U extension header (TS 29.281 V19.2.0 §5.2).
 ///
-/// `Debug` prints the octets of a header that is kept as received in
-/// hexadecimal, after their number.
+/// The headers of a decoded message borrow the datagram.
+/// [`into_owned`](Self::into_owned) copies a header.
+///
+/// # Examples
 ///
 /// ```
 /// use oxirush_gtp_u::{ExtensionHeader, ExtensionHeaderType, Packet};
 ///
-/// // The container of an uplink G-PDU, then a header of a type that the crate keeps as octets
+/// // A PDU Session Container, then a header of a type that the crate does not know
 /// let mut packet = Packet::uplink(0x1234_5678, 9, vec![0x45]);
 /// packet.extension_headers.push(ExtensionHeader::Other {
 ///     kind: ExtensionHeaderType(0x21),
@@ -68,81 +70,77 @@ impl EncodeBuffer for EncodedLength {
 /// let other = decoded.extension_headers.get(1).unwrap();
 /// assert!(!other.comprehension_required());
 ///
-/// // What is kept as received prints its length and its octets
+/// // `Debug` prints the octets of an unknown header
 /// assert_eq!(
 ///     format!("{other:?}"),
 ///     "Other { kind: ExtensionHeaderType(0x21), content: 2 octets 0700 }"
 /// );
 /// # Ok::<(), oxirush_gtp_u::Error>(())
 /// ```
-///
-/// The octets of a decoded header are those of the datagram, borrowed:
-/// [`into_owned`](Self::into_owned) copies them, into an
-/// [`OwnedExtensionHeader`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ExtensionHeader<'a> {
-    /// UDP Port: the UDP source port of the G-PDU that triggered an Error
-    /// Indication.
+    /// UDP Port: the source port of the G-PDU that an Error Indication is
+    /// about.
     UdpPort(u16),
-    /// PDU Session Container: the QoS flow of a G-PDU on N3 and N9.
+    /// PDU Session Container: the QoS flow of a G-PDU in 5G.
     PduSessionContainer(PduSessionContainer<'a>),
-    /// PDCP PDU Number (TS 29.281 §5.2.2.2): the PDCP sequence number of a
-    /// packet that is forwarded during a handover. It is 15 bits between
-    /// eNBs and 12 between NG-RAN nodes, whose other bits are spare; all 16
-    /// are kept as received.
+    /// PDCP PDU Number (§5.2.2.2): the PDCP sequence number of a packet that is
+    /// forwarded during a handover.
+    ///
+    /// LTE uses 15 bits and NR uses 12. The other bits are kept as received.
     PdcpPduNumber(u16),
-    /// Long PDCP PDU Number (§5.2.2.2A): the PDCP sequence number of a
-    /// forwarded packet when it is 18 bits long.
+    /// Long PDCP PDU Number (§5.2.2.2A): the same for a sequence number of 18
+    /// bits.
     LongPdcpPduNumber {
-        /// The PDCP PDU number, 18 bits. Spare bits that a sender set are
-        /// not kept.
+        /// The PDCP sequence number, 18 bits.
         number: u32,
-        /// Whether the header has the type of earlier releases, 0x82,
-        /// which a receiver may still get, and not 0x03.
+        /// Uses type 0x82 of earlier releases instead of 0x03.
         legacy_type: bool,
     },
-    /// Service Class Indicator (§5.2.2.3) of the packet of a downlink
-    /// G-PDU, for GERAN: an operator's value when below 128.
+    /// Service Class Indicator (§5.2.2.3), for GERAN.
+    ///
+    /// Values below 128 are specific to the operator.
     ServiceClassIndicator(u8),
-    /// RAN Container (§5.2.2.4), between eNBs: the frame of TS 36.425 as
-    /// octets, padding included. Its length plus 2 is a multiple of 4.
+    /// RAN Container (§5.2.2.4), used between eNBs.
+    ///
+    /// Holds a frame of TS 36.425 with its padding. The length plus 2 must be a
+    /// multiple of 4.
     RanContainer(Octets<'a>),
-    /// Xw RAN Container (§5.2.2.5), between an eNB and a WLAN termination:
-    /// the frame of TS 36.465 as octets, as for `RanContainer`.
+    /// Xw RAN Container (§5.2.2.5), used between an eNB and a WLAN termination.
+    ///
+    /// Holds a frame of TS 36.465 with its padding. The length plus 2 must be a
+    /// multiple of 4.
     XwRanContainer(Octets<'a>),
-    /// NR RAN Container (§5.2.2.6), on X2-U, Xn-U and F1-U: the frame of
-    /// TS 38.425 as octets, as for `RanContainer`.
+    /// NR RAN Container (§5.2.2.6), used on X2-U, Xn-U and F1-U.
+    ///
+    /// Holds a frame of TS 38.425 with its padding. The length plus 2 must be a
+    /// multiple of 4.
     NrRanContainer(Octets<'a>),
-    /// PDU Set Information Container (§5.2.2.8), on N3 and N9, and on Xn-U
-    /// and F1-U: the frame of TS 38.415 §6.5.2 as octets, as for
-    /// `RanContainer`.
+    /// PDU Set Information Container (§5.2.2.8), used on N3, N9, Xn-U and F1-U.
     PduSetInformationContainer {
-        /// The frame, padding included. Its length plus 2 is a multiple of 4.
+        /// A frame of TS 38.415 §6.5.2 with its padding. The length plus 2 must be
+        /// a multiple of 4.
         content: Octets<'a>,
-        /// Whether the header has the type of earlier versions, 0x86,
-        /// which a receiver may still get, and not 0x04.
+        /// Uses type 0x86 of earlier versions instead of 0x04.
         legacy_type: bool,
     },
-    /// An extension header of a type that has no variant above, kept as
-    /// received: one of a later release, or of the control plane. A later
-    /// version of the crate may decode more types into variants of their
-    /// own, which the encoder then refuses as `Other`.
+    /// An extension header of any other type, kept as received.
+    ///
+    /// A later version of the crate may add a variant for the type. Encoding it
+    /// as `Other` then fails.
     Other {
-        /// Extension header type: not 0, and not one of
-        /// [`TYPES`](Self::TYPES).
+        /// The type. It must not be 0 or one of [`TYPES`](Self::TYPES).
         kind: ExtensionHeaderType,
-        /// The octets between the length octet and the next extension
-        /// header type octet. Its length plus 2 is a multiple of 4.
+        /// The content, without the length octet and the next type octet. The
+        /// length plus 2 must be a multiple of 4.
         content: Octets<'a>,
     },
 }
 
-/// An extension header that owns its octets, which a program keeps as long
-/// as it likes.
+/// An [`ExtensionHeader`] that borrows nothing.
 pub type OwnedExtensionHeader = ExtensionHeader<'static>;
 
-// The types with a variant, as the octets that the decoder matches.
 const LONG_PDCP_PDU_NUMBER: u8 = ExtensionHeaderType::LONG_PDCP_PDU_NUMBER.0;
 const PDU_SET_INFORMATION_CONTAINER: u8 = ExtensionHeaderType::PDU_SET_INFORMATION_CONTAINER.0;
 const SERVICE_CLASS_INDICATOR: u8 = ExtensionHeaderType::SERVICE_CLASS_INDICATOR.0;
@@ -156,14 +154,12 @@ const PDU_SET_INFORMATION_CONTAINER_LEGACY: u8 =
     ExtensionHeaderType::PDU_SET_INFORMATION_CONTAINER_LEGACY.0;
 const PDCP_PDU_NUMBER: u8 = ExtensionHeaderType::PDCP_PDU_NUMBER.0;
 
-/// The largest PDCP PDU number of 18 bits.
 const U18: u32 = 0x3_ffff;
 
 impl ExtensionHeader<'_> {
-    /// The types that have a variant of their own: those of TS 29.281
-    /// V19.2.0, in the order of their numbers. An endpoint understands
-    /// them, and [`Other`](Self::Other) cannot have them. A later version
-    /// may add to them.
+    /// The extension header types that have a variant.
+    ///
+    /// A later version may add types.
     pub const TYPES: &'static [ExtensionHeaderType] = &[
         ExtensionHeaderType::LONG_PDCP_PDU_NUMBER,
         ExtensionHeaderType::PDU_SET_INFORMATION_CONTAINER,
@@ -178,7 +174,7 @@ impl ExtensionHeader<'_> {
         ExtensionHeaderType::PDCP_PDU_NUMBER,
     ];
 
-    /// The extension header type.
+    /// Returns the type of the header.
     pub fn kind(&self) -> ExtensionHeaderType {
         match self {
             ExtensionHeader::UdpPort(_) => ExtensionHeaderType::UDP_PORT,
@@ -202,14 +198,13 @@ impl ExtensionHeader<'_> {
         }
     }
 
-    /// Whether an endpoint that does not know this type must discard the
-    /// message (bit 8 of the type, TS 29.281 §5.2.1).
+    /// Returns whether a node that does not know this type must discard the
+    /// message (TS 29.281 §5.2.1).
     pub fn comprehension_required(&self) -> bool {
         self.kind().comprehension_required()
     }
 
-    /// The header with its octets copied, so that it outlives the datagram
-    /// that it was decoded from.
+    /// Copies the header, so that it no longer borrows the datagram.
     pub fn into_owned(self) -> OwnedExtensionHeader {
         match self {
             ExtensionHeader::UdpPort(port) => ExtensionHeader::UdpPort(port),
@@ -250,7 +245,6 @@ impl ExtensionHeader<'_> {
         }
     }
 
-    /// The header, its octets borrowed from this one.
     pub(crate) fn as_borrowed(&self) -> ExtensionHeader<'_> {
         match self {
             ExtensionHeader::UdpPort(port) => ExtensionHeader::UdpPort(*port),
@@ -291,7 +285,7 @@ impl ExtensionHeader<'_> {
         }
     }
 
-    /// Append this header, followed by `next`, the type of the next one.
+    // `next` is the type of the next header.
     pub(crate) fn encode(&self, next: u8, out: &mut impl EncodeBuffer) -> Result<(), Error> {
         let start = out.len();
         out.push(0); // length, set below
@@ -347,8 +341,6 @@ impl ExtensionHeader<'_> {
 }
 
 impl<'a> ExtensionHeader<'a> {
-    /// Decode the content of an extension header of type `kind`, borrowing
-    /// its octets.
     pub(crate) fn decode(kind: u8, content: &'a [u8]) -> Result<Self, Error> {
         match kind {
             UDP_PORT => match *content {
@@ -397,18 +389,16 @@ impl<'a> ExtensionHeader<'a> {
     }
 }
 
-/// The extension headers of a message, in their order (TS 29.281 §5.2).
+/// The extension headers of a message, in order.
 ///
-/// Those of a decoded message stay in the datagram: the decoder checks
-/// them, and [`iter`](Self::iter) reads each header from its octets, so a
-/// decode allocates nothing. A list that a program writes holds its
-/// headers. [`to_mut`](Self::to_mut) turns read headers into such a list,
-/// as [`Octets::to_mut`] does.
+/// The headers of a decoded message stay in the datagram until you read them.
+/// [`to_mut`](Self::to_mut) decodes them into a list that you can change.
+///
+/// # Examples
 ///
 /// ```
 /// use oxirush_gtp_u::{ExtensionHeader, Packet, PduSessionContainer};
 ///
-/// // A G-PDU with a PDU Session Container and the UDP Port of a handover
 /// let mut packet = Packet::uplink(0x1001, 9, vec![0x45]);
 /// packet.extension_headers.push(ExtensionHeader::UdpPort(2152));
 /// let octets = packet.encode()?;
@@ -418,7 +408,7 @@ impl<'a> ExtensionHeader<'a> {
 /// assert_eq!(decoded.extension_headers.get(1), Some(ExtensionHeader::UdpPort(2152)));
 /// assert_eq!(decoded.extension_headers, packet.extension_headers);
 ///
-/// // Changed: the headers are decoded into a list first
+/// // Remove the last header
 /// let mut changed = decoded;
 /// changed.extension_headers.to_mut().pop();
 /// assert_eq!(changed.extension_headers, [ExtensionHeader::PduSessionContainer(
@@ -429,36 +419,31 @@ impl<'a> ExtensionHeader<'a> {
 #[derive(Clone)]
 pub struct ExtensionHeaders<'a>(Chain<'a>);
 
-/// Extension headers that own their octets.
+/// [`ExtensionHeaders`] that borrow nothing.
 pub type OwnedExtensionHeaders = ExtensionHeaders<'static>;
 
 #[derive(Clone)]
 enum Chain<'a> {
-    /// Headers that the decoder checked, as the datagram has them: the
-    /// octets from the length octet of the first header to the next
-    /// extension header type of the last, which is 0, the type of the first
-    /// header, and their number, 1 at least.
+    // Headers of a datagram, already checked. `octets` starts at the length
+    // octet of the first header, and `count` is at least 1.
     Read {
         first: u8,
         count: u8,
         octets: Octets<'a>,
     },
-    /// Headers that a program writes.
+    // Headers added by the program.
     Listed(Vec<ExtensionHeader<'a>>),
 }
 
 impl<'a> ExtensionHeaders<'a> {
-    /// No extension header.
+    /// Creates an empty list.
     #[inline]
     pub const fn new() -> Self {
         Self(Chain::Listed(Vec::new()))
     }
 
-    /// A PDU Session Container of PDU type `pdu_type`, [`DOWNLINK`] or
-    /// [`UPLINK`], with QoS flow `qfi` and no other field, as its octets: a
-    /// message built with it holds them as a decoded one does, without
-    /// allocating, and its encoding copies them. `None` for a QFI above 63,
-    /// which the encoder refuses.
+    // A PDU Session Container with a QFI and nothing else, from a static table,
+    // so that nothing is allocated. `None` for a QFI above 63.
     #[inline]
     pub(crate) fn container(pdu_type: u8, qfi: u8) -> Option<Self> {
         let octets = CONTAINERS
@@ -471,9 +456,8 @@ impl<'a> ExtensionHeaders<'a> {
         }))
     }
 
-    /// Read the chain of extension headers whose first header has type
-    /// `first` and starts `octets`, checking each header. Return the
-    /// headers and the octets after them.
+    // Returns the headers and the octets after them. `first` is the type of the
+    // first header.
     #[inline]
     pub(crate) fn decode(first: u8, octets: &'a [u8]) -> Result<(Self, &'a [u8]), Error> {
         if first == 0 {
@@ -482,10 +466,8 @@ impl<'a> ExtensionHeaders<'a> {
         Self::read(first, octets)
     }
 
-    /// [`decode`](Self::decode) of a chain of one header at least.
     fn read(first: u8, octets: &'a [u8]) -> Result<(Self, &'a [u8]), Error> {
-        // The chain of most G-PDUs of N3: a container of one unit, whose two
-        // octets of flags announce nothing more to check, and no other header
+        // The most common chain: one container without optional fields.
         if first == PDU_SESSION_CONTAINER
             && let Some((header @ &[1, ref flags @ .., 0], payload)) =
                 octets.split_first_chunk::<4>()
@@ -501,7 +483,7 @@ impl<'a> ExtensionHeaders<'a> {
         Self::read_each(first, octets)
     }
 
-    /// [`read`](Self::read), a header at a time.
+    // Any other chain, one header at a time.
     #[inline(never)]
     fn read_each(first: u8, octets: &'a [u8]) -> Result<(Self, &'a [u8]), Error> {
         let (mut next, mut rest, mut count) = (first, octets, 0);
@@ -522,7 +504,7 @@ impl<'a> ExtensionHeaders<'a> {
         Ok((Self(chain), rest))
     }
 
-    /// The number of headers.
+    /// Returns the number of headers.
     #[inline]
     pub fn len(&self) -> usize {
         match &self.0 {
@@ -531,14 +513,13 @@ impl<'a> ExtensionHeaders<'a> {
         }
     }
 
-    /// Whether there is no header.
+    /// Returns `true` if there are no headers.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// The headers in their order, each read from its octets or borrowed
-    /// from the list.
+    /// Returns an iterator over the headers.
     pub fn iter(&self) -> ExtensionHeadersIter<'_> {
         match &self.0 {
             Chain::Read { first, octets, .. } => ExtensionHeadersIter(Walk::Read {
@@ -549,23 +530,24 @@ impl<'a> ExtensionHeaders<'a> {
         }
     }
 
-    /// The first header, if any.
+    /// Returns the first header, if there is one.
     pub fn first(&self) -> Option<ExtensionHeader<'_>> {
         self.iter().next()
     }
 
-    /// The header at `index`, if there are that many.
+    /// Returns the header at `index`, if there is one.
     pub fn get(&self, index: usize) -> Option<ExtensionHeader<'_>> {
         self.iter().nth(index)
     }
 
-    /// Add `header` after the others.
+    /// Adds a header after the others.
     pub fn push(&mut self, header: ExtensionHeader<'a>) {
         self.to_mut().push(header);
     }
 
-    /// The headers as a list to change. Headers read from a datagram are
-    /// decoded into it first, once.
+    /// Returns the headers as a list to change.
+    ///
+    /// The headers of a decoded message are decoded into the list first.
     pub fn to_mut(&mut self) -> &mut Vec<ExtensionHeader<'a>> {
         if let Chain::Read { first, octets, .. } = &self.0 {
             let listed = match octets.as_borrowed() {
@@ -582,10 +564,7 @@ impl<'a> ExtensionHeaders<'a> {
         }
     }
 
-    /// The headers with their octets copied, so that they outlive the
-    /// datagram that they were decoded from. A PDU Session Container of a
-    /// QFI alone, as `Packet::uplink` and `Packet::downlink` write it, is
-    /// not copied: the headers borrow it from a static table.
+    /// Copies the headers, so that they no longer borrow the datagram.
     pub fn into_owned(self) -> OwnedExtensionHeaders {
         ExtensionHeaders(match self.0 {
             Chain::Read {
@@ -609,7 +588,6 @@ impl<'a> ExtensionHeaders<'a> {
         })
     }
 
-    /// The first PDU Session Container, decoded alone.
     pub(crate) fn pdu_session_container(&self) -> Option<PduSessionContainer<'_>> {
         match &self.0 {
             Chain::Read { first, octets, .. } => {
@@ -623,10 +601,8 @@ impl<'a> ExtensionHeaders<'a> {
         }
     }
 
-    /// The QFI of the first PDU Session Container. That of a read chain is
-    /// read from the container's octets alone: the last six bits of its
-    /// second octet, in DL and UL PDU Session Information alike (TS 38.415
-    /// §5.5.2.1, §5.5.2.2).
+    // The QFI has the same place in downlink and uplink information (TS 38.415
+    // §5.5.2.1, §5.5.2.2).
     #[inline]
     pub(crate) fn qfi(&self) -> Option<u8> {
         match &self.0 {
@@ -643,8 +619,7 @@ impl<'a> ExtensionHeaders<'a> {
         }
     }
 
-    /// The type of the first header, 0 for none: the Next Extension Header
-    /// Type of the message's header.
+    // The Next Extension Header Type of the message's header: 0 for no header.
     #[inline]
     pub(crate) fn first_kind(&self) -> u8 {
         match &self.0 {
@@ -653,9 +628,7 @@ impl<'a> ExtensionHeaders<'a> {
         }
     }
 
-    /// The octets of a chain that is one PDU Session Container of one unit,
-    /// as most G-PDUs of N3 have: its length, its two octets and the type of
-    /// the next header, 0.
+    // The octets of a chain that is one short PDU Session Container.
     #[inline]
     pub(crate) fn container_alone(&self) -> Option<&[u8; 4]> {
         match &self.0 {
@@ -668,8 +641,7 @@ impl<'a> ExtensionHeaders<'a> {
         }
     }
 
-    /// The octets of the headers, which [`encode`](Self::encode) then writes
-    /// without an error.
+    // Runs every check that `encode` needs.
     #[inline]
     pub(crate) fn encoded_len(&self) -> Result<usize, Error> {
         match &self.0 {
@@ -679,7 +651,6 @@ impl<'a> ExtensionHeaders<'a> {
         }
     }
 
-    /// Append the headers.
     #[inline]
     pub(crate) fn encode(&self, out: &mut impl EncodeBuffer) -> Result<(), Error> {
         match &self.0 {
@@ -691,8 +662,6 @@ impl<'a> ExtensionHeaders<'a> {
     }
 }
 
-/// The octets of `headers`, which [`encode_listed`] then writes without an
-/// error.
 #[inline(never)]
 fn listed_len(headers: &[ExtensionHeader<'_>]) -> Result<usize, Error> {
     let mut length = EncodedLength::default();
@@ -700,7 +669,6 @@ fn listed_len(headers: &[ExtensionHeader<'_>]) -> Result<usize, Error> {
     Ok(length.0)
 }
 
-/// Append `headers`, each with the type of the next.
 fn encode_listed(
     headers: &[ExtensionHeader<'_>],
     out: &mut impl EncodeBuffer,
@@ -715,13 +683,12 @@ fn encode_listed(
     Ok(())
 }
 
-/// The PDU type of DL PDU SESSION INFORMATION (TS 38.415 §5.5.2.1).
+// PDU types of TS 38.415 §5.5.2.
 pub(crate) const DOWNLINK: u8 = 0;
-/// The PDU type of UL PDU SESSION INFORMATION (TS 38.415 §5.5.2.2).
 pub(crate) const UPLINK: u8 = 1;
 
-/// For each PDU type and QFI, the PDU Session Container of that QFI alone:
-/// its length of one unit, the PDU type, the QFI, and no next header.
+// The short container of each PDU type and QFI: length, PDU type, QFI, no next
+// header.
 static CONTAINERS: [[[u8; 4]; 64]; 2] = {
     let mut containers = [[[0; 4]; 64]; 2];
     let mut pdu_type = 0;
@@ -736,8 +703,8 @@ static CONTAINERS: [[[u8; 4]; 64]; 2] = {
     containers
 };
 
-/// The container of the table that a chain of one header, `octets`, is,
-/// which an owned message borrows instead of a copy.
+// The entry of `CONTAINERS` with these octets, so that an owned message needs
+// no copy.
 fn table_container(first: u8, count: u8, octets: &[u8]) -> Option<&'static [u8]> {
     if first != PDU_SESSION_CONTAINER || count != 1 || octets.len() != 4 {
         return None;
@@ -748,8 +715,6 @@ fn table_container(first: u8, count: u8, octets: &[u8]) -> Option<&'static [u8]>
     (container[..] == *octets).then_some(&container[..])
 }
 
-/// The content of the first PDU Session Container of a chain that the
-/// decoder checked, whose first header has type `first`.
 fn container_octets(first: u8, octets: &[u8]) -> Option<&[u8]> {
     let (mut next, mut rest) = (first, octets);
     while next != 0 {
@@ -762,15 +727,14 @@ fn container_octets(first: u8, octets: &[u8]) -> Option<&[u8]> {
     None
 }
 
-/// What a header read from a datagram that the decoder checked cannot be.
 const CHECKED: &str = "the decoder checked the extension headers";
 
 const TOO_MANY: Error = Error::TooManyExtensionHeaders {
     max: MAX_EXTENSION_HEADERS,
 };
 
-/// The extension header at the start of `rest`: its content, between the
-/// length and the type of the next header, that type, and what follows.
+// Splits the first header off `rest`: its content, the type of the next header,
+// and the octets after it.
 pub(crate) fn split(rest: &[u8]) -> Result<(&[u8], u8, &[u8]), Error> {
     let Some(&units) = rest.first() else {
         return Err(truncated(Part::ExtensionHeader, 4, rest));
@@ -858,7 +822,8 @@ impl<'s> IntoIterator for &'s ExtensionHeaders<'_> {
     }
 }
 
-/// The extension headers of [`ExtensionHeaders::iter`].
+/// An iterator over [`ExtensionHeaders`], returned by
+/// [`ExtensionHeaders::iter`].
 #[derive(Clone)]
 pub struct ExtensionHeadersIter<'s>(Walk<'s>);
 
@@ -904,8 +869,6 @@ impl<'s> Iterator for ExtensionHeadersIter<'s> {
     }
 }
 
-/// The length of a header of type `what` and of `content`, which is
-/// `expected` octets long on the wire, never more or less.
 fn fixed_length(what: Part, content: &[u8], expected: usize) -> Error {
     Error::InvalidLength {
         what,
@@ -914,8 +877,7 @@ fn fixed_length(what: Part, content: &[u8], expected: usize) -> Error {
     }
 }
 
-/// Append the content of a header that is kept as octets: it has its
-/// padding, to the end of a unit of 4 octets.
+// Content kept as octets already has its padding.
 fn octets(what: Part, content: &[u8], out: &mut impl EncodeBuffer) -> Result<(), Error> {
     if !(content.len() + 2).is_multiple_of(4) {
         return Err(header_length(what, content.len()));
@@ -924,12 +886,14 @@ fn octets(what: Part, content: &[u8], out: &mut impl EncodeBuffer) -> Result<(),
     Ok(())
 }
 
-/// The content of a PDU Session Container (TS 38.415 §5.5.2).
+/// The content of a PDU Session Container (TS 38.415 V19.1.0 §5.5.2).
+///
+/// # Examples
 ///
 /// ```
 /// use oxirush_gtp_u::{DownlinkPduSessionInformation, Packet, PduSessionContainer};
 ///
-/// // Downlink information with more than a QFI: the RQI of reflective QoS
+/// // Downlink information with the Reflective QoS Indicator
 /// let mut information = DownlinkPduSessionInformation::new(9);
 /// information.rqi = true;
 /// let packet = Packet::g_pdu(0x2001, vec![0x45])
@@ -945,30 +909,32 @@ fn octets(what: Part, content: &[u8], out: &mut impl EncodeBuffer) -> Result<(),
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PduSessionContainer<'a> {
-    /// DL PDU SESSION INFORMATION (PDU type 0).
+    /// DL PDU Session Information (PDU type 0).
     Downlink(DownlinkPduSessionInformation),
-    /// UL PDU SESSION INFORMATION (PDU type 1).
+    /// UL PDU Session Information (PDU type 1).
     Uplink(UplinkPduSessionInformation<'a>),
-    /// Another PDU type, kept as received: the content, from the PDU type
-    /// octet to the padding. Its length is a multiple of 4 minus 2.
+    /// Any other PDU type, kept as received.
+    ///
+    /// Holds the content from the PDU type octet to the padding. The length
+    /// plus 2 must be a multiple of 4.
     Other(Octets<'a>),
 }
 
-/// A PDU Session Container that owns its octets.
+/// A [`PduSessionContainer`] that borrows nothing.
 pub type OwnedPduSessionContainer = PduSessionContainer<'static>;
 
 impl PduSessionContainer<'_> {
-    /// DL PDU Session Information of QoS flow `qfi` (0..=63).
+    /// Creates downlink information of QoS flow `qfi` (0 to 63).
     pub fn downlink(qfi: u8) -> Self {
         PduSessionContainer::Downlink(DownlinkPduSessionInformation::new(qfi))
     }
 
-    /// UL PDU Session Information of QoS flow `qfi` (0..=63).
+    /// Creates uplink information of QoS flow `qfi` (0 to 63).
     pub fn uplink(qfi: u8) -> Self {
         PduSessionContainer::Uplink(UplinkPduSessionInformation::new(qfi))
     }
 
-    /// The QoS Flow Identifier of downlink or uplink information.
+    /// Returns the QoS flow, or `None` if the PDU type is unknown.
     pub fn qfi(&self) -> Option<u8> {
         match self {
             PduSessionContainer::Downlink(information) => Some(information.qfi),
@@ -977,9 +943,10 @@ impl PduSessionContainer<'_> {
         }
     }
 
-    /// Give downlink or uplink information QoS flow `qfi` and return the
-    /// former one: `None`, and nothing changes, for another PDU type. The
-    /// encoder refuses a QFI above 63.
+    /// Changes the QoS flow, and returns the former one.
+    ///
+    /// Returns `None` and changes nothing if the PDU type is unknown. Encoding
+    /// fails if `qfi` is above 63.
     pub fn set_qfi(&mut self, qfi: u8) -> Option<u8> {
         match self {
             PduSessionContainer::Downlink(information) => {
@@ -992,8 +959,7 @@ impl PduSessionContainer<'_> {
         }
     }
 
-    /// The container with its octets copied, so that it outlives the
-    /// datagram that it was decoded from.
+    /// Copies the container, so that it no longer borrows the datagram.
     pub fn into_owned(self) -> OwnedPduSessionContainer {
         match self {
             PduSessionContainer::Downlink(information) => {
@@ -1041,9 +1007,8 @@ impl PduSessionContainer<'_> {
 }
 
 impl<'a> PduSessionContainer<'a> {
-    /// Whether `content` is PDU session information without an optional
-    /// field, as its two octets of flags say. [`decode`](Self::decode) then
-    /// reads these two octets alone, and takes any value of them.
+    // Such information has only two octets to read, and any value of them is
+    // valid.
     #[inline]
     fn has_no_optional_field(content: &[u8]) -> bool {
         match *content {
@@ -1070,13 +1035,16 @@ impl<'a> PduSessionContainer<'a> {
     }
 }
 
-/// DL PDU SESSION INFORMATION (TS 38.415 §5.5.2.1). Time stamps are 64-bit
-/// NTP timestamps (RFC 5905 §6).
+/// DL PDU Session Information (TS 38.415 §5.5.2.1).
+///
+/// Encoding fails if a value does not fit its field. Time stamps are 64-bit NTP
+/// timestamps.
+///
+/// # Examples
 ///
 /// ```
 /// use oxirush_gtp_u::{DownlinkPduSessionInformation, Packet, PduSessionContainer};
 ///
-/// // QoS flow 9, with the Reflective QoS Indicator and a QFI sequence number
 /// let mut information = DownlinkPduSessionInformation::new(9);
 /// information.rqi = true;
 /// information.dl_qfi_sequence_number = Some(1);
@@ -1092,27 +1060,27 @@ impl<'a> PduSessionContainer<'a> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DownlinkPduSessionInformation {
-    /// QoS Flow Identifier, 0..=63.
+    /// The QoS Flow Identifier, 0 to 63.
     pub qfi: u8,
-    /// Reflective QoS Indicator.
+    /// The Reflective QoS Indicator.
     pub rqi: bool,
-    /// Paging Policy Indicator, 0..=7 (present when PPP is set).
+    /// The Paging Policy Indicator, 0 to 7.
     pub ppi: Option<u8>,
-    /// DL Sending Time Stamp (present when QMP is set).
+    /// The DL Sending Time Stamp.
     pub dl_sending_time_stamp: Option<u64>,
-    /// DL QFI Sequence Number, 24 bits (present when SNP is set).
+    /// The DL QFI Sequence Number, 24 bits.
     pub dl_qfi_sequence_number: Option<u32>,
-    /// DL MBS QFI Sequence Number (present when MSNP is set).
+    /// The DL MBS QFI Sequence Number.
     pub dl_mbs_qfi_sequence_number: Option<u32>,
-    /// Burst Size, 24 bits (present when BSSI is set in the PPI octet).
+    /// The Burst Size, 24 bits. It needs `ppi`.
     pub burst_size: Option<u32>,
-    /// Time To Next Burst, in tenths of a millisecond (present when TTNBI
-    /// is set in the PPI octet).
+    /// The Time To Next Burst, in tenths of a millisecond. It needs `ppi`.
     pub time_to_next_burst: Option<u16>,
 }
 
 impl DownlinkPduSessionInformation {
-    /// Information of QoS flow `qfi` (0..=63), without optional fields.
+    /// Creates information of QoS flow `qfi` (0 to 63), without optional
+    /// fields.
     pub fn new(qfi: u8) -> Self {
         Self {
             qfi,
@@ -1187,69 +1155,73 @@ impl DownlinkPduSessionInformation {
     }
 }
 
-/// UL PDU SESSION INFORMATION (TS 38.415 §5.5.2.2). Time stamps are 64-bit
-/// NTP timestamps (RFC 5905 §6).
+/// UL PDU Session Information (TS 38.415 §5.5.2.2).
+///
+/// Encoding fails if `qfi` or `ul_qfi_sequence_number` does not fit its field.
+/// Time stamps are 64-bit NTP timestamps.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct UplinkPduSessionInformation<'a> {
-    /// QoS Flow Identifier, 0..=63.
+    /// The QoS Flow Identifier, 0 to 63.
     pub qfi: u8,
-    /// QoS monitoring time stamps (present when QMP is set).
+    /// The time stamps of QoS monitoring.
     pub time_stamps: Option<UplinkTimeStamps>,
-    /// DL Delay Result (present when DL Delay Ind is set).
+    /// The DL Delay Result.
     pub dl_delay_result: Option<u32>,
-    /// UL Delay Result (present when UL Delay Ind is set).
+    /// The UL Delay Result.
     pub ul_delay_result: Option<u32>,
-    /// UL QFI Sequence Number, 24 bits (present when SNP is set).
+    /// The UL QFI Sequence Number, 24 bits.
     pub ul_qfi_sequence_number: Option<u32>,
-    /// N3/N9 Delay Result (present when N3/N9 Delay Ind is set).
+    /// The N3/N9 Delay Result.
     pub n3_n9_delay_result: Option<u32>,
-    /// D1 UL PDCP Delay Result Ind: whether the UL Delay Result includes
-    /// the D1 measurement, UL PDCP Packet Average Delay (New IE Flag 0).
+    /// The D1 UL PDCP Delay Result Ind.
+    ///
+    /// It says whether the UL Delay Result includes the UL PDCP packet average
+    /// delay.
     pub d1_ul_pdcp_delay_result_ind: Option<bool>,
-    /// UL Congestion Information, a percentage in hundredths, 0..=10000
-    /// (New IE Flag 1). Larger values are sent and received unchecked, so
-    /// that whatever decodes encodes again.
+    /// The UL Congestion Information, in hundredths of a percent.
+    ///
+    /// The valid range is 0 to 10,000. The crate does not check it.
     pub ul_congestion_information: Option<u16>,
-    /// DL Congestion Information, a percentage in hundredths, 0..=10000
-    /// (New IE Flag 2), unchecked like the UL one.
+    /// The DL Congestion Information, in hundredths of a percent. The crate
+    /// does not check it.
     pub dl_congestion_information: Option<u16>,
-    /// UL Available Bitrate of the QoS flow in kbit/s, 0..=4 000 000 000
-    /// (New IE Flag 3, TS 38.415 V19), unchecked like the congestion
-    /// information.
+    /// The UL Available Bitrate of the QoS flow, in kbit/s.
+    ///
+    /// The valid range is 0 to 4,000,000,000. The crate does not check it.
     pub ul_available_bitrate: Option<u32>,
-    /// DL Available Bitrate of the QoS flow in kbit/s (New IE Flag 4), as
-    /// the UL one.
+    /// The DL Available Bitrate of the QoS flow, in kbit/s. The crate does not
+    /// check it.
     pub dl_available_bitrate: Option<u32>,
-    /// New IEs of later releases than TS 38.415 V19.1.0, as received
-    /// (present when the New IE Flags announce any).
+    /// Fields of later releases, kept as received.
     pub unknown_new_ies: Option<UnknownNewIes<'a>>,
 }
 
-/// UL PDU Session Information that borrows nothing, which a program keeps in
-/// a struct or sends to another task.
+/// [`UplinkPduSessionInformation`] that borrows nothing.
 pub type OwnedUplinkPduSessionInformation = UplinkPduSessionInformation<'static>;
 
-/// New IEs of UL PDU Session Information that this crate does not decode:
-/// those announced by New IE Flags 5 and 6 and by extension octets of the
-/// New IE Flags (TS 38.415 Annex A).
+/// Fields of [`UplinkPduSessionInformation`] that this crate does not decode.
+///
+/// They come from releases later than TS 38.415 V19.1.0.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UnknownNewIes<'a> {
-    /// The New IE Flags octets, extension octets included, with New IE
-    /// Flags 0 to 4 clear. The first octet is not 0, and bit 7 (E) of an
-    /// octet is set exactly when another octet follows.
+    /// The New IE Flags, with flags 0 to 4 cleared.
+    ///
+    /// The first octet must not be 0. Bit 7 of an octet says that another one
+    /// follows.
     pub flags: Octets<'a>,
-    /// The octets after the IEs this crate decodes, padding included: the
-    /// length of the whole container content is a multiple of 4 minus 2.
+    /// The octets of the fields, with the padding of the container.
+    ///
+    /// With them, the length of the whole container plus 2 must be a multiple
+    /// of 4. Otherwise, encoding fails with [`Error::InvalidLength`].
     pub content: Octets<'a>,
 }
 
-/// New IEs of later releases that borrow nothing.
+/// [`UnknownNewIes`] that borrow nothing.
 pub type OwnedUnknownNewIes = UnknownNewIes<'static>;
 
 impl UnknownNewIes<'_> {
-    /// The new IEs with their octets copied, so that they outlive the
-    /// datagram that they were decoded from.
+    /// Copies the fields, so that they no longer borrow the datagram.
     pub fn into_owned(self) -> OwnedUnknownNewIes {
         UnknownNewIes {
             flags: self.flags.into_owned(),
@@ -1258,22 +1230,23 @@ impl UnknownNewIes<'_> {
     }
 }
 
-/// The QoS monitoring time stamps of UL PDU Session Information.
+/// The QoS monitoring time stamps of [`UplinkPduSessionInformation`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UplinkTimeStamps {
-    /// DL Sending Time Stamp Repeated.
+    /// The DL Sending Time Stamp Repeated.
     pub dl_sending_repeated: u64,
-    /// DL Received Time Stamp.
+    /// The DL Received Time Stamp.
     pub dl_received: u64,
-    /// UL Sending Time Stamp.
+    /// The UL Sending Time Stamp.
     pub ul_sending: u64,
 }
 
-/// The New IE Flags 0 to 4, whose IEs have a field.
+// New IE Flags 0 to 4.
 const KNOWN_NEW_IES: u8 = 0x1f;
 
 impl UplinkPduSessionInformation<'_> {
-    /// Information of QoS flow `qfi` (0..=63), without optional fields.
+    /// Creates information of QoS flow `qfi` (0 to 63), without optional
+    /// fields.
     pub fn new(qfi: u8) -> Self {
         Self {
             qfi,
@@ -1281,8 +1254,7 @@ impl UplinkPduSessionInformation<'_> {
         }
     }
 
-    /// The information with its octets copied, so that it outlives the
-    /// datagram that it was decoded from.
+    /// Copies the information, so that it no longer borrows the datagram.
     pub fn into_owned(self) -> OwnedUplinkPduSessionInformation {
         let known = self.known();
         UplinkPduSessionInformation {
@@ -1301,8 +1273,6 @@ impl UplinkPduSessionInformation<'_> {
         }
     }
 
-    /// The fields that this crate decodes, without the new IEs of later
-    /// releases.
     fn known<'b>(&self) -> UplinkPduSessionInformation<'b> {
         UplinkPduSessionInformation {
             qfi: self.qfi,
@@ -1358,9 +1328,7 @@ impl<'a> UplinkPduSessionInformation<'a> {
             dl_congestion_information = reader.u16_if(first & 0x04 != 0)?;
             ul_available_bitrate = reader.u32_if(first & 0x08 != 0)?;
             dl_available_bitrate = reader.u32_if(first & 0x10 != 0)?;
-            // Only flags of a later release are kept as octets, those of
-            // the five IEs above cleared: borrowed where none of the five
-            // is set.
+            // Only the flags of later releases are kept.
             let unknown = first & !KNOWN_NEW_IES;
             if unknown != 0 {
                 let flags = match first & KNOWN_NEW_IES {
@@ -1486,14 +1454,12 @@ fn flag(set: bool, bit: u8) -> u8 {
     if set { bit } else { 0 }
 }
 
-/// The largest value of a field of 24 bits.
 pub(crate) const U24: u32 = 0xff_ffff;
 
 pub(crate) fn check_qfi(qfi: u8) -> Result<(), Error> {
     check(Part::Qfi, Some(u32::from(qfi)), 63)
 }
 
-/// Whether `value`, if the field is present, is one that its bits carry.
 pub(crate) fn check(what: Part, value: Option<u32>, max: u32) -> Result<(), Error> {
     match value {
         Some(value) if value > max => Err(Error::OutOfRange {
@@ -1505,7 +1471,6 @@ pub(crate) fn check(what: Part, value: Option<u32>, max: u32) -> Result<(), Erro
     }
 }
 
-/// Big-endian fields of a PDU Session Container.
 struct Reader<'a>(&'a [u8]);
 
 impl Reader<'_> {
@@ -1564,11 +1529,8 @@ mod tests {
     };
     use crate::Packet;
 
-    /// The chain of a container without an optional field is read at once.
-    /// For each value of the container's two octets of flags, that gives what
-    /// reading the chain a header at a time gives, headers, payload and
-    /// errors: alone, before another header, longer than one unit, and cut
-    /// short.
+    // Both readers give the same headers, payload and errors, for every value
+    // of the two octets.
     #[test]
     fn a_chain_is_read_at_once_as_it_is_a_header_at_a_time() {
         for flags in 0..=u16::MAX {
@@ -1589,9 +1551,6 @@ mod tests {
         }
     }
 
-    /// A message made owned keeps a container of the table borrowed from
-    /// it: a G-PDU built for a QFI, and a decoded one whose container is the
-    /// table's, copy none of its octets. Another container is copied.
     #[test]
     fn an_owned_message_borrows_the_container_of_its_qfi_from_the_table() {
         let datagram = Packet::uplink(0x1001, 9, b"ip").encode().unwrap();

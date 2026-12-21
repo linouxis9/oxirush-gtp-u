@@ -1,28 +1,22 @@
-//! A user-plane test peer: the other end of the tunnels of a gNB on N3, or
-//! of an eNB on S1-U, for testing that side or a GTP-U tool without a core
-//! network. It is not a UPF: the caller sets its sessions, and there is no
-//! PFCP, QoS or charging.
+//! A test UPF, to test a gNB, an eNB or a GTP-U tool without a core network.
 //!
-//! [`UpfSimulator`] is a GTP-U socket whose sessions are set with
-//! [`set_session`](UpfSimulator::set_session): a PDU session of N3
-//! ([`Session::new`]) or an E-RAB of S1-U ([`Session::s1_u`]), of IPv4,
-//! IPv6 or both, or of Ethernet. Uplink packets go to an echo service, which
-//! reflects IPv4 UDP and answers ICMP and ICMPv6 Echo Requests, or to the
-//! TUN that `attach_tun` gives the session. The test peer is the gateway of
-//! an IPv6 session: it answers its Router Solicitations and the Neighbor
-//! Solicitations of its own address, from [`ROUTER_ADDRESS`]. On an
-//! Ethernet session it answers ARP and Neighbor Solicitations for any
-//! address from [`ETHERNET_ADDRESS`], and its echo service answers in
-//! frames.
-//! [`set_echo_service`](UpfSimulator::set_echo_service) turns the echo
-//! service off, for a program that answers the UE itself.
-//! [`send_downlink`](UpfSimulator::send_downlink) sends a packet to the UE.
-//! The receiver of [`bind`](UpfSimulator::bind) observes the uplink G-PDUs.
+//! [`UpfSimulator`] is the other end of your tunnels. You give it each session
+//! with [`set_session`](UpfSimulator::set_session). It answers these uplink
+//! packets itself:
 //!
-//! [`switch_downlink`](UpfSimulator::switch_downlink) moves a session's
-//! downlink to another gNB address and TEID and sends an End Marker on the old
-//! path. [`suspend_downlink`](UpfSimulator::suspend_downlink) stops a
-//! session's downlink, as the release of its access resources does.
+//! | Uplink packet | Answer |
+//! |---------------|--------|
+//! | ICMP or ICMPv6 Echo Request | An Echo Reply |
+//! | IPv4 UDP, to any port | The same data, sent back |
+//! | Router Solicitation, if the session has a prefix | A Router Advertisement with the prefix |
+//! | Neighbor Solicitation of [`ROUTER_ADDRESS`], if the session has a prefix | A Neighbor Advertisement |
+//! | ARP or Neighbor Solicitation, in an Ethernet session | [`ETHERNET_ADDRESS`], for any address |
+//!
+//! With `attach_tun`, the other uplink packets of a session, pings and UDP
+//! included, go to a TUN. The test UPF still answers Router and Neighbor
+//! Solicitations.
+//!
+//! It is not a real UPF: it has no PFCP, no QoS and no charging.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -46,25 +40,21 @@ use crate::tun::{TunConfig, TunPort};
 use crate::types::Teid;
 use crate::{InformationElement, MessageType, OwnedPacket, Packet, ReceiveStats, icmp, ip};
 
-/// The link-local address from which the test peer answers, as the gateway
-/// of an IPv6 session, the UE's Router and Neighbor Solicitations. A core
-/// gives the UE's link-local address another interface identifier than 1,
-/// as TS 29.061 §11.2.1.3.2 has it choose one that does not conflict with
-/// the gateway's.
+/// The link-local address of the test UPF, as the router of an IPv6 session.
+///
+/// Give the UE another interface identifier than 1.
 pub const ROUTER_ADDRESS: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
 
-/// The MAC address from which the test peer answers on an Ethernet session,
-/// as the remote end of each address that the UE asks for: a locally
-/// administered unicast address.
+/// The MAC address of the test UPF in an Ethernet session.
 pub const ETHERNET_ADDRESS: [u8; 6] = [0x02, 0, 0, 0, 0, 0xfe];
 
-/// The Router Lifetime of the test peer's Router Advertisements: three
-/// times the MaxRtrAdvInterval that TS 29.061 §11.2.1.3.4 gives, 21,600 s,
-/// as RFC 4861 §6.2.1 sets it by default and RFC 8319 allows.
+/// In seconds. TS 29.061 §11.2.1.3.4 allows it: three times its
+/// MaxRtrAdvInterval of 21,600 s.
 const ROUTER_LIFETIME: u16 = 64_800;
 
-/// The tunnels of one PDU session on N3, or of one E-RAB on S1-U. `Debug`
-/// prints the TEIDs in hexadecimal.
+/// A session of the test UPF: a PDU session (5G) or an E-RAB (4G).
+///
+/// # Examples
 ///
 /// ```
 /// # #[tokio::main(flavor = "current_thread")]
@@ -73,8 +63,7 @@ const ROUTER_LIFETIME: u16 = 64_800;
 ///
 /// let (peer, _observed) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap()).await?;
 ///
-/// // The peer receives the uplink on TEID 0x1001, and sends the downlink to the
-/// // gNB at its N3 address on TEID 0x2002, in QoS flow 9
+/// // The uplink arrives on TEID 0x1001. The downlink goes to TEID 0x2002 of the gNB, in QoS flow 9
 /// let gnb = "127.0.0.1:2152".parse().unwrap();
 /// let session = Session::new(0x1001, 0x2002, gnb, 9);
 /// peer.set_session(session)?;
@@ -85,18 +74,17 @@ const ROUTER_LIFETIME: u16 = 64_800;
 ///      ipv6_prefix: None, ethernet: false }"
 /// );
 ///
-/// // A QFI has six bits
+/// // A QFI has only six bits
 /// assert!(peer.set_session(Session::new(0x1001, 0x2002, gnb, 64)).is_err());
 ///
-/// // An IPv4v6 session whose gateway the peer is: it advertises the /64 to
-/// // the UE
+/// // Advertise a /64 prefix to the UE
 /// let ipv4v6 = session.with_ipv6("2001:db8:64:1::".parse().unwrap());
 /// peer.set_session(ipv4v6)?;
 ///
-/// // An IPv4 session: the peer drops its IPv6 packets
+/// // Drop IPv6 packets
 /// peer.set_session(session.without_ipv6())?;
 ///
-/// // An E-RAB of an eNB, whose downlink has no QoS flow
+/// // A 4G session has no QoS flow
 /// let enb = "127.0.0.2:2152".parse().unwrap();
 /// assert_eq!(Session::s1_u(0x1002, 0x2003, enb).qfi, None);
 /// # Ok(())
@@ -105,35 +93,30 @@ const ROUTER_LIFETIME: u16 = 64_800;
 #[derive(Clone, Copy, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct Session {
-    /// The TEID the test peer receives uplink G-PDUs on.
+    /// The TEID that the test UPF receives the uplink on.
+    ///
+    /// It alone identifies the session, whatever address a G-PDU comes from.
     pub uplink_teid: u32,
-    /// The TEID the gNB receives downlink G-PDUs on.
+    /// The TEID that the gNB or eNB receives the downlink on.
     pub downlink_teid: u32,
-    /// The RAN node's address: a gNB's on N3, an eNB's on S1-U.
+    /// The address of the gNB or eNB.
     pub gnb_address: SocketAddr,
-    /// The QoS flow of downlink G-PDUs, 0..=63, which their PDU Session
-    /// Container carries (TS 38.415); none on S1-U, whose G-PDUs have no
-    /// such container.
+    /// The QoS flow of the downlink, or `None` for 4G.
     pub qfi: Option<u8>,
-    /// Whether the session carries IPv4: it does but where
-    /// [`without_ipv4`](Self::without_ipv4) says otherwise.
+    /// Whether the session carries IPv4.
     pub ipv4: bool,
-    /// Whether the session carries IPv6: it does but where
-    /// [`without_ipv6`](Self::without_ipv6) says otherwise.
+    /// Whether the session carries IPv6.
     pub ipv6: bool,
-    /// The /64 of the session's IPv6, whose gateway the test peer is: it
-    /// advertises the prefix to the UE. None where the peer carries the
-    /// session's IPv6 without being its gateway, or the session has none.
+    /// The /64 prefix that the test UPF advertises to the UE, if any.
     pub ipv6_prefix: Option<Ipv6Addr>,
-    /// Whether the session is an Ethernet PDU session, whose T-PDUs are
-    /// Ethernet frames ([`ethernet`](Self::ethernet)).
+    /// Whether the session carries Ethernet frames instead of IP packets.
     pub ethernet: bool,
 }
 
 impl Session {
-    /// A PDU session on N3 with these tunnels, of QoS flow `qfi`, which
-    /// carries IPv4 and IPv6. A QFI above 63 is refused where the session
-    /// is given to the test peer, [`set_session`](UpfSimulator::set_session).
+    /// Creates a 5G session that carries IPv4 and IPv6.
+    ///
+    /// [`set_session`](UpfSimulator::set_session) fails if `qfi` is above 63.
     pub fn new(uplink_teid: u32, downlink_teid: u32, gnb_address: SocketAddr, qfi: u8) -> Self {
         Self {
             uplink_teid,
@@ -147,9 +130,7 @@ impl Session {
         }
     }
 
-    /// An E-RAB on S1-U with these tunnels, toward the eNB at
-    /// `enb_address`, which carries IPv4 and IPv6: its downlink G-PDUs have
-    /// no PDU Session Container.
+    /// Creates a 4G session that carries IPv4 and IPv6.
     pub fn s1_u(uplink_teid: u32, downlink_teid: u32, enb_address: SocketAddr) -> Self {
         Self {
             uplink_teid,
@@ -163,39 +144,35 @@ impl Session {
         }
     }
 
-    /// The session with IPv6, of the /64 `prefix`, whose gateway the test
-    /// peer is: it answers the UE's Router Solicitation with a Router
-    /// Advertisement of the prefix. A prefix whose last 64 bits are not 0
-    /// is refused where the session is given to the test peer.
+    /// Adds IPv6 with a /64 prefix, which the test UPF advertises to the UE.
+    ///
+    /// [`set_session`](UpfSimulator::set_session) fails if the last 64 bits of
+    /// `prefix` are not 0.
     pub fn with_ipv6(mut self, prefix: Ipv6Addr) -> Self {
         self.ipv6 = true;
         self.ipv6_prefix = Some(prefix);
         self
     }
 
-    /// The session without IPv4, as an IPv6 PDU session or PDN connection
-    /// is: its IPv4 packets are dropped. A session without either family
-    /// is refused where it is given to the test peer.
+    /// Removes IPv4: the test UPF drops the IPv4 packets of the session.
     pub fn without_ipv4(mut self) -> Self {
         self.ipv4 = false;
         self
     }
 
-    /// The session without IPv6, as an IPv4 PDU session or PDN connection
-    /// is: its IPv6 packets are dropped, and it has no prefix.
+    /// Removes IPv6 and the prefix: the test UPF drops the IPv6 packets of the
+    /// session.
     pub fn without_ipv6(mut self) -> Self {
         self.ipv6 = false;
         self.ipv6_prefix = None;
         self
     }
 
-    /// The session as an Ethernet PDU session (TS 23.501 §5.6.10.2), of
-    /// neither IPv4 nor IPv6: its T-PDUs are Ethernet frames. The test peer
-    /// answers the UE's ARP requests and Neighbor Solicitations for any
-    /// address from [`ETHERNET_ADDRESS`], but those of a UE that checks its
-    /// own address (RFC 5227, RFC 4862 §5.4), and its echo service answers
-    /// the UDP and the Echo Requests of a frame in a frame, with the MAC
-    /// addresses swapped and the tags kept. It has no TUN.
+    /// Makes this an Ethernet session, which carries frames instead of IP
+    /// packets.
+    ///
+    /// The test UPF answers pings and UDP inside the frames. An Ethernet
+    /// session cannot have a TUN.
     pub fn ethernet(mut self) -> Self {
         self.ipv4 = false;
         self.ipv6 = false;
@@ -204,8 +181,6 @@ impl Session {
         self
     }
 
-    /// Whether the session carries the T-PDU `packet`: an IP packet by its
-    /// version, and any frame of an Ethernet session.
     fn carries(&self, packet: &[u8]) -> bool {
         if self.ethernet {
             return true;
@@ -233,15 +208,15 @@ impl fmt::Debug for Session {
     }
 }
 
-/// An uplink G-PDU of a session, as the test peer received it.
+/// An uplink G-PDU that the test UPF received.
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct UplinkPacket {
-    /// The session's uplink TEID.
+    /// The uplink TEID of the session.
     pub uplink_teid: u32,
-    /// The gNB address it came from, IPv4 rather than IPv4-mapped.
+    /// The address of the sender.
     pub from: SocketAddr,
-    /// The G-PDU: its payload is the UE's IP packet.
+    /// The G-PDU. Its payload is the packet of the UE.
     pub packet: OwnedPacket,
 }
 
@@ -255,22 +230,21 @@ impl fmt::Debug for UplinkPacket {
     }
 }
 
-/// A user-plane test peer on one GTP-U socket, for the PDU sessions of N3
-/// and the E-RABs of S1-U.
+/// A test UPF on one GTP-U socket.
 ///
-/// A task answers Echo Requests, sends an Error Indication for a G-PDU on
-/// an unknown uplink TEID, within the limit of replies of an
-/// [`Endpoint`](crate::Endpoint), and passes a session's uplink T-PDUs on:
-/// to its TUN if it has one, else the echo service, which reflects IPv4
-/// UDP and ICMP and ICMPv6 Echo Request packets, unless
-/// [`set_echo_service`](Self::set_echo_service) turned it off. The TEID
-/// alone identifies a session, whatever address the gNB sends from. Clones
-/// share the socket and sessions; the task stops and the TUNs close when the
-/// last clone is dropped. Must be used within a Tokio runtime.
+/// The [module text](self) says what it answers. Like an
+/// [`Endpoint`](crate::Endpoint), it also answers Echo Requests, and G-PDUs of
+/// unknown tunnels.
 ///
-/// Downlink sends and path switches of a session are not ordered with each
-/// other: a program that needs a send to come before or after an End Marker
-/// waits for one call before it makes the other.
+/// Clones share the socket and the sessions. It stops when the last clone is
+/// dropped, or at [`shutdown`](Self::shutdown). It must be used within a Tokio
+/// runtime.
+///
+/// Two calls for one session at the same time have no fixed order. For example,
+/// wait for [`send_downlink`](Self::send_downlink) before you call
+/// [`switch_downlink`](Self::switch_downlink).
+///
+/// # Examples
 ///
 /// ```
 /// use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
@@ -279,7 +253,7 @@ impl fmt::Debug for UplinkPacket {
 /// # #[tokio::main(flavor = "current_thread")]
 /// # async fn main() -> std::io::Result<()> {
 /// let (peer, mut observed) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap()).await?;
-/// // The gNB under test: here a socket that sends and receives G-PDUs.
+/// // A gNB: here a plain socket
 /// let gnb = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
 /// peer.set_session(Session::new(0x1001, 0x2001, gnb.local_addr()?, 9))?;
 ///
@@ -288,7 +262,7 @@ impl fmt::Debug for UplinkPacket {
 /// gnb.send_to(&uplink.encode()?, peer.local_addr()?).await?;
 /// assert_eq!(observed.recv().await.unwrap().packet, uplink);
 ///
-/// // The echo service answers on the session's downlink tunnel.
+/// // The test UPF sends the UDP data back
 /// let mut datagram = [0; 128];
 /// let length = gnb.recv(&mut datagram).await?;
 /// let downlink = Packet::decode(&datagram[..length])?;
@@ -317,28 +291,25 @@ impl Drop for Shared {
     }
 }
 
-/// The sessions by uplink TEID, with their TUNs.
+// By uplink TEID.
 #[derive(Default)]
 struct Sessions {
     entries: Mutex<HashMap<u32, Entry>>,
     stopped: AtomicBool,
-    /// Whether a session without a TUN has no echo service.
     no_echo: AtomicBool,
 }
 
 struct Entry {
     session: Session,
-    /// The downlink packets dropped since the session was suspended, if it
-    /// is.
+    // Downlink packets dropped so far, if the session is suspended.
     suspended: Option<u64>,
-    /// The G-PDUs that found the tap full, where the tap has those of the
-    /// session.
+    // G-PDUs that found the tap full, if the session is tapped.
     tapped: Option<u64>,
     #[cfg(all(target_os = "linux", feature = "tun"))]
     tun: Option<TunAttachment>,
 }
 
-/// A session's TUN and the task that reads it. Dropping it closes the TUN.
+// Dropping it closes the TUN.
 #[cfg(all(target_os = "linux", feature = "tun"))]
 struct TunAttachment {
     port: TunPort,
@@ -356,15 +327,13 @@ impl Drop for TunAttachment {
 }
 
 impl Sessions {
-    /// Stop, and close the TUNs: they go once the lock is released, as
-    /// closing one is netlink I/O.
+    // Closing a TUN is netlink I/O, so the TUNs are dropped after the lock.
     fn stop(&self) {
         self.stopped.store(true, Ordering::Relaxed);
         let _entries = std::mem::take(&mut *lock(&self.entries));
     }
 
-    /// Whether the session of `uplink_teid` carries IP packets: one of no
-    /// session counts as one of IP packets.
+    // An unknown session counts as IP.
     fn carries_ip(&self, uplink_teid: u32) -> bool {
         let entries = lock(&self.entries);
         (entries.get(&uplink_teid)).is_none_or(|entry| !entry.session.ethernet)
@@ -380,9 +349,8 @@ impl Sessions {
             .ok_or_else(|| unknown_session(uplink_teid))
     }
 
-    /// The session of `uplink_teid`, which has a downlink path:
-    /// [`NotConnected`](io::ErrorKind::NotConnected) for a suspended
-    /// session, whose packet is counted where `drop` says so.
+    // Fails with `NotConnected` for a suspended session, and counts the packet
+    // if `drop` is set.
     fn downlink(&self, uplink_teid: u32, drop: bool) -> io::Result<Session> {
         if self.stopped.load(Ordering::Relaxed) {
             return Err(stopped());
@@ -407,14 +375,12 @@ impl Sessions {
         }
     }
 
-    /// Whether the tap has the G-PDUs of session `uplink_teid`.
     fn tapped(&self, uplink_teid: u32) -> bool {
         lock(&self.entries)
             .get(&uplink_teid)
             .is_some_and(|entry| entry.tapped.is_some())
     }
 
-    /// Count a G-PDU of session `uplink_teid` that found the tap full.
     fn tap_drop(&self, uplink_teid: u32) {
         if let Some(entry) = lock(&self.entries).get_mut(&uplink_teid)
             && let Some(drops) = &mut entry.tapped
@@ -423,8 +389,8 @@ impl Sessions {
         }
     }
 
-    /// The session that `packet`, which the socket discarded, names: that
-    /// of its TEID, or the one whose downlink end an Error Indication names.
+    // The session of a discarded message, by its TEID or by the peer that an
+    // Error Indication names.
     fn named(&self, packet: &Packet<'_>) -> Option<Session> {
         match packet.message_type {
             MessageType::G_PDU | MessageType::END_MARKER | MessageType::TUNNEL_STATUS => {
@@ -435,8 +401,8 @@ impl Sessions {
         }
     }
 
-    /// The session whose downlink end the Error Indication `packet` names:
-    /// the RAN node's TEID and address. A suspended session has none.
+    // By the TEID and the address of the gNB or eNB. A suspended session has
+    // none.
     fn indicated(&self, packet: &Packet<'_>) -> Option<Session> {
         let elements = packet.information_elements().ok()?;
         let teid = elements.iter().find_map(|element| match element {
@@ -459,7 +425,6 @@ impl Sessions {
             .min_by_key(|session| session.uplink_teid)
     }
 
-    /// The TUN of session `uplink_teid`, if it has one.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     fn tun(&self, uplink_teid: u32) -> Option<TunPort> {
         lock(&self.entries)
@@ -482,14 +447,17 @@ fn stopped() -> io::Error {
 }
 
 impl UpfSimulator {
-    /// Bind the N3 socket to `address`. The receiver observes the sessions'
-    /// uplink G-PDUs; it is best effort and never delays forwarding. While
-    /// a [`tap`](Self::tap) is open, it has those that the tap does not
-    /// have.
+    /// Opens the socket, and returns the test UPF and a receiver of uplink
+    /// G-PDUs.
     ///
-    /// The address must be specific, so replies leave from the address
-    /// the request reached (TS 29.281 §4.4.3). Wildcard addresses return
-    /// [`InvalidInput`](io::ErrorKind::InvalidInput).
+    /// If you do not need the G-PDUs, drop the receiver. When too many wait,
+    /// new ones do not reach the receiver, but the test UPF still answers them.
+    ///
+    /// # Errors
+    ///
+    /// - [`InvalidInput`](io::ErrorKind::InvalidInput): `address` is a wildcard
+    ///   address, such as `0.0.0.0`.
+    /// - The errors of binding a UDP socket.
     pub async fn bind(address: SocketAddr) -> io::Result<(Self, mpsc::Receiver<UplinkPacket>)> {
         let socket = Arc::new(DatagramSocket::bind(address).await?);
         let sessions = Arc::new(Sessions::default());
@@ -511,27 +479,26 @@ impl UpfSimulator {
         ))
     }
 
-    /// The socket's local address.
+    /// Returns the address of the socket.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.shared.socket.local_addr()
     }
 
-    /// Send the Error Indications and the Supported Extension Headers
-    /// Notifications to `port` of the peer that drew them. It is 2152 by
-    /// default, as TS 29.281 §4.4.2.4 and §4.4.2.5 have it; another port
-    /// departs from them, for RAN nodes that share an address. An Echo
-    /// Response goes to the port of its request in any case (§4.4.2.2).
+    /// Sets the port that Error Indications and Supported Extension Headers
+    /// Notifications go to.
+    ///
+    /// It is 2152 by default, as TS 29.281 requires. Use another port if
+    /// several gNBs share one address.
     pub fn set_indication_and_notification_port(&self, port: u16) {
         self.shared.socket.set_indication_port(port);
     }
 
-    /// Send `octets` from the test peer's socket as they are, whether or
-    /// not they are a message, without a session.
+    /// Sends octets as they are, for example an invalid message.
     ///
     /// # Errors
     ///
-    /// [`BrokenPipe`](io::ErrorKind::BrokenPipe) once the test peer is shut
-    /// down.
+    /// - [`BrokenPipe`](io::ErrorKind::BrokenPipe): the test UPF is shut down.
+    /// - The errors of sending the datagram.
     pub async fn send_octets(&self, octets: &[u8], to: SocketAddr) -> io::Result<()> {
         if !self.is_running() {
             return Err(stopped());
@@ -539,34 +506,34 @@ impl UpfSimulator {
         self.shared.socket.send_octets(octets, to).await
     }
 
-    /// Whether the receive task is running and shutdown has not been requested.
+    /// Returns `true` until the test UPF stops.
     pub fn is_running(&self) -> bool {
         !self.shared.sessions.stopped.load(Ordering::Relaxed) && !self.shared.worker.is_finished()
     }
 
-    /// A snapshot of receive and observer queue counters shared by all clones.
+    /// Returns the receive counters. Clones share them.
     pub fn stats(&self) -> ReceiveStats {
         self.shared.socket.stats()
     }
 
-    /// A receiver of the datagrams that the socket receives, as
-    /// [`Endpoint::tap`](crate::Endpoint::tap) has them, with the session
-    /// that each names as it was when the datagram came: a G-PDU, an End
-    /// Marker or a Tunnel Status by its uplink TEID, an Error Indication by
-    /// the session's downlink end, which a suspended session does not have.
-    /// The tap has the G-PDUs of the sessions that
-    /// [`tap_session`](Self::tap_session) asked for.
+    /// Opens a tap, which gets received datagrams instead of the receiver of
+    /// [`bind`](Self::bind).
+    ///
+    /// It works like [`Endpoint::tap`](crate::Endpoint::tap). Call
+    /// [`tap_session`](Self::tap_session) to add the G-PDUs of a session.
     pub fn tap(&self) -> mpsc::Receiver<TappedDatagram<Session>> {
         self.shared.tap.open()
     }
 
-    /// Whether the tap has the G-PDUs of session `uplink_teid`. The session
-    /// keeps it when [`set_session`](Self::set_session) gives its uplink
-    /// TEID a session again, and loses it when it is removed.
+    /// Adds the G-PDUs of a session to the tap, or removes them.
+    ///
+    /// The choice stays when [`set_session`](Self::set_session) replaces the
+    /// session, and ends when the session is removed.
     ///
     /// # Errors
     ///
-    /// [`NotFound`](io::ErrorKind::NotFound) for no such session.
+    /// Returns [`NotFound`](io::ErrorKind::NotFound) if there is no such
+    /// session.
     pub fn tap_session(&self, uplink_teid: u32, on: bool) -> io::Result<()> {
         let mut entries = lock(&self.shared.sessions.entries);
         let entry = entries
@@ -580,23 +547,24 @@ impl UpfSimulator {
         Ok(())
     }
 
-    /// The G-PDUs of session `uplink_teid` that found the tap full since
-    /// [`tap_session`](Self::tap_session) asked for them; `None` for a
-    /// session whose G-PDUs the tap does not have.
+    /// Returns the number of G-PDUs of a session that were dropped because the
+    /// tap was full.
+    ///
+    /// Returns `None` if the session is not tapped.
     pub fn tap_session_drops(&self, uplink_teid: u32) -> Option<u64> {
         lock(&self.shared.sessions.entries)
             .get(&uplink_teid)?
             .tapped
     }
 
-    /// The datagrams that the taps of the socket dropped, by class.
+    /// Returns the counters of datagrams that the tap dropped.
     pub fn tap_stats(&self) -> TapStats {
         self.shared.tap.stats()
     }
 
-    /// Stop the receive task for all clones, close the TUNs as best it can,
-    /// logging what it could not remove, and wait for the task. The UDP
-    /// socket stays bound until the last clone is dropped.
+    /// Stops the test UPF for all clones, and closes the TUNs.
+    ///
+    /// The UDP port stays in use until the last clone is dropped.
     pub async fn shutdown(&self) -> io::Result<()> {
         self.shared.sessions.stop();
         self.shared.worker.abort();
@@ -610,20 +578,21 @@ impl UpfSimulator {
         }
     }
 
-    /// Provision a session, replacing one with the same uplink TEID and
-    /// closing its TUN. Use [`switch_downlink`](Self::switch_downlink) for a
-    /// handover that keeps the session's TUN.
+    /// Adds a session, or replaces the one with the same uplink TEID.
+    ///
+    /// Replacing a session closes its TUN, and ends a suspension of its
+    /// downlink. For a handover, use [`switch_downlink`](Self::switch_downlink).
     ///
     /// # Errors
     ///
-    /// [`InvalidInput`](io::ErrorKind::InvalidInput) if `session.qfi` is
-    /// above 63, as [`Endpoint::install`](crate::Endpoint::install)
-    /// returns, if its IPv6 prefix is no /64 or it has a prefix without
-    /// IPv6, or if it has neither IPv4 nor IPv6 and is no Ethernet session,
-    /// or both and is one: the session that the uplink TEID had, if any,
-    /// then stays as it was. The error for the QFI holds the codec's
-    /// [`Error::OutOfRange`](crate::Error::OutOfRange), which is what
-    /// encoding a G-PDU with it returns.
+    /// Returns [`InvalidInput`](io::ErrorKind::InvalidInput) and changes
+    /// nothing in these cases:
+    ///
+    /// - The QFI is above 63.
+    /// - The last 64 bits of the IPv6 prefix are not 0, or there is a prefix
+    ///   without IPv6.
+    /// - The session carries neither IPv4, IPv6 nor Ethernet, or both IP and
+    ///   Ethernet.
     pub fn set_session(&self, session: Session) -> io::Result<()> {
         if let Some(qfi) = session.qfi {
             path::qfi(qfi)?;
@@ -657,23 +626,28 @@ impl UpfSimulator {
             #[cfg(all(target_os = "linux", feature = "tun"))]
             tun: None,
         };
-        // The TUN of the session it replaces closes once the lock is released.
+        // Dropped after the lock, because closing a TUN takes time.
         let _replaced = entries.insert(session.uplink_teid, entry);
         drop(entries);
         Ok(())
     }
 
-    /// The session of `uplink_teid`, with its current downlink path.
+    /// Returns the session with this uplink TEID, if there is one.
     pub fn session(&self, uplink_teid: u32) -> Option<Session> {
         self.shared.sessions.get(uplink_teid).ok()
     }
 
-    /// Move a session's downlink to `downlink_teid` at `gnb_address`, as
-    /// after a handover, and send an End Marker on the old path (TS 23.502
-    /// §4.9.1.2.2). The session is switched before the marker is sent, and
-    /// stays switched when the send fails, whose error is returned. Switching
-    /// to the path that the session has sends nothing, and so does giving a
-    /// suspended session a path again: it had no path in use.
+    /// Moves the downlink of a session to another gNB, as in a handover.
+    ///
+    /// It also sends an End Marker to the former gNB. It sends none if the gNB
+    /// and the TEID do not change, or if the session was suspended.
+    ///
+    /// # Errors
+    ///
+    /// - [`BrokenPipe`](io::ErrorKind::BrokenPipe): the test UPF is shut down.
+    /// - [`NotFound`](io::ErrorKind::NotFound): there is no such session.
+    /// - The errors of sending the End Marker. The downlink has moved in this
+    ///   case.
     pub async fn switch_downlink(
         &self,
         uplink_teid: u32,
@@ -704,38 +678,29 @@ impl UpfSimulator {
         self.shared.socket.send(&marker, old.gnb_address).await
     }
 
-    /// Whether the echo service answers the uplink T-PDUs of the sessions
-    /// that have no TUN: it does unless
-    /// [`set_echo_service`](Self::set_echo_service) turned it off.
+    /// Returns whether the test UPF answers pings and UDP.
     pub fn echo_service(&self) -> bool {
         !self.shared.sessions.no_echo.load(Ordering::Relaxed)
     }
 
-    /// Turn the echo service on or off. A program that answers the UE
-    /// itself, with [`send_downlink`](Self::send_downlink) after reading
-    /// the receiver of [`bind`](Self::bind), turns it off: otherwise the UE
-    /// gets the echo of its packet too. The receiver still gets every
-    /// uplink G-PDU.
+    /// Turns the answers to pings and UDP on or off. They are on by default.
+    ///
+    /// Turn them off if your program answers the UE itself with
+    /// [`send_downlink`](Self::send_downlink).
     pub fn set_echo_service(&self, on: bool) {
         self.shared.sessions.no_echo.store(!on, Ordering::Relaxed);
     }
 
-    /// Suspend the downlink of a session, as a UPF does when the access
-    /// resources of a PDU session are released (TS 23.502 §4.2.6): the
-    /// session keeps its uplink TEID and its TUN, and its uplink G-PDUs are
-    /// taken as before. The test peer has no buffer: the replies of the
-    /// echo service and what Linux routes to its TUN are dropped, and
-    /// counted in
-    /// [`suspended_downlink_drops`](Self::suspended_downlink_drops), and
-    /// [`send_downlink`](Self::send_downlink) returns
-    /// [`NotConnected`](io::ErrorKind::NotConnected).
-    /// [`switch_downlink`](Self::switch_downlink) gives the session a path
-    /// again; so does [`set_session`](Self::set_session), which closes its
-    /// TUN. A session that is suspended already stays so.
+    /// Suspends the downlink of a session, as when the UE becomes idle.
+    ///
+    /// The uplink still works. Downlink packets are dropped, and
+    /// [`suspended_downlink_drops`](Self::suspended_downlink_drops) counts
+    /// them. [`switch_downlink`](Self::switch_downlink) resumes the downlink.
     ///
     /// # Errors
     ///
-    /// [`NotFound`](io::ErrorKind::NotFound) for no such session.
+    /// Returns [`NotFound`](io::ErrorKind::NotFound) if there is no such
+    /// session.
     pub fn suspend_downlink(&self, uplink_teid: u32) -> io::Result<()> {
         let mut entries = lock(&self.shared.sessions.entries);
         let entry = entries
@@ -745,34 +710,44 @@ impl UpfSimulator {
         Ok(())
     }
 
-    /// The downlink packets of a suspended session that were dropped since
-    /// it was suspended; `None` for a session that is not suspended.
+    /// Returns the number of downlink packets dropped since the session was
+    /// suspended.
+    ///
+    /// Returns `None` if the session is not suspended.
     pub fn suspended_downlink_drops(&self, uplink_teid: u32) -> Option<u64> {
         lock(&self.shared.sessions.entries)
             .get(&uplink_teid)?
             .suspended
     }
 
-    /// Remove a session and close its TUN.
+    /// Removes a session, and closes its TUN.
     pub fn remove_session(&self, uplink_teid: u32) {
         // As in `set_session`, the TUN closes once the lock is released.
         let _removed = lock(&self.shared.sessions.entries).remove(&uplink_teid);
     }
 
-    /// Give a session a Linux TUN as N6: its uplink T-PDUs go to Linux, and
-    /// what Linux routes to the TUN comes back as downlink G-PDUs.
+    /// Connects a session to a new TUN.
+    ///
+    /// The uplink packets of the session go to Linux, and the packets that
+    /// Linux routes to the TUN go to the UE. Use
+    /// [`Routing::Upf`](crate::tun::Routing::Upf), which adds a route to the
+    /// UE's IPv4 address.
     ///
     /// # Errors
     ///
-    /// [`NotFound`](io::ErrorKind::NotFound) for a session that does not
-    /// exist, [`AlreadyExists`](io::ErrorKind::AlreadyExists) for one that
-    /// has a TUN, [`BrokenPipe`](io::ErrorKind::BrokenPipe) once the test peer
-    /// is shut down, and the errors of [`TunPort::create`]. On an error nothing
-    /// of the TUN is left.
+    /// Nothing of the TUN stays after an error.
+    ///
+    /// - [`NotFound`](io::ErrorKind::NotFound): there is no such session.
+    /// - [`AlreadyExists`](io::ErrorKind::AlreadyExists): the session has a
+    ///   TUN.
+    /// - [`Unsupported`](io::ErrorKind::Unsupported): this is an Ethernet
+    ///   session.
+    /// - [`BrokenPipe`](io::ErrorKind::BrokenPipe): the test UPF is shut down.
+    /// - The errors of [`TunPort::create`].
     ///
     /// # Panics
     ///
-    /// Outside a Tokio runtime.
+    /// Panics outside a Tokio runtime.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     pub fn attach_tun(&self, uplink_teid: u32, config: TunConfig) -> io::Result<()> {
         if !self.is_running() {
@@ -788,8 +763,8 @@ impl UpfSimulator {
             uplink_teid,
         ));
         let attachment = TunAttachment { port, task };
-        // Unless the UPF stopped, or the session went away or got a TUN
-        // meanwhile: the attachment then closes once the lock is released.
+        // Checks again: the test UPF or the session can be gone by now. The
+        // attachment closes after the lock.
         let mut entries = lock(&sessions.entries);
         if sessions.stopped.load(Ordering::Relaxed) {
             return Err(stopped());
@@ -798,13 +773,15 @@ impl UpfSimulator {
         Ok(())
     }
 
-    /// Send an owned or borrowed IP packet to a session's UE as a downlink G-PDU.
+    /// Sends a packet to the UE of a session.
     ///
     /// # Errors
     ///
-    /// [`NotFound`](io::ErrorKind::NotFound) for no such session, and
-    /// [`NotConnected`](io::ErrorKind::NotConnected) for a suspended one
-    /// ([`suspend_downlink`](Self::suspend_downlink)).
+    /// - [`BrokenPipe`](io::ErrorKind::BrokenPipe): the test UPF is shut down.
+    /// - [`NotFound`](io::ErrorKind::NotFound): there is no such session.
+    /// - [`NotConnected`](io::ErrorKind::NotConnected): the session is
+    ///   suspended.
+    /// - The errors of sending the datagram.
     pub async fn send_downlink<P: AsRef<[u8]>>(
         &self,
         uplink_teid: u32,
@@ -815,7 +792,7 @@ impl UpfSimulator {
     }
 }
 
-/// The TUN of session `uplink_teid`, which has none.
+// Fails if the session already has a TUN.
 #[cfg(all(target_os = "linux", feature = "tun"))]
 fn tun_slot(
     entries: &mut HashMap<u32, Entry>,
@@ -848,8 +825,7 @@ impl fmt::Debug for UpfSimulator {
     }
 }
 
-/// Send `packet` on the downlink of `session`: the G-PDU of a frame is
-/// Not-ECT.
+// A frame has no ECN field.
 async fn send_downlink(socket: &DatagramSocket, session: Session, packet: &[u8]) -> io::Result<()> {
     let downlink = match session.qfi {
         Some(qfi) => Packet::downlink(session.downlink_teid, qfi, packet),
@@ -858,7 +834,6 @@ async fn send_downlink(socket: &DatagramSocket, session: Session, packet: &[u8])
     (socket.send_in_tunnel(&downlink, session.gnb_address, !session.ethernet)).await
 }
 
-/// The echo service's reply to an uplink T-PDU, if it answers it.
 fn echo_service(packet: &[u8]) -> Option<Vec<u8>> {
     if let Ok((source, destination, payload)) = ip::parse_udp(packet) {
         return ip::udp(destination, source, payload).ok();
@@ -990,7 +965,7 @@ async fn receive(
             continue;
         }
         let gateway = match &*packet.payload {
-            // A G-PDU without a T-PDU has only its extension headers to give.
+            // Such a G-PDU only carries extension headers.
             [] => None,
             payload if !session.carries(payload) => {
                 counters.other_family_drops.fetch_add(1, Ordering::Relaxed);
@@ -1049,16 +1024,11 @@ async fn receive(
     }
 }
 
-/// What the gateway of an IPv6 session does with an uplink T-PDU of
-/// Neighbor Discovery, which goes to no N6: `None` for another packet, and
-/// else its answer, if it has one. A Router Solicitation has the Router
-/// Advertisement of the session's prefix, as TS 29.061 §11.2.1.3.2 has a
-/// gateway write it: M and O clear, one prefix, A set and L clear, of
-/// infinite lifetimes. A Neighbor Solicitation of [`ROUTER_ADDRESS`] has
-/// its Neighbor Advertisement (TS 23.501 §5.8.2.2.3, TS 23.401 §5.3.1.2.2,
-/// RFC 4861 §7.2.4). A message that RFC 4861 §6.1 and §7.1 have a router
-/// discard has none, and so has a solicitation of another address: the
-/// gateway has no other address on the link.
+// The router of an IPv6 session. `None` for a packet that is not Neighbor
+// Discovery, and `Some(None)` for a message without an answer. The
+// advertisement follows TS 29.061 §11.2.1.3.2: M, O and L clear, A set,
+// infinite lifetimes. Invalid messages (RFC 4861 §6.1, §7.1) and other
+// addresses get no answer.
 fn neighbor_discovery(packet: &[u8], prefix: Ipv6Addr) -> Option<Option<Vec<u8>>> {
     let request = Icmpv6::decode(packet).ok()?;
     if !request.message.is_neighbor_discovery() {
@@ -1100,16 +1070,10 @@ fn neighbor_discovery(packet: &[u8], prefix: Ipv6Addr) -> Option<Option<Vec<u8>>
     Some(answer.encode().ok())
 }
 
-/// What the test peer does with an uplink frame of an Ethernet session
-/// that asks for the MAC address of an IP address, which goes to no N6:
-/// `None` for another frame, and else its answer, if it has one. An ARP
-/// request of IPv4 over Ethernet (RFC 826) has its reply, and a Neighbor
-/// Solicitation its Neighbor Advertisement (RFC 4861 §7.2.4), of
-/// [`ETHERNET_ADDRESS`] for any address. A probe or an announcement of the
-/// UE's own address (RFC 5227 §2.1, §2.3) and a solicitation of duplicate
-/// address detection (RFC 4862 §5.4) have none, so that the UE never finds
-/// its address in use, and nor has a message that RFC 4861 §7.1 has a node
-/// discard, or one from a multicast address (RFC 4291 §2.7).
+// Answers ARP and Neighbor Solicitations in an Ethernet session, for any
+// address. `None` for another frame, and `Some(None)` for a message without an
+// answer. Probes of the UE's own address (RFC 5227, RFC 4862 §5.4) get none, so
+// that the UE does not see its address in use.
 pub(crate) fn neighbors(frame: &[u8]) -> Option<Option<Vec<u8>>> {
     let frame = Frame::parse(frame)?;
     match frame.ethertype? {
@@ -1161,9 +1125,8 @@ pub(crate) fn neighbors(frame: &[u8]) -> Option<Option<Vec<u8>>> {
     }
 }
 
-/// The echo service's reply to an uplink frame of an Ethernet session, in
-/// a frame back to its source, from its destination, or from
-/// [`ETHERNET_ADDRESS`] where that is a group address, with its tags.
+// Swaps the MAC addresses and keeps the VLAN tags. The source is
+// `ETHERNET_ADDRESS` if the frame was sent to a group address.
 pub(crate) fn echo_frame(frame: &[u8]) -> Option<Vec<u8>> {
     let frame = Frame::parse(frame)?;
     let ethertype = frame.ethertype?;
@@ -1178,8 +1141,7 @@ pub(crate) fn echo_frame(frame: &[u8]) -> Option<Vec<u8>> {
     Some(frame.answer(frame.source, from, ethertype, &reply))
 }
 
-/// Write an uplink T-PDU to its session's TUN: `None` if it has none, else
-/// the result of the write.
+// `None` if the session has no TUN.
 #[cfg_attr(
     not(all(target_os = "linux", feature = "tun")),
     allow(unused_variables)
@@ -1204,7 +1166,6 @@ async fn write_to_tun(
     None
 }
 
-/// Send what Linux routes to a session's TUN as downlink G-PDUs.
 #[cfg(all(target_os = "linux", feature = "tun"))]
 async fn forward_tun_downlink(
     port: TunPort,
@@ -1242,7 +1203,6 @@ async fn forward_tun_downlink(
 mod tests {
     use super::*;
 
-    /// An uplink packet prints its TEID in hexadecimal, where it came from and the packet.
     #[test]
     fn an_uplink_packet_prints_its_teid_its_sender_and_its_packet() {
         let packet = Packet::g_pdu(0x1234, b"ip".to_vec());
@@ -1259,7 +1219,6 @@ mod tests {
         );
     }
 
-    /// A UPF whose sessions stopped is not running, before its task ends too.
     #[tokio::test]
     async fn a_stopped_upf_is_not_running_before_its_task_ends() {
         let (upf, _) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap())

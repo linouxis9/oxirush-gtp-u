@@ -1,5 +1,3 @@
-//! The N3 endpoint of a gNB, or the S1-U endpoint of an eNB.
-
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
@@ -55,20 +53,19 @@ const LEFT: usize = 4096;
 #[cfg(all(target_os = "linux", feature = "tun"))]
 pub(crate) type Left = (Vec<u8>, SocketAddr, u8);
 
-/// The far end of a tunnel: the peer's GTP-U address and the TEID it
-/// assigned (an F-TEID). `Debug` prints the TEID in hexadecimal.
+/// The peer's end of a tunnel: its address and TEID (an F-TEID).
+///
+/// # Examples
 ///
 /// ```
 /// # #[tokio::main(flavor = "current_thread")]
 /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// use oxirush_gtp_u::{Endpoint, Payload, RemoteTunnel};
 ///
-/// // The UPF's end of PDU session 5 of RAN UE 1: the address and the TEID of
-/// // the UL NG-U UP TNL Information that NGAP carries
+/// // The address and the TEID come from the core network, for example in NGAP
 /// let upf = RemoteTunnel::new("192.0.2.8:2152".parse()?, 0x1001);
 ///
-/// // The gNB sends the session's uplink there, and receives its downlink on
-/// // the TEID that it assigns
+/// // The gNB sends the uplink there, and gets the downlink on its own TEID
 /// let (gnb, _received) = Endpoint::bind("127.0.0.1:0".parse()?).await?;
 /// let teid = gnb.install(1, 5, upf, Some(9), Payload::Ip)?;
 /// assert_eq!(gnb.local_teid(1, 5), Some(teid));
@@ -77,19 +74,21 @@ pub(crate) type Left = (Vec<u8>, SocketAddr, u8);
 /// ```
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub struct RemoteTunnel {
-    /// The peer's address, normally on port [`PORT`](crate::PORT).
+    /// The GTP-U address of the peer, usually with port 2152.
     pub address: SocketAddr,
-    /// The TEID the peer receives the tunnel's packets on.
+    /// The TEID that the peer assigned.
     pub teid: u32,
 }
 
 impl RemoteTunnel {
-    /// The tunnel that the peer at `address` receives on `teid`.
+    /// Creates the peer's end of a tunnel.
+    ///
+    /// # Examples
     ///
     /// ```
     /// use oxirush_gtp_u::RemoteTunnel;
     ///
-    /// // The UPF's end of a PDU session, as NGAP gives it to the gNB
+    /// // The UPF's end, as the core network names it in NGAP
     /// let upf = RemoteTunnel::new("192.0.2.8:2152".parse().unwrap(), 0x1001);
     /// assert_eq!(format!("{upf:?}"), "RemoteTunnel { address: 192.0.2.8:2152, teid: 0x00001001 }");
     /// ```
@@ -107,17 +106,15 @@ impl fmt::Debug for RemoteTunnel {
     }
 }
 
-/// The endpoint's own end of a tunnel: the RAN UE and the session that it
-/// is installed for, and the TEID that the endpoint receives it on. `Debug`
-/// prints the TEID in hexadecimal.
+/// The endpoint's own end of a tunnel.
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub struct LocalTunnel {
-    /// The RAN UE of the tunnel.
+    /// The number of the UE.
     pub ran_id: u32,
-    /// Its PDU session, or E-RAB.
+    /// The number of the PDU session or bearer.
     pub session_id: u8,
-    /// The TEID that the endpoint receives the tunnel's packets on.
+    /// The TEID that the endpoint receives on.
     pub teid: u32,
 }
 
@@ -131,12 +128,11 @@ impl fmt::Debug for LocalTunnel {
     }
 }
 
-/// What the G-PDUs of a tunnel carry, by the type of its PDU session or
-/// PDN connection (TS 24.501 §9.11.4.11, TS 24.301 §9.9.4.10): IP packets,
-/// Ethernet frames, or the octets of an unstructured session or a non-IP
-/// PDN connection. Only an IP packet has an ECN field, which a tunnel
-/// carries (RFC 6040): the G-PDUs of the others are Not-ECT, and Congestion
-/// Experienced on one of them leaves its payload as it is.
+/// What the G-PDUs of a tunnel carry.
+///
+/// It depends on the type of the PDU session or PDN connection.
+///
+/// # Examples
 ///
 /// ```
 /// # #[tokio::main(flavor = "current_thread")]
@@ -146,7 +142,7 @@ impl fmt::Debug for LocalTunnel {
 /// let (gnb, _received) = Endpoint::bind("127.0.0.1:0".parse().unwrap()).await?;
 /// let upf = "127.0.0.1:2152".parse().unwrap();
 ///
-/// // PDU session 5 of IPv4, IPv6 or both, and PDU session 6 of Ethernet
+/// // Session 5 carries IP packets, and session 6 carries Ethernet frames
 /// gnb.install(1, 5, RemoteTunnel::new(upf, 0x1001), Some(9), Payload::Ip)?;
 /// gnb.install(1, 6, RemoteTunnel::new(upf, 0x1002), Some(9), Payload::Ethernet)?;
 /// # Ok(())
@@ -154,18 +150,17 @@ impl fmt::Debug for LocalTunnel {
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Payload {
-    /// IPv4 or IPv6 packets, or both, which a TUN carries
-    /// ([`Endpoint::attach_tun`]).
+    /// IPv4 and IPv6 packets. A TUN can carry them.
     Ip,
-    /// Ethernet frames, which a TAP carries.
+    /// Ethernet frames. A TAP can carry them.
     Ethernet,
-    /// Octets that the endpoint does not read, which no device carries.
+    /// Any other octets, for an unstructured or non-IP session. No device can
+    /// carry them.
     Unstructured,
 }
 
 #[cfg(all(target_os = "linux", feature = "tun"))]
 impl Payload {
-    /// What the payload is, in an error.
     pub(crate) fn describe(self) -> &'static str {
         match self {
             Self::Ip => "IP packets",
@@ -175,12 +170,9 @@ impl Payload {
     }
 }
 
-/// A message for one of the endpoint's tunnels.
+/// A message that arrived on a tunnel, from the receiver of [`Endpoint::bind`].
 ///
-/// The endpoint copies it out of its receive buffer, as it copies a
-/// [`PathEvent`], so that the program holds it for as long as it likes. A
-/// G-PDU of a tunnel with a TUN, and a message that the endpoint answers
-/// itself, is not copied.
+/// # Examples
 ///
 /// ```
 /// # #[tokio::main(flavor = "current_thread")]
@@ -194,7 +186,7 @@ impl Payload {
 /// let peer_teid = peer.install(1, 5, gnb_end, Some(9), Payload::Ip)?;
 /// gnb.install(1, 5, RemoteTunnel::new(peer.local_addr()?, peer_teid), Some(9), Payload::Ip)?;
 ///
-/// // A G-PDU comes with the tunnel that it was sent on
+/// // The message says which tunnel it arrived on
 /// gnb.send(1, 5, b"an IP packet".as_slice()).await?;
 /// let message = received.recv().await.expect("the endpoint is running");
 /// assert_eq!((message.ran_id, message.session_id), (1, 5));
@@ -207,26 +199,34 @@ impl Payload {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ReceivedPacket {
-    /// The tunnel's RAN UE identifier.
+    /// The number of the UE.
     pub ran_id: u32,
-    /// The tunnel's PDU session ID.
+    /// The number of the PDU session or bearer.
     pub session_id: u8,
-    /// A G-PDU, an End Marker or a Tunnel Status on the tunnel's local
-    /// TEID, or an Error Indication by which the peer reports that it no
-    /// longer knows the tunnel's remote TEID.
+    /// The message: a G-PDU, an End Marker, a Tunnel Status or an Error
+    /// Indication.
+    ///
+    /// An Error Indication says that the peer no longer has the tunnel.
     pub packet: OwnedPacket,
-    /// The address it came from, IPv4 rather than IPv4-mapped. It need not
-    /// be the tunnel's remote address: the TEID, or for an Error
-    /// Indication its information elements, identify the tunnel.
+    /// The address of the sender.
+    ///
+    /// It can differ from the address of the peer, because only the TEID
+    /// identifies a tunnel.
     pub from: SocketAddr,
 }
 
-/// One UDP socket carrying a gNB's N3 tunnels, each identified by a RAN UE
-/// identifier (such as the RAN UE NGAP ID) and a PDU session ID, or an
-/// eNB's S1-U tunnels, identified by the eNB UE S1AP ID and E-RAB ID. Clones
-/// share the socket and tunnels; its task stops when the last clone is
-/// dropped, or at [`shutdown`](Self::shutdown). Must be used within a Tokio
-/// runtime.
+/// A GTP-U socket and its tunnels, for a gNB, an eNB or any other node.
+///
+/// You name a tunnel by two numbers that you choose: a UE and a PDU session
+/// (5G) or bearer (4G). [`install`](Self::install) creates a tunnel,
+/// [`send`](Self::send) sends a packet, and the receiver of
+/// [`bind`](Self::bind) gets the messages that arrive.
+///
+/// Clones share the socket and the tunnels. The endpoint stops when the last
+/// clone is dropped, or at [`shutdown`](Self::shutdown). It must be used within
+/// a Tokio runtime.
+///
+/// # Examples
 ///
 /// ```
 /// use oxirush_gtp_u::{Endpoint, Payload, RemoteTunnel};
@@ -235,7 +235,7 @@ pub struct ReceivedPacket {
 /// # async fn main() -> std::io::Result<()> {
 /// let (gnb, _) = Endpoint::bind("127.0.0.1:0".parse().unwrap()).await?;
 /// let (peer, mut received) = Endpoint::bind("127.0.0.1:0".parse().unwrap()).await?;
-/// // Each side assigns the TEID it receives on; the other sends to it.
+/// // Each side sends to the TEID that the other side assigned
 /// let gnb_end = RemoteTunnel::new(gnb.local_addr()?, 0);
 /// let peer_teid = peer.install(1, 5, gnb_end, Some(9), Payload::Ip)?;
 /// let peer_end = RemoteTunnel::new(peer.local_addr()?, peer_teid);
@@ -250,40 +250,31 @@ pub struct ReceivedPacket {
 /// # }
 /// ```
 ///
-/// - [`install`](Self::install) and [`install_with_teid`](Self::install_with_teid)
-///   set up a tunnel, [`remove`](Self::remove) and
-///   [`remove_ran`](Self::remove_ran) remove tunnels.
-/// - [`send`](Self::send) sends an IP packet in a tunnel, and
-///   [`send_to`](Self::send_to) any message; the receiver of
-///   [`bind`](Self::bind) gets the tunnels' messages.
-/// - `attach_tun` gives a tunnel a TUN, on Linux with the `tun` feature.
-/// - [`echo`](Self::echo), [`supervise`](Self::supervise) and
-///   [`path_events`](Self::path_events) follow the paths to the peers
-///   (TS 29.281 §7.2, §11, TS 23.007 §20.3.1).
+/// # Automatic replies
 ///
-/// The task sends by itself the replies that TS 29.281 §7 asks of every
-/// GTP-U node: it answers Echo Requests, sends an Error Indication for a
-/// G-PDU on an unknown TEID, and a Supported Extension Headers Notification
-/// for an extension header that it must understand and does not, the last
-/// two to port 2152. A slow receiver never delays them. As in TS 29.281, the
-/// TEID alone identifies a tunnel, and GTP-U has no authentication: whoever
-/// reaches the socket can send on a tunnel, or cause these replies from any
-/// address. The socket sends 1,000 of them a second at most, after a burst
-/// of 1,000; past that a reply is not sent and is counted in
-/// [`suppressed_replies`](ReceiveStats::suppressed_replies), and one flooding
-/// peer can use up the replies owed to the others. What a peer causes is
-/// logged at the `debug` level.
+/// The endpoint sends these replies itself, even if nobody reads the receiver:
 ///
-/// The tunnels of [`Payload::Ip`] carry the ECN field of their packets as
-/// RFC 6040 has a tunnel endpoint carry it, on Linux: a G-PDU that the
-/// endpoint sends has its packet's ECN field (§4.1); the Congestion
-/// Experienced mark of a G-PDU that it receives goes down to an
-/// ECN-capable packet, and ECT(1) to an ECT(0) packet (§4.2). A marked
-/// G-PDU around an IP packet that is not ECN-capable is dropped, counted
-/// in [`ce_on_not_ect`](ReceiveStats::ce_on_not_ect), and logged as a
-/// warning once for its tunnel. The G-PDUs of the other tunnels are
-/// Not-ECT, and the ECN field of one that comes leaves its payload as it
-/// is.
+/// | Received | Reply |
+/// |----------|-------|
+/// | Echo Request | Echo Response |
+/// | G-PDU of an unknown tunnel | Error Indication, to port 2152 |
+/// | Unknown extension header that the receiver must understand | Supported Extension Headers Notification, to port 2152 |
+///
+/// It sends at most 1,000 replies per second, after a burst of 1,000.
+/// [`suppressed_replies`](ReceiveStats::suppressed_replies) counts the replies
+/// that it did not send.
+///
+/// # Security
+///
+/// GTP-U has no authentication. Anyone who can reach the socket can send
+/// packets into a tunnel, and can use up the limit of replies.
+///
+/// # Congestion marks
+///
+/// On Linux, a tunnel of [`Payload::Ip`] copies the ECN field between a packet
+/// and its G-PDU (RFC 6040). If the network marks a G-PDU but its packet does
+/// not support ECN, the endpoint drops the packet and counts it in
+/// [`ce_on_not_ect`](ReceiveStats::ce_on_not_ect).
 #[derive(Clone)]
 pub struct Endpoint {
     shared: Arc<Shared>,
@@ -430,29 +421,33 @@ fn say_congested_not_ect(routes: &RouteTable, key: SessionKey, from: SocketAddr)
 }
 
 impl Endpoint {
-    /// Bind the N3 socket to `address`. The receiver gets the tunnels'
-    /// messages; when it lags more than 256 messages behind, newer ones are
-    /// dropped, as a full socket buffer would, so that Echo Requests are
-    /// still answered. The endpoint keeps working if the receiver is
-    /// dropped. While a [`tap`](Self::tap) is open, the receiver has the
-    /// G-PDUs of the tunnels that the tap does not have, and nothing else.
+    /// Opens the socket, and returns the endpoint and a receiver of messages.
     ///
-    /// Bind port 2152 ([`PORT`](crate::PORT)) to receive the peer's Error
-    /// Indications: TS 29.281 §4.4.2.4 sends them there, whatever port the
-    /// G-PDUs came from. Several endpoints thus need an address each, or a
-    /// peer that sends them elsewhere, as the test peer does after
-    /// [`set_indication_and_notification_port`](crate::upf_sim::UpfSimulator::set_indication_and_notification_port).
+    /// The receiver gets the messages of all tunnels: G-PDUs, End Markers,
+    /// Tunnel Status messages and Error Indications. The G-PDUs of a tunnel with
+    /// a TUN go to the TUN instead.
     ///
-    /// The address must be specific, so replies leave from the address
-    /// the request reached (TS 29.281 §4.4.3). Wildcard addresses return
-    /// [`InvalidInput`](io::ErrorKind::InvalidInput).
+    /// If you do not need the messages, drop the receiver. When 256 messages
+    /// wait, new ones are dropped.
+    ///
+    /// Use port 2152 ([`PORT`](crate::PORT)): peers send their Error
+    /// Indications to it. So each endpoint needs its own address. For a test,
+    /// [`set_indication_and_notification_port`](crate::upf_sim::UpfSimulator::set_indication_and_notification_port)
+    /// makes the test UPF use another port.
+    ///
+    /// # Errors
+    ///
+    /// - [`InvalidInput`](io::ErrorKind::InvalidInput): `address` is a wildcard
+    ///   address, such as `0.0.0.0`.
+    /// - The errors of binding a UDP socket.
+    ///
+    /// # Examples
     ///
     /// ```
     /// # #[tokio::main(flavor = "current_thread")]
     /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// use oxirush_gtp_u::Endpoint;
     ///
-    /// // A specific address: a gNB binds port 2152 of its N3 address
     /// let (gnb, _received) = Endpoint::bind("127.0.0.1:0".parse()?).await?;
     /// assert!(gnb.is_running());
     ///
@@ -509,7 +504,7 @@ impl Endpoint {
         ))
     }
 
-    /// The socket's local address.
+    /// Returns the address of the socket.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.shared.socket.local_addr()
     }
@@ -599,18 +594,23 @@ impl Endpoint {
     }
 
     /// Receive counters, including overload drops. Clones share the counters.
+    /// Returns the receive counters. Clones share them.
     pub fn stats(&self) -> ReceiveStats {
         self.shared.socket.stats()
     }
 
-    /// A receiver of the datagrams that the socket receives, as it received
-    /// them, with the tunnel that each names, what the socket did with it
-    /// and the reply that it drew (the [`tap`](crate::tap) module). It has
-    /// every datagram that is no G-PDU, the G-PDUs of the tunnels that
-    /// [`tap_tunnel`](Self::tap_tunnel) asked for, and the G-PDUs that the
-    /// socket delivered to no tunnel and answered. The receiver of
-    /// [`bind`](Self::bind) then has none of them.
+    /// Opens a tap, which gets received datagrams instead of the receiver of
+    /// [`bind`](Self::bind).
     ///
+    /// The [`tap`](crate::tap) module lists the datagrams that it gets. Call
+    /// [`tap_tunnel`](Self::tap_tunnel) to add the G-PDUs of a tunnel.
+    ///
+    /// The endpoint works as usual: it still replies, and still writes packets
+    /// to a TUN. A tap never gets G-PDUs that a fast path or a data path
+    /// carries.
+    ///
+    /// A second call closes the first tap. Dropping the receiver closes the
+    /// tap.
     /// The tap holds 1,024 datagrams, of which a G-PDU leaves the last 256
     /// to the others: what finds no place is dropped and counted in
     /// [`tap_stats`](Self::tap_stats). The socket does its part before:
@@ -623,39 +623,42 @@ impl Endpoint {
         self.shared.tap.open()
     }
 
-    /// Whether the tap has the G-PDUs of the tunnel of RAN UE `ran_id`,
-    /// session `session_id`. The tunnel keeps it when it is installed
-    /// again, and loses it when it is removed.
+    /// Adds the G-PDUs of a tunnel to the tap, or removes them.
+    ///
+    /// The choice stays when the tunnel is installed again, and ends when the
+    /// tunnel is removed.
     ///
     /// # Errors
     ///
-    /// [`NotFound`](io::ErrorKind::NotFound) for no such tunnel.
+    /// Returns [`NotFound`](io::ErrorKind::NotFound) if there is no such
+    /// tunnel.
     pub fn tap_tunnel(&self, ran_id: u32, session_id: u8, on: bool) -> io::Result<()> {
         self.shared.routes.tap_tunnel((ran_id, session_id), on)
     }
 
-    /// The G-PDUs of the tunnel of RAN UE `ran_id`, session `session_id`,
-    /// that found the tap full since [`tap_tunnel`](Self::tap_tunnel) asked
-    /// for them; `None` for a tunnel whose G-PDUs the tap does not have.
+    /// Returns the number of G-PDUs of a tunnel that were dropped because the
+    /// tap was full.
+    ///
+    /// Returns `None` if the tunnel is not tapped.
     pub fn tap_tunnel_drops(&self, ran_id: u32, session_id: u8) -> Option<u64> {
         self.shared.routes.tap_tunnel_drops((ran_id, session_id))
     }
 
-    /// The datagrams that the taps of the socket dropped, by class.
+    /// Returns the counters of datagrams that the tap dropped.
     pub fn tap_stats(&self) -> TapStats {
         self.shared.tap.stats()
     }
 
-    /// Whether the background receiver is still running and has not been shut down.
+    /// Returns `true` until the endpoint stops.
     pub fn is_running(&self) -> bool {
         !self.shared.stopped.load(Ordering::Relaxed) && !self.shared.worker.is_finished()
     }
 
-    /// Stop automatic replies and delivery for all clones and await the receiver.
-    /// Repeated calls are safe; cancelling this future retains its completion handle.
-    /// The UDP port remains bound until the final clone is dropped. Provisioning
-    /// methods may still update the registry, but sending then returns `BrokenPipe`.
-    /// The tunnels' TUNs close.
+    /// Stops the endpoint for all clones, and closes the TUNs.
+    ///
+    /// After that, sending returns [`BrokenPipe`](io::ErrorKind::BrokenPipe).
+    /// The UDP port stays in use until the last clone is dropped. Calling this
+    /// again is safe.
     pub async fn shutdown(&self) -> io::Result<()> {
         self.shared.stopped.store(true, Ordering::Relaxed);
         self.shared.worker.abort();
@@ -683,17 +686,17 @@ impl Endpoint {
         result
     }
 
-    /// Send any message from this endpoint's socket, with its sequence number
-    /// and extension headers, without a tunnel. The response to an Echo
-    /// Request that it sends is not awaited: [`echo`](Self::echo) sends one
-    /// and waits for its response. A G-PDU to the far end of a tunnel whose
-    /// [`Payload`] is not IP is Not-ECT; any other has the ECN field of its
-    /// payload, read as an IP packet.
+    /// Sends any message to any address.
+    ///
+    /// To send an Echo Request and wait for the response, use
+    /// [`echo`](Self::echo).
     ///
     /// # Errors
     ///
-    /// [`BrokenPipe`](io::ErrorKind::BrokenPipe) once the endpoint is shut
-    /// down.
+    /// - [`BrokenPipe`](io::ErrorKind::BrokenPipe): the endpoint is shut down.
+    /// - [`InvalidInput`](io::ErrorKind::InvalidInput): the message cannot be
+    ///   encoded.
+    /// - The errors of sending the datagram.
     pub async fn send_to(&self, packet: &Packet<'_>, to: SocketAddr) -> io::Result<()> {
         if !self.is_running() {
             return Err(io::ErrorKind::BrokenPipe.into());
@@ -704,13 +707,12 @@ impl Endpoint {
         self.shared.socket.send_in_tunnel(packet, to, ip).await
     }
 
-    /// Send `octets` from this endpoint's socket as they are, whether or not
-    /// they are a message, as [`send_to`](Self::send_to) sends a message.
+    /// Sends octets as they are, for example an invalid message.
     ///
     /// # Errors
     ///
-    /// [`BrokenPipe`](io::ErrorKind::BrokenPipe) once the endpoint is shut
-    /// down.
+    /// - [`BrokenPipe`](io::ErrorKind::BrokenPipe): the endpoint is shut down.
+    /// - The errors of sending the datagram.
     pub async fn send_octets(&self, octets: &[u8], to: SocketAddr) -> io::Result<()> {
         if !self.is_running() {
             return Err(io::ErrorKind::BrokenPipe.into());
@@ -718,11 +720,20 @@ impl Endpoint {
         self.shared.socket.send_octets(octets, to).await
     }
 
-    /// Send an Echo Request to `peer`, and again each T3-RESPONSE with the
-    /// same sequence number until its Echo Response comes, N3-REQUESTS times
-    /// at most ([`path_timers`](Self::path_timers), TS 29.281 §11): the
-    /// round trip from the last time that it was sent. The response also
-    /// comes on [`path_events`](Self::path_events).
+    /// Sends an Echo Request, waits for the response, and returns the
+    /// round-trip time.
+    ///
+    /// It sends the request again until a response arrives.
+    /// [`path_timers`](Self::path_timers) sets how often: by default 5 times,
+    /// every 3 seconds.
+    ///
+    /// # Errors
+    ///
+    /// - [`TimedOut`](io::ErrorKind::TimedOut): no response arrived.
+    /// - [`BrokenPipe`](io::ErrorKind::BrokenPipe): the endpoint is shut down.
+    /// - The errors of sending the request.
+    ///
+    /// # Examples
     ///
     /// ```
     /// # #[tokio::main(flavor = "current_thread")]
@@ -733,7 +744,7 @@ impl Endpoint {
     /// let (peer, _observed) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap()).await?;
     /// let (gnb, _received) = Endpoint::bind("127.0.0.1:0".parse().unwrap()).await?;
     ///
-    /// // Whether the peer answers, and the response among the events of the paths
+    /// // The response is also an event of the path
     /// let mut events = gnb.path_events();
     /// let round_trip = gnb.echo(peer.local_addr()?).await?;
     /// let Ok(PathEvent::EchoResponse { from, .. }) = events.recv().await else { unreachable!() };
@@ -742,12 +753,6 @@ impl Endpoint {
     /// # Ok(())
     /// # }
     /// ```
-    ///
-    /// # Errors
-    ///
-    /// [`TimedOut`](io::ErrorKind::TimedOut) if no response came,
-    /// [`BrokenPipe`](io::ErrorKind::BrokenPipe) once the endpoint is shut
-    /// down, and the error of a send that failed.
     pub async fn echo(&self, peer: SocketAddr) -> io::Result<Duration> {
         if !self.is_running() {
             return Err(io::ErrorKind::BrokenPipe.into());
@@ -755,22 +760,30 @@ impl Endpoint {
         paths::exchange(&self.shared.socket, &self.shared.paths, peer, true).await
     }
 
-    /// Supervise the path to `peer`, as TS 23.007 §20.3.1 has it: an Echo
-    /// Request each interval of [`path_timers`](Self::path_timers), sent
-    /// again each T3-RESPONSE until its response comes, N3-REQUESTS times at
-    /// most. The path counter counts the times that T3-RESPONSE expired
-    /// since the last Echo Response from the peer, and the path is down
-    /// once it exceeds N3-REQUESTS: with the default timers, from the first
-    /// expiry of the second request that is not answered, 63 s after the
-    /// first. An Echo Response brings it up again.
-    /// [`path_state`](Self::path_state) has the state, and
-    /// [`path_events`](Self::path_events) its changes. Nothing more happens
-    /// to the tunnels: TS 23.007 leaves it to the node.
+    /// Checks the path to a peer regularly.
     ///
-    /// A path is supervised until
-    /// [`end_supervision`](Self::end_supervision), the endpoint's
-    /// [`shutdown`](Self::shutdown) or its last clone. Supervising it again
-    /// changes nothing.
+    /// The endpoint sends an Echo Request at each interval of
+    /// [`path_timers`](Self::path_timers). [`path_events`](Self::path_events)
+    /// reports when the path goes down or comes back, and
+    /// [`path_state`](Self::path_state) returns the current state. The tunnels
+    /// to the peer do not change.
+    ///
+    /// With the default timers, a path is reported down about one minute after
+    /// its first unanswered request. For a faster check, change the timers.
+    ///
+    /// This goes on until [`end_supervision`](Self::end_supervision), or until
+    /// the endpoint stops. Another call for the same peer changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BrokenPipe`](io::ErrorKind::BrokenPipe) if the endpoint is
+    /// shut down.
+    ///
+    /// # Panics
+    ///
+    /// Panics outside a Tokio runtime.
+    ///
+    /// # Examples
     ///
     /// ```
     /// # #[tokio::main(flavor = "current_thread")]
@@ -781,26 +794,16 @@ impl Endpoint {
     /// let (peer, _observed) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap()).await?;
     /// let (gnb, _received) = Endpoint::bind("127.0.0.1:0".parse().unwrap()).await?;
     ///
-    /// // The path to the peer, supervised: up until Echo Requests go unanswered
     /// gnb.supervise(peer.local_addr()?)?;
     /// let state = gnb.path_state(peer.local_addr()?).unwrap();
     /// assert!(state.up);
     /// assert_eq!(state.unanswered, 0);
     ///
-    /// // A path that is not supervised has no state
+    /// // Other paths have no state
     /// assert!(gnb.path_state("127.0.0.1:9".parse().unwrap()).is_none());
     /// # Ok(())
     /// # }
     /// ```
-    ///
-    /// # Errors
-    ///
-    /// [`BrokenPipe`](io::ErrorKind::BrokenPipe) once the endpoint is shut
-    /// down.
-    ///
-    /// # Panics
-    ///
-    /// Outside a Tokio runtime.
     pub fn supervise(&self, peer: SocketAddr) -> io::Result<()> {
         if !self.is_running() {
             return Err(io::ErrorKind::BrokenPipe.into());
@@ -812,49 +815,52 @@ impl Endpoint {
         Ok(())
     }
 
-    /// Stop supervising the path to `peer`.
+    /// Stops checking the path to a peer.
     pub fn end_supervision(&self, peer: SocketAddr) {
         self.shared.paths.end_supervision(peer);
     }
 
-    /// The state of the supervised path to `peer`, as it was given to
-    /// [`supervise`](Self::supervise).
+    /// Returns the state of the path to a peer, or `None` if
+    /// [`supervise`](Self::supervise) was not called for it.
     pub fn path_state(&self, peer: SocketAddr) -> Option<PathState> {
         self.shared.paths.path_state(peer)
     }
 
-    /// The timers of the endpoint's Echo Requests.
+    /// Returns the timers of the Echo Requests.
     pub fn path_timers(&self) -> PathTimers {
         self.shared.paths.timers()
     }
 
-    /// Set the timers of the endpoint's Echo Requests, for the requests that
-    /// it sends from now on.
+    /// Sets the timers of the Echo Requests. They apply to the next request.
     ///
     /// # Errors
     ///
-    /// [`InvalidInput`](io::ErrorKind::InvalidInput) for N3-REQUESTS 0, or
-    /// a T3-RESPONSE or an interval of 0.
+    /// Returns [`InvalidInput`](io::ErrorKind::InvalidInput) if a timer or the
+    /// number of requests is 0.
     pub fn set_path_timers(&self, timers: PathTimers) -> io::Result<()> {
         self.shared.paths.set_timers(timers)
     }
 
-    /// The events of the endpoint's paths: the Echo Responses to its
-    /// requests, its peers' Supported Extension Headers Notifications, and
-    /// the changes of the paths that it supervises. A receiver gets those
-    /// that come after it is made; one that lags 64 events behind loses the
-    /// oldest, and its `recv` says how many.
+    /// Returns a receiver of path events.
+    ///
+    /// It gets the events that happen after this call: Echo Responses,
+    /// Supported Extension Headers Notifications, and changes of the paths that
+    /// [`supervise`](Self::supervise) checks. A receiver that falls 64 events
+    /// behind loses the oldest ones.
     pub fn path_events(&self) -> broadcast::Receiver<PathEvent> {
         self.shared.paths.events()
     }
 
-    /// Set up a tunnel as [`install`](Self::install) does, with a nonzero
-    /// local TEID that something else assigned. A TEID owned by another
-    /// session is rejected; validation errors leave the existing route
-    /// unchanged. A local TEID of 0, a QFI above 63 and a `payload` that
-    /// the tunnel's TUN or TAP, or the device of the short-cut that carries
-    /// it, does not carry are [`InvalidInput`](io::ErrorKind::InvalidInput),
-    /// the last two as for [`install`](Self::install).
+    /// Creates or updates a tunnel with a local TEID that you choose.
+    ///
+    /// Everything else works as in [`install`](Self::install).
+    ///
+    /// # Errors
+    ///
+    /// - [`InvalidInput`](io::ErrorKind::InvalidInput): `local_teid` is 0, or
+    ///   [`install`](Self::install) would return this error.
+    /// - [`AlreadyExists`](io::ErrorKind::AlreadyExists): another tunnel has
+    ///   this TEID.
     pub fn install_with_teid(
         &self,
         ran_id: u32,
@@ -870,14 +876,26 @@ impl Endpoint {
         Ok(())
     }
 
-    /// Set up the tunnel of RAN UE `ran_id` and PDU session `session_id`
-    /// toward `remote`, with uplink QoS flow `qfi` (0..=63), for the
-    /// `payload` of its session, and return its local TEID. For an existing
-    /// tunnel this updates the remote end, QFI and payload, and keeps the
-    /// TEID. A data path spreads the downlink of a tunnel of IP over its
-    /// threads by the packets' flows, and keeps that of another on one
-    /// thread. The S1-U tunnel of an eNB UE and E-RAB has no QFI: its uplink
-    /// G-PDUs carry no PDU Session Container.
+    /// Creates or updates a tunnel, and returns its local TEID.
+    ///
+    /// - `ran_id` and `session_id` are numbers that you choose, for the UE and
+    ///   for its PDU session or bearer.
+    /// - `remote` is the peer's end.
+    /// - `qfi` is the QoS flow of the uplink, or `None` for a 4G tunnel.
+    /// - `payload` says what the tunnel carries.
+    ///
+    /// If the tunnel exists, this changes its other settings and keeps its
+    /// TEID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidInput`](io::ErrorKind::InvalidInput) and changes
+    /// nothing in these cases:
+    ///
+    /// - `qfi` is above 63.
+    /// - The TUN or TAP of the tunnel cannot carry `payload`.
+    ///
+    /// # Examples
     ///
     /// ```
     /// # #[tokio::main(flavor = "current_thread")]
@@ -887,31 +905,19 @@ impl Endpoint {
     /// let (gnb, _received) = Endpoint::bind("127.0.0.1:0".parse().unwrap()).await?;
     /// let upf = "127.0.0.1:2152".parse().unwrap();
     ///
-    /// // RAN UE 1, PDU session 5 of IP: the uplink goes to TEID 0x1001 of the UPF,
-    /// // in QoS flow 9, and the downlink comes on the TEID that the endpoint chose
+    /// // UE 1, session 5: QoS flow 9 to TEID 0x1001 of the UPF
     /// let teid = gnb.install(1, 5, RemoteTunnel::new(upf, 0x1001), Some(9), Payload::Ip)?;
     ///
-    /// // The UPF moves the session to another TEID: the local one stays
+    /// // The UPF gives the tunnel another TEID. The local TEID stays
     /// let moved = RemoteTunnel::new(upf, 0x2002);
     /// assert_eq!(gnb.install(1, 5, moved, Some(9), Payload::Ip)?, teid);
     ///
-    /// // A QFI has six bits
+    /// // A QFI has only six bits
     /// let refused = gnb.install(1, 5, moved, Some(64), Payload::Ip).unwrap_err();
     /// assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput);
     /// # Ok(())
     /// # }
     /// ```
-    ///
-    /// # Errors
-    ///
-    /// [`InvalidInput`](io::ErrorKind::InvalidInput), and the tunnel stays as
-    /// it was:
-    /// - `qfi` is above 63. The error holds the codec's
-    ///   [`Error::OutOfRange`](crate::Error::OutOfRange) for the QFI, which
-    ///   is what encoding a G-PDU with it returns.
-    /// - The tunnel has a TUN or a TAP, or a short-cut of another tunnel's
-    ///   carries it ([`shortcut`](Self::shortcut)), and that device does
-    ///   not carry `payload`.
     pub fn install(
         &self,
         ran_id: u32,
@@ -1179,25 +1185,19 @@ impl Endpoint {
         (self.shared.routes).shortcut((ran_id, session_id), shortcut.clone())
     }
 
-    /// The MTU to give a TUN of a tunnel, so that each of its packets fits
-    /// one G-PDU that Linux does not fragment: the MTU of the path along
-    /// which Linux routes from the endpoint's address to the tunnel's remote
-    /// end, less the IP and UDP headers and the GTP-U header that the
-    /// endpoint writes for the tunnel, with its PDU Session Container where
-    /// the tunnel has a QFI. A remote end on this host, which Linux reaches
-    /// through loopback, counts as a path of 1,500 octets, Ethernet's:
-    /// loopback has no link to size the TUN by.
+    /// Returns the MTU that a TUN of this tunnel should have.
     ///
-    /// For the TAP of a tunnel of [`Payload::Ethernet`] it is less the
-    /// header of a frame too, 14 octets, which Linux does not count in a
-    /// link's MTU. A VLAN device on the TAP takes 4 octets less, for its
-    /// 802.1Q tag.
+    /// It is the MTU of the path to the peer, without the GTP-U, UDP and IP
+    /// headers. A packet of this size fits in one G-PDU without fragmentation.
+    /// For a peer on the same host, the path counts as 1,500 octets.
+    ///
+    /// For a TAP, the Ethernet header of 14 octets is subtracted too. A VLAN
+    /// device on the TAP needs 4 octets less.
     ///
     /// # Errors
     ///
-    /// - [`NotFound`](io::ErrorKind::NotFound): the endpoint has no such
-    ///   tunnel.
-    /// - Another error: Linux has no route to the remote end.
+    /// - [`NotFound`](io::ErrorKind::NotFound): there is no such tunnel.
+    /// - Another error: Linux has no route to the peer.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     pub fn tun_mtu(&self, ran_id: u32, session_id: u8) -> io::Result<u32> {
         let key = (ran_id, session_id);
@@ -1213,7 +1213,7 @@ impl Endpoint {
             Payload::Ethernet => 14,
             Payload::Ip | Payload::Unstructured => 0,
         };
-        // An address that a socket can be bound to is this host's.
+        // Only an address of this host can be bound.
         let mtu = match std::net::UdpSocket::bind((remote.ip(), 0)) {
             Ok(_) => 1500,
             Err(_) => crate::tun::path_mtu(local, remote)?,
@@ -1221,7 +1221,7 @@ impl Endpoint {
         Ok(mtu.saturating_sub(ip + 8 + gtp as u32 + frame))
     }
 
-    /// The local TEID of a tunnel.
+    /// Returns the local TEID of a tunnel, if it exists.
     pub fn local_teid(&self, ran_id: u32, session_id: u8) -> Option<u32> {
         self.shared
             .routes
@@ -1229,21 +1229,30 @@ impl Endpoint {
             .map(|route| route.local_teid)
     }
 
-    /// Remove a tunnel, and close its TUN if it has one. Its G-PDUs then
-    /// get an Error Indication.
+    /// Removes a tunnel, and closes its TUN if it has one.
+    ///
+    /// The endpoint then answers the G-PDUs of the tunnel with an Error
+    /// Indication.
     pub fn remove(&self, ran_id: u32, session_id: u8) {
         self.shared.routes.remove((ran_id, session_id));
         self.steer_again();
     }
 
-    /// Remove every tunnel of RAN UE `ran_id`, as [`remove`](Self::remove)
-    /// does.
+    /// Removes all tunnels of a UE, and closes their TUNs.
     pub fn remove_ran(&self, ran_id: u32) {
         self.shared.routes.remove_ran(ran_id);
         self.steer_again();
     }
 
-    /// Send an owned or borrowed IP packet as an uplink G-PDU in a tunnel.
+    /// Sends a packet in a tunnel.
+    ///
+    /// # Errors
+    ///
+    /// - [`NotFound`](io::ErrorKind::NotFound): there is no such tunnel.
+    /// - [`BrokenPipe`](io::ErrorKind::BrokenPipe): the endpoint is shut down.
+    /// - The errors of sending the datagram.
+    ///
+    /// # Examples
     ///
     /// ```
     /// # #[tokio::main(flavor = "current_thread")]
@@ -1257,13 +1266,13 @@ impl Endpoint {
     /// let teid = gnb.install(1, 5, upf, Some(9), Payload::Ip)?;
     /// peer.set_session(Session::new(0x1001, teid, gnb.local_addr()?, 9))?;
     ///
-    /// // An IP packet of the UE in the tunnel of RAN UE 1, PDU session 5
+    /// // Send an IP packet of UE 1 in session 5
     /// let (ue, server) = ("10.45.0.2:4000".parse().unwrap(), "192.0.2.1:7".parse().unwrap());
     /// gnb.send(1, 5, ip::udp(ue, server, b"hello")?).await?;
     /// let uplink = observed.recv().await.unwrap();
     /// assert_eq!((uplink.uplink_teid, uplink.packet.qfi()), (0x1001, Some(9)));
     ///
-    /// // A session without a tunnel
+    /// // There is no tunnel for session 6
     /// let missing = gnb.send(2, 1, ip::udp(ue, server, b"hello")?).await.unwrap_err();
     /// assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
     /// # Ok(())

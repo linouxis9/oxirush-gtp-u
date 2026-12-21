@@ -1,64 +1,108 @@
-//! The benchmark on Linux: two network namespaces joined by a veth, the
-//! gNB's tunnels and TUNs in one ("near"), the peer of N3 in the other
-//! ("far").
+//! The benchmark on Linux.
 //!
-//! - Near: an endpoint at 10.200.0.1:2152 on the veth `n3`, with one tunnel
-//!   and one TUN a UE, each TUN in a VRF of its own, and the fast path when
-//!   the backend is `ebpf`. A UE's programs are UDP sockets bound to its
-//!   TUN, over IPv4 or, with `--family 6`, over IPv6. One more tunnel, toward the reflector, carries the round trips.
-//! - Far: the veth `n3peer` at 10.200.0.3. The G-PDUs of the uplink go to
-//!   10.200.0.2, whose MAC address on the near side is no device's: Linux
-//!   drops each one as soon as it has received it, as a packet for another
-//!   host, on the far CPUs that it spreads them over. The downlink's
-//!   generator sends from 10.200.0.3, and, with `--upfs N`, as N UPFs, from
-//!   10.200.0.17 on as well. The reflector of the round trips answers at
-//!   10.200.0.3.
+//! # Method
 //!
-//! What the near side delivers is counted where the far side cannot lose
-//! it: the uplink as the packets that `n3` transmitted, the downlink as the
-//! datagrams that reached the UE's sockets, read or dropped there for want
-//! of room. The backend `direct` sends the same datagrams over the veth
-//! without a tunnel: it measures the generators and the far side, which
-//! must carry more than the tunnels do.
+//! Two network namespaces are joined by a veth pair, `n3` and `n3peer`:
 //!
-//! The datagrams of each way are spread over 32 flows, or one a TUN, and
-//! `--flows N` gives their number: with `--flows 1`, every generator sends
-//! the same inner 5-tuple, and one socket of the UE receives it.
+//! - The near side (`n3`, 10.200.0.1) is the gNB: an endpoint with one tunnel
+//!   and one TUN per UE. Each TUN has a VRF of its own. The programs of a UE
+//!   are UDP sockets bound to its TUN.
+//! - The far side (`n3peer`) is the peer. It drops the uplink on arrival, sends
+//!   the downlink to every tunnel in turn (from 10.200.0.3), and sends the
+//!   packets of one more UE back for the round trips.
 //!
-//! `--tcp` measures one TCP stream through the first TUN instead, each way
-//! of `--directions`, and `--streams N` that many in the one tunnel, with
-//! one host: each stream has its own port, its sender and its receiver,
-//! on the CPUs of the UE's programs and of the far side in turn. A UE's
-//! program connects to a server behind a UPF of
-//! the far side at 10.200.0.4, which is this crate's fast path in that
-//! namespace, so that the far side carries the stream in the kernel too,
-//! and a slow path in userspace for what the fast path leaves.
+//! The path is counted on the near side only: the uplink as the packets that
+//! `n3` sent, the downlink as the datagrams that reached the sockets of the
+//! UEs, read or dropped there.
 //!
-//! `--filters N` gives each TUN of the endpoint N filters of the uplink
-//! that its packets fail at their last component, before the target of the
-//! rest: what the classes cost `encap` or the endpoint's threads, which run
-//! none with `--filters 0`.
+//! The backend `direct` sends the same datagrams without a tunnel. This is what
+//! the generators and the far side can carry, and it must be more than the
+//! tunnels carry.
 //!
-//! `--tap` gives each UE the TAP of an Ethernet session in place of its
-//! TUN: the tunnels carry frames. The TAP has the UE's address, and the
-//! server as its gateway, whose MAC address its neighbour table holds, so
-//! that Linux sends no ARP; the downlink's frames go from that address to
-//! the TAP's. It carries IPv4 datagrams, without round trips.
+//! A search finds the highest rate that loses at most 0.1 %. It starts from
+//! what the generators send as fast as they can.
 //!
-//! With `--n3 DEVICE --far HOST --far-n3 DEVICE`, the two sides run on two
-//! hosts, and N3 is a device of each, a network card, which the benchmark
-//! takes into its namespace and gives back when it ends. The near side
-//! copies this binary to the far host and starts it there over ssh, as the
-//! far side: the UPF and the server of one TCP stream, or the generators of
-//! the downlink of one UPF. `--n3-net A.B.C` gives N3's network, 10.200.0
-//! by default.
+//! `--tcp` measures TCP streams instead. The server is behind this crate's fast
+//! path on the far side (10.200.0.4). A segment for an MTU of 1,500 does not
+//! fit a G-PDU on a veth of 1,500: use `--mtu 1400` to stay on the fast path.
 //!
-//! `--setup-only` makes the TUNs and their tunnels and removes them, and
-//! measures nothing in between: the time of each, and the kernel's memory
-//! of a TUN.
+//! # Options
 //!
-//! The CPUs are given by role, so that the generators, the far side and the
-//! path each have their own; their busy time comes from `/proc/stat`.
+//! What to measure:
+//!
+//! | Option | Effect |
+//! |---|---|
+//! | `--backend B` | `ebpf`, `userspace` (the tasks of an `Endpoint`), `data-path`, `go-gtp` or `direct` |
+//! | `--tuns N`, `--upfs N`, `--flows N` | The number of UEs, of peers, and of inner flows (32 by default) |
+//! | `--tap` | A TAP per UE, for IPv4. It needs `--rtt-samples 0` |
+//! | `--family 6` | IPv6 packets of the UEs. The outer packets stay IPv4 |
+//! | `--sizes L`, `--directions L` | The packet sizes and directions |
+//! | `--mtu N` | The MTU of the TUNs. Linux chooses 1,500 |
+//! | `--filters N` | N uplink filters per TUN that no packet matches, to measure their cost |
+//! | `--udp-segment N` | N datagrams per system call of the UE (`UDP_SEGMENT`) |
+//! | `--tcp`, `--streams N` | N TCP streams through the first TUN |
+//! | `--setup-only` | Only the setup and the removal of the TUNs |
+//! | `--no-steer` | The fast path without `steer` |
+//! | `--relay PATH` | The program of `compare/relay`, for `go-gtp` |
+//!
+//! How to search:
+//!
+//! | Option | Effect |
+//! |---|---|
+//! | `--trial S`, `--iterations N` | The seconds of a trial, and the steps of the search |
+//! | `--loss F` | The share of packets that may be lost |
+//! | `--search-high PPS` | A higher start of the search, for a path that carries less under overload |
+//! | `--trial-warmup S` | With two hosts: seconds at the rate before each trial, until `steer` is stable |
+//! | `--cpu-rate PPS`, `--cpu-trial S`, `--cpu-rate-warmup S` | One more trial, to compare the CPU time at the same rate |
+//! | `--hold-rate PPS`, `--hold-seconds S` | Holds a rate, to see whether `steer` stays on |
+//! | `--rtt-samples N`, `--rtt-rate PPS` | The round trips. 0 samples for none |
+//!
+//! The CPUs of each role. The defaults are CPUs 2 to 17:
+//!
+//! | Option | Role |
+//! |---|---|
+//! | `--app-cpus` | The programs of the UEs, which also run `uplink` |
+//! | `--path-cpus` | The threads of the endpoint, and what a TUN receives |
+//! | `--n3-cpus` | What `n3` receives, and `decap`. All packets of one peer are on one CPU |
+//! | `--far-gen-cpus` | The generators of the downlink |
+//! | `--far-cpu` | What `n3peer` receives, and the TCP server |
+//! | `--reflect-cpu` | Sends the packets of the round trips back |
+//!
+//! `--dump DIR` writes the instructions of the eBPF programs, with `bpftool`,
+//! and the offloads of the network card.
+//!
+//! # Two hosts
+//!
+//! With `--n3 DEVICE --far root@HOST --far-n3 DEVICE`, the two sides run on two
+//! hosts, over a network card of each. The benchmark copies itself to
+//! `/root/oxirush-bench/` on the far host, starts it there over SSH, and takes
+//! both cards into its namespaces until it ends. `--known-hosts FILE` has the
+//! key of the far host, and `--n3-net A.B.C` chooses the network.
+//!
+//! It measures one direction: one TCP stream, or the datagrams of one peer. All
+//! CPUs that the process may use count for the near side, so start it with
+//! `numactl`. If the far host was the limit, the result has `far_bound`, and
+//! says nothing about the path.
+//!
+//! # Output
+//!
+//! One line of JSON per result:
+//!
+//! - `setup`: `seconds` to create the TUNs, `uplinks_seconds` until the last
+//!   program was attached, and `slab_kb_per_tun`, the kernel's memory.
+//! - `teardown`: the time to remove the TUNs and their VRFs.
+//! - `program`: the size of each eBPF program, and its helper calls.
+//! - `rate`: `no_drop_pps` and `no_drop_bps` for a direction and a size, the
+//!   CPU time per packet, and each trial. With `generator_bound`, the
+//!   generators were the limit.
+//! - `round_trip`: the median, the 99th and 99.9th percentiles and the maximum.
+//!   Both ends poll, so that no wake-up of a thread is measured.
+//! - `tcp`: the goodput, the retransmissions and the busy share of each CPU.
+//! - `hold`: the loss at the held rate, and what `steer` did.
+//!
+//! The CPU time comes from `/proc/stat`, without the time of the generators in
+//! user mode. Linux does not count all the time of a CPU that is often idle, so
+//! it is too low there.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -517,8 +561,8 @@ pub fn main() {
         usage("needs root: it makes network namespaces, TUNs and eBPF programs");
     }
     let started = SystemTime::now();
-    // A TUN on the fast path holds three descriptors: the device, its
-    // netlink socket and its program's link.
+    // Three descriptors per TUN: the device, its netlink socket and the link of
+    // its program.
     let files = libc::rlimit {
         rlim_cur: 1 << 20,
         rlim_max: 1 << 20,
@@ -526,8 +570,8 @@ pub fn main() {
     // SAFETY: a plain value, which the call reads.
     let status = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &files) };
     assert_eq!(status, 0, "setrlimit: {}", io::Error::last_os_error());
-    // Two hosts: a thread that stays in the host's namespaces moves N3's
-    // device and reaches the far host.
+    // A thread that stays in the host's namespaces, to move the network card
+    // and reach the far host.
     let host = (args.n3.is_some() || args.far_side.is_some()).then(|| Far::spawn(false));
     isolate();
     if let Some(host) = host {
@@ -670,7 +714,7 @@ fn two_hosts(args: &Args, host: Far, started: SystemTime) {
     if args.tcp {
         println!("{}", remote_stream(args, &gnb, &mut far));
     } else if args.directions[0] == Direction::Uplink {
-        // What N3 sent, as with one host: the far side's UPF takes it.
+        // As with one host. The UPF on the far side takes the packets.
         let sent = format!("/sys/class/net/{}/statistics/tx_packets", args.n3_name());
         for &size in &args.sizes {
             println!("{}", uplink(args, &gnb, None, || counter(&sent), size));
@@ -714,9 +758,8 @@ fn features(args: &Args, when: &str) {
 /// octets the server received or sent.
 fn far_side(args: &Args, host: Far, teids: &[u32]) {
     let far = Far::spawn(true);
-    // The receive interrupts of N3 on CPUs of their own, away from the
-    // generators, the UPF's RPS and the server: the far side is then not
-    // the bound of what it measures.
+    // Away from the generators and the server, so that the far side is not the
+    // limit.
     let name = args.far_n3_name().to_owned();
     let irqs = host.run(move || receive_irqs(&name));
     let mut taken: Vec<usize> = args.far_gen_cpus.clone();
@@ -810,8 +853,8 @@ fn far_stream(args: &Args, far: &Far, teid: u32) {
             send_stream(fd, &done, &counted);
         })
     };
-    // The near side marks the start and the end of its measurement, a line
-    // each, and closes the input at the end.
+    // The near side sends a line at the start and at the end of its
+    // measurement, then closes the input.
     let mut marks = Vec::new();
     for _ in io::stdin().lines().map_while(Result::ok) {
         marks.push((Instant::now(), counted.load(Ordering::Relaxed), cpu_times()));
@@ -843,11 +886,10 @@ fn far_stream(args: &Args, far: &Far, teid: u32) {
     far.run(move || drop(upf));
 }
 
-/// The far side of the datagrams of one UPF: its sockets hold the UPF's
-/// port, where the uplink's G-PDUs stay unread. At each line `gen SIZE RATE
-/// SECONDS` of its input, its generators send the downlink's G-PDUs of
-/// every tunnel for SECONDS at RATE packets a second (`max`: as fast as
-/// they can) from the UPF's address, and it says `generated OFFERED`.
+// The far side of one peer. For each line `gen SIZE RATE SECONDS`, it sends
+// G-PDUs to every tunnel (`max`: as fast as it can) and prints `generated
+// OFFERED`. Its sockets hold the port of the UPF, where the uplink stays
+// unread.
 fn far_generators(args: &Args, far: &Far, teids: &[u32]) {
     use std::io::Write;
     let threads = args.far_gen_cpus.len();
@@ -878,8 +920,8 @@ fn far_generators(args: &Args, far: &Far, teids: &[u32]) {
             })
             .collect();
         let stop = Arc::new(AtomicBool::new(false));
-        // The generators wait in a loop: their CPUs' time in the kernel says
-        // whether the far host bounds the rate.
+        // The generators poll, so only the time in the kernel shows whether this
+        // host is the limit.
         let (before, at) = (kernel_times(), Instant::now());
         let generators: Vec<_> = (0..threads)
             .map(|thread| {
@@ -909,10 +951,9 @@ fn far_generators(args: &Args, far: &Far, teids: &[u32]) {
 /// Where the far host keeps this binary.
 const FAR_BINARY: &str = "/root/oxirush-bench/fast_path";
 
-/// A device of the host that a namespace of this process holds as N3 of
-/// two hosts, up, with an address of N3's network. Dropped, it goes back to
-/// the host's namespace, up as it was there: at the end of the namespace
-/// Linux would give it back down.
+// A network card in a namespace of this process. Dropping it moves the card
+// back and sets it up again, which Linux would not do at the end of the
+// namespace.
 struct Device {
     host: Far,
     name: String,
@@ -975,11 +1016,8 @@ impl Drop for Device {
     }
 }
 
-/// The far side of two hosts: this binary on the far host, started over
-/// ssh with the gNB's TEIDs of the tunnels. It says `ready` once its server
-/// listens or its generators are ready, reads the CPUs at each line `mark`
-/// of its input or runs its generators at each line `gen`, and ends when
-/// its input does.
+// This program on the far host, started over SSH with the gNB's TEIDs. It
+// prints `ready`, reads `mark` and `gen` lines, and ends with its input.
 struct FarHost {
     child: std::process::Child,
     io: Arc<Mutex<FarIo>>,
@@ -1082,9 +1120,8 @@ impl FarHost {
         io.input.flush().unwrap();
     }
 
-    /// Have the far side's generators send datagrams of `size` octets for
-    /// `seconds` at `rate`: the packets that they offered, and the busy
-    /// share of the far host's busiest CPU in the kernel meanwhile.
+    // Runs the generators of the far host. Returns the packets that they
+    // offered, and the busy share in the kernel of the busiest CPU there.
     fn generate(io: &Mutex<FarIo>, size: usize, rate: Option<f64>, seconds: f64) -> (u64, f64) {
         use std::io::{BufRead, Write};
         let mut io = io.lock().unwrap();
@@ -1272,9 +1309,8 @@ struct Topology;
 
 impl Topology {
     fn create(far: &Far, args: &Args) -> Self {
-        // One queue each way, as a network card's queue: a veth has as many
-        // as the host has CPUs, and a packet sent through queue N reaches
-        // queue N of the peer, whose CPU is the sender's own without RPS.
+        // One queue each way, as one queue of a network card. A veth has one per
+        // CPU by default, and a packet would stay on the CPU of its sender.
         let one = ["numtxqueues", "1", "numrxqueues", "1"];
         ip(&[
             &["link", "add", "n3"][..],
@@ -1286,9 +1322,7 @@ impl Topology {
         let namespace = format!("/proc/{}/task/{}/ns/net", std::process::id(), far.thread);
         ip(&["link", "set", "n3peer", "netns", &namespace]);
         let gnb_mac = std::fs::read_to_string("/sys/class/net/n3/address").unwrap();
-        // What `n3peer` receives goes to the CPUs of the far side: the
-        // uplink's G-PDUs to all, by their flows, as a network card's queues
-        // would have them.
+        // The uplink is spread over all CPUs of the far side, by flow.
         let mut far_cpus = args.far_gen_cpus.clone();
         far_cpus.push(args.far_cpu);
         let upfs = args.upfs;
@@ -1323,9 +1357,8 @@ impl Topology {
         write("/proc/sys/net/ipv6/conf/n3/disable_ipv6", "1");
         ip(&["addr", "add", &format!("{}/24", gnb_address()), "dev", "n3"]);
         ip(&["link", "set", "n3", "up"]);
-        // The uplink's G-PDUs reach `n3peer` for a MAC address that is not
-        // its own: Linux drops them at the start of IPv4, the least that it
-        // costs the far side.
+        // A destination address that is not that of `n3peer`: Linux then drops the
+        // uplink at once, which costs the far side least.
         let mut neighbours = vec![(sink(), "02:00:00:00:00:02"), (peer(), peer_mac.trim())];
         if args.tcp {
             neighbours.push((stream_upf(), peer_mac.trim()));
@@ -1343,10 +1376,8 @@ impl Topology {
                 "permanent",
             ]);
         }
-        // As a network card's queue: one CPU. Without a tunnel, the UE's
-        // sockets have the datagrams that the generator sends over the veth,
-        // spread over the CPUs of the path as the fast path spreads those of
-        // the TUNs.
+        // One CPU, as one queue of a network card. Without a tunnel, the CPUs of
+        // the path instead, as for the packets of the TUNs.
         let cpus = if args.backend == Backend::Direct {
             &args.path_cpus[..]
         } else {
@@ -1920,8 +1951,8 @@ fn user_time() -> f64 {
     usage.ru_utime.tv_sec as f64 * 1e9 + usage.ru_utime.tv_usec as f64 * 1e3
 }
 
-/// A generator's thread: send in batches over its sockets in turn, at
-/// `rate` packets a second or as fast as it can, until `stop`.
+// The thread of a generator. Sends in batches over its sockets in turn, at
+// `rate` packets per second or as fast as it can, until `stop`.
 fn generate(
     fds: Vec<RawFd>,
     mut messages: Messages,
@@ -2031,9 +2062,8 @@ struct Trial {
     window: f64,
     offered: u64,
     delivered: u64,
-    /// Busy nanoseconds of the CPUs of the near side (the UE's programs
-    /// and the path) and of the far side, without the time in user mode of
-    /// the generators, and the stolen ones of both.
+    // Busy nanoseconds of the CPUs of the near side (the programs of the UEs
+    // and the path). The time of the generators in user mode is not included.
     near_busy: f64,
     far_busy: f64,
     steal: f64,
@@ -2154,9 +2184,8 @@ fn counters_json(values: &[u64; COUNTERS.len()]) -> String {
 /// The packets of its own that Linux may send while the path is counted.
 const STRAY: u64 = 10;
 
-/// Wait until the path has delivered what the trial before left in its
-/// queues, which the next one would count as its own: those of 1,000 TUNs
-/// hold 500,000 packets.
+// Waits until the queues are empty. Otherwise the next trial would count
+// packets of the last one: 1,000 TUNs hold 500,000.
 fn drained(delivered: impl Fn() -> u64) {
     let mut before = delivered();
     loop {
@@ -2169,9 +2198,8 @@ fn drained(delivered: impl Fn() -> u64) {
     }
 }
 
-/// `delivered`, of the packets that a trial offered. More than those are
-/// packets of another trial, among which this one's losses do not show: its
-/// loss is then unknown, and the run ends.
+// Ends the run if more packets arrived than were offered: they belong to
+// another trial, and the loss is unknown.
 fn delivered_of(offered: u64, delivered: u64) -> u64 {
     assert!(
         delivered <= offered + STRAY,
@@ -2191,10 +2219,8 @@ struct Meter<'a> {
 
 impl Meter<'_> {
     fn near_cpus(&self) -> Vec<usize> {
-        // With two hosts, this host is the near side alone: every CPU that
-        // the process started on counts (its NUMA node, which `numactl`
-        // gives it), wherever Linux ran the work (an interrupt, RPS), and
-        // not those of other programs of the host.
+        // With two hosts, all CPUs that the process started on, wherever Linux ran
+        // the work.
         if self.args.n3.is_some() {
             return STARTED_ON.get().cloned().unwrap_or_default();
         }
@@ -2317,9 +2343,8 @@ impl Meter<'_> {
         }
     }
 
-    /// The highest rate that loses at most `loss` of what is offered, by a
-    /// bisection under the rate that the generators reach as fast as they
-    /// can; then the CPU time at that rate.
+    // Finds the highest rate that loses at most `loss`, then measures the CPU
+    // time there.
     fn search(
         &self,
         direction: Direction,
@@ -2369,9 +2394,8 @@ impl Meter<'_> {
             top.offered as f64 / top.seconds,
             top.delivered_rate()
         );
-        // Generators on a far host: its busiest CPU in the kernel at the
-        // rate found, and whether it bounds that rate: that CPU is busy, or
-        // the generators offered less than they were asked.
+        // Whether the far host was the limit: its busiest CPU was busy, or it
+        // offered less than asked.
         let found = best.as_ref().unwrap_or(&top);
         if let Some(busiest) = found.far_busiest {
             let behind = found
@@ -2467,9 +2491,8 @@ impl Meter<'_> {
     }
 }
 
-/// The uplink: the UE's programs send UDP datagrams through their TUNs, and
-/// `transmitted` counts the G-PDUs that N3 sent. `far` is the `net`
-/// directory of the far namespace, where it is on this host.
+// The programs of the UEs send, and `transmitted` counts the G-PDUs of `n3`.
+// `far` is the `net` directory of the far namespace, if it is on this host.
 fn uplink(
     args: &Args,
     gnb: &Gnb,
@@ -2497,8 +2520,8 @@ fn uplink(
                 flows.push((name, from));
             }
         }
-        // A socket a flow, and one a generator at least: generators that
-        // share a flow have sockets of the same 5-tuple.
+        // At least one socket per generator. Generators that share a flow have the
+        // same addresses and ports.
         let to = SocketAddr::new(args.server(), SERVER_PORT);
         let payload = size - args.headers();
         let sockets = (0..flows.len().max(args.app_cpus.len()))
@@ -2674,8 +2697,7 @@ fn checksum(data: &[u8]) -> u16 {
     !(sum as u16)
 }
 
-/// A UDP packet of `size` octets, with its UDP checksum, as a host's
-/// socket sends it: what the data path joins has one, as for Linux's GRO.
+// With a UDP checksum: a data path only merges packets that have one.
 fn udp_packet(from: SocketAddr, to: SocketAddr, size: usize) -> Vec<u8> {
     let mut packet = vec![0u8; size];
     let udp = match (from.ip(), to.ip()) {
@@ -2804,11 +2826,9 @@ fn downlink(args: &Args, gnb: &Gnb, far: &Far, sink: &Sink, size: usize) -> Stri
                         Some(SocketAddrV4::new(gnb_address(), SERVER_PORT)),
                     )
                 } else {
-                    // Not connected: a connected socket gives its packets a
-                    // hash of its own (`sk_txhash`), which RPS takes on the
-                    // near side. Without one, Linux hashes the outer header,
-                    // as a network card does: the same for every G-PDU of
-                    // one UPF.
+                    // Not connected. A connected socket gives its packets a hash of
+                    // its own (`sk_txhash`), and RPS would use it. Without one,
+                    // Linux hashes the outer header, as a network card does.
                     shared_socket(SocketAddrV4::new(upf(index % upfs), PORT), None)
                 }
             })
@@ -2862,8 +2882,7 @@ fn round_trips(args: &Args, gnb: &Gnb, far: &Far, size: usize) -> String {
     let (uplink_teid, downlink_teid) = (0x4000_0000 + tunnel as u32, gnb.teids[tunnel]);
     let stop = Arc::new(AtomicBool::new(false));
     let reflector_cpu = args.reflect_cpu;
-    // Both ends poll their sockets without sleeping, so that the round trip
-    // is the path's and not the time a sleeping thread takes to wake.
+    // Both ends poll, so that no wake-up of a thread is measured.
     let reflector = far.run(move || {
         let fd = socket(libc::AF_INET, false);
         bind(fd.as_raw_fd(), SocketAddrV4::new(peer(), PORT));
@@ -3011,12 +3030,9 @@ fn round_trips(args: &Args, gnb: &Gnb, far: &Far, size: usize) -> String {
     )
 }
 
-/// The UPF of the TCP stream on the far side: a TUN to which the UE is
-/// routed, the server's address, and the fast path of that namespace
-/// between the TUN and `n3peer`. What the fast path leaves, as a UPF's
-/// slow path: a socket that takes the G-PDUs that came in fragments into
-/// the TUN, and a reader of the TUN that sends what is too long for N3 as
-/// G-PDUs that Linux fragments.
+// The UPF of the TCP streams: a TUN and the fast path in the far namespace. Its
+// threads carry what the fast path leaves, as a real UPF's slow path does:
+// G-PDUs that came in fragments, and packets too long for one G-PDU.
 struct StreamUpf {
     _fast_path: FastPath,
     stop: Arc<AtomicBool>,
@@ -3314,13 +3330,9 @@ fn tcp_info(fd: RawFd) -> libc::tcp_info {
     }
 }
 
-/// One TCP stream through the first TUN with the far host's server,
-/// measured from this side alone. Uplink, the goodput is what the server
-/// acknowledged, the octets that the UE's program sent less those that its
-/// socket still holds; downlink, what the UE's program received. After a
-/// second of start, it runs `--cpu-trial` seconds and gives what `stream`
-/// gives, the busy share of every CPU that the process started on that
-/// worked. It marks the window on the far side.
+// One TCP stream to the server of the far host, measured on this side only. The
+// goodput of the uplink is what the server acknowledged. It starts after one
+// second and lasts `--cpu-trial` seconds.
 fn remote_stream(args: &Args, gnb: &Gnb, far: &mut FarHost) -> String {
     let client = ue_client(args, gnb, SocketAddr::new(args.server(), STREAM_PORT));
     let fd = client.as_raw_fd();
@@ -3408,9 +3420,7 @@ fn remote_stream(args: &Args, gnb: &Gnb, far: &mut FarHost) -> String {
     )
 }
 
-/// The datagrams of `size` octets that the far host's UPF sends down every
-/// tunnel, as `downlink` measures them: the generators run on the far host,
-/// at a rate that this side asks for, and the UEs' sockets count here.
+// As `downlink`, with the generators on the far host.
 fn remote_downlink(args: &Args, gnb: &Gnb, far: &FarHost, sink: &Sink, size: usize) -> String {
     let meter = Meter {
         args,
@@ -3442,8 +3452,8 @@ fn remote_downlink(args: &Args, gnb: &Gnb, far: &FarHost, sink: &Sink, size: usi
     meter.search(Direction::Downlink, size, run)
 }
 
-/// The share of its busiest CPU above which the far side bounds what a
-/// round measures: such a round gives no verdict.
+// If the busiest CPU of the far side is busier than this, the far side was the
+// limit.
 const FAR_BOUND: f64 = 0.9;
 
 /// The share of the busiest CPU between `before` and `after`.
@@ -3460,9 +3470,7 @@ fn busiest_cpu(
         .fold(0.0, f64::max)
 }
 
-/// The busy share of each CPU that worked at least 1 % between two
-/// readings of `cpu_times`, `seconds` apart, as a JSON object, and their
-/// sum.
+// The busy share of each CPU that worked at least 1 %, as JSON, and their sum.
 fn busy_cpus(
     before: &HashMap<usize, (f64, f64)>,
     after: &HashMap<usize, (f64, f64)>,
@@ -3483,12 +3491,8 @@ fn busy_cpus(
     (busy, format!("{{{}}}", cpus.join(",")))
 }
 
-/// The `--streams` TCP streams through the first TUN, `direction` the way
-/// of their data: the UE's programs connect to the server and send, or
-/// receive what the server sends. After a second of start, it runs
-/// `--cpu-trial` seconds and gives the goodput of all and of each stream,
-/// the segments that `n3` carried each way, the senders' retransmissions
-/// and the CPUs.
+// TCP streams through the first TUN. `direction` is the direction of their
+// data. It starts after one second and lasts `--cpu-trial` seconds.
 fn stream(args: &Args, gnb: &Gnb, far: &Far, direction: Direction) -> String {
     let server = SocketAddr::new(args.server(), STREAM_PORT);
     let listener = listen(far, server);
@@ -3620,8 +3624,6 @@ fn stream(args: &Args, gnb: &Gnb, far: &Far, direction: Direction) -> String {
 mod tests {
     use super::*;
 
-    /// The datagrams of the downlink carry a UDP checksum that verifies, in
-    /// both families, so that the data path may join them.
     #[test]
     fn a_udp_packet_has_its_checksum() {
         for (from, to) in [
@@ -3646,8 +3648,6 @@ mod tests {
         }
     }
 
-    /// A path that still delivers what a trial left in its queues is waited
-    /// for, and the next trial counts none of it.
     #[test]
     fn a_trial_starts_once_the_path_is_empty() {
         // 1,000 packets come between two looks at the count, 3 times.
@@ -3669,7 +3669,6 @@ mod tests {
         assert_eq!(delivered_of(1000, 1001), 1001);
     }
 
-    /// Such a trial passed as one that lost nothing.
     #[test]
     #[should_panic(expected = "it counted those of another")]
     fn a_trial_that_delivers_more_than_it_offered_ends_the_run() {

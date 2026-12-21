@@ -1,7 +1,5 @@
-//! The paths of an endpoint: its Echo Requests and their responses
-//! (TS 29.281 §7.2, §11), the state of the paths it supervises (TS 23.007
-//! §20.3.1), and its peers' Supported Extension Headers Notifications
-//! (§7.2.3).
+//! Echo Requests, supervised paths and Supported Extension Headers
+//! Notifications (TS 29.281 §7.2, §11, TS 23.007 §20.3.1).
 
 use std::collections::HashMap;
 use std::io;
@@ -17,14 +15,12 @@ use crate::datagram::DatagramSocket;
 use crate::path::lock;
 use crate::{ExtensionHeaderType, InformationElement, OwnedPacket, Packet};
 
-/// The events that a receiver of [`Endpoint::path_events`] can lag behind
-/// by before it loses the oldest.
-///
-/// [`Endpoint::path_events`]: super::Endpoint::path_events
+// Events that a receiver can fall behind by.
 const EVENTS: usize = 64;
 
-/// The timers with which an endpoint sends Echo Requests (TS 29.281 §11,
-/// §12) and supervises a path (§7.2.1, TS 23.007 §20.3.1).
+/// The timers of an endpoint's Echo Requests (TS 29.281 §11, §12).
+///
+/// # Examples
 ///
 /// ```
 /// use std::time::Duration;
@@ -33,23 +29,23 @@ const EVENTS: usize = 64;
 ///
 /// let mut timers = PathTimers::default();
 /// assert_eq!(timers.n3_requests, 5);
-/// // A lab that wants to know within seconds that its UPF is gone.
+/// // Notice a lost peer within seconds
 /// timers.interval = Duration::from_secs(5);
 /// timers.t3_response = Duration::from_millis(500);
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PathTimers {
-    /// T3-RESPONSE: how long an Echo Request waits for its response before
-    /// it is sent again, with the same sequence number. 3 s by default: the
-    /// specification leaves the value to the operator.
+    /// The time to wait for a response before the request is sent again. 3
+    /// seconds by default.
     pub t3_response: Duration,
-    /// N3-REQUESTS: how many times an Echo Request is sent at most, 5 by
-    /// default, the value that TS 29.281 §12.3 recommends.
+    /// The number of times that a request is sent. 5 by default.
     pub n3_requests: u32,
-    /// How often a supervised path gets a new Echo Request: 60 s by
-    /// default, the shortest interval that TS 29.281 §7.2.1 allows. A lab
-    /// may want less, which a peer that holds to §7.2.1 does not expect.
+    /// The time between the Echo Requests of a supervised path. 60 seconds by
+    /// default.
+    ///
+    /// TS 29.281 §7.2.1 does not allow less than 60 seconds, but a test can use
+    /// less.
     pub interval: Duration,
 }
 
@@ -63,24 +59,26 @@ impl Default for PathTimers {
     }
 }
 
-/// The state of a path that an endpoint supervises
-/// ([`Endpoint::supervise`](super::Endpoint::supervise)).
+/// The state of a path that [`Endpoint::supervise`](super::Endpoint::supervise)
+/// checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PathState {
-    /// Whether the path is up. It is until its counter exceeds N3-REQUESTS,
-    /// and again once an Echo Response comes (TS 23.007 §20.3.1).
+    /// Whether the path is up.
+    ///
+    /// A path goes down when too many requests in a row get no response. The
+    /// next response brings it up again.
     pub up: bool,
-    /// The path counter: the times that T3-RESPONSE expired for an Echo
-    /// Request on the path since its last Echo Response.
+    /// The number of requests without a response since the last response.
     pub unanswered: u32,
-    /// The round trip of the last Echo Response on the path, from the last
-    /// time its request was sent.
+    /// The round-trip time of the last response.
     pub round_trip: Option<Duration>,
 }
 
-/// What an endpoint learns of its paths, from the receiver of
+/// An event of a path, from
 /// [`Endpoint::path_events`](super::Endpoint::path_events).
+///
+/// # Examples
 ///
 /// ```
 /// # #[tokio::main(flavor = "current_thread")]
@@ -91,7 +89,6 @@ pub struct PathState {
 /// let (peer, _observed) = UpfSimulator::bind("127.0.0.1:0".parse()?).await?;
 /// let (gnb, _received) = Endpoint::bind("127.0.0.1:0".parse()?).await?;
 ///
-/// // The events of the paths, from now on
 /// let mut events = gnb.path_events();
 /// gnb.echo(peer.local_addr()?).await?;
 /// match events.recv().await? {
@@ -107,46 +104,41 @@ pub struct PathState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PathEvent {
-    /// The Echo Response to an Echo Request of the endpoint: one of
-    /// [`echo`](super::Endpoint::echo) or of a supervised path. A response
-    /// that answers none of them is a duplicate, which TS 29.281 §11
-    /// discards.
+    /// A peer answered an Echo Request.
     EchoResponse {
-        /// The peer, IPv4 rather than IPv4-mapped.
+        /// The address of the peer.
         from: SocketAddr,
-        /// Its sequence number, that of the request.
+        /// The sequence number of the request.
         sequence: u16,
-        /// From the last time that the request was sent.
+        /// The time since the request was last sent.
         round_trip: Duration,
-        /// The response, with its information elements: the Recovery, and a
-        /// Recovery Time Stamp or a Private Extension if it has them.
+        /// The Echo Response.
         packet: OwnedPacket,
     },
-    /// A Supported Extension Headers Notification (TS 29.281 §7.2.3): the
-    /// peer could not interpret an extension header that it had to, and
-    /// lists those it supports. §7.2.3 asks not to send it such a header
-    /// again, which is the program's to do.
+    /// A peer did not understand an extension header, and lists the types that
+    /// it supports.
+    ///
+    /// Do not send this peer the other types again.
     SupportedExtensionHeaders {
-        /// The peer, IPv4 rather than IPv4-mapped.
+        /// The address of the peer.
         from: SocketAddr,
-        /// The types that it supports.
+        /// The types that the peer supports.
         types: Vec<ExtensionHeaderType>,
     },
-    /// A supervised path is down: its counter exceeded N3-REQUESTS
-    /// (TS 23.007 §20.3.1).
+    /// A supervised path went down.
     Down {
-        /// The peer of the path, as it was given to `supervise`.
+        /// The address that was given to
+        /// [`Endpoint::supervise`](super::Endpoint::supervise).
         peer: SocketAddr,
     },
-    /// A supervised path that was down is up again: an Echo Response came.
+    /// A supervised path came back.
     Up {
-        /// The peer of the path, as it was given to `supervise`.
+        /// The address that was given to
+        /// [`Endpoint::supervise`](super::Endpoint::supervise).
         peer: SocketAddr,
     },
 }
 
-/// The paths of an endpoint, shared by its clones, its receive task and the
-/// tasks that supervise paths.
 pub(super) struct Paths {
     events: broadcast::Sender<PathEvent>,
     state: Mutex<State>,
@@ -155,21 +147,17 @@ pub(super) struct Paths {
 #[derive(Default)]
 struct State {
     timers: PathTimers,
-    /// The sequence number that the next Echo Request of the endpoint
-    /// tries first.
     next_sequence: u16,
-    /// The Echo Requests that await their response, by sequence number,
-    /// which is unique among them (TS 29.281 §11).
+    // Echo Requests without a response yet, by sequence number.
     outstanding: HashMap<u16, Outstanding>,
     supervised: HashMap<SocketAddr, Supervised>,
 }
 
 struct Outstanding {
-    /// The peer, IPv4 rather than IPv4-mapped.
+    // Never an IPv4-mapped address.
     peer: IpAddr,
-    /// When the request was last sent.
     sent: Instant,
-    /// The call that waits for the response: `echo` or a supervised path.
+    // `echo` or a supervised path.
     waiter: oneshot::Sender<Duration>,
 }
 
@@ -205,7 +193,6 @@ impl Paths {
         Ok(())
     }
 
-    /// The state of the supervised path to `peer`.
     pub(super) fn path_state(&self, peer: SocketAddr) -> Option<PathState> {
         lock(&self.state)
             .supervised
@@ -213,8 +200,7 @@ impl Paths {
             .map(|path| path.state)
     }
 
-    /// Supervise the path to `peer` with the task that `start` spawns,
-    /// unless it is supervised.
+    // `start` spawns the task, unless the path is supervised already.
     pub(super) fn supervise(&self, peer: SocketAddr, start: impl FnOnce() -> AbortHandle) {
         let mut state = lock(&self.state);
         state.supervised.entry(peer).or_insert_with(|| Supervised {
@@ -233,15 +219,13 @@ impl Paths {
         }
     }
 
-    /// End the supervision of every path, when the endpoint stops.
     pub(super) fn end_supervisions(&self) {
         for (_, path) in lock(&self.state).supervised.drain() {
             path.task.abort();
         }
     }
 
-    /// A sequence number for an Echo Request to `peer` that no outstanding
-    /// request has, with the receiver of its response's round trip.
+    // Picks an unused sequence number.
     fn register(&self, peer: IpAddr) -> io::Result<(u16, oneshot::Receiver<Duration>)> {
         let mut state = lock(&self.state);
         let (sender, receiver) = oneshot::channel();
@@ -265,7 +249,6 @@ impl Paths {
         ))
     }
 
-    /// The request with `sequence` is sent now.
     fn sent(&self, sequence: u16) {
         if let Some(request) = lock(&self.state).outstanding.get_mut(&sequence) {
             request.sent = Instant::now();
@@ -276,8 +259,7 @@ impl Paths {
         lock(&self.state).outstanding.remove(&sequence);
     }
 
-    /// T3-RESPONSE expired for an Echo Request to `peer`: the counter of
-    /// the supervised paths to it, if any.
+    // T3-RESPONSE expired.
     fn expired(&self, peer: IpAddr) {
         let mut state = lock(&self.state);
         let n3_requests = state.timers.n3_requests;
@@ -294,8 +276,7 @@ impl Paths {
         }
     }
 
-    /// An Echo Response from `from`: false if it answers no outstanding
-    /// request to `from`, a duplicate or another peer's.
+    // Returns `false` for a duplicate, or for a response from another peer.
     pub(super) fn echo_response(&self, packet: &Packet<'_>, from: SocketAddr) -> bool {
         let Some(sequence) = packet.sequence else {
             return false;
@@ -310,8 +291,7 @@ impl Paths {
         };
         let round_trip = request.sent.elapsed();
         let _ = request.waiter.send(round_trip);
-        // The path counter is reset each time that an Echo Response comes on
-        // the path.
+        // Every Echo Response resets the counter.
         for (path, supervised) in &mut state.supervised {
             if path.ip().to_canonical() != peer {
                 continue;
@@ -334,8 +314,7 @@ impl Paths {
         true
     }
 
-    /// A Supported Extension Headers Notification from `from`: false if it
-    /// has no Extension Header Type List.
+    // Returns `false` if the message has no Extension Header Type List.
     pub(super) fn notification(&self, packet: &Packet<'_>, from: SocketAddr) -> bool {
         let types = packet.information_elements().ok().and_then(|elements| {
             elements.into_iter().find_map(|element| match element {
@@ -353,10 +332,9 @@ impl Paths {
     }
 }
 
-/// Send an Echo Request to `peer`, and again each T3-RESPONSE with the same
-/// sequence number, N3-REQUESTS times at most: the round trip of its
-/// response. A send that fails ends it with its error when `stop_on_error`,
-/// and otherwise counts as a request whose response did not come.
+// Sends a request up to N3-REQUESTS times, and returns the round-trip time.
+// With `stop_on_error` a failed send ends it. Otherwise it counts as a lost
+// request.
 pub(super) async fn exchange(
     socket: &DatagramSocket,
     paths: &Paths,
@@ -366,7 +344,7 @@ pub(super) async fn exchange(
     let timers = paths.timers();
     let target = peer.ip().to_canonical();
     let (sequence, mut answer) = paths.register(target)?;
-    // The request is no longer awaited when this ends, however it does.
+    // Removes the request however this function ends.
     struct Registration<'a>(&'a Paths, u16);
     impl Drop for Registration<'_> {
         fn drop(&mut self) {
@@ -398,8 +376,7 @@ pub(super) async fn exchange(
     ))
 }
 
-/// Supervise the path to `peer`: an Echo Request each interval, until the
-/// task is aborted.
+// Runs until the task is aborted.
 pub(super) async fn supervise(socket: Arc<DatagramSocket>, paths: Arc<Paths>, peer: SocketAddr) {
     loop {
         let start = Instant::now();
@@ -412,8 +389,6 @@ pub(super) async fn supervise(socket: Arc<DatagramSocket>, paths: Arc<Paths>, pe
 mod tests {
     use super::*;
 
-    /// The round trip of an Echo Response counts from the last time that
-    /// its request was sent, and not from the first.
     #[tokio::test(start_paused = true)]
     async fn a_round_trip_counts_from_the_last_send_of_its_request() {
         let paths = Paths::new();
@@ -434,8 +409,6 @@ mod tests {
         );
     }
 
-    /// A response from another address than the request's peer answers it
-    /// not, and leaves it waiting for its peer's response.
     #[tokio::test]
     async fn an_echo_response_from_another_peer_answers_nothing() {
         let paths = Paths::new();
@@ -451,8 +424,6 @@ mod tests {
         assert!(answer.await.is_ok());
     }
 
-    /// A request whose exchange has ended, here unanswered, is no longer
-    /// awaited: a response that comes after it answers nothing.
     #[tokio::test]
     async fn a_request_whose_exchange_ended_is_no_longer_awaited() {
         let socket = DatagramSocket::bind("127.0.0.1:0".parse().unwrap())
@@ -474,7 +445,6 @@ mod tests {
         assert!(lock(&paths.state).outstanding.is_empty());
     }
 
-    /// The supervision of every path ends when the endpoint stops.
     #[tokio::test]
     async fn the_supervisions_end_with_the_endpoint() {
         let paths = Paths::new();

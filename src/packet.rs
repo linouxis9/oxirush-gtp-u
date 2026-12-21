@@ -15,7 +15,7 @@ use crate::{
 #[cfg(feature = "tree")]
 mod tree;
 
-/// Version 1, protocol type GTP.
+// Version 1, protocol type GTP.
 const VERSION_1_GTP: u8 = 0x30;
 const E: u8 = 0x04;
 const S: u8 = 0x02;
@@ -23,22 +23,18 @@ const PN: u8 = 0x01;
 const MANDATORY_LEN: usize = 8;
 const OPTIONAL_LEN: usize = 4;
 
-/// A GTP-U message: the header, its extension headers and the payload.
+/// A GTP-U message: a header, extension headers and a payload.
 ///
-/// A decoded message borrows the datagram: its payload and its extension
-/// headers stay there, and decoding copies and allocates nothing.
-/// [`into_owned`](Packet::into_owned) copies them into an [`OwnedPacket`],
-/// which a program keeps, sends to another task or stores, without a
-/// lifetime. The constructors take a payload that is borrowed (`&[u8]`) or
-/// owned (`Vec<u8>`) alike.
+/// A decoded message borrows the datagram, and decoding allocates nothing.
+/// [`into_owned`](Packet::into_owned) copies the message, to store it or to
+/// send it to another task.
 ///
-/// Decoding what [`encode`](Packet::encode) produced gives back the same
-/// value, and so does encoding and decoding again what
-/// [`decode`](Packet::decode) produced. The bytes of a re-encoded message can
-/// differ from those received where the specs leave room: spare bits,
-/// fields whose flag is clear (not interpreted, TS 29.281 §5.1), and, in
-/// extension headers that a program changed, padding and fields of the PDU
-/// Session Information that later releases add.
+/// Encoding a decoded message gives a message with the same value. The octets
+/// can differ from the received ones, for example in spare bits.
+///
+/// `Debug` prints the TEID and the payload in hexadecimal.
+///
+/// # Examples
 ///
 /// ```
 /// use oxirush_gtp_u::{MessageType, Packet};
@@ -56,10 +52,6 @@ const OPTIONAL_LEN: usize = 4;
 /// # }
 /// ```
 ///
-/// `Debug` prints what a person compares with a capture: the name of the
-/// message type, the TEID in hexadecimal, and the payload as its length and
-/// all its octets in hexadecimal.
-///
 /// ```
 /// # use oxirush_gtp_u::Packet;
 /// let packet = Packet::g_pdu(0x1001, vec![0x45, 0, 0, 0x1c]);
@@ -72,30 +64,37 @@ const OPTIONAL_LEN: usize = 4;
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Packet<'a> {
-    /// Message type, such as [`MessageType::G_PDU`] or
-    /// [`MessageType::ECHO_REQUEST`].
+    /// The message type, such as [`MessageType::G_PDU`].
     pub message_type: MessageType,
-    /// Tunnel Endpoint Identifier, assigned by the receiver of the tunnel;
-    /// 0 in path management messages and Error Indication.
+    /// The Tunnel Endpoint Identifier that the receiver assigned.
+    ///
+    /// It is 0 in path management messages and in an Error Indication.
     pub teid: u32,
-    /// Sequence Number (S flag).
+    /// The Sequence Number, if the S flag is set.
     pub sequence: Option<u16>,
-    /// N-PDU Number (PN flag).
+    /// The N-PDU Number, if the PN flag is set.
     pub n_pdu_number: Option<u8>,
-    /// Extension headers, in order (E flag).
+    /// The extension headers, in order.
     pub extension_headers: ExtensionHeaders<'a>,
-    /// The T-PDU of a G-PDU, or the information elements of a signalling
-    /// message (see [`information_elements`](Packet::information_elements)).
+    /// The user packet of a G-PDU, or the encoded information elements of
+    /// another message.
+    ///
+    /// [`information_elements`](Packet::information_elements) decodes the
+    /// elements.
     pub payload: Octets<'a>,
 }
 
-/// A GTP-U message that owns its payload and its extension headers: what
-/// [`Packet::into_owned`] gives, and what the endpoint hands over.
+/// A [`Packet`] that borrows nothing.
+///
+/// [`Packet::into_owned`] returns one, and an endpoint delivers its messages as
+/// `OwnedPacket`s.
+///
+/// # Examples
 ///
 /// ```
 /// use oxirush_gtp_u::{OwnedPacket, Packet};
 ///
-/// // It goes to another thread or task, and into a channel
+/// // An owned message can move to another thread
 /// fn keep<T: Send + 'static>(_: T) {}
 /// let octets = Packet::uplink(0x1001, 9, vec![0x45]).encode()?;
 /// let packet: OwnedPacket = Packet::decode(&octets)?.into_owned();
@@ -121,13 +120,14 @@ impl fmt::Debug for Packet<'_> {
 }
 
 impl<'a> Packet<'a> {
-    /// A message without optional header fields.
+    /// Creates a message without optional header fields.
+    ///
+    /// # Examples
     ///
     /// ```
     /// use oxirush_gtp_u::{MessageType, Packet};
     ///
-    /// // A G-PDU of the tunnel 0x1001: the flags of version 1, its type, the
-    /// // length of what follows the TEID, the TEID, then the IP packet
+    /// // Flags, message type, length, TEID, then the payload
     /// let packet = Packet::new(MessageType::G_PDU, 0x1001, b"an IP packet");
     /// let octets = packet.encode()?;
     /// assert_eq!(octets[..8], [0x30, 0xff, 0x00, 0x0c, 0x00, 0x00, 0x10, 0x01]);
@@ -146,12 +146,14 @@ impl<'a> Packet<'a> {
         }
     }
 
-    /// A G-PDU without extension headers, as on S1-U.
+    /// Creates a G-PDU without extension headers, as used in 4G.
+    ///
+    /// # Examples
     ///
     /// ```
     /// use oxirush_gtp_u::Packet;
     ///
-    /// // The header of eight octets, with the TEID, then the IP packet
+    /// // A header of eight octets, then the packet
     /// let octets = Packet::g_pdu(0x1234_5678, b"an IP packet").encode()?;
     /// assert_eq!(octets[..8], [0x30, 0xff, 0x00, 0x0c, 0x12, 0x34, 0x56, 0x78]);
     /// # Ok::<(), oxirush_gtp_u::Error>(())
@@ -161,14 +163,16 @@ impl<'a> Packet<'a> {
         Self::new(MessageType::G_PDU, teid, payload)
     }
 
-    /// An uplink G-PDU on N3 or N9: its PDU Session Container holds UL PDU
-    /// Session Information of QoS flow `qfi`.
+    /// Creates an uplink G-PDU of QoS flow `qfi`, as a gNB sends it.
+    ///
+    /// Encoding fails if `qfi` is above 63.
+    ///
+    /// # Examples
     ///
     /// ```
     /// use oxirush_gtp_u::Packet;
     ///
-    /// // The header, the sequence number and the next extension header type, then
-    /// // the PDU Session Container of QFI 9 and the IP packet
+    /// // The header, the PDU Session Container of QFI 9, then the packet
     /// let uplink = Packet::uplink(0x1234_5678, 9, b"an IP packet");
     /// let octets = uplink.encode()?;
     /// assert_eq!(octets[..8], [0x34, 0xff, 0x00, 0x14, 0x12, 0x34, 0x56, 0x78]);
@@ -188,8 +192,11 @@ impl<'a> Packet<'a> {
         }
     }
 
-    /// A downlink G-PDU on N3 or N9: its PDU Session Container holds DL PDU
-    /// Session Information of QoS flow `qfi`.
+    /// Creates a downlink G-PDU of QoS flow `qfi`, as a UPF sends it.
+    ///
+    /// Encoding fails if `qfi` is above 63.
+    ///
+    /// # Examples
     ///
     /// ```
     /// use oxirush_gtp_u::{Packet, PduSessionContainer};
@@ -213,8 +220,9 @@ impl<'a> Packet<'a> {
         }
     }
 
-    /// This message with `container` after its extension headers: a G-PDU
-    /// whose PDU Session Information has more than a QFI.
+    /// Adds a PDU Session Container after the other extension headers.
+    ///
+    /// Use it when the container has more fields than a QFI.
     #[inline]
     pub fn with_pdu_session_container(mut self, container: PduSessionContainer<'a>) -> Self {
         self.extension_headers
@@ -222,15 +230,16 @@ impl<'a> Packet<'a> {
         self
     }
 
-    /// The PDU Session Container, if the message has one.
+    /// Returns the PDU Session Container, if there is one.
     #[inline]
     pub fn pdu_session_container(&self) -> Option<PduSessionContainer<'_>> {
         self.extension_headers.pdu_session_container()
     }
 
-    /// The PDU Session Container, if the message has one, to change it. The
-    /// extension headers of a decoded message become a list first, as
-    /// [`ExtensionHeaders::to_mut`] makes it.
+    /// Returns the PDU Session Container to change it, if there is one.
+    ///
+    /// This decodes the extension headers into a list, as
+    /// [`ExtensionHeaders::to_mut`] does.
     pub fn pdu_session_container_mut(&mut self) -> Option<&mut PduSessionContainer<'a>> {
         self.pdu_session_container()?;
         self.extension_headers
@@ -242,26 +251,29 @@ impl<'a> Packet<'a> {
             })
     }
 
-    /// The QoS Flow Identifier of the PDU Session Container, if any.
+    /// Returns the QoS flow of the PDU Session Container, if there is one.
     #[inline]
     pub fn qfi(&self) -> Option<u8> {
         self.extension_headers.qfi()
     }
 
-    /// Give the PDU Session Container QoS flow `qfi` and return the former
-    /// one, as [`PduSessionContainer::set_qfi`] does: `None`, and nothing
-    /// changes, if the message has no container with a QFI. The encoder
-    /// refuses a QFI above 63.
+    /// Changes the QoS flow of the PDU Session Container, and returns the
+    /// former one.
+    ///
+    /// Returns `None` and changes nothing if the message has no container with
+    /// a QFI. Encoding fails if `qfi` is above 63.
+    ///
+    /// # Examples
     ///
     /// ```
     /// use oxirush_gtp_u::Packet;
     ///
-    /// // A G-PDU forwarded on another QoS flow
+    /// // Move a G-PDU to another QoS flow
     /// let mut packet = Packet::uplink(0x1234_5678, 9, vec![0x45]);
     /// assert_eq!(packet.set_qfi(5), Some(9));
     /// assert_eq!(packet.qfi(), Some(5));
     ///
-    /// // A G-PDU of S1-U has no container, and no QFI
+    /// // A G-PDU of a 4G tunnel has no QFI
     /// assert_eq!(Packet::g_pdu(0x1234_5678, vec![0x45]).set_qfi(5), None);
     /// ```
     pub fn set_qfi(&mut self, qfi: u8) -> Option<u8> {
@@ -269,8 +281,22 @@ impl<'a> Packet<'a> {
         self.pdu_session_container_mut()?.set_qfi(qfi)
     }
 
-    /// Decode one GTP-U message, the whole payload of a UDP datagram. The
-    /// message borrows the datagram: nothing is copied or allocated.
+    /// Decodes the message in a UDP datagram.
+    ///
+    /// `datagram` is the whole payload of the UDP datagram. The message borrows
+    /// it. Decoding never panics, whatever the octets are.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Truncated`]: the datagram ends too early.
+    /// - [`Error::InvalidLength`]: the datagram is longer than its Length field
+    ///   says, or an extension header has a wrong length.
+    /// - [`Error::UnsupportedVersion`]: the datagram is not GTP version 1, or it
+    ///   is GTP'.
+    /// - [`Error::TooManyExtensionHeaders`]: there are more than
+    ///   [`MAX_EXTENSION_HEADERS`](crate::MAX_EXTENSION_HEADERS).
+    ///
+    /// # Examples
     ///
     /// ```
     /// use oxirush_gtp_u::{Error, Packet};
@@ -280,14 +306,10 @@ impl<'a> Packet<'a> {
     /// assert_eq!((packet.teid, packet.qfi()), (0x1234_5678, Some(9)));
     /// assert_eq!(packet.payload, &octets[16..]);
     ///
-    /// // A datagram cut short in its header
+    /// // A datagram that ends inside the header
     /// assert!(Packet::decode(&octets[..6]).is_err());
     /// # Ok::<(), Error>(())
     /// ```
-    ///
-    /// The extension headers are checked as they are read: a chain of more
-    /// than [`MAX_EXTENSION_HEADERS`](crate::MAX_EXTENSION_HEADERS) headers
-    /// is refused where it exceeds it.
     #[inline]
     pub fn decode(datagram: &'a [u8]) -> Result<Self, Error> {
         let Some((header, rest)) = datagram.split_first_chunk::<MANDATORY_LEN>() else {
@@ -339,20 +361,20 @@ impl<'a> Packet<'a> {
         })
     }
 
-    /// The message with its payload and its extension headers copied, so
-    /// that it outlives the datagram that it was decoded from.
+    /// Copies the message, so that it no longer borrows the datagram.
+    ///
+    /// # Examples
     ///
     /// ```
     /// use oxirush_gtp_u::{OwnedPacket, Packet};
     ///
-    /// // One receive buffer, used again for each datagram; the G-PDUs of QoS
-    /// // flow 5 are kept
+    /// // Reuse one receive buffer, and keep the G-PDUs of QoS flow 5
     /// let datagrams = [Packet::uplink(1, 5, vec![1]), Packet::uplink(1, 9, vec![2])]
     ///     .map(|packet| packet.encode().unwrap());
     /// let mut buffer = [0; 2048];
     /// let mut kept: Vec<OwnedPacket> = Vec::new();
     /// for datagram in &datagrams {
-    ///     buffer[..datagram.len()].copy_from_slice(datagram); // as recv_from writes it
+    ///     buffer[..datagram.len()].copy_from_slice(datagram);
     ///     let packet = Packet::decode(&buffer[..datagram.len()])?;
     ///     if packet.qfi() == Some(5) {
     ///         kept.push(packet.into_owned());
@@ -376,12 +398,14 @@ impl<'a> Packet<'a> {
 }
 
 impl Packet<'static> {
-    /// An Echo Request. Echo messages always carry a sequence number.
+    /// Creates an Echo Request.
+    ///
+    /// # Examples
     ///
     /// ```
     /// use oxirush_gtp_u::{MessageType, Packet};
     ///
-    /// // TEID 0, the S flag and the sequence number, and no information element
+    /// // The TEID is 0, and the sequence number is 7
     /// let octets = Packet::echo_request(7).encode()?;
     /// assert_eq!(octets, [0x32, 0x01, 0x00, 0x04, 0, 0, 0, 0, 0x00, 0x07, 0, 0]);
     /// assert_eq!(Packet::decode(&octets)?.message_type, MessageType::ECHO_REQUEST);
@@ -391,8 +415,7 @@ impl Packet<'static> {
         Self::signalling(MessageType::ECHO_REQUEST, sequence, &[])
     }
 
-    /// The Echo Response to an Echo Request with `sequence`. Its Recovery
-    /// restart counter is 0, as TS 29.281 §7.2.2 requires.
+    /// Creates the Echo Response to an Echo Request with this sequence number.
     pub fn echo_response(sequence: u16) -> Self {
         Self::signalling(
             MessageType::ECHO_RESPONSE,
@@ -401,8 +424,10 @@ impl Packet<'static> {
         )
     }
 
-    /// An Error Indication for a G-PDU with TEID `teid` sent to `peer`, the
-    /// local address it reached, which has no tunnel with that TEID.
+    /// Creates an Error Indication for a G-PDU of an unknown tunnel.
+    ///
+    /// `teid` is the TEID of the G-PDU, and `peer` the address that it was sent
+    /// to.
     pub fn error_indication(teid: u32, peer: IpAddr) -> Self {
         Self::signalling(
             MessageType::ERROR_INDICATION,
@@ -414,13 +439,13 @@ impl Packet<'static> {
         )
     }
 
-    /// A Supported Extension Headers Notification listing `types`, the
-    /// extension header types the sender supports.
+    /// Creates a Supported Extension Headers Notification.
+    ///
+    /// `types` lists the extension header types that the sender supports.
     ///
     /// # Panics
     ///
-    /// If `types` has more than 255 entries (there are 255 extension header
-    /// types).
+    /// Panics if `types` has more than 255 entries.
     pub fn supported_extension_headers_notification(types: &[ExtensionHeaderType]) -> Self {
         assert!(
             types.len() <= 255,
@@ -433,8 +458,10 @@ impl Packet<'static> {
         )
     }
 
-    /// An End Marker, the last message on the tunnel with TEID `teid` before
-    /// its downlink moves to another path.
+    /// Creates an End Marker, the last message on a tunnel before a path
+    /// switch.
+    ///
+    /// # Examples
     ///
     /// ```
     /// use oxirush_gtp_u::{MessageType, Packet};
@@ -448,8 +475,7 @@ impl Packet<'static> {
         Self::new(MessageType::END_MARKER, teid, Vec::new())
     }
 
-    /// A path management or tunnel management message: TEID 0 and the S
-    /// flag set (TS 29.281 §5.1).
+    // TS 29.281 §5.1: TEID 0 and the S flag.
     fn signalling(
         message_type: MessageType,
         sequence: u16,
@@ -464,10 +490,14 @@ impl Packet<'static> {
 }
 
 impl Packet<'_> {
-    /// Make `elements` the payload, as the content of a signalling message,
-    /// which [`information_elements`](Packet::information_elements) reads.
-    /// A G-PDU has none: [`Error::NoInformationElements`]. On an error the
-    /// payload stays as it was.
+    /// Encodes `elements` as the payload.
+    ///
+    /// # Errors
+    ///
+    /// The payload does not change on an error.
+    ///
+    /// - [`Error::NoInformationElements`]: the message is a G-PDU.
+    /// - The errors of [`InformationElement::encode_all`].
     pub fn set_information_elements(
         &mut self,
         elements: &[InformationElement],
@@ -479,14 +509,18 @@ impl Packet<'_> {
         Ok(())
     }
 
-    /// Decode the payload as information elements, the content of every
-    /// message type except G-PDU, for which it is
-    /// [`Error::NoInformationElements`].
+    /// Decodes the payload as information elements.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NoInformationElements`]: the message is a G-PDU.
+    /// - The errors of [`InformationElement::decode_all`].
+    ///
+    /// # Examples
     ///
     /// ```
     /// use oxirush_gtp_u::{InformationElement, Packet};
     ///
-    /// // An Echo Response has its Recovery restart counter
     /// let response = Packet::echo_response(7);
     /// assert_eq!(response.information_elements()?, [InformationElement::Recovery(0)]);
     /// assert!(Packet::g_pdu(1, vec![0x45]).information_elements().is_err());
@@ -499,13 +533,23 @@ impl Packet<'_> {
         InformationElement::decode_all(&self.payload)
     }
 
-    /// Encode the message into a new buffer.
+    /// Encodes the message into a new buffer.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::OutOfRange`]: a value does not fit its field, or the message
+    ///   is too long.
+    /// - [`Error::InvalidLength`], [`Error::InvalidType`], [`Error::Missing`]
+    ///   or [`Error::Malformed`]: an extension header has invalid content.
+    /// - [`Error::TooManyExtensionHeaders`]: there are more than
+    ///   [`MAX_EXTENSION_HEADERS`](crate::MAX_EXTENSION_HEADERS).
+    ///
+    /// # Examples
     ///
     /// ```
     /// use oxirush_gtp_u::Packet;
     ///
-    /// // A G-PDU without extension header: the flags, the type, the length
-    /// // of what follows the TEID, the TEID, then the payload
+    /// // Flags, message type, length, TEID, then the payload
     /// let octets = Packet::g_pdu(0x1001, b"an IP packet").encode()?;
     /// assert_eq!(octets[..8], [0x30, 0xff, 0x00, 0x0c, 0x00, 0x00, 0x10, 0x01]);
     /// assert_eq!(&octets[8..], b"an IP packet");
@@ -517,17 +561,23 @@ impl Packet<'_> {
         Ok(out)
     }
 
-    /// The length of the encoded message, after the checks of the encoder,
-    /// which writes nothing for it.
+    /// Returns the length of the encoded message.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`encode`](Packet::encode).
     pub fn encoded_len(&self) -> Result<usize, Error> {
         let header = self.header_len()?;
         length_field(header, self.payload.len())?;
         Ok(header + self.payload.len())
     }
 
-    /// The length of the header, extension headers included: the octets
-    /// that [`encode_header`](Packet::encode_header) writes in front of the
-    /// payload.
+    /// Returns the length of the encoded header, with its extension headers.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`encode`](Packet::encode), but ignores the
+    /// length of the payload.
     #[inline]
     pub fn header_len(&self) -> Result<usize, Error> {
         let optional = self.sequence.is_some()
@@ -541,13 +591,19 @@ impl Packet<'_> {
         Ok(fixed + self.extension_headers.encoded_len()?)
     }
 
-    /// Append the message to `out`, a buffer that is used again. On an
-    /// error `out` keeps the octets that it had: none of the message stays.
+    /// Appends the encoded message to `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`encode`](Packet::encode). `out` does not
+    /// change on an error.
+    ///
+    /// # Examples
     ///
     /// ```
     /// use oxirush_gtp_u::Packet;
     ///
-    /// // One buffer for each message of a tunnel
+    /// // Use one buffer for every message
     /// let mut buffer = Vec::with_capacity(1500);
     /// for payload in [b"one".as_slice(), b"two"] {
     ///     buffer.clear();
@@ -572,31 +628,36 @@ impl Packet<'_> {
         Ok(())
     }
 
-    /// Write the header of a message whose payload of `payload_len` octets
-    /// follows `headroom`, at the end of `headroom`, and return its length:
-    /// the message starts that many octets before the end of `headroom`.
-    /// The payload is neither read nor copied, so `self.payload` may be
-    /// empty: a message built once for a tunnel writes the header of each
-    /// of its G-PDUs.
+    /// Writes the header in front of a payload that is already in a buffer.
+    ///
+    /// The header goes to the end of `headroom`, just before the payload of
+    /// `payload_len` octets. Returns the length of the header.
+    ///
+    /// `self.payload` is ignored, so one `Packet` can write the header of every
+    /// G-PDU of a tunnel.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NoRoom`]: `headroom` is shorter than the header. Nothing is
+    ///   written.
+    /// - The errors of [`encode`](Packet::encode).
+    ///
+    /// # Examples
     ///
     /// ```
     /// use oxirush_gtp_u::Packet;
     ///
-    /// // The IP packet is read into the buffer after 16 octets of room,
-    /// // and the header of the tunnel's G-PDUs written in front of it
+    /// // Leave 16 octets of room in front of the IP packet
     /// const ROOM: usize = 16;
     /// let header = Packet::uplink(0x1234_5678, 9, &[][..]);
     /// let mut buffer = [0; 2048];
     /// let ip = b"an IP packet";
-    /// buffer[ROOM..ROOM + ip.len()].copy_from_slice(ip); // as a read from a TUN writes it
+    /// buffer[ROOM..ROOM + ip.len()].copy_from_slice(ip);
     /// let length = header.encode_header(ip.len(), &mut buffer[..ROOM])?;
     /// let datagram = &buffer[ROOM - length..ROOM + ip.len()];
     /// assert_eq!(datagram, Packet::uplink(0x1234_5678, 9, ip.as_slice()).encode()?);
     /// # Ok::<(), oxirush_gtp_u::Error>(())
     /// ```
-    ///
-    /// A `headroom` shorter than the header is [`Error::NoRoom`], and
-    /// nothing is written.
     #[inline]
     pub fn encode_header(&self, payload_len: usize, headroom: &mut [u8]) -> Result<usize, Error> {
         match self.short_header(payload_len) {
@@ -606,11 +667,8 @@ impl Packet<'_> {
         }
     }
 
-    /// The header of a message whose payload is `payload_len` octets long,
-    /// where it has no optional field, as in most G-PDUs of S1-U, or one PDU
-    /// Session Container of one unit alone, as in most of N3: what
-    /// [`encode_any_header`](Self::encode_any_header) writes, at once.
-    /// `None` for another message, and for a payload too long for one.
+    // The header of most G-PDUs, built at once: without optional fields, or
+    // with one short PDU Session Container. `None` for any other header.
     #[inline]
     fn short_header(&self, payload_len: usize) -> Option<Short> {
         if self.sequence.is_some() || self.n_pdu_number.is_some() {
@@ -656,7 +714,6 @@ impl Packet<'_> {
         ]))
     }
 
-    /// [`encode_header`](Self::encode_header), a field at a time.
     #[inline(never)]
     fn encode_any_header(&self, payload_len: usize, headroom: &mut [u8]) -> Result<usize, Error> {
         let header = self.header_len()?;
@@ -675,7 +732,6 @@ impl Packet<'_> {
         Ok(header)
     }
 
-    /// Append the header, with `length` in its Length field.
     #[inline]
     fn write_header(&self, length: u16, out: &mut impl EncodeBuffer) -> Result<(), Error> {
         let first = self.extension_headers.first_kind();
@@ -716,13 +772,11 @@ impl Packet<'_> {
     }
 }
 
-/// A header that is written at once.
 enum Short {
     Plain([u8; 8]),
     Container([u8; 16]),
 }
 
-/// Append `header` and `payload` to `out`.
 #[inline]
 fn append(header: &[u8], payload: &[u8], out: &mut Vec<u8>) {
     out.reserve(header.len() + payload.len());
@@ -730,7 +784,6 @@ fn append(header: &[u8], payload: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(payload);
 }
 
-/// Write `header` at the end of `headroom` and return its length.
 #[inline]
 fn prepend<const N: usize>(header: [u8; N], headroom: &mut [u8]) -> Result<usize, Error> {
     let available = headroom.len();
@@ -744,15 +797,13 @@ fn prepend<const N: usize>(header: [u8; N], headroom: &mut [u8]) -> Result<usize
     Ok(N)
 }
 
-/// Why a header that [`Packet::header_len`] measured is written.
+// `header_len` runs every check of the header.
 const CHECKED: &str = "header_len ran the checks of the header";
 
-/// The Length field of a message whose header is `header` octets long and
-/// whose payload is `payload` octets long: what follows the mandatory
-/// header.
+// The Length field: the octets after the mandatory header.
 #[inline]
 fn length_field(header: usize, payload: usize) -> Result<u16, Error> {
-    // A sum that a `usize` cannot hold is reported as the largest one.
+    // Saturates, so that a huge length is still reported.
     let length = (header - MANDATORY_LEN).saturating_add(payload);
     u16::try_from(length).map_err(|_| Error::OutOfRange {
         what: Part::Length,
@@ -761,7 +812,7 @@ fn length_field(header: usize, payload: usize) -> Result<u16, Error> {
     })
 }
 
-/// A header written into a slice of exactly its length.
+// Writes into a slice of exactly the header's length.
 struct Slice<'a> {
     octets: &'a mut [u8],
     at: usize,
@@ -798,9 +849,6 @@ mod tests {
         UplinkPduSessionInformation, UplinkTimeStamps,
     };
 
-    /// An uplink or a downlink G-PDU of each QFI holds the container that
-    /// a program writes, and encodes it as the encoder writes it; one of a
-    /// QFI above 63 is refused, as such a container is.
     #[test]
     fn a_g_pdu_of_a_qfi_holds_and_encodes_the_container_of_that_qfi() {
         for qfi in 0..=64 {
@@ -834,9 +882,7 @@ mod tests {
         }
     }
 
-    /// A header that is written at once is the one that is written a field at
-    /// a time, whatever the octets of its PDU Session Container, the other
-    /// fields, the length of the payload and the room.
+    // For any container, field, payload length and room.
     #[test]
     fn a_header_written_at_once_is_the_one_written_by_field() {
         let same = |packet: &Packet<'_>, payload: usize, room: usize| {
@@ -904,8 +950,7 @@ mod tests {
             .collect()
     }
 
-    /// An uplink G-PDU that go-gtp v0.8.12 made, whose TEID and QFI a
-    /// program changes before it sends it again.
+    // A G-PDU of go-gtp v0.8.12, changed and sent again.
     #[test]
     fn what_has_a_getter_has_a_setter() {
         crate::bounded(|| {
@@ -964,8 +1009,6 @@ mod tests {
         });
     }
 
-    /// A message has 16 extension headers at most: they encode and decode, and a 17th is
-    /// refused.
     #[test]
     fn a_message_has_sixteen_extension_headers_at_most() {
         crate::bounded(|| {
@@ -993,8 +1036,7 @@ mod tests {
         expected: 4,
     };
 
-    /// `packet` encodes as `wire` by each encoder, and `wire` decodes as
-    /// `packet`, borrowing its payload, and encodes again as it came.
+    // `packet` encodes as `wire`, and `wire` decodes as `packet`.
     fn round_trip(packet: &Packet<'_>, wire: &str) {
         let wire = hex(wire);
         assert_eq!(packet.encode().unwrap(), wire, "encoding of {packet:?}");
@@ -1809,10 +1851,8 @@ mod tests {
         }
     }
 
-    /// The PDU Set Information Container keeps its frame of TS 38.415 as
-    /// octets, after the PDU Session Container as the specification asks,
-    /// under the type of this version (0x04) or of earlier ones (0x86), and
-    /// with a length that an extension header can have.
+    // Type 0x04 of this release and 0x86 of earlier ones, after a PDU Session
+    // Container.
     #[test]
     fn a_pdu_set_information_container_keeps_its_frame() {
         crate::bounded(|| {

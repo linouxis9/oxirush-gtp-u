@@ -1,16 +1,12 @@
-//! The global IPv6 addresses of the TUNs: one watcher for each network
-//! namespace, a thread that Linux announces the addresses of its links to,
-//! and that tells each TUN its own.
+//! Watches the global IPv6 addresses of the TUNs, with one thread per network
+//! namespace.
 //!
-//! Linux announces an address again each time a Router Advertisement
-//! refreshes its lifetimes: the watcher keeps the addresses that it has seen
-//! on each TUN, so that each is told, and has its rule or its route, once.
-//! Announcements that found the socket full are lost (`ENOBUFS`): it then
-//! asks Linux for every address. For the prefix of each address, a TUN in
-//! policy mode gets a rule by source, which goes with the address, or with
-//! the TUN; a TUN of a VRF that has more than one session of IPv6 gets a
-//! default route from that prefix in the VRF's table, which goes with the
-//! address, or with the TUN's device.
+//! Linux announces an address again each time that a Router Advertisement
+//! refreshes it, so the watcher remembers the addresses that it has seen. If
+//! the socket overflows (`ENOBUFS`), the watcher asks Linux for all addresses.
+//!
+//! The prefix of each address gets a rule by source in policy mode. In a VRF
+//! with several IPv6 sessions, it gets a default route by source.
 
 use super::error::context;
 use crate::netlink::{AddressEvents, Ipv6Address, Netlink, Rule, SourceRoute};
@@ -24,29 +20,26 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
-/// A network namespace: the device and the inode of its file.
+// The device and the inode of the namespace's file.
 pub(super) type Namespace = (u64, u64);
 
-/// The watcher of each network namespace that has a TUN with IPv6.
 static WATCHERS: Mutex<Vec<(Namespace, Arc<Watcher>)>> = Mutex::new(Vec::new());
 
 struct Watcher {
     tuns: Mutex<HashMap<u32, Watched>>,
-    /// Set when its last TUN goes, after which its thread ends.
+    // Set when the last TUN goes.
     stop: AtomicBool,
 }
 
-/// What a TUN gets for the prefix of each of its global IPv6 addresses.
+// What the prefix of each address gets.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum BySource {
-    /// A rule by source to the TUN's table, at `priority`: policy mode.
+    // Policy mode.
     Rule { table: u32, priority: u32 },
-    /// A default route from the prefix through the TUN, in the VRF's
-    /// `table`, with the session's `metric`.
+    // In a VRF.
     Route { table: u32, metric: u32 },
 }
 
-/// The rule or the route of one prefix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Entry {
     Rule(Rule),
@@ -73,17 +66,15 @@ impl Entry {
     }
 }
 
-/// What the watcher keeps of a TUN.
 struct Watched {
     index: u32,
-    /// The addresses seen there, with the length of their prefix.
+    // With the prefix length.
     seen: BTreeMap<Ipv6Addr, u8>,
     by_source: Option<BySource>,
     addresses: watch::Sender<Vec<Ipv6Addr>>,
 }
 
 impl Watched {
-    /// The rule or the route of `address/prefix`.
     fn entry(&self, address: Ipv6Addr, prefix: u8) -> Option<Entry> {
         let source = masked(address, prefix);
         self.by_source.map(|by_source| match by_source {
@@ -103,8 +94,7 @@ impl Watched {
         })
     }
 
-    /// The rules by source of every address seen: the routes go with the
-    /// TUN's device.
+    // Only rules: the routes go with the device.
     fn all_rules(&self) -> Vec<Rule> {
         let mut rules: Vec<Rule> = self
             .seen
@@ -124,10 +114,8 @@ impl Watched {
             .any(|(&address, &prefix)| self.entry(address, prefix) == Some(entry))
     }
 
-    /// Take `address/prefix` among the TUN's addresses, once its prefix has
-    /// its rule or its route, which `netlink` adds where no address seen has
-    /// brought it. An address whose rule or route Linux refuses is not
-    /// taken: the next announcement of it tries again.
+    // Adds the rule or route first. On an error the address is not recorded, so
+    // the next announcement tries again.
     fn take(&mut self, address: Ipv6Addr, prefix: u8, netlink: &mut Netlink) -> io::Result<()> {
         if self.seen.contains_key(&address) {
             return Ok(());
@@ -162,17 +150,13 @@ fn masked(address: Ipv6Addr, prefix: u8) -> Ipv6Addr {
     Ipv6Addr::from(bits & mask)
 }
 
-/// A TUN's place with the watcher of its namespace.
 #[cfg_attr(test, derive(Clone))]
 pub(super) struct Registration {
     watcher: Arc<Watcher>,
     index: u32,
 }
 
-/// Watch the global IPv6 addresses of link `index` of this thread's network
-/// namespace, each of whose prefixes gets what `by_source` says. Linux
-/// announces to the watcher every address added from now on; a TUN is told
-/// of an address once its prefix has its rule or its route.
+// A TUN is told of an address once its prefix has its rule or route.
 pub(super) fn register(
     index: u32,
     by_source: Option<BySource>,
@@ -198,9 +182,7 @@ pub(super) fn register(
     Ok((Registration { watcher, index }, receiver))
 }
 
-/// Give TUN `index` of this thread's network namespace what `by_source`
-/// says for the prefix of each of its global IPv6 addresses: from now on,
-/// and with `netlink` for each address already seen.
+// Applies to the addresses already seen and to later ones.
 pub(super) fn route_by_source(
     index: u32,
     by_source: BySource,
@@ -234,17 +216,15 @@ pub(super) fn route_by_source(
 }
 
 impl Registration {
-    /// Tell the TUN of `address/128`, which the caller gave it: the prefix
-    /// has its rule or its route when this returns, whenever the watcher
-    /// hears of the address.
+    // For an address that the caller added itself. The rule or route is in
+    // place on return.
     pub(super) fn written(&self, address: Ipv6Addr, netlink: &mut Netlink) -> io::Result<()> {
         (lock(&self.watcher.tuns).get_mut(&self.index))
             .map_or(Ok(()), |watched| watched.take(address, 128, netlink))
     }
 
-    /// Stop watching the TUN, and remove the rules of its addresses with
-    /// `netlink`: the first failure is returned. Its routes go with its
-    /// device.
+    // Removes the rules and returns the first error. The routes go with the
+    // device.
     pub(super) fn close(self, netlink: &mut Netlink) -> io::Result<()> {
         let watched = {
             let mut watchers = lock(&WATCHERS);
@@ -277,8 +257,7 @@ pub(super) fn namespace() -> io::Result<Namespace> {
     Ok((file.dev(), file.ino()))
 }
 
-/// A watcher of this thread's network namespace, and its thread, which is in
-/// that namespace too.
+// The thread runs in the network namespace of this thread.
 fn start() -> io::Result<Arc<Watcher>> {
     let events = AddressEvents::new()?;
     let requests = Netlink::new()?;
@@ -304,11 +283,9 @@ fn start() -> io::Result<Arc<Watcher>> {
 }
 
 impl Watcher {
-    /// Tell each TUN the addresses that Linux announces, until `stop`. When
-    /// announcements were lost it asks for every address. An error that the
-    /// socket does not recover from gives it another, after which it asks
-    /// again too; a second such error within a second ends it, with that
-    /// error.
+    // Runs until `stop`. After lost announcements it asks for all addresses.
+    // After another error it opens a new socket. A second error within a second
+    // ends it.
     fn run(&self, mut events: AddressEvents, mut requests: Netlink) -> io::Result<()> {
         let mut listened_again: Option<Instant> = None;
         while !self.stop.load(Ordering::Relaxed) {
@@ -334,9 +311,8 @@ impl Watcher {
         Ok(())
     }
 
-    /// Every address that Linux has, against those seen on each TUN. The
-    /// TUNs are locked before the list is read: an address that is written
-    /// to a TUN meanwhile is taken after it, and is not missed in the list.
+    // Locks the TUNs before it reads the list, so that an address written in
+    // the meantime is not taken for a removed one.
     fn ask(&self, requests: &mut Netlink) -> io::Result<()> {
         let mut tuns = lock(&self.tuns);
         let present = requests.ipv6_addresses()?;
@@ -352,8 +328,6 @@ impl Watcher {
     }
 }
 
-/// Take the addresses that Linux added to each TUN of `tuns`, and forget
-/// those that it removed.
 fn change(
     tuns: &mut HashMap<u32, Watched>,
     requests: &mut Netlink,
@@ -385,8 +359,8 @@ fn change(
     }
 }
 
-/// What `present`, every address of the namespace, adds to the addresses
-/// seen on each TUN of `tuns`, and removes.
+// Compares all addresses of the namespace with the ones seen, and returns the
+// added (true) and the removed ones.
 fn changes(tuns: &HashMap<u32, Watched>, present: &[Ipv6Address]) -> Vec<(Ipv6Address, bool)> {
     let mut changes: Vec<(Ipv6Address, bool)> = present
         .iter()
@@ -419,13 +393,11 @@ mod tests {
     use crate::tun::{Addresses, Ipv6, Routing, TunConfig, TunPort, Vrf};
 
     thread_local! {
-        /// Set by a test whose watcher hears of no address, as one that has
-        /// had no CPU yet.
+        // Test: the watcher hears nothing.
         pub(super) static DEAF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-        /// Set by a test on whose thread Linux refuses every rule and route
-        /// by source.
+        // Test: Linux refuses rules and routes by source.
         pub(super) static REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-        /// What a test does once `ask` has read the list of the addresses.
+        // Test: runs after `ask` has read the list.
         static LISTED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::RefCell::new(None) };
     }
@@ -436,10 +408,9 @@ mod tests {
         }
     }
 
-    /// An index that no device has.
+    // No device has this index.
     const NO_DEVICE: u32 = i32::MAX as u32;
 
-    /// A watcher without its thread, and its TUN `NO_DEVICE`.
     fn one_tun(
         by_source: Option<BySource>,
     ) -> (Arc<Watcher>, Registration, watch::Receiver<Vec<Ipv6Addr>>) {
@@ -456,9 +427,6 @@ mod tests {
         (watcher, registration, addresses)
     }
 
-    /// A written address that Linux gives no route by source is an error,
-    /// also when the watcher heard of the address first and failed too, and
-    /// is not among the TUN's addresses.
     #[test]
     fn a_written_address_without_its_route_is_an_error() {
         // A route through no device: Linux refuses it.
@@ -479,8 +447,6 @@ mod tests {
         }
     }
 
-    /// The watcher that lost announcements asks for every address: one that
-    /// a TUN gets once the list is read stays among the TUN's addresses.
     #[test]
     fn an_address_written_after_the_list_was_read_stays() {
         let (watcher, registration, addresses) = one_tun(None);
@@ -504,7 +470,6 @@ mod tests {
         assert_eq!(*addresses.borrow(), [written]);
     }
 
-    /// `create` returns the error, and leaves no TUN.
     #[test]
     #[ignore = "needs CAP_NET_ADMIN"]
     fn a_tun_whose_written_address_gets_no_rule_is_not_made() {
@@ -536,9 +501,6 @@ mod tests {
         assert!(!devices.contains("oxrefused"), "{devices}");
     }
 
-    /// A written IPv6 address has its rule by source, or its route by source
-    /// in a VRF of two sessions, and is among the TUN's addresses when
-    /// `create` returns, before the watcher hears of it.
     #[test]
     #[ignore = "needs CAP_NET_ADMIN"]
     fn a_written_address_is_routed_once_the_tun_is_made() {
@@ -627,8 +589,6 @@ mod tests {
         }
     }
 
-    /// The rule of an address is for its prefix: one rule for two addresses
-    /// of one prefix, which goes with the last of them.
     #[test]
     fn the_rule_of_an_address_is_for_its_prefix() {
         let (mut tun, _) = watched(Some(BySource::Rule {
@@ -652,9 +612,6 @@ mod tests {
         assert_eq!(vrf.entry(first, 64), None);
     }
 
-    /// In a VRF, the route of an address is a default route from its
-    /// prefix through the TUN, in the VRF's table, with the session's
-    /// metric: no rule goes with the TUN.
     #[test]
     fn the_route_of_an_address_is_from_its_prefix() {
         let (mut tun, _) = watched(Some(BySource::Route {
@@ -676,9 +633,6 @@ mod tests {
         assert!(tun.all_rules().is_empty());
     }
 
-    /// After lost announcements, every address of the namespace gives the
-    /// addresses of the TUNs that were added and those that went, and none
-    /// of another link.
     #[test]
     fn asking_again_gives_what_was_added_and_what_went() {
         let mut tuns = HashMap::new();
@@ -706,8 +660,6 @@ mod tests {
         );
     }
 
-    /// A TUN is told each address once, however often Linux announces it,
-    /// and that it went.
     #[test]
     fn each_address_is_told_once() {
         let watcher = Watcher {
@@ -716,7 +668,7 @@ mod tests {
         };
         let (tun, mut receiver) = watched(None);
         lock(&watcher.tuns).insert(7, tun);
-        // No rule is written in VRF mode: the socket is never used.
+        // The socket is not used in a VRF.
         let mut requests = Netlink::new().unwrap();
         let first = address(7, "2001:db8:46::1", 64);
         watcher.apply(&mut requests, vec![(first, true)]);

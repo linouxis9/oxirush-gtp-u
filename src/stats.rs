@@ -1,42 +1,40 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Individually sampled receive counters shared by all clones of an endpoint.
+/// Receive counters of an endpoint or a test UPF.
+///
+/// Each counter is read on its own, so two of them can be from slightly
+/// different times.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ReceiveStats {
-    /// UDP datagrams received, including malformed or ignored messages.
+    /// UDP datagrams received, valid or not.
     pub received_datagrams: u64,
-    /// Datagrams rejected by the GTP-U decoder.
+    /// Datagrams that did not decode.
     pub malformed_datagrams: u64,
-    /// Messages consumed by automatic path management, including protocol drops.
+    /// Messages that the socket handled itself, such as Echo Requests.
     pub path_messages: u64,
-    /// Messages dropped because the application's receive queue was full.
+    /// Messages dropped because the application's receiver was full.
     pub queue_full_drops: u64,
-    /// Messages discarded because the application's receiver was closed.
+    /// Messages dropped because the application's receiver was closed.
     pub receiver_closed_drops: u64,
-    /// G-PDUs on a TEID that has no tunnel or session, each answered with
-    /// an Error Indication within the limit of replies, but for TEID 0.
+    /// G-PDUs of an unknown tunnel. Each gets an Error Indication, within the
+    /// limit of 1,000 replies per second, except on TEID 0.
     pub unknown_teid_g_pdus: u64,
-    /// Error Indications that name no tunnel of an endpoint.
+    /// Error Indications that match no tunnel.
     pub unmatched_error_indications: u64,
-    /// Messages that the endpoint or the test peer does not take: End
-    /// Markers on a TEID without a tunnel, the test peer's Error Indications
-    /// and End Markers, and messages of other types.
+    /// Messages that were ignored, such as an End Marker of an unknown tunnel
+    /// or a message of an unknown type.
     pub ignored_messages: u64,
-    /// Error Indications, Supported Extension Headers Notifications and Echo
-    /// Responses not sent: past 1,000 a second from the socket, after a burst
-    /// of 1,000.
+    /// Replies that were not sent because of the limit of 1,000 per second.
     pub suppressed_replies: u64,
-    /// G-PDUs of a tunnel that the network marked Congestion Experienced
-    /// around an IP packet that is not ECN-capable, which a tunnel endpoint
-    /// drops (RFC 6040 §4.2): the network's marking, not a local drop.
+    /// G-PDUs that the network marked Congestion Experienced, and that were
+    /// dropped because their packet does not support ECN (RFC 6040 §4.2).
     pub ce_on_not_ect: u64,
-    /// T-PDUs of an IP version that their session does not have, such as an
-    /// IPv6 packet of an IPv4 session. The endpoint does not write them into
-    /// the session's TUN, and the test peer drops them.
+    /// Downlink packets of an endpoint's TUNs, and packets of the test UPF, that
+    /// were dropped because their session does not carry their IP version.
     pub other_family_drops: u64,
-    /// Packets that a UE sent into its TUN and that the TUN's short-cut
-    /// gives no tunnel ([`Endpoint::shortcut`](crate::Endpoint::shortcut)).
+    /// Packets that a TUN or a TAP sent and that its
+    /// [shortcut](crate::Endpoint::shortcut) discards.
     pub tun_uplink_discards: u64,
     /// Packets lost between a tunnel and its TUN: Linux refused the write
     /// into the TUN, or the socket had no room for the G-PDU.

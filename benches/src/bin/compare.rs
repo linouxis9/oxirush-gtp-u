@@ -1,43 +1,30 @@
-//! The side of this crate in the comparison with go-gtp, which
-//! `benches/compare.sh` runs and tabulates: a fixed number of operations of
-//! one case, and per operation the time, the allocations and their octets.
-//! `compare.sh` reads the cycles and the instructions with `perf stat`.
+//! Runs one operation many times, for the comparison with go-gtp.
+//! `benches/compare.sh` runs it and prints the table.
 //!
 //! ```sh
 //! cargo run --release --bin compare -- decode-container 10000000
 //! ```
 //!
-//! The cases, each on a G-PDU with 1400 octets of payload, which starts on a
-//! cache line, as go-gtp's side has them:
-//!
-//! - `encode-plain`, `encode-container`: a G-PDU without extension header,
-//!   as on S1-U, and an uplink one with its PDU Session Container (QFI 9),
-//!   as on N3, written into a buffer that is used again, from the start of a
-//!   cache line: the payload's copy then lands 8 or 16 octets into one;
-//! - `encode-plain-aligned`, `encode-container-aligned`: the same, the
-//!   message written where its payload lands on a cache line;
-//! - `decode-plain`, `decode-container`: the same octets read, the payload
-//!   left in the datagram, and the TEID and the length of the payload read
-//!   from the result, as go-gtp's side reads them;
-//! - `round-trip`: a G-PDU from one endpoint to another over the loopback
-//!   interface, which sends it back, without PDU Session Container as go-gtp
-//!   has none.
-//!
-//! The packet inside is an IPv4 one that is not ECN-capable.
-//!
-//! Three cases are of this crate alone:
-//!
-//! - `encode-container-in-place`: the header of the uplink G-PDU written in
-//!   front of its payload, where the payload lies, from a message built once
-//!   for the tunnel: the payload is not copied;
-//! - `decode-qfi`: a G-PDU with its PDU Session Container decoded and its
-//!   QFI read: go-gtp keeps the container as octets;
-//! - `round-trip-ect1`: `round-trip` with a packet that is marked ECT(1), as
-//!   one of L4S is. The endpoint that sends it gives the mark to the outer
-//!   header, and the one that receives it gives it back to the packet
-//!   (RFC 6040), which go-gtp does not do.
-//!
 //! It prints `case iterations ns/op allocations/op octets/op max-rss-KiB`.
+//! Every case handles a G-PDU of 1,400 octets of payload:
+//!
+//! | Case | Operation |
+//! |---|---|
+//! | `encode-plain` | Encodes a G-PDU without an extension header into a reused buffer |
+//! | `encode-container` | The same with a PDU Session Container |
+//! | `encode-plain-aligned`, `encode-container-aligned` | The same, with the payload copied to the start of a cache line |
+//! | `decode-plain`, `decode-container` | Decodes a G-PDU and reads its TEID and the length of its payload |
+//! | `round-trip` | Sends a G-PDU to another endpoint over loopback, and back |
+//!
+//! go-gtp has no counterpart for these:
+//!
+//! | Case | Operation |
+//! |---|---|
+//! | `encode-container-in-place` | Writes only the header, in front of the payload |
+//! | `decode-qfi` | Decodes a G-PDU and reads its QFI |
+//! | `round-trip-ect1` | `round-trip` with a packet marked ECT(1), whose mark goes to the outer header and back |
+//!
+//! In the other cases, the inner packet is not ECN-capable.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
@@ -46,7 +33,7 @@ use std::time::Instant;
 
 use oxirush_gtp_u::{Endpoint, Packet, Payload, RemoteTunnel};
 
-/// The system allocator, counting what it is asked for.
+// The system allocator, which counts the allocations and their octets.
 struct Counting;
 
 static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
@@ -87,7 +74,7 @@ static ALLOCATOR: Counting = Counting;
 const TEID: u32 = 0x1234_5678;
 const QFI: u8 = 9;
 const OCTETS_OF_PAYLOAD: usize = 1400;
-/// The octets of a cache line.
+// The size of a cache line.
 const LINE: usize = 64;
 
 fn main() {
@@ -97,11 +84,11 @@ fn main() {
         std::process::exit(2);
     };
     let iterations: u64 = iterations.parse().expect("a number of iterations");
-    // The payload, on a cache line with a line of room in front of it.
+    // The payload starts on a cache line, with one more line in front of it.
     let mut room = vec![0_u8; OCTETS_OF_PAYLOAD + 2 * LINE];
     let at = room.as_ptr().align_offset(LINE) + LINE;
     let payload = &mut room[at..at + OCTETS_OF_PAYLOAD];
-    // An IPv4 packet that is not ECN-capable, as most are, or is ECT(1).
+    // An IPv4 packet, either not ECN-capable or marked ECT(1).
     payload.fill(0x45);
     payload[1] = u8::from(case == "round-trip-ect1");
     let payload = &*payload;
@@ -111,7 +98,8 @@ fn main() {
     let mut buffer = Vec::<u8>::with_capacity(4096);
     let mut sum = 0_usize;
 
-    // Each case is a function of its own, compiled apart from the others.
+    // Each case is a function of its own, so that one does not change how
+    // another is compiled.
     let measured = match case.as_str() {
         "encode-plain" => encode(&plain, 0, &mut buffer, iterations, &mut sum),
         "encode-container" => encode(&container, 0, &mut buffer, iterations, &mut sum),
@@ -141,8 +129,7 @@ fn main() {
     black_box(sum);
 }
 
-/// `packet` written `iterations` times into `buffer`, from where the octet
-/// `before` octets ahead of that start is on a cache line.
+// Encodes `packet` so that the octet at `before` is on a cache line.
 #[inline(never)]
 fn encode(
     packet: &Packet<'_>,
@@ -162,8 +149,8 @@ fn encode(
     meter.stop()
 }
 
-/// The header of the uplink G-PDU written `iterations` times in front of
-/// the payload in `room`, which starts a line into it.
+// Writes the header in front of the payload, which starts one cache line into
+// `room`.
 #[inline(never)]
 fn encode_in_place(room: &mut [u8], iterations: u64, sum: &mut usize) -> Measured {
     let header = Packet::uplink(TEID, QFI, &[][..]);
@@ -176,8 +163,6 @@ fn encode_in_place(room: &mut [u8], iterations: u64, sum: &mut usize) -> Measure
     meter.stop()
 }
 
-/// `octets` decoded `iterations` times, and the TEID and the length of the
-/// payload read.
 #[inline(never)]
 fn decode(octets: &[u8], iterations: u64, sum: &mut usize) -> Measured {
     let meter = Meter::start();
@@ -188,7 +173,6 @@ fn decode(octets: &[u8], iterations: u64, sum: &mut usize) -> Measured {
     meter.stop()
 }
 
-/// `octets` decoded `iterations` times, and the QFI read.
 #[inline(never)]
 fn decode_qfi(octets: &[u8], iterations: u64, sum: &mut usize) -> Measured {
     let meter = Meter::start();
@@ -199,7 +183,7 @@ fn decode_qfi(octets: &[u8], iterations: u64, sum: &mut usize) -> Measured {
     meter.stop()
 }
 
-/// The time, the allocations and their octets from its start.
+// Measures the time and the allocations since its start.
 struct Meter {
     start: Instant,
     allocations: u64,
@@ -230,8 +214,7 @@ impl Meter {
     }
 }
 
-/// `iterations` G-PDUs from an endpoint to another, which sends each back
-/// on its tunnel, on one thread.
+// The second endpoint sends each G-PDU back. Both run on one thread.
 fn round_trip(iterations: u64, payload: &[u8]) -> Measured {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
@@ -268,7 +251,7 @@ fn round_trip(iterations: u64, payload: &[u8]) -> Measured {
     })
 }
 
-/// The most memory the process had, in KiB (`VmHWM`).
+// The peak memory of the process, in KiB (`VmHWM`).
 fn max_rss() -> u64 {
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     status
