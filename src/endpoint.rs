@@ -302,9 +302,6 @@ struct Shared {
     /// The data path whose threads read the endpoint's address.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     joined: Arc<Mutex<Option<Joined>>>,
-    /// Told when one of those threads ends by a fault.
-    #[cfg(all(target_os = "linux", feature = "tun"))]
-    fault: Arc<Notify>,
     routes: Arc<RouteTable>,
     paths: Arc<Paths>,
     tap: Arc<Tap<LocalTunnel>>,
@@ -337,6 +334,9 @@ struct Joined {
     program: bool,
     /// Keeps the threads once the endpoint had a TUN there.
     held: Option<Arc<Core>>,
+    /// Told when a thread of `core` ends by a fault. It keeps a notice that
+    /// nothing waits for, so each `Joined` has its own.
+    fault: Arc<Notify>,
     /// Closes the TUNs after a thread ended.
     watch: Option<AbortHandle>,
 }
@@ -484,8 +484,6 @@ impl Endpoint {
             steering: Default::default(),
             #[cfg(all(target_os = "linux", feature = "tun"))]
             joined: Default::default(),
-            #[cfg(all(target_os = "linux", feature = "tun"))]
-            fault: Default::default(),
             routes,
             paths,
             tap,
@@ -557,12 +555,6 @@ impl Endpoint {
         &self.shared.socket
     }
 
-    /// What a thread of a data path tells when it ends by a fault.
-    #[cfg(all(target_os = "linux", feature = "tun"))]
-    pub(crate) fn fault(&self) -> Arc<Notify> {
-        self.shared.fault.clone()
-    }
-
     /// Have the threads of the program's data path `core` read the
     /// endpoint's address.
     #[cfg(all(target_os = "linux", feature = "tun"))]
@@ -574,11 +566,13 @@ impl Endpoint {
                 "another data path reads the endpoint: add it before its first attach_tun",
             ));
         }
+        let fault = Arc::default();
         *joined = Some(Joined {
             core: Arc::downgrade(core),
-            endpoint: core.join(self)?,
+            endpoint: core.join(self, &fault)?,
             program: true,
             held: None,
+            fault,
             watch: None,
         });
         Ok(())
@@ -1020,12 +1014,14 @@ impl Endpoint {
             Some(known) => known,
             None => {
                 let core = crate::data_path::process()?;
-                let endpoint = core.join(self)?;
+                let fault = Arc::default();
+                let endpoint = core.join(self, &fault)?;
                 *joined = Some(Joined {
                     core: Arc::downgrade(&core),
                     endpoint,
                     program: false,
                     held: None,
+                    fault,
                     watch: None,
                 });
                 (core, endpoint)
@@ -1054,7 +1050,7 @@ impl Endpoint {
         {
             joined.held = Some(core);
             let watch = watch_threads(
-                self.shared.fault.clone(),
+                joined.fault.clone(),
                 routes.clone(),
                 self.shared.joined.clone(),
                 self.shared.socket.clone(),

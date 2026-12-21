@@ -474,8 +474,9 @@ impl Core {
     }
 
     /// Have the threads read the address of `endpoint` beside it, which
-    /// they then know by the number returned.
-    pub(crate) fn join(&self, endpoint: &Endpoint) -> io::Result<usize> {
+    /// they then know by the number returned. A thread that ends by a fault
+    /// tells `fault`.
+    pub(crate) fn join(&self, endpoint: &Endpoint, fault: &Arc<Notify>) -> io::Result<usize> {
         let local = endpoint.local_addr()?;
         endpoint.share(true)?;
         let joined = reuse::beside(endpoint.socket(), || {
@@ -505,7 +506,7 @@ impl Core {
                 socket: socket.clone(),
                 left: endpoint.left(),
                 steering: endpoint.steering(),
-                fault: endpoint.fault(),
+                fault: fault.clone(),
             });
         }
         addresses[index] = Some(Address {
@@ -3802,6 +3803,82 @@ mod tests {
                 }
                 gnb.attach_tun(1, 1, ue_tun(1)).unwrap();
                 both_ways(1, local, teid, &peer).await;
+            });
+        });
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// Whether the TUN of UE `ue` is still there after a third of a second.
+    async fn stays(ue: u8) -> bool {
+        for _ in 0..60 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            if !has_tun(ue) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Two threads that end one after the other close the TUNs once: the one
+    /// that the program attaches again, on new threads, stays.
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN"]
+    fn two_threads_that_end_close_the_tuns_once() {
+        let _one = lock(&SHARED);
+        crate::bounded(|| {
+            namespace("link set lo up");
+            runtime().block_on(async {
+                let remote = RemoteTunnel::new("127.0.0.9:2152".parse().unwrap(), 0x3001);
+                let address = "127.0.0.1:0".parse().unwrap();
+                let (gnb, _received) = Endpoint::bind(address).await.unwrap();
+                gnb.install(1, 1, remote, None, Payload::Ip).unwrap();
+                gnb.attach_tun(1, 1, ue_tun(1)).unwrap();
+                let core = process().unwrap();
+                core.threads[1].send(Command::Pause(Duration::from_millis(100)));
+                core.threads[1].send(Command::Fail);
+                core.threads[0].send(Command::Fail);
+                while has_tun(1) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                // The second thread ends too.
+                std::thread::sleep(Duration::from_millis(200));
+                gnb.attach_tun(1, 1, ue_tun(1)).unwrap();
+                assert!(!process().unwrap().faulted());
+                assert!(stays(1).await, "the TUN on the new threads closed");
+            });
+        });
+    }
+
+    /// A thread of a `DataPath` that ended, before the program dropped the
+    /// `DataPath` and made another, closes no TUN of the new one.
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN"]
+    fn a_thread_that_ended_closes_no_tun_of_the_next_data_path() {
+        let _one = lock(&SHARED);
+        crate::bounded(|| {
+            namespace("link set lo up");
+            runtime().block_on(async {
+                let remote = RemoteTunnel::new("127.0.0.9:2152".parse().unwrap(), 0x3001);
+                let address = "127.0.0.1:0".parse().unwrap();
+                let (gnb, _received) = Endpoint::bind(address).await.unwrap();
+                gnb.install(1, 1, remote, None, Payload::Ip).unwrap();
+                let first = DataPath::new().unwrap();
+                first.add_endpoint(&gnb).unwrap();
+                first.core.threads[0].send(Command::Fail);
+                while first.stats().threads_ended == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                drop(first);
+                let next = DataPath::new().unwrap();
+                next.add_endpoint(&gnb).unwrap();
+                gnb.attach_tun(1, 1, ue_tun(1)).unwrap();
+                assert!(stays(1).await, "the TUN on the new threads closed");
             });
         });
     }
