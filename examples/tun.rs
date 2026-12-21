@@ -48,7 +48,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let socket = tokio::net::UdpSocket::bind((ue, 0)).await?;
     socket.send_to(b"hello", "192.0.2.1:7").await?;
     let mut reply = [0; 16];
-    let (length, from) = socket.recv_from(&mut reply).await?;
+    let (length, from) = tokio::select! {
+        received = socket.recv_from(&mut reply) => received?,
+        // If the TUN closed, no reply would come.
+        ended = gnb.data_path_ended() => return Ok(ended?),
+    };
     let reply = String::from_utf8_lossy(&reply[..length]);
     println!("{from} answered {reply:?}");
     Ok(())

@@ -104,7 +104,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak, mpsc};
 use std::thread::JoinHandle;
 
-use tokio::sync::{Notify, mpsc as channel};
+use tokio::sync::mpsc as channel;
 use tracing::{debug, error, warn};
 
 mod numbers;
@@ -164,7 +164,8 @@ pub struct DataPathStats {
     /// because too many waited for the endpoint. Packets of a TUN that was just
     /// removed do not count.
     pub downlink_drops: u64,
-    /// Threads that failed. The log has an error.
+    /// Threads that failed. [`Endpoint::data_path_ended`] waits for a failure
+    /// and returns the reason.
     ///
     /// The endpoints then get all datagrams. But nothing reads the TUN queues
     /// of a failed thread. To go on, drop this `DataPath`, and add the endpoints
@@ -468,8 +469,12 @@ impl Core {
     }
 
     // Lets the threads read the address of `endpoint`, and returns the endpoint's
-    // number here once they do. A thread that fails notifies `fault`.
-    pub(crate) fn join(&self, endpoint: &Endpoint, fault: &Arc<Notify>) -> io::Result<usize> {
+    // number here once they do. A thread that fails tells `fault` why.
+    pub(crate) fn join(
+        &self,
+        endpoint: &Endpoint,
+        fault: &channel::Sender<String>,
+    ) -> io::Result<usize> {
         let local = endpoint.local_addr()?;
         endpoint.share(true)?;
         let count = self.descriptors_of_next();
@@ -523,8 +528,8 @@ impl Core {
             steering: endpoint.steering(),
         });
         drop(addresses);
-        // Nobody reads the socket of a thread that has an error.
-        self.taken(&has).inspect_err(|_| {
+        // Nobody reads the socket of a thread that has an error, or that failed.
+        (self.taken(&has).and_then(|()| self.check())).inspect_err(|_| {
             self.leave(index);
             alone();
         })?;
@@ -780,6 +785,7 @@ impl DataPath {
     ///   thread is in another network namespace than the endpoint, and has no
     ///   `CAP_SYS_ADMIN`.
     /// - The errors of opening a socket.
+    /// - A thread of the data path has failed.
     pub fn add_endpoint(&self, endpoint: &Endpoint) -> io::Result<()> {
         let local = endpoint.local_addr()?;
         let known =
@@ -1102,8 +1108,8 @@ struct Member {
     delivery: Arc<Delivery>,
     // The program that spreads the datagrams.
     steering: Arc<reuse::Steering>,
-    // The signal for a failed thread.
-    fault: Arc<Notify>,
+    // Takes the reason when the thread fails.
+    fault: channel::Sender<String>,
 }
 
 // The state of a thread. `sockets` is indexed by endpoint.
@@ -1129,6 +1135,8 @@ struct Worker {
     // True before the thread runs and after a normal stop. Any other end is a
     // failure: it is counted, and the endpoints get all datagrams.
     stopped: bool,
+    // The failure, but for a panic.
+    failure: Option<io::Error>,
     index: usize,
     peers: Arc<Peers>,
     // In order of arrival.
@@ -1141,16 +1149,21 @@ impl Drop for Worker {
             return;
         }
         add(&self.counters.threads_ended, 1);
+        let reason = match &self.failure {
+            Some(error) => format!("a thread of the data path cannot wait for packets: {error}"),
+            None => "a thread of the data path panicked".into(),
+        };
         // Any socket of the group can set its program.
         for member in self.sockets.iter().flatten() {
             if let Err(error) = member.steering.stop(&*member.socket) {
                 warn!("cannot give all datagrams back to an endpoint: {error}");
             }
-            member.fault.notify_one();
+            // It has room for the first reason.
+            let _ = member.fault.try_send(reason.clone());
         }
         error!(
-            "a thread of the data path ended: the endpoints get all datagrams, and the thread's \
-             queues of the TUNs stop (threads_ended)"
+            "{reason}; the endpoints get all datagrams, and the thread's queues of the TUNs stop \
+             (threads_ended)"
         );
     }
 }
@@ -1236,6 +1249,7 @@ impl Worker {
             waits: Waits::default(),
             // A worker whose thread does not start is no failure.
             stopped: true,
+            failure: None,
             index,
             peers,
             rounds: Vec::new(),
@@ -1305,7 +1319,7 @@ impl Worker {
                 if error.kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
-                warn!("cannot wait for packets on the data path: {error}");
+                self.failure = Some(error);
                 return;
             }
             self.waits.until = None;
@@ -4204,8 +4218,92 @@ mod tests {
         });
     }
 
-    // Nothing waited for the signal of the failed thread. The next data path
-    // must not get it.
+    // Whether the call still waits.
+    async fn waits(endpoint: &Endpoint) -> bool {
+        let short = Duration::from_millis(100);
+        (tokio::time::timeout(short, endpoint.data_path_ended()).await).is_err()
+    }
+
+    // The TUN is closed when the call returns, so the program can attach it again
+    // at once.
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN"]
+    fn an_endpoint_returns_why_its_threads_ended() {
+        let _one = lock(&SHARED);
+        crate::bounded(|| {
+            namespace("link set lo up");
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let remote = RemoteTunnel::new("127.0.0.9:2152".parse().unwrap(), 0x3001);
+                let address = "127.0.0.1:0".parse().unwrap();
+                let (gnb, _received) = Endpoint::bind(address).await.unwrap();
+                gnb.install(1, 1, remote, None, Payload::Ip).unwrap();
+                for round in 0..10 {
+                    gnb.attach_tun(1, 1, ue_tun(1)).unwrap();
+                    assert!(round > 0 || waits(&gnb).await, "nothing failed");
+                    shared().threads[0].send(Command::Fail);
+                    // The failure comes during the call, or before it.
+                    let ended = if round % 2 == 0 {
+                        gnb.data_path_ended().await
+                    } else {
+                        while has_tun(1) {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        let gnb = gnb.clone();
+                        let ended = async move { gnb.data_path_ended().await };
+                        tokio::spawn(ended).await.unwrap()
+                    };
+                    let error = ended.expect_err("a thread failed");
+                    assert_eq!(error.to_string(), "a thread of the data path panicked");
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn each_endpoint_of_a_data_path_returns_why_its_threads_ended() {
+        crate::bounded(|| {
+            runtime().block_on(async {
+                let first = DataPath::new().unwrap();
+                let mut endpoints = Vec::new();
+                for host in 1..=3u8 {
+                    let address = SocketAddr::from(([127, 0, 0, host], 0));
+                    endpoints.push(Endpoint::bind(address).await.unwrap());
+                }
+                let gnbs: Vec<&Endpoint> = endpoints.iter().map(|(gnb, _)| gnb).collect();
+                assert!(waits(gnbs[0]).await, "no data path yet");
+                first.add_endpoint(gnbs[0]).unwrap();
+                first.add_endpoint(gnbs[1]).unwrap();
+                assert!(waits(gnbs[0]).await, "nothing failed");
+                first.core.threads[0].send(Command::Fail);
+                for gnb in &gnbs[..2] {
+                    let error = gnb.data_path_ended().await.expect_err("a thread failed");
+                    assert_eq!(error.to_string(), "a thread of the data path panicked");
+                }
+                // The socket of the failed thread would get datagrams.
+                let late = first.add_endpoint(gnbs[2]).expect_err("a thread failed");
+                assert_eq!(late.to_string(), "a thread of the data path ended");
+                drop(first);
+
+                let next = DataPath::new().unwrap();
+                for gnb in &gnbs {
+                    next.add_endpoint(gnb).unwrap();
+                    assert!(waits(gnb).await, "nothing failed since");
+                }
+                let (stopped, ended) = tokio::join!(gnbs[0].shutdown(), gnbs[0].data_path_ended());
+                stopped.unwrap();
+                ended.unwrap();
+                gnbs[0].data_path_ended().await.unwrap();
+                assert!(waits(gnbs[1]).await, "another endpoint stopped");
+            });
+        });
+    }
+
+    // The next data path must not get the failure of the former one.
     #[test]
     #[ignore = "needs CAP_NET_ADMIN"]
     fn a_thread_that_ended_closes_no_tun_of_the_next_data_path() {
@@ -4220,14 +4318,16 @@ mod tests {
                 let first = DataPath::new().unwrap();
                 first.add_endpoint(&gnb).unwrap();
                 first.core.threads[0].send(Command::Fail);
+                // The task that closes the TUNs does not run before the next `await`.
                 while first.stats().threads_ended == 0 {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    std::thread::sleep(Duration::from_millis(5));
                 }
                 drop(first);
                 let next = DataPath::new().unwrap();
                 next.add_endpoint(&gnb).unwrap();
                 gnb.attach_tun(1, 1, ue_tun(1)).unwrap();
                 assert!(stays(1).await, "the TUN on the new threads closed");
+                assert!(waits(&gnb).await, "the new threads have not failed");
             });
         });
     }

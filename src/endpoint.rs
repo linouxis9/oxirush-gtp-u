@@ -9,9 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Weak};
 use std::time::Duration;
 
-#[cfg(all(target_os = "linux", feature = "tun"))]
-use tokio::sync::{Notify, watch};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 #[cfg(all(target_os = "linux", feature = "tun"))]
 use tracing::error;
@@ -294,6 +292,7 @@ struct Shared {
     // The data path that the endpoint uses.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     joined: Arc<Mutex<Option<Joined>>>,
+    ended: Arc<watch::Sender<Ended>>,
     // The runtime of `bind`, where the tasks of the endpoint run.
     runtime: tokio::runtime::Handle,
     routes: Arc<RouteTable>,
@@ -317,6 +316,15 @@ impl Drop for Shared {
     }
 }
 
+// Why the packets of an endpoint stopped, for `data_path_ended`.
+#[derive(Default)]
+struct Ended {
+    // The endpoint stopped, for good.
+    endpoint: Option<Result<(), (io::ErrorKind, String)>>,
+    // A thread failed. The next data path of the endpoint clears it.
+    thread: Option<String>,
+}
+
 // The data path of an endpoint.
 #[cfg(all(target_os = "linux", feature = "tun"))]
 struct Joined {
@@ -328,11 +336,8 @@ struct Joined {
     program: bool,
     // Keeps the threads alive once the endpoint had a TUN.
     held: Option<Arc<Core>>,
-    // Signals that a thread failed. It keeps a signal that nothing waits for,
-    // so each `Joined` has its own.
-    fault: Arc<Notify>,
     // Closes the TUNs after a thread failed.
-    watch: Option<AbortHandle>,
+    watch: AbortHandle,
 }
 
 fn stopped() -> io::Error {
@@ -344,9 +349,7 @@ fn stopped() -> io::Error {
 fn leave(joined: Option<Joined>, socket: &DatagramSocket) -> Option<Released> {
     let joined = joined?;
     let released = (joined.core.upgrade()).and_then(|core| core.leave(joined.endpoint));
-    if let Some(watch) = joined.watch {
-        watch.abort();
-    }
+    joined.watch.abort();
     if let Err(error) = socket.share(false) {
         debug!("cannot clear SO_REUSEPORT of an endpoint: {error}");
     }
@@ -478,7 +481,14 @@ impl Endpoint {
         let (left, left_rx) = mpsc::channel(LEFT);
         #[cfg(all(target_os = "linux", feature = "tun"))]
         let left_worker = tokio::spawn(take_left(receiving.clone(), left_rx)).abort_handle();
-        let completion = tokio::spawn(receive(receiving));
+        let ended = Arc::new(watch::Sender::new(Ended::default()));
+        let end = ended.clone();
+        let completion = tokio::spawn(async move {
+            let result = receive(receiving).await;
+            let error = (result.as_ref()).map_err(|error| (error.kind(), error.to_string()));
+            end.send_modify(|ended| ended.endpoint = Some(error.copied()));
+            result
+        });
         let worker = completion.abort_handle();
         let shared = Shared {
             socket,
@@ -490,6 +500,7 @@ impl Endpoint {
             steering: Default::default(),
             #[cfg(all(target_os = "linux", feature = "tun"))]
             joined: Default::default(),
+            ended,
             runtime: tokio::runtime::Handle::current(),
             routes,
             paths,
@@ -770,7 +781,8 @@ impl Endpoint {
     /// process of the same user can then bind the same address and receive a
     /// part of the datagrams.
     ///
-    /// If a thread fails, the TUNs close, and the log has an error. Attach them
+    /// If a thread fails, the TUNs close, and
+    /// [`data_path_ended`](Self::data_path_ended) returns the reason. Attach them
     /// again to go on. If you added the endpoint to a `DataPath`, first drop
     /// that `DataPath` and add the endpoint to a new one.
     ///
@@ -831,16 +843,7 @@ impl Endpoint {
             Some(known) => known,
             None => {
                 let core = crate::data_path::process(self)?;
-                let fault = Arc::default();
-                let endpoint = core.join(self, &fault)?;
-                *joined = Some(Joined {
-                    core: Arc::downgrade(&core),
-                    endpoint,
-                    program: false,
-                    held: None,
-                    fault,
-                    watch: None,
-                });
+                let endpoint = joined.insert(self.joined(&core, false)?).endpoint;
                 (core, endpoint)
             }
         };
@@ -857,18 +860,8 @@ impl Endpoint {
             routes.close_tuns();
             return Err(stopped());
         }
-        if let Some(joined) = joined
-            && joined.held.is_none()
-        {
-            joined.held = Some(core);
-            let watch = watch_threads(
-                joined.fault.clone(),
-                routes.clone(),
-                self.shared.joined.clone(),
-                self.shared.socket.lend(),
-            );
-            // The caller's runtime may end before the endpoint.
-            joined.watch = Some(self.shared.runtime.spawn(watch).abort_handle());
+        if let Some(joined) = joined {
+            joined.held.get_or_insert(core);
         }
         Ok(index)
     }
@@ -1239,6 +1232,50 @@ impl Endpoint {
         !self.shared.stopped.load(Ordering::Relaxed) && !self.shared.worker.is_finished()
     }
 
+    /// Waits until the endpoint no longer carries packets, and returns why.
+    ///
+    /// It returns `Ok` after [`shutdown`](Self::shutdown). It returns at once if
+    /// the end came before the call.
+    ///
+    /// # Errors
+    ///
+    /// - A thread that carries TUNs failed. The TUNs of
+    ///   [`attach_tun`](Self::attach_tun) are closed, and you can attach them
+    ///   again. If you added the endpoint to a
+    ///   [`DataPath`](crate::data_path::DataPath), wait for each of its
+    ///   endpoints, drop it, and add the endpoints to a new one. The next call
+    ///   then waits again.
+    /// - The error of the endpoint's socket. The endpoint has stopped.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxirush_gtp_u::Endpoint;
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let (gnb, _received) = Endpoint::bind("127.0.0.1:0".parse()?).await?;
+    /// tokio::select! {
+    ///     ended = gnb.data_path_ended() => println!("no more packets: {ended:?}"),
+    ///     // The work of your program
+    ///     () = std::future::ready(()) => {}
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn data_path_ended(&self) -> io::Result<()> {
+        let mut ended = self.shared.ended.subscribe();
+        let ended = ended
+            .wait_for(|ended| ended.endpoint.is_some() || ended.thread.is_some())
+            .await
+            .map_err(|_| stopped())?;
+        match (&ended.endpoint, &ended.thread) {
+            (Some(Err((kind, error))), _) => Err(io::Error::new(*kind, error.clone())),
+            (None, Some(error)) => Err(io::Error::other(error.clone())),
+            _ => Ok(()),
+        }
+    }
+
     /// Stops the endpoint for all clones, and closes the TUNs.
     ///
     /// It waits for the endpoint's tasks, and for the threads that carried the
@@ -1265,6 +1302,9 @@ impl Endpoint {
     pub async fn shutdown(&self) -> io::Result<()> {
         self.shared.stopped.store(true, Ordering::Relaxed);
         self.shared.worker.abort();
+        (self.shared.ended).send_modify(|ended| {
+            ended.endpoint.get_or_insert(Ok(()));
+        });
         #[cfg(all(target_os = "linux", feature = "tun"))]
         self.shared.left_worker.abort();
         self.shared.paths.end_supervisions();
@@ -1300,16 +1340,33 @@ impl Endpoint {
                 "another data path has the endpoint: add the endpoint before its first attach_tun",
             ));
         }
-        let fault = Arc::default();
-        *joined = Some(Joined {
-            core: Arc::downgrade(core),
-            endpoint: core.join(self, &fault)?,
-            program: true,
-            held: None,
-            fault,
-            watch: None,
-        });
+        *joined = Some(self.joined(core, true)?);
         Ok(())
+    }
+
+    // Joins `core` and watches its threads. The caller has the lock of `joined`.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    fn joined(&self, core: &Arc<Core>, program: bool) -> io::Result<Joined> {
+        // It keeps the first failure until `watch_threads` runs.
+        let (fault, faults) = mpsc::channel(1);
+        let endpoint = core.join(self, &fault)?;
+        self.shared.ended.send_modify(|ended| ended.thread = None);
+        let watch = watch_threads(
+            Arc::downgrade(core),
+            faults,
+            self.shared.routes.clone(),
+            self.shared.joined.clone(),
+            self.shared.socket.lend(),
+            self.shared.ended.clone(),
+        );
+        Ok(Joined {
+            core: Arc::downgrade(core),
+            endpoint,
+            program,
+            held: None,
+            // The caller's runtime may end before the endpoint.
+            watch: self.shared.runtime.spawn(watch).abort_handle(),
+        })
     }
 
     // Sets SO_REUSEPORT, so that the threads can bind the address, or clears
@@ -1563,31 +1620,86 @@ fn named(routes: &RouteTable, packet: &Packet<'_>) -> Option<LocalTunnel> {
 }
 
 // Closes the TUNs of the endpoint after a thread failed. Otherwise, a part of
-// their packets would be lost for good.
+// their packets would be lost for good. The program hears of it afterwards, so
+// that it can attach the TUNs again at once.
 #[cfg(all(target_os = "linux", feature = "tun"))]
 async fn watch_threads(
-    fault: Arc<Notify>,
+    core: Weak<Core>,
+    mut faults: mpsc::Receiver<String>,
     routes: Arc<RouteTable>,
     joined: Arc<Mutex<Option<Joined>>>,
     socket: Lent,
+    ended: Arc<watch::Sender<Ended>>,
 ) {
-    fault.notified().await;
-    error!("closing the TUNs of an endpoint: a thread that carried them ended");
+    let Some(reason) = faults.recv().await else {
+        return;
+    };
     // An `attach_tun` that runs has its TUN in `routes` when it frees the lock, so
     // this TUN closes too. The next one waits until the endpoint has left the
     // failed threads.
     let mut joined = lock(&joined);
-    match joined.as_mut() {
+    let Some(of) = (joined.as_mut()).filter(|joined| Weak::ptr_eq(&joined.core, &core)) else {
+        // The endpoint has left these threads, and can have others already.
+        return;
+    };
+    if of.held.is_some() {
+        error!("closing the TUNs of an endpoint: {reason}");
+    }
+    routes.close_devices();
+    if of.program {
         // The data path of the program keeps the threads. Once the program drops
         // it, the endpoint can join another one.
-        Some(joined) if joined.program => {
-            joined.held = None;
-            routes.close_devices();
-        }
+        of.held = None;
+    } else {
         // The next TUN starts new threads.
-        _ => {
-            routes.close_devices();
-            leave(joined.take(), &socket);
-        }
+        leave(joined.take(), &socket);
+    }
+    // Under the lock: the next data path clears it.
+    ended.send_modify(|ended| ended.thread = Some(reason));
+}
+
+#[cfg(all(test, target_os = "linux", feature = "tun"))]
+mod tests {
+    use super::*;
+    use std::os::fd::{AsRawFd, BorrowedFd};
+
+    // An eventfd in place of the socket gives the task an error.
+    #[test]
+    #[allow(unsafe_code)]
+    fn an_endpoint_returns_the_error_of_its_socket() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (gnb, _received) = Endpoint::bind("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
+            let address = gnb.local_addr().unwrap();
+            let fd = gnb.socket().as_raw_fd();
+            // Tokio still hears of datagrams through the copy.
+            // SAFETY: `gnb` keeps the descriptor open.
+            let _copy = unsafe { BorrowedFd::borrow_raw(fd) }
+                .try_clone_to_owned()
+                .unwrap();
+            // SAFETY: an eventfd, which replaces the descriptor of the socket. The
+            // socket closes it.
+            unsafe {
+                let other = libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC);
+                assert_eq!(libc::dup3(other, fd, libc::O_CLOEXEC), fd);
+                libc::close(other);
+            }
+            let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            peer.send_to(b"x", address).unwrap();
+            for _ in 0..2 {
+                let error = gnb.data_path_ended().await.expect_err("the socket failed");
+                assert!(error.to_string().contains("os error 88"), "{error}");
+                assert!(!gnb.is_running());
+            }
+            assert!(gnb.shutdown().await.is_err());
+            gnb.data_path_ended()
+                .await
+                .expect_err("the first end stays");
+        });
     }
 }
