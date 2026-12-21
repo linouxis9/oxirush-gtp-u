@@ -1,5 +1,5 @@
 //! The threads and the descriptors that the TUNs of `Endpoint::attach_tun`
-//! take of the process, which this test has for itself. It needs root:
+//! take of the process, which each test has for itself. They need root:
 //! `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --features
 //! tun --test attach_tun_process_linux -- --ignored`.
 
@@ -26,6 +26,19 @@ fn threads() -> usize {
     (tasks.filter_map(name))
         .filter(|name| name.starts_with("gtp-u data"))
         .count()
+}
+
+/// One test at a time: they count what the process has.
+static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn isolate() {
+    // SAFETY: unshare only changes this thread's namespaces.
+    let status = unsafe { libc::unshare(libc::CLONE_NEWNET) };
+    assert_eq!(status, 0, "{}", io::Error::last_os_error());
+    let up = std::process::Command::new("ip")
+        .args(["link", "set", "lo", "up"])
+        .status();
+    assert!(up.unwrap().success());
 }
 
 fn descriptors() -> usize {
@@ -96,13 +109,8 @@ async fn both_ways(gnb: &Endpoint, peer: &UdpSocket, number: u16) {
 #[tokio::test]
 #[ignore = "needs root"]
 async fn the_tuns_take_no_more_of_the_process_than_they_need() {
-    // SAFETY: unshare only changes this thread's namespaces.
-    let status = unsafe { libc::unshare(libc::CLONE_NEWNET) };
-    assert_eq!(status, 0, "{}", io::Error::last_os_error());
-    let up = std::process::Command::new("ip")
-        .args(["link", "set", "lo", "up"])
-        .status();
-    assert!(up.unwrap().success());
+    let _one = ONE.lock().await;
+    isolate();
     let peer = UdpSocket::bind("127.0.0.9:0").await.unwrap();
     let to = peer.local_addr().unwrap();
     let bind = async |address: &str| {
@@ -174,4 +182,88 @@ async fn the_tuns_take_no_more_of_the_process_than_they_need() {
         attach(&gnb, number);
     }
     both_ways(&gnb, &peer, 200).await;
+}
+
+/// The times that the threads which carry TUNs woke up.
+#[cfg(feature = "ebpf")]
+fn wakes() -> u64 {
+    let tasks = std::fs::read_dir("/proc/self/task").unwrap();
+    let status =
+        tasks.filter_map(|task| std::fs::read_to_string(task.ok()?.path().join("status")).ok());
+    (status.filter(|status| status.starts_with("Name:\tgtp-u data")))
+        .map(|status| {
+            let line = (status.lines())
+                .find_map(|line| line.strip_prefix("voluntary_ctxt_switches:"))
+                .unwrap();
+            line.trim().parse::<u64>().unwrap()
+        })
+        .sum()
+}
+
+/// The threads sleep while a fast path carries the packets of their TUN,
+/// and carry them again when it goes.
+#[cfg(feature = "ebpf")]
+#[tokio::test]
+#[ignore = "needs root"]
+async fn the_threads_sleep_while_a_fast_path_carries_their_tun() {
+    use oxirush_gtp_u::ebpf::FastPath;
+    use oxirush_gtp_u::shortcut::Shortcut;
+    const PACKETS: u64 = 2000;
+    let _one = ONE.lock().await;
+    isolate();
+    let peer = UdpSocket::bind("127.0.0.9:2152").await.unwrap();
+    let (gnb, _received) = Endpoint::bind("127.0.0.1:2152".parse().unwrap())
+        .await
+        .unwrap();
+    let local = gnb.local_addr().unwrap();
+    let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 1);
+    let teid = gnb.install(1, 1, remote, None, Payload::Ip).unwrap();
+    let tun = gnb.attach_tun(1, 1, ue_tun(1)).unwrap();
+    both_ways(&gnb, &peer, 1).await;
+    // Alone, they sleep.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let before = wakes();
+    tokio::time::sleep(SECOND).await;
+    let idle = wakes() - before;
+
+    let fast_path = FastPath::load().unwrap();
+    fast_path.add_tun(tun).unwrap();
+    let shortcut = Shortcut::one(local, teid, remote, None);
+    fast_path.shortcut(tun, &shortcut).unwrap();
+    let application = UdpSocket::bind((ue(1), 0)).await.unwrap();
+    let to = application.local_addr().unwrap();
+    let SocketAddr::V4(to) = to else {
+        panic!("{to}")
+    };
+    let packet = ip::udp(SERVER, to, b"down").unwrap();
+    let g_pdu = Packet::g_pdu(teid, packet).encode().unwrap();
+    let round_trip = async || {
+        let mut buffer = [0; 2048];
+        application.send_to(b"up", SERVER).await.unwrap();
+        let received = timeout(3 * SECOND, peer.recv(&mut buffer)).await;
+        received.expect("no uplink").unwrap();
+        peer.send_to(&g_pdu, local).await.unwrap();
+        let received = timeout(3 * SECOND, application.recv(&mut buffer)).await;
+        received.expect("no downlink").unwrap();
+    };
+    // Until the programs are attached.
+    for _ in 0..1000 {
+        let stats = fast_path.stats();
+        if stats.uplink_packets > 0 && stats.downlink_packets > 0 {
+            break;
+        }
+        round_trip().await;
+    }
+    let (carried, before) = (fast_path.stats(), wakes());
+    for _ in 0..PACKETS {
+        round_trip().await;
+    }
+    let (stats, woke) = (fast_path.stats(), wakes() - before);
+    println!("{idle} wakes in a second of nothing, {woke} for {PACKETS} round trips");
+    assert_eq!(stats.uplink_packets - carried.uplink_packets, PACKETS);
+    assert_eq!(stats.downlink_packets - carried.downlink_packets, PACKETS);
+    // Linux's own packets into the TUN apart.
+    assert!(idle < 20 && woke < 20, "{idle} and {woke}");
+    drop(fast_path);
+    both_ways(&gnb, &peer, 1).await;
 }
