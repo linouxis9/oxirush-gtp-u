@@ -25,7 +25,7 @@ CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="unshare --user --map-root-user --n
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo \
   cargo test --features ebpf --lib --test attach_tun_linux \
   --test attach_tun_process_linux --test data_path_linux --test ebpf_linux \
-  -- --ignored
+  --test signals_linux -- --ignored
 ```
 
 If your distribution does not allow user namespaces, as Ubuntu does not, use
