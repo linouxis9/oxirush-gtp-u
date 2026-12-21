@@ -276,7 +276,8 @@ The search and the CPU time take these options:
 
 - `--trial S` and `--iterations N`: the seconds of each trial of the
   search, and the number of its bisections. A trial starts once the path has
-  delivered what the one before left in its queues;
+  delivered what the one before left in its queues, and one that still
+  delivers more than it was offered ends the run;
 - `--trial-warmup S`: with two hosts, each trial first runs its rate for S
   seconds unmeasured, so that a fast path that changes what it does by the
   load (`steer`) is measured in its steady state;

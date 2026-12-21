@@ -2179,6 +2179,9 @@ fn counters_json(values: &[u64; COUNTERS.len()]) -> String {
     format!("{{{}}}", members.join(","))
 }
 
+/// The packets of its own that Linux may send while the path is counted.
+const STRAY: u64 = 10;
+
 /// Wait until the path has delivered what the trial before left in its
 /// queues, which the next one would count as its own: those of 1,000 TUNs
 /// hold 500,000 packets.
@@ -2187,12 +2190,22 @@ fn drained(delivered: impl Fn() -> u64) {
     loop {
         std::thread::sleep(Duration::from_millis(200));
         let after = delivered();
-        // Linux may send a packet of its own meanwhile.
-        if after.wrapping_sub(before) < 10 {
+        if after - before <= STRAY {
             return;
         }
         before = after;
     }
+}
+
+/// `delivered`, of the packets that a trial offered. More than those are
+/// packets of another trial, among which this one's losses do not show: its
+/// loss is then unknown, and the run ends.
+fn delivered_of(offered: u64, delivered: u64) -> u64 {
+    assert!(
+        delivered <= offered + STRAY,
+        "a trial delivered {delivered} packets and offered {offered}: it counted those of another"
+    );
+    delivered
 }
 
 /// What a trial reads before and after.
@@ -2261,7 +2274,7 @@ impl Meter<'_> {
             .into_iter()
             .map(|thread| thread.join().unwrap())
             .collect();
-        let offered = generated.iter().map(|generated| generated.offered).sum();
+        let offered: u64 = generated.iter().map(|generated| generated.offered).sum();
         let user: f64 = generated.iter().map(|generated| generated.user).sum();
         let far_busiest = (generated.iter())
             .filter_map(|generated| generated.far_busiest)
@@ -2293,7 +2306,7 @@ impl Meter<'_> {
             seconds: elapsed,
             window,
             offered,
-            delivered: after.0 - before.0,
+            delivered: delivered_of(offered, after.0 - before.0),
             near_busy: near.iter().map(busy).sum::<f64>()
                 - if direction == Direction::Uplink {
                     user
@@ -3650,5 +3663,35 @@ mod tests {
                 assert_eq!(checksum(&pseudo), 0, "{from} {size}");
             }
         }
+    }
+
+    /// A path that still delivers what a trial left in its queues is waited
+    /// for, and the next trial counts none of it.
+    #[test]
+    fn a_trial_starts_once_the_path_is_empty() {
+        // 1,000 packets come between two looks at the count, 3 times.
+        let looks = std::cell::Cell::new(0);
+        let delivered = || {
+            looks.set(looks.get() + 1);
+            1000 * 3.min(looks.get())
+        };
+        drained(delivered);
+        assert_eq!(delivered(), 3000);
+        assert_eq!(looks.get(), 5);
+    }
+
+    #[test]
+    fn a_trial_delivers_what_it_offered_at_most() {
+        assert_eq!(delivered_of(1000, 900), 900);
+        assert_eq!(delivered_of(1000, 1000), 1000);
+        // A packet of Linux's own
+        assert_eq!(delivered_of(1000, 1001), 1001);
+    }
+
+    /// Such a trial passed as one that lost nothing.
+    #[test]
+    #[should_panic(expected = "it counted those of another")]
+    fn a_trial_that_delivers_more_than_it_offered_ends_the_run() {
+        delivered_of(97_888, 108_364);
     }
 }
