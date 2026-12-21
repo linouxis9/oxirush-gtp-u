@@ -397,9 +397,8 @@ Medians of ten rounds (the first table) and three (the second), in turns, on a K
 of an Intel Xeon E5-2680 v4 (Linux 7.0, Rust 1.100.0, Go 1.27.4), with the code of
 0.4.0. The second table is the highest rate that loses at most 0.1 %, between a gNB's
 TUNs and a UPF joined by a veth; a * marks a rate that the UEs' programs could not
-exceed. A veth runs no `steer`: between two hosts, over virtio_net, the eBPF downlink is
-1.9 to 2.6 times as high with it as without. [`benches/README.md`](benches/README.md)
-has the method, the TAP rows, the round trips and `steer`. In `benches/`:
+exceed. [`benches/README.md`](benches/README.md) has the method, the TAP rows and the
+round trips. In `benches/`:
 
 ```sh
 PERF="sudo -n perf" ./compare.sh 3      # the first table, on core 3

@@ -323,32 +323,7 @@ sudo numactl --cpunodebind=0 --membind=0 target/release/fast_path --backend ebpf
 
 ### Figures of `steer`
 
-The downlink of one UPF over two KVM guests of one host, linked by
-virtio_net, Linux 7.0: UDP, 3 rounds, medians and their ranges. Each trial
-held its rate for 6 s, then was measured for 10 s. The CPU is that of the
-guest's NUMA node, per packet delivered, against no `steer`. It is the
-user, system and softirq time of `/proc/stat`, which Linux counts at the
-tick and stops counting on an idle CPU: a softirq that wakes an idle CPU
-goes partly uncounted, so a CPU that idles between packets, as the second
-CPU of `steer` does at low load, counted less than it worked, and the CPU
-ratios are not exact:
-
-| UEs, packet | Without `steer` | With `steer` | CPU, each at its no-drop rate | CPU at 150 kpps |
-|-------------|-----------------|--------------|-------------------------------|-----------------|
-| 1, 64 B     | 257 (230-271) kpps | 521 (479-604) kpps, 2.0x | 2.3x | 1.1x |
-| 1, 1400 B   | 265 (226-281) kpps | 511 (424-517) kpps, 1.9x | 1.8x | 2.7x |
-| 1000, 64 B  | 177 (176-200) kpps | 463 (444-464) kpps, 2.6x | 2.4x | 3.7x |
-| 1000, 1400 B | 180 (179-181) kpps | 422 (378-467) kpps, 2.3x | 1.9x | 2.5x |
-
-At 150 kpps, below the limit of one CPU, a downlink that was steered under
-a heavier load stays steered where 150 kpps is more than 0.85 of what one
-CPU carried, as with 1,000 UEs here; with 1 UE at 64 B it is not. A downlink
-held just under what one CPU carries lost nothing, whether `steer` kept
-steering it or stopped and began again.
-
-The figures come from the command above, with `--tuns 1` or `--tuns 1000`,
-and with `--no-steer` and without `--search-high` for the column without
-`steer`.
+There are no figures of `steer` for this version yet.
 
 Other ways to spread the downlink of one UPF were tried with prototypes
 that this crate does not ship, against `decap` on the CPU of N3's queue,
