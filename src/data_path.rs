@@ -1755,7 +1755,10 @@ impl Worker {
         let vnet = if queue.vnet { 0 } else { offload::VNET };
         let mut lengths = [0usize; BURST];
         let mut count = 0;
-        while count < BURST {
+        // A packet for the TUN's reader takes no place, but is a read too:
+        // otherwise, a program that sends without a pause would keep the thread
+        // here.
+        for _ in 0..BURST {
             let room = &mut self.packets[count][HEADER..];
             room[..vnet].fill(0);
             let room = &mut room[vnet..];

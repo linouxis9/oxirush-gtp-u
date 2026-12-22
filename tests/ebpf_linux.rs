@@ -3658,6 +3658,73 @@ async fn the_packets_of_a_tagged_cgroup_come_to_the_reader_with_the_tag() {
     }
 }
 
+/// Tagged packets that arrive without a pause do not keep a thread of the
+/// `DataPath` at their TUN: `shutdown` needs every thread.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn a_flood_of_tagged_packets_does_not_stop_the_threads() {
+    isolate();
+    // The `/sys` of `isolate` hides the cgroups.
+    mount(Some(c"cgroup2"), c"/sys/fs/cgroup", Some(c"cgroup2"), 0);
+    let (gnb, _received) = Endpoint::bind("127.0.0.1:2152".parse().unwrap())
+        .await
+        .unwrap();
+    let data_path = DataPath::new().unwrap();
+    data_path.add_endpoint(&gnb).unwrap();
+    let routing = Routing::UePolicy {
+        addresses: Addresses::ipv4(UE),
+        table: 29100,
+        priority: 15100,
+    };
+    let tun = data_path
+        .create_tun(TunConfig::new("oxu1", routing))
+        .unwrap();
+    let bound = Arc::new(BoundSockets::tagged(tun.index(), TAG).unwrap());
+    // Each ends once the TUN is gone.
+    let floods: Vec<_> = (0..3)
+        .map(|n| {
+            let bound = bound.clone();
+            tokio::task::spawn_blocking(move || flood_in(&bound, 4000 + n))
+        })
+        .collect();
+    while bound.stats().tagged < 10_000 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let ended = gnb.shutdown().await;
+    tun.close().unwrap();
+    for flood in floods {
+        flood.await.unwrap();
+    }
+    ended.unwrap();
+}
+
+/// Sends UDP from `port` of `UE` to `N6` in a process of `bound`, as much as
+/// Linux takes, until the TUN is gone or 20 s have passed.
+fn flood_in(bound: &BoundSockets, port: u16) {
+    let mut command = std::process::Command::new("true");
+    bound.enter(&mut command);
+    let datagram = vec![7; 60_000];
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    // SAFETY: `UdpSocket` allocates nothing, and _exit is safe to call
+    // between a fork and an exec.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut command, move || {
+            let socket = std::net::UdpSocket::bind(std::net::SocketAddr::from((UE, port)))?;
+            let segment: libc::c_int = 1200;
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_UDP,
+                libc::UDP_SEGMENT,
+                (&raw const segment).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            while socket.send_to(&datagram, (N6, 9)).is_ok() && std::time::Instant::now() < end {}
+            libc::_exit(0)
+        });
+    }
+    assert!(command.status().unwrap().success());
+}
+
 /// The packets of a process have the tag after the `BoundSockets` is dropped,
 /// and the program leaves the TUN with the process.
 #[tokio::test]
