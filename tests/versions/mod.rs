@@ -14,7 +14,7 @@ use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
 use crate::downlink::{N6, SERVER6, UE, UE6, udp6};
-use crate::packet_socket::{capture, captured, inject_as};
+use crate::packet_socket::{capture, captured, inject_as, until};
 
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -174,13 +174,18 @@ pub async fn each_session_has_its_own_alone(
             }
         }
         let seen = capture("oxu1");
-        for version in [other, version] {
+        drops += 1;
+        let mut packets = Vec::new();
+        for (count, version) in [other, version].into_iter().enumerate() {
             let g_pdu = Packet::downlink(teid, 9, down(version)).encode().unwrap();
             peer.send_to(&g_pdu, local).await.unwrap();
-            tokio::time::sleep(SECOND / 10).await;
+            until(|| {
+                packets.extend(downs(&seen));
+                packets.len() == count && gnb.stats().other_family_drops == drops
+            })
+            .await;
         }
-        assert_eq!(downs(&seen), [down(version)], "to Linux, IPv{version}");
-        drops += 1;
+        assert_eq!(packets, [down(version)], "to Linux, IPv{version}");
         assert_eq!(gnb.stats().other_family_drops, drops);
         let copy = timeout(SECOND, datagrams.recv()).await.unwrap().unwrap();
         let dropped = Disposition::Discarded(Reason::OtherFamily);

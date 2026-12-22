@@ -24,7 +24,7 @@ mod packet_socket;
 mod versions;
 
 use downlink::{N6, SERVER6, UE, UE6, enter, fragments, fragments4, ipv6, n3_veth, udp6};
-use packet_socket::{capture, captured, inject_as};
+use packet_socket::{capture, captured, inject_as, until};
 use versions::read_only_settings;
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -293,7 +293,8 @@ async fn an_endpoint_reports_each_ipv6_address_once_packets_from_it_go_into_the_
                     }
                 }
             };
-            let sent = timeout(SECOND, sent).await.expect("not in the tunnel");
+            let sent = timeout(10 * SECOND, sent).await;
+            let sent = sent.expect("not in the tunnel");
             assert_eq!(sent[8..24], ue.octets());
         }
         // The TUN of the first endpoint closes, and that of the second stays.
@@ -348,14 +349,7 @@ async fn a_congested_packet_that_is_not_ecn_capable_is_dropped_and_counted() {
     for (what, carried, packet) in cases {
         captured(&tun);
         send(&peer, &gnb, &packet).await;
-        let seen = match carried {
-            true => packets(&tun, 1).await,
-            false => {
-                drops += 1;
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                captured(&tun)
-            }
-        };
+        drops += u64::from(!carried);
         // Linux's answer, an ICMP message, holds the packet too.
         let to_ue = |packet: &&Vec<u8>| match packet[0] >> 4 {
             4 => packet[9] == 17,
@@ -365,8 +359,13 @@ async fn a_congested_packet_that_is_not_ecn_capable_is_dropped_and_counted() {
             4 => packet[1] & 0b11,
             _ => packet[1] >> 4 & 0b11,
         };
-        let seen: Vec<u8> = seen.iter().filter(to_ue).map(ecn).collect();
         let expected = if carried { vec![0b11] } else { vec![] };
+        let mut seen: Vec<u8> = Vec::new();
+        until(|| {
+            seen.extend(captured(&tun).iter().filter(to_ue).map(ecn));
+            seen == expected && gnb.stats().ce_on_not_ect == drops
+        })
+        .await;
         assert_eq!(seen, expected, "{what}");
         assert_eq!(gnb.stats().ce_on_not_ect, drops, "{what}");
     }
@@ -416,7 +415,7 @@ async fn a_capture_has_a_copy_of_each_g_pdu_of_the_tun() {
     send(&peer, &gnb, packet).await;
     let refused = Disposition::Discarded(Reason::TunWrite);
     assert_eq!(next(&mut capture).await.disposition, refused);
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    until(|| gnb.stats().tun_drops == 1).await;
     assert_eq!(gnb.stats().tun_drops, 1);
     assert!(received.try_recv().is_err());
 }
@@ -558,7 +557,7 @@ async fn an_endpoint_of_a_program_s_data_path_has_its_tun_there() {
     let server = SocketAddrV4::new(N6, 9);
     application.send_to(b"up", server).await.unwrap();
     uplink(&peer).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    until(|| data_path.stats().uplink_packets >= 1).await;
     assert!(data_path.stats().uplink_packets >= 1);
     drop(data_path);
     application.send_to(b"up", server).await.unwrap();

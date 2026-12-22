@@ -6,6 +6,17 @@
 use std::ffi::{CStr, CString};
 use std::io;
 
+/// Wait until `done`, for ten seconds at most: the assertion that follows then
+/// says what is wrong. A busy machine makes a fixed time too short.
+pub async fn until(mut done: impl FnMut() -> bool) {
+    for _ in 0..1000 {
+        if done() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
 /// A packet socket that keeps what interface `name` sends and receives.
 pub fn capture(name: &str) -> std::os::fd::OwnedFd {
     use std::os::fd::FromRawFd;

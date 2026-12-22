@@ -41,7 +41,7 @@ use arrival::Before;
 use downlink::{
     N6, SERVER6, UE, UE6, checksummed, enter, fragments, fragments4, ipv6, n3_veth, udp6,
 };
-use packet_socket::{capture, captured, inject_as};
+use packet_socket::{capture, captured, inject_as, until};
 use rights::with_rights;
 
 // From linux/capability.h.
@@ -1349,7 +1349,7 @@ async fn only_plain_g_pdus_of_short_cut_tunnels_leave_userspace() {
             .await
             .unwrap();
     }
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    until(|| fast_path.stats().downlink_packets == count).await;
     assert!(received.try_recv().is_err());
     assert_eq!(fast_path.stats().downlink_packets, count);
     // Congestion Experienced: the same as the data path's.
@@ -1362,13 +1362,17 @@ async fn only_plain_g_pdus_of_short_cut_tunnels_leave_userspace() {
         peer.send_to(&packet.encode().unwrap(), gnb.local_addr().unwrap())
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let after = (
-            fast_path.stats().downlink_packets,
-            gnb.stats().ce_on_not_ect,
-        );
         let expected = if carried { (1, 0) } else { (0, 1) };
-        assert_eq!((after.0 - before.0, after.1 - before.1), expected, "{what}");
+        let mut counted = (0, 0);
+        until(|| {
+            counted = (
+                fast_path.stats().downlink_packets - before.0,
+                gnb.stats().ce_on_not_ect - before.1,
+            );
+            counted == expected
+        })
+        .await;
+        assert_eq!(counted, expected, "{what}");
     }
     downlink::mark_ce(&peer, false);
 
@@ -1420,7 +1424,7 @@ async fn the_programs_carry_the_echo_replies_of_a_tun_that_asks_for_them() {
         peer.send_to(&packet.encode().unwrap(), gnb.local_addr().unwrap())
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        until(|| fast_path.stats().downlink_packets == count).await;
         assert_eq!(fast_path.stats().downlink_packets, count, "{what}");
     }
     assert!(received.try_recv().is_err());

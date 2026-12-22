@@ -25,6 +25,8 @@ mod outer_ecn;
 mod packet_socket;
 mod versions;
 
+use packet_socket::until;
+
 fn isolate() {
     // SAFETY: unshare only changes this thread's namespaces.
     let status = unsafe { libc::unshare(libc::CLONE_NEWNET) };
@@ -223,7 +225,7 @@ async fn the_data_path_leaves_and_carries_what_the_programs_do() {
             .await
             .unwrap();
     }
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    until(|| data_path.stats().downlink_packets == count).await;
     assert!(received.try_recv().is_err());
     assert_eq!(data_path.stats().downlink_packets, count);
 
@@ -237,13 +239,17 @@ async fn the_data_path_leaves_and_carries_what_the_programs_do() {
         peer.send_to(&packet.encode().unwrap(), local)
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let after = (
-            data_path.stats().downlink_packets,
-            gnb.stats().ce_on_not_ect,
-        );
         let expected = if carried { (1, 0) } else { (0, 1) };
-        assert_eq!((after.0 - before.0, after.1 - before.1), expected, "{what}");
+        let mut counted = (0, 0);
+        until(|| {
+            counted = (
+                data_path.stats().downlink_packets - before.0,
+                gnb.stats().ce_on_not_ect - before.1,
+            );
+            counted == expected
+        })
+        .await;
+        assert_eq!(counted, expected, "{what}");
     }
 }
 
@@ -277,7 +283,7 @@ async fn the_data_path_carries_the_echo_replies_of_a_tun_that_asks_for_them() {
         peer.send_to(&packet.encode().unwrap(), local)
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        until(|| data_path.stats().downlink_packets == count).await;
         assert_eq!(data_path.stats().downlink_packets, count, "{what}");
     }
     assert!(received.try_recv().is_err());
@@ -318,9 +324,14 @@ async fn a_tun_of_the_data_path_has_the_ip_version_of_its_session_alone() {
             left.unwrap().unwrap().packet.payload,
             versions::down(version ^ 2)
         );
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut packets = Vec::new();
+        until(|| {
+            packets.extend(versions::downs(&seen));
+            !packets.is_empty()
+        })
+        .await;
         assert!(received.try_recv().is_err());
-        assert_eq!(versions::downs(&seen), [versions::down(version)]);
+        assert_eq!(packets, [versions::down(version)]);
 
         let mut datagram = vec![0; 2048];
         while peer.try_recv(&mut datagram).is_ok() {}
@@ -708,7 +719,7 @@ async fn each_packet_that_a_tun_does_not_take_is_a_drop() {
         .unwrap();
     assert!(output.status.success());
     send_together(&peer, &one_flow(teid, ue), gnb.local_addr().unwrap());
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    until(|| data_path.stats().downlink_drops == 20).await;
     let stats = data_path.stats();
     assert_eq!(
         (stats.downlink_packets, stats.downlink_drops),
@@ -887,7 +898,7 @@ async fn an_uplink_packet_without_a_tunnel_is_discarded_and_counted() {
         g_pdu(&buffer[..size]),
         (0x3001, Some(9), SERVER.port(), b"carried".to_vec())
     );
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    until(|| data_path.stats().uplink_discards == 2).await;
     assert!(peer.try_recv(&mut buffer).is_err());
     assert!(
         timeout(Duration::from_millis(100), tun.recv(&mut buffer))
