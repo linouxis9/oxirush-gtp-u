@@ -304,6 +304,9 @@ impl Drop for Inner {
     // the programs and the stage are removed. Then takes `decap` off the network
     // interfaces: it would send the merged datagrams of the peers to a stage that
     // is gone.
+    //
+    // The datagrams that wait in the stage still arrive. Linux handles them at the
+    // end of the same interrupt, and to detach a program takes longer than that.
     fn drop(&mut self) {
         let state = (self.state.get_mut()).unwrap_or_else(std::sync::PoisonError::into_inner);
         let tuns: Vec<u32> = state.tuns.keys().copied().collect();
