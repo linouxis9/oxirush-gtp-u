@@ -8,7 +8,7 @@
 
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::AsRawFd;
 use std::process::Stdio;
@@ -3971,13 +3971,18 @@ async fn a_flood_of_tagged_packets_does_not_stop_the_threads() {
         .create_tun(TunConfig::new("oxu1", routing))
         .unwrap();
     let bound = Arc::new(BoundSockets::tagged(tun.index(), TAG).unwrap());
-    // Each ends once the TUN is gone.
+    // Each ends once the TUN is gone. None may start after that.
+    let (mut started, start) = std::io::pipe().unwrap();
+    let start = Arc::new(start);
     let floods: Vec<_> = (0..3)
         .map(|n| {
-            let bound = bound.clone();
-            tokio::task::spawn_blocking(move || flood_in(&bound, 4000 + n))
+            let (bound, start) = (bound.clone(), start.clone());
+            tokio::task::spawn_blocking(move || flood_in(&bound, 4000 + n, &start))
         })
         .collect();
+    drop(start);
+    let all = tokio::task::spawn_blocking(move || started.read_exact(&mut [0; 3]));
+    all.await.unwrap().unwrap();
     while bound.stats().tagged < 10_000 {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -3990,13 +3995,15 @@ async fn a_flood_of_tagged_packets_does_not_stop_the_threads() {
 }
 
 /// Sends UDP from `port` of `UE` to `N6` in a process of `bound`, as much as
-/// Linux takes, until the TUN is gone or 20 s have passed.
-fn flood_in(bound: &BoundSockets, port: u16) {
+/// Linux takes, until the TUN is gone or 20 s have passed. Writes an octet to
+/// `start` once it has its socket.
+fn flood_in(bound: &BoundSockets, port: u16, start: &std::io::PipeWriter) {
     let mut command = std::process::Command::new("true");
     bound.enter(&mut command);
     let datagram = vec![7; 60_000];
     let end = std::time::Instant::now() + Duration::from_secs(20);
-    // SAFETY: `UdpSocket` allocates nothing, and _exit is safe to call
+    let start = start.as_raw_fd();
+    // SAFETY: `UdpSocket` allocates nothing, and the calls of libc are safe
     // between a fork and an exec.
     unsafe {
         std::os::unix::process::CommandExt::pre_exec(&mut command, move || {
@@ -4009,6 +4016,7 @@ fn flood_in(bound: &BoundSockets, port: u16) {
                 (&raw const segment).cast(),
                 size_of::<libc::c_int>() as libc::socklen_t,
             );
+            libc::write(start, b"1".as_ptr().cast(), 1);
             while socket.send_to(&datagram, (N6, 9)).is_ok() && std::time::Instant::now() < end {}
             libc::_exit(0)
         });
