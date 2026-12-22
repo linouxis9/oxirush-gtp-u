@@ -7,6 +7,7 @@
 
 use std::os::fd::RawFd;
 
+use super::SEGMENTS;
 use crate::ip::{fold, sum};
 
 // The size of a `virtio_net_hdr`.
@@ -473,6 +474,7 @@ impl Open {
             || read.headers != self.headers
             || payload.len() > self.size
             || first.len() + payload.len() > LONGEST
+            || self.protocol != TCP && self.count == SEGMENTS
         {
             return false;
         }
@@ -748,6 +750,14 @@ mod tests {
                 .for_each(|segment| assert!(sound(segment)));
             assert_eq!(cut_back, segments, "ipv6 {ipv6}");
         }
+    }
+
+    // Linux refuses a write of more, and all of them would be lost.
+    #[test]
+    fn at_most_64_datagrams_are_joined() {
+        let joined = coalesce(&vec![udp(b"ab"); 130], true);
+        let counts = joined.iter().map(|(vnet, packet)| cut(*vnet, packet).len());
+        assert_eq!(counts.collect::<Vec<_>>(), [64, 64, 2]);
     }
 
     // A gap in the sequence, a flag, another flow or a longer segment starts a

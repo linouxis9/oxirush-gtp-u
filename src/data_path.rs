@@ -1213,7 +1213,9 @@ struct Message {
     to: SocketAddr,
 }
 
-// The most G-PDUs of one send with `UDP_SEGMENT`.
+// The most datagrams that every kernel takes at once, in a send with
+// `UDP_SEGMENT` and in a write to a TUN: `UDP_MAX_SEGMENTS` before Linux 6.6.29
+// and 6.8.8, which take 128.
 const SEGMENTS: usize = 64;
 // The longest UDP payload.
 const DATAGRAM: usize = 65507;
