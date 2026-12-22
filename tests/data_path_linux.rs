@@ -333,15 +333,21 @@ async fn a_tun_of_the_data_path_has_the_ip_version_of_its_session_alone() {
         assert!(received.try_recv().is_err());
         assert_eq!(packets, [versions::down(version)]);
 
-        let mut datagram = vec![0; 2048];
-        while peer.try_recv(&mut datagram).is_ok() {}
-        for version in [version ^ 2, version] {
-            let up = versions::up(version);
-            packet_socket::inject_as(c"oxu1", versions::protocol(&up), &up);
+        let ups = [version ^ 2, version].map(versions::up);
+        for up in &ups {
+            packet_socket::inject_as(c"oxu1", versions::protocol(up), up);
         }
-        let size = timeout(Duration::from_secs(3), peer.recv(&mut datagram)).await;
-        let g_pdu = Packet::decode(&datagram[..size.unwrap().unwrap()]).unwrap();
-        assert_eq!(g_pdu.payload, versions::up(version));
+        // Linux also answers the downlink packet, whose port is closed, with an
+        // ICMP error.
+        let mut datagram = vec![0; 2048];
+        let carried = loop {
+            let size = timeout(Duration::from_secs(3), peer.recv(&mut datagram)).await;
+            let g_pdu = Packet::decode(&datagram[..size.unwrap().unwrap()]).unwrap();
+            if ups.iter().any(|up| g_pdu.payload == *up) {
+                break g_pdu.payload.into_vec();
+            }
+        };
+        assert_eq!(carried, ups[1]);
         data_path.remove_tun(tun.index());
         tun.close().unwrap();
     }
