@@ -773,9 +773,12 @@ impl Endpoint {
     /// the [`shortcut`](Self::shortcut) again.
     ///
     /// If `config` has no MTU, the TUN gets the one of
-    /// [`tun_mtu`](Self::tun_mtu), but at least 1,280 for IPv6. So each packet
-    /// fits in one G-PDU. If Linux has no route to the peer, the MTU is 1,500.
-    /// The TUN keeps its MTU when you install the tunnel again.
+    /// [`tun_mtu`](Self::tun_mtu), so that each G-PDU goes without fragments. If
+    /// Linux has no route to the peer, the MTU is 1,500. The TUN keeps its MTU
+    /// when you install the tunnel again.
+    ///
+    /// IPv6 needs an MTU of at least 1,280. Where `tun_mtu` is less, Linux sends
+    /// the longer G-PDUs in fragments.
     ///
     /// For a session with
     /// [`Ipv6::InterfaceIdentifier`](crate::tun::Ipv6::InterfaceIdentifier),
