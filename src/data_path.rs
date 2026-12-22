@@ -817,17 +817,20 @@ impl DataPath {
     ///
     /// # Errors
     ///
-    /// The errors of [`TunPort::create`].
+    /// - The errors of [`TunPort::create`].
+    /// - A thread of the data path has failed.
     ///
     /// # Panics
     ///
     /// Panics outside a Tokio runtime.
     pub fn create_tun(&self, config: TunConfig) -> io::Result<TunPort> {
+        self.core.check()?;
         let (port, left) = self.core.device(config, self.core.threads.len())?;
         let id = self.core.next.fetch_add(1, Ordering::Relaxed);
         // Otherwise, a G-PDU that arrives at once could go to the endpoint.
         let given = self.core.give(id, &port, &Owner::Program(left));
-        given.inspect_err(|_| self.core.take_back(id))?;
+        // Nobody reads the queue of a thread that failed meanwhile.
+        (given.and_then(|()| self.core.check())).inspect_err(|_| self.core.take_back(id))?;
         lock(&self.core.tuns).insert(port.index(), (id, port.clone()));
         Ok(port)
     }
@@ -4391,6 +4394,31 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
                 gnb.attach_tun(2, 1, ue_tun(2)).unwrap();
+            });
+        });
+    }
+
+    // Nothing would carry a part of its packets.
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN"]
+    fn a_data_path_makes_no_tun_after_a_thread_ended() {
+        crate::bounded(|| {
+            namespace("link set lo up");
+            runtime().block_on(async {
+                let data_path = DataPath::new().unwrap();
+                let threads = &data_path.core.threads;
+                // The first thread fails while the call waits for the second.
+                threads[0].send(Command::Pause(Duration::from_millis(100)));
+                threads[0].send(Command::Fail);
+                threads[1].send(Command::Pause(Duration::from_millis(400)));
+                for _ in 0..2 {
+                    let error = data_path.create_tun(ue_tun(1)).unwrap_err();
+                    assert_eq!(error.to_string(), "a thread of the data path ended");
+                    // Until the paused thread leaves it.
+                    while has_tun(1) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
             });
         });
     }
