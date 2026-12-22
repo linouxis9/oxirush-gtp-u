@@ -13,26 +13,15 @@ part of the published crate.
 
 All figures are from a KVM guest of an Intel Xeon E5-2680 v4 (Broadwell,
 2.4 GHz), bound to one NUMA node. It ran Linux 7.0, Rust 1.100.0 and Go 1.27.5,
-with the code of 0.4.0, on 2026-12-19. The machine was almost idle before each
-run.
+with the code of commit a699b17, on 2026-12-21. No other program ran beside it.
 
 ## Codec and endpoint
 
-Each time is the median of five runs. Most runs of a row are within 12 % of each
-other. The round trip varies most, by up to 41 %.
+```sh
+cargo bench --bench packets
+```
 
-| | 64 octets of payload | 1,400 octets |
-|---|---|---|
-| Build and encode into a buffer that is used again | 34 ns | 59 ns |
-| Build and encode into a new buffer | 57 ns | 147 ns |
-| Write the header in front of the payload, where it lies | 16 ns | 16 ns |
-| Decode: no extension header | 14 ns | 14 ns |
-| The same, with the PDU Session Container | 61 ns | 61 ns |
-| The same, with three extension headers | 87 ns | 87 ns |
-| Decode, then copy the message out of the datagram (`into_owned`): no extension header | 45 ns | 127 ns |
-| The same, with the PDU Session Container | 97 ns | 175 ns |
-| The same, with three extension headers | 122 ns | 221 ns |
-| From an endpoint to the test UPF and its echo back, over the loopback interface | 21.1 µs | 23.2 µs |
+It measures these operations, for payloads of 64 and 1,400 octets:
 
 - **Build and encode** creates an uplink G-PDU with its PDU Session Container.
 - **Decode** neither copies nor allocates. Without an extension header is usual
@@ -59,33 +48,31 @@ go tool pprof -top target/criterion/endpoint/round-trip/1400/profile/profile.pb
 [go-gtp](https://github.com/wmnsk/go-gtp) v0.8.12 is a GTP library for Go. Both
 programs handle the same G-PDUs of 1,400 octets, in turn, on one CPU.
 
-Times are medians of ten rounds. Cycles, instructions and allocations are per
+Times are medians of five rounds. Cycles, instructions and allocations are per
 operation. "About the same" means that the medians are within 10 %, or that the
 ranges overlap.
 
 | Operation | | ns | Lowest and highest | Cycles | Instructions | Allocations | Octets allocated | Peak memory | go-gtp against this crate |
 |---|---|---|---|---|---|---|---|---|---|
-| Encode, no extension header | oxirush-gtp-u | 47.2 | 46.4 to 52.1 | 136 | 322 | 0 | 0 | 3.4 MiB | |
-| | go-gtp | 45.2 | 42.7 to 46.2 | 130 | 338 | 0 | 0 | 5.5 MiB | about the same |
-| The same, the payload landing on a cache line | oxirush-gtp-u | 36.4 | 35.8 to 37.5 | 103 | 324 | 0 | 0 | 3.4 MiB | |
-| | go-gtp | 34.6 | 34.3 to 35.1 | 99 | 338 | 0 | 0 | 5.6 MiB | about the same |
-| Encode, PDU Session Container | oxirush-gtp-u | 53.4 | 51.3 to 56.2 | 148 | 352 | 0 | 0 | 3.4 MiB | |
-| | go-gtp | 60.3 | 59.7 to 62.4 | 172 | 526 | 0 | 0 | 5.5 MiB | 1.13× slower |
-| The same, the payload landing on a cache line | oxirush-gtp-u | 42.8 | 40.4 to 56.1 | 116 | 354 | 0 | 0 | 3.3 MiB | |
-| | go-gtp | 51.4 | 51.3 to 53.4 | 148 | 525 | 0 | 0 | 5.6 MiB | about the same |
-| The header in place, in front of the payload | oxirush-gtp-u | 12.1 | 11.9 to 12.5 | 34 | 135 | 0 | 0 | 3.4 MiB | no counterpart in go-gtp |
-| Decode, no extension header | oxirush-gtp-u | 3.2 | 3.1 to 3.3 | 9 | 40 | 0 | 0 | 3.3 MiB | |
-| | go-gtp | 8.6 | 8.5 to 9.0 | 24 | 88 | 0 | 0 | 5.5 MiB | 2.7× slower |
-| Decode, PDU Session Container | oxirush-gtp-u | 51.9 | 50.3 to 79.4 | 144 | 337 | 0 | 0 | 3.4 MiB | |
-| | go-gtp | 103.0 | 100.6 to 114.5 | 302 | 842 | 2 | 56 | 10.0 MiB | 2.0× slower |
-| The same, then read the QFI | oxirush-gtp-u | 57.7 | 56.6 to 85.4 | 158 | 418 | 0 | 0 | 3.4 MiB | no counterpart in go-gtp |
-| Endpoint to endpoint and back, no extension header, loopback | oxirush-gtp-u | 23,708 | 22,287 to 24,782 | 67,240 | 59,149 | 4 | 5,826 | 7.2 MiB | |
-| | go-gtp | 39,398 | 38,154 to 40,086 | 112,164 | 92,254 | 82 | 8,736 | 10.1 MiB | 1.66× slower |
+| Encode, no extension header | oxirush-gtp-u | 39.6 | 38.4 to 43.5 | 110 | 270 | 0 | 0 | 3.3 MiB | |
+| | go-gtp | 44.0 | 42.7 to 45.9 | 128 | 338 | 0 | 0 | 5.5 MiB | about the same |
+| The same, the payload landing on a cache line | oxirush-gtp-u | 30.9 | 30.7 to 32.7 | 88 | 272 | 0 | 0 | 3.5 MiB | |
+| | go-gtp | 34.4 | 34.4 to 34.6 | 99 | 338 | 0 | 0 | 5.5 MiB | 1.11× slower |
+| Encode, PDU Session Container | oxirush-gtp-u | 39.7 | 38.1 to 40.5 | 107 | 272 | 0 | 0 | 3.3 MiB | |
+| | go-gtp | 60.0 | 59.7 to 60.5 | 172 | 526 | 0 | 0 | 5.6 MiB | 1.51× slower |
+| The same, the payload landing on a cache line | oxirush-gtp-u | 30.8 | 30.7 to 30.9 | 94 | 274 | 0 | 0 | 3.4 MiB | |
+| | go-gtp | 51.8 | 51.6 to 53.8 | 148 | 525 | 0 | 0 | 5.5 MiB | 1.68× slower |
+| The header in place, in front of the payload | oxirush-gtp-u | 2.1 | 2.1 to 2.2 | 6 | 14 | 0 | 0 | 3.4 MiB | go-gtp has none |
+| Decode, no extension header | oxirush-gtp-u | 3.2 | 3.2 to 3.5 | 9 | 40 | 0 | 0 | 3.4 MiB | |
+| | go-gtp | 8.5 | 8.5 to 8.9 | 24 | 88 | 0 | 0 | 5.5 MiB | 2.7× slower |
+| Decode, PDU Session Container | oxirush-gtp-u | 11.5 | 11.5 to 12.4 | 33 | 93 | 0 | 0 | 3.4 MiB | |
+| | go-gtp | 101.3 | 99.9 to 106.8 | 296 | 841 | 2 | 56 | 10.0 MiB | 8.8× slower |
+| The same, then read the QFI | oxirush-gtp-u | 16.5 | 16.4 to 16.7 | 47 | 151 | 0 | 0 | 3.4 MiB | go-gtp has none |
+| Endpoint to endpoint and back, no extension header, loopback | oxirush-gtp-u | 20,204 | 19,230 to 27,285 | 63,108 | 51,808 | 4 | 5,826 | 3.8 MiB | |
+| | go-gtp | 39,850 | 38,616 to 49,074 | 110,922 | 92,080 | 82 | 8,736 | 10.3 MiB | 2.0× slower |
 
 - **On a cache line**: the payload is copied to the start of a cache line, which
   is faster.
-- **Decode, no extension header** depends on the compiler: 3.2 ns here, but
-  8.7 ns in a build that inlines less.
 
 To run it, give the CPU to use. It needs Go, and `perf` for the cycles:
 
@@ -94,77 +81,21 @@ PERF="sudo -n perf" ./compare.sh 3
 ```
 
 [`src/bin/compare.rs`](src/bin/compare.rs) describes each row.
-[`results/round-trip-0.4.0.md`](results/round-trip-0.4.0.md) explains why the
-round trip is slower than in 0.3.
 
 ## Packets per second
 
 This benchmark connects a gNB and its peer with a veth pair, on one machine. Each
 UE has a TUN in its own VRF. Programs of the UEs send and receive UDP datagrams.
 
-A rate is the highest at which at most 0.1 % of the packets is lost, in millions
-of packets per second. Each figure is the median of three rounds, with the lowest
-and the highest. With a *, the sending programs were the limit: the path carries
-at least this rate.
+A rate is the highest at which at most 0.1 % of the packets is lost. Userspace is
+`Endpoint::attach_tun`. The figures for 0.4.0 are not measured yet.
 
-Userspace is `Endpoint::attach_tun`. With a TUN for each UE:
-
-| 1 tunnel | eBPF | Userspace | go-gtp |
-|---|---|---|---|
-| Uplink, 64 octets | … | … | … |
-| Uplink, 512 octets | … | … | … |
-| Uplink, 1,400 octets | … | … | … |
-| Downlink, 64 octets | … | … | … |
-| Downlink, 512 octets | … | … | … |
-| Downlink, 1,400 octets | … | … | … |
-| Round trip of 64 octets, median (µs) | … | … | … |
-| Round trip of 512 octets, median (µs) | … | … | … |
-| Round trip of 1,400 octets, median (µs) | … | … | … |
-| Setup of the tunnels (s) | … | … | … |
-
-| 1,000 tunnels | eBPF | Userspace | go-gtp |
-|---|---|---|---|
-| Uplink, 64 octets | … | … | … |
-| Uplink, 512 octets | … | … | … |
-| Uplink, 1,400 octets | … | … | … |
-| Downlink, 64 octets | … | … | … |
-| Downlink, 512 octets | … | … | … |
-| Downlink, 1,400 octets | … | … | … |
-| Round trip of 64 octets, median (µs) | … | … | … |
-| Round trip of 512 octets, median (µs) | … | … | … |
-| Round trip of 1,400 octets, median (µs) | … | … | … |
-| Setup of the tunnels (s) | … | … | … |
-
-With a TAP for each UE, for Ethernet sessions:
-
-| 1 tunnel | eBPF | Userspace | go-gtp |
-|---|---|---|---|
-| Uplink, 64 octets | … | … | … |
-| Uplink, 512 octets | … | … | … |
-| Uplink, 1,400 octets | … | … | … |
-| Downlink, 64 octets | … | … | … |
-| Downlink, 512 octets | … | … | … |
-| Downlink, 1,400 octets | … | … | … |
-| Setup of the tunnels (s) | … | … | … |
-
-| 1,000 tunnels | eBPF | Userspace | go-gtp |
-|---|---|---|---|
-| Uplink, 64 octets | … | … | … |
-| Uplink, 512 octets | … | … | … |
-| Uplink, 1,400 octets | … | … | … |
-| Downlink, 64 octets | … | … | … |
-| Downlink, 512 octets | … | … | … |
-| Downlink, 1,400 octets | … | … | … |
-| Setup of the tunnels (s) | … | … | … |
-
-To read the tables:
+To compare the rates:
 
 - With eBPF, the uplink runs on the four CPUs of the sending programs. The threads
   of the other two run on six more CPUs.
 - The downlink comes from one peer, so one CPU receives it. See
   [below](#one-peer-over-virtio_net) for a network card.
-- go-gtp lost more than 0.1 % of the downlink of 1,400 octets with one TUN, at
-  every rate.
 - go-gtp sends no PDU Session Container, so its G-PDUs are 8 octets shorter. Its
   socket has the receive buffer of an endpoint, 8 MiB.
 
@@ -196,7 +127,7 @@ The most useful options:
 | `--directions uplink` | Only one direction |
 | `--tcp --mtu 1400` | One TCP stream instead of UDP. `--streams N` for more |
 | `--family 6` | IPv6 packets of the UEs |
-| `--app-cpus`, `--path-cpus`, `--n3-cpus`, `--far-gen-cpus`, `--far-cpu` | The CPUs of each role. The tables use `--far-gen-cpus 13-17 --far-cpu 1` |
+| `--app-cpus`, `--path-cpus`, `--n3-cpus`, `--far-gen-cpus`, `--far-cpu` | The CPUs of each role, such as `--far-gen-cpus 13-17 --far-cpu 1` |
 
 The other options, the method and the output are described in
 [`src/bin/fast_path/linux.rs`](src/bin/fast_path/linux.rs).
@@ -204,15 +135,7 @@ The other options, the method and the output are described in
 ### One peer over virtio_net
 
 All G-PDUs of a peer arrive on one CPU. With eBPF, this CPU only removes the GTP-U
-header, and Linux then spreads the packets over the CPUs by their flows. These are
-the rates between two hosts:
-
-| Downlink, 64 octets | One flow | 1,000 UEs |
-|---|---|---|
-| eBPF | … | … |
-| go-gtp | … | … |
-
-[README.md](../README.md#performance) has the rates for 1,400 octets.
+header, and Linux then spreads the packets over the CPUs by their flows.
 
 To measure it, with a network card of each host and SSH access to the other:
 

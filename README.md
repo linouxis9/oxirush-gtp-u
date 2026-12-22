@@ -354,47 +354,17 @@ arrives.
 
 ## Performance
 
-Each cell has millions of packets per second, Gbit/s, and the factor against
-[go-gtp](https://github.com/wmnsk/go-gtp) v0.8.12.
+A G-PDU of 1,400 octets, against [go-gtp](https://github.com/wmnsk/go-gtp) v0.8.12:
 
-| Packets of 64 octets | eBPF | Userspace | go-gtp |
+| | This crate | go-gtp | Factor |
 |---|---|---|---|
-| Uplink, 1 TUN | … | … | … |
-| Downlink, 1 TUN | … | … | … |
-| Uplink, 1,000 TUNs | … | … | … |
-| Downlink, 1,000 TUNs | … | … | … |
-| Uplink, 1 TAP | … | … | … |
-| Downlink, 1 TAP | … | … | … |
-| Uplink, 1,000 TAPs | … | … | … |
-| Downlink, 1,000 TAPs | … | … | … |
+| Encode, with a PDU Session Container | 39.7 ns | 60.0 ns | 1.51× |
+| Decode, with a PDU Session Container | 11.5 ns | 101.3 ns | 8.8× |
+| Round trip between two endpoints, over loopback | 20.2 µs | 39.9 µs | 2.0× |
 
-| Packets of 1,400 octets | eBPF | Userspace | go-gtp |
-|---|---|---|---|
-| Uplink, 1 TUN | … | … | … |
-| Downlink, 1 TUN | … | … | … |
-| Uplink, 1,000 TUNs | … | … | … |
-| Downlink, 1,000 TUNs | … | … | … |
-| Uplink, one TCP stream, 1 TUN | … | … | … |
-| Downlink, one TCP stream, 1 TUN | … | … | … |
-
-Each rate loses at most 0.1 % of the packets. With a *, the senders were the limit. Both
-ends run on one machine.
-
-| Codec, a G-PDU of 1,400 octets | This crate | go-gtp | Factor |
-|---|---|---|---|
-| Encode, with a PDU Session Container | … | … | … |
-| Decode, with a PDU Session Container | … | … | … |
-| Round trip between two endpoints, over loopback | … | … | … |
-
-Between two hosts, with all G-PDUs from one peer:
-
-| Downlink, 1,400 octets | One flow | 32 flows of one UE | 1,000 UEs |
-|---|---|---|---|
-| eBPF | … | … | … |
-| go-gtp | … | … | … |
-
-Medians on a KVM guest (Intel Xeon E5-2680 v4). [`benches/README.md`](benches/README.md)
-has the versions, more results and the commands.
+Medians of five rounds on a KVM guest (Intel Xeon E5-2680 v4), on 2026-12-21.
+[`benches/README.md`](benches/README.md) has the versions, more results and the commands,
+also for the rates through TUNs.
 
 ## Contributing
 

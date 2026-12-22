@@ -87,13 +87,13 @@ Test UPF:
 - `Endpoint::bind` and `UpfSimulator::bind` panic in a Tokio runtime without timers. Create it with `enable_all`.
 - The socket of an endpoint asks for a receive buffer of 8 MiB. The default of Linux lost packets in bursts. If Linux gives less, a warning is logged.
 - The socket reads up to 32 datagrams with one system call on Linux.
-- An endpoint's round trip over loopback takes longer: 23.7 µs, before 18.0 µs. The [benchmark](benches/results/round-trip-0.4.0.md) explains why.
+- An endpoint's round trip over loopback takes longer: it reads the congestion marks of each datagram, and up to 32 datagrams with one system call.
 - `Packet::with_pdu_session_container` replaces the container that the packet has, and puts it before the other extension headers. Before, it added another one at the end.
 - `Packet::encode` is faster for a G-PDU without extension headers, or with one PDU Session Container.
-- `ip::checksum` is faster: 480 instructions for 1,400 octets, before 3,300.
+- `ip::checksum` is faster. For 1,400 octets, it runs about a third of the instructions.
 - `FastPath::add_tun` and `FastPath::shortcut` return before their programs are attached. `FastPath::attached` and `FastPath::downlink_attached` wait for them. If the program of the network interface cannot be attached, the downlink stays in userspace, with a warning, and the next shortcut tries again.
 - The fast path merges the TCP segments of the downlink before the TUN (GRO).
-- The UDP uplink of the fast path is about 13 % faster, with 1,000 TUNs. While the programs carry the uplink of a TUN, its checksum and segmentation offloads are off, as `ethtool -k` shows. Before Linux 6.11, they stay on.
+- While the programs carry the uplink of a TUN, its checksum and segmentation offloads are off, as `ethtool -k` shows. Before Linux 6.11, they stay on.
 - Closed TUNs and VRFs are removed in the background, in batches.
 - A TUN has no qdisc, which saves about 68 KiB of memory for each.
 - The uplink of the fast path stays as fast with thousands of TUNs.
@@ -106,7 +106,7 @@ Test UPF:
 ### Fixed
 
 - Congestion marks (ECN) now pass through the tunnels, as RFC 6040 requires. `ReceiveStats::ce_on_not_ect` counts the packets that are dropped for this.
-- The downlink of the fast path is spread over the CPUs, also without root and from every receive queue. Before, one CPU took all packets of a peer. With many flows, the downlink is about twice as fast. If Linux does not allow the spreading, `FastPath::load` logs a warning.
+- The downlink of the fast path is spread over the CPUs, also without root and from every receive queue. Before, one CPU took all packets of a peer. If Linux does not allow the spreading, `FastPath::load` logs a warning.
 - The fast path no longer drops these uplink packets: those sent while a shortcut ends, packets longer than about 16 KiB, and packets in a VXLAN or GRE tunnel of the UE.
 - A caller that pings through the endpoint gets every fragment of a fragmented Echo Reply.
 - The fast path no longer loses the first uplink packets after `FastPath::load`, nor uplink packets when the last `FastPath` is dropped.
