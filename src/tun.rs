@@ -38,6 +38,12 @@
 //! do not matter. Linux sends nothing through a TUN on its own, except these
 //! Router Solicitations.
 //!
+//! # Large sends
+//!
+//! Before Linux 6.11, an application cannot send with `UDP_SEGMENT` through a TAP or
+//! through a TUN of [`TunPort::create`]: they have no checksum offload, and Linux
+//! returns the error `EIO`. It can through a TUN of `attach_tun` and `create_tun`.
+//!
 //! # Cleanup
 //!
 //! Dropping the last clone of a [`TunPort`] or a [`Vrf`] removes its device.

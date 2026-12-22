@@ -384,18 +384,19 @@ async fn a_tap_is_carried_in_the_kernel_with_its_tags() {
     };
     assert_eq!(status, 0, "{}", io::Error::last_os_error());
     let data: Vec<u8> = (0..8000).map(|i| (i % 251) as u8).collect();
-    socket.send_to(&data, "192.168.77.1:9").unwrap();
-    let mut carried = Vec::new();
-    while carried.len() < data.len() {
-        let uplink = timeout(SECOND, observed.recv()).await.unwrap().unwrap();
-        let frame = &uplink.packet.payload;
-        assert_eq!(frame[12..14], [0x08, 0x00], "{frame:02x?}");
-        let (_, server, payload) = ip::parse_udp(&frame[14..]).unwrap();
-        assert_eq!((server.port(), payload.len()), (9, 1000));
-        carried.extend_from_slice(payload);
+    if segments_sent(socket.send_to(&data, "192.168.77.1:9")) {
+        let mut carried = Vec::new();
+        while carried.len() < data.len() {
+            let uplink = timeout(SECOND, observed.recv()).await.unwrap().unwrap();
+            let frame = &uplink.packet.payload;
+            assert_eq!(frame[12..14], [0x08, 0x00], "{frame:02x?}");
+            let (_, server, payload) = ip::parse_udp(&frame[14..]).unwrap();
+            assert_eq!((server.port(), payload.len()), (9, 1000));
+            carried.extend_from_slice(payload);
+        }
+        assert!(carried == data, "the segments changed in the tunnel");
+        assert_eq!(userspace.swap(0, Ordering::Relaxed), 8);
     }
-    assert!(carried == data, "the segments changed in the tunnel");
-    assert_eq!(userspace.swap(0, Ordering::Relaxed), 8);
     // Through the VLAN: the UPF sees the tag in the frame, and answers in it.
     ping(&["-I", "oxt1.100", "192.168.78.1"]).await;
     let mut tags = Vec::new();
@@ -3767,11 +3768,24 @@ fn a_bound_process_cannot_bind_sockets() {
     assert!(bound.enter(&mut command).status().unwrap().success());
 }
 
+/// Whether Linux sent a message of `UDP_SEGMENT` through a device without a
+/// checksum offload: a TAP, or a TUN of `TunPort::create`. Before Linux 6.11, it
+/// returns `EIO`.
+fn segments_sent(sent: io::Result<usize>) -> bool {
+    match sent {
+        Err(error) if error.raw_os_error() == Some(libc::EIO) => {
+            eprintln!("skipped: no UDP_SEGMENT without a checksum offload on this Linux");
+            false
+        }
+        sent => sent.map(|_| true).unwrap(),
+    }
+}
+
 const TAG: [u8; 4] = [0, 1, 5, 0];
 
 /// Sends `size` octets of `octet` in UDP from `UE` to `N6`, in a process of
 /// `bound`. With `segment`, Linux cuts them to datagrams of that size.
-fn send_in(bound: &BoundSockets, octet: u8, size: usize, segment: u16) {
+fn send_in(bound: &BoundSockets, octet: u8, size: usize, segment: u16) -> io::Result<usize> {
     let mut command = std::process::Command::new("true");
     bound.enter(&mut command);
     let datagram = vec![octet; size];
@@ -3793,7 +3807,8 @@ fn send_in(bound: &BoundSockets, octet: u8, size: usize, segment: u16) {
             libc::_exit(if set == 0 { 0 } else { 1 })
         });
     }
-    assert!(command.status().unwrap().success());
+    assert!(command.status()?.success());
+    Ok(size)
 }
 
 /// Returns the next UDP datagram from `UE` that `tun` returns, with its tag, and
@@ -3871,23 +3886,28 @@ async fn the_packets_of_a_tagged_cgroup_come_to_the_reader_with_the_tag() {
         for bound in [&first, &second] {
             // One of normal size, then the most that Linux joins.
             let before = Before::now(counted);
-            send_in(bound, 1, 100, 0);
+            send_in(bound, 1, 100, 0).unwrap();
             let one = before
                 .arrival(&format!("{path}: the first"), next_datagram(&tun, &others))
                 .await;
             assert_eq!(one, (TAG.to_vec(), vec![1; 100]), "{path}");
             let before = Before::now(counted);
-            send_in(bound, 2, 65_507, 1300);
-            for n in 0..51 {
+            // The TUN of the threads has the offload, so every Linux takes it.
+            let joined = match send_in(bound, 2, 65_507, 1300) {
+                sent if path == "threads" => sent.unwrap() > 0,
+                sent => segments_sent(sent),
+            };
+            let joined = if joined { 51 } else { 0 };
+            for n in 0..joined {
                 let size = if n < 50 { 1300 } else { 507 };
                 let what = format!("{path}: joined datagram {n}");
                 let one = before.arrival(&what, next_datagram(&tun, &others)).await;
                 assert_eq!(one, (TAG.to_vec(), vec![2; size]), "{path}");
             }
             let stats = bound.stats();
-            assert_eq!((stats.tagged, stats.dropped), (52, 0), "{path}");
+            assert_eq!((stats.tagged, stats.dropped), (1 + joined, 0), "{path}");
             // Linux has no room for the tag of such a long packet.
-            send_in(bound, 3, 65_507, 0);
+            send_in(bound, 3, 65_507, 0).unwrap();
             assert_eq!(bound.stats().dropped, 1, "{path}");
         }
         assert!(peer.try_recv(&mut [0; 2048]).is_err(), "{path} carried one");
@@ -4438,7 +4458,9 @@ async fn the_datagrams_of_a_udp_segment_send_leave_as_g_pdus_each() {
     assert_eq!(status, 0, "{}", io::Error::last_os_error());
     let server = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 9);
     let payload: Vec<u8> = (0..1050u32).map(|octet| (octet % 251) as u8).collect();
-    application.send_to(&payload, server).await.unwrap();
+    if !segments_sent(application.send_to(&payload, server).await) {
+        return;
+    }
     let mut datagram = [0; 2048];
     for (index, expected) in payload.chunks(100).enumerate() {
         let length = timeout(SECOND, peer.recv(&mut datagram))
@@ -5177,13 +5199,14 @@ async fn what_the_programs_leave_to_the_endpoint_s_tap_goes_by_its_short_cut() {
         )
     };
     assert_eq!(status, 0, "{}", io::Error::last_os_error());
-    socket.send_to(&[7; 8000], "192.168.77.1:5060").unwrap();
-    let udp = |frame: &[u8]| frame.len() > 14 && frame[12..14] == [0x08, 0x00];
-    for _ in 0..8 {
-        let (tunnel, frame) = next(&udp).await;
-        assert_eq!(tunnel, (0x5202, Some(5)));
-        let (_, server, payload) = ip::parse_udp(&frame[14..]).unwrap();
-        assert_eq!((server.port(), payload), (5060, &[7; 1000][..]));
+    if segments_sent(socket.send_to(&[7; 8000], "192.168.77.1:5060")) {
+        let udp = |frame: &[u8]| frame.len() > 14 && frame[12..14] == [0x08, 0x00];
+        for _ in 0..8 {
+            let (tunnel, frame) = next(&udp).await;
+            assert_eq!(tunnel, (0x5202, Some(5)));
+            let (_, server, payload) = ip::parse_udp(&frame[14..]).unwrap();
+            assert_eq!((server.port(), payload), (5060, &[7; 1000][..]));
+        }
     }
     assert_eq!(fast_path.stats().uplink_packets, 0);
 
@@ -5220,7 +5243,8 @@ async fn what_the_programs_leave_to_the_endpoint_s_tap_goes_by_its_short_cut() {
 /// A UE's UDP datagrams over IPv4 and IPv6, alone and as one message of
 /// UDP_SEGMENT, leave on N3 whole, each with its checksum complete: from a
 /// TUN of the program and from one of `attach_tun`, which has Linux leave
-/// the checksum and the cuts to its reader.
+/// the checksum and the cuts to its reader. Every Linux takes UDP_SEGMENT for
+/// the TUN of `attach_tun`.
 #[tokio::test]
 #[ignore = "needs root"]
 async fn a_ues_udp_datagrams_leave_with_their_checksums_complete() {
@@ -5237,7 +5261,7 @@ async fn a_ues_udp_datagrams_leave_with_their_checksums_complete() {
         let fast_path = FastPath::load().unwrap();
         let (_gnb, peer, _port, _teid) =
             short_cut_tunnel_with(&fast_path, 0x7302, |_| config("oxu1")).await;
-        udp_leaves_with_its_checksums(&fast_path, &peer).await;
+        udp_leaves_with_its_checksums(&fast_path, &peer, segments_sent).await;
     }
     isolate();
     let fast_path = FastPath::load().unwrap();
@@ -5250,10 +5274,15 @@ async fn a_ues_udp_datagrams_leave_with_their_checksums_complete() {
     let index = gnb.attach_tun(1, 1, config("oxu2")).unwrap();
     add_tun(&fast_path, index);
     shortcut(&fast_path, &gnb, (1, 1), remote, Some(9), index).unwrap();
-    udp_leaves_with_its_checksums(&fast_path, &peer).await;
+    udp_leaves_with_its_checksums(&fast_path, &peer, |sent| sent.unwrap() > 0).await;
 }
 
-async fn udp_leaves_with_its_checksums(fast_path: &FastPath, peer: &UdpSocket) {
+// `sent` says whether a message of UDP_SEGMENT left, or fails.
+async fn udp_leaves_with_its_checksums(
+    fast_path: &FastPath,
+    peer: &UdpSocket,
+    sent: impl Fn(io::Result<usize>) -> bool,
+) {
     let mut packets = 0;
     let mut datagram = [0; 65536];
     for (from, server) in [
@@ -5292,11 +5321,14 @@ async fn udp_leaves_with_its_checksums(fast_path: &FastPath, peer: &UdpSocket) {
             let payload: Vec<u8> = (0..length as u32)
                 .map(|octet| (octet.wrapping_mul(2654435761) >> 24) as u8)
                 .collect();
-            application.send_to(&payload, server).await.unwrap();
+            let result = application.send_to(&payload, server).await;
             let size = if segment == 0 {
+                assert_eq!(result.unwrap(), length);
                 length
-            } else {
+            } else if sent(result) {
                 segment as usize
+            } else {
+                continue;
             };
             for (index, expected) in payload.chunks(size).enumerate() {
                 let what = format!("{server}, {length} octets by {segment}, G-PDU {index}");
