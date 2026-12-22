@@ -107,7 +107,7 @@ fn decode_owned(criterion: &mut Criterion) {
 // Sends a packet to the test UPF over loopback, which echoes it.
 fn endpoint(criterion: &mut Criterion) {
     let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_io()
+        .enable_all()
         .build()
         .expect("a runtime");
     let (gnb, mut received, _upf, _observed) = runtime.block_on(async {
@@ -159,7 +159,7 @@ fn endpoint(criterion: &mut Criterion) {
 // - `install-remove-ran`: adds the tunnel of one more UE, and removes the UE.
 fn tunnels(criterion: &mut Criterion) {
     let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_io()
+        .enable_all()
         .build()
         .expect("a runtime");
     let mut group = criterion.benchmark_group("tunnels");

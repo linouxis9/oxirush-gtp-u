@@ -217,7 +217,7 @@ impl Meter {
 // The second endpoint sends each G-PDU back. Both run on one thread.
 fn round_trip(iterations: u64, payload: &[u8]) -> Measured {
     let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_io()
+        .enable_all()
         .build()
         .unwrap();
     runtime.block_on(async {
