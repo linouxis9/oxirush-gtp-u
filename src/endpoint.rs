@@ -308,7 +308,7 @@ impl Drop for Shared {
         self.worker.abort();
         #[cfg(all(target_os = "linux", feature = "tun"))]
         self.left_worker.abort();
-        self.paths.end_supervisions();
+        self.paths.end();
         // The threads hold the routes, which hold the TUNs.
         self.routes.close_tuns();
         #[cfg(all(target_os = "linux", feature = "tun"))]
@@ -1133,13 +1133,7 @@ impl Endpoint {
             (self.shared.runtime)
                 .spawn(paths::supervise(socket, paths, peer))
                 .abort_handle()
-        });
-        // The endpoint can be shut down meanwhile.
-        if !self.is_running() {
-            self.shared.paths.end_supervisions();
-            return Err(stopped());
-        }
-        Ok(())
+        })
     }
 
     /// Stops checking the path to a peer.
@@ -1311,7 +1305,7 @@ impl Endpoint {
         });
         #[cfg(all(target_os = "linux", feature = "tun"))]
         self.shared.left_worker.abort();
-        self.shared.paths.end_supervisions();
+        self.shared.paths.end();
         self.shared.routes.close_tuns();
         #[cfg(all(target_os = "linux", feature = "tun"))]
         leave(lock(&self.shared.joined).take(), &self.shared.socket);

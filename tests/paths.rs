@@ -133,6 +133,28 @@ async fn echo_sends_its_request_again_and_times_out() {
 }
 
 #[tokio::test]
+async fn an_echo_that_waits_ends_when_the_endpoint_shuts_down() {
+    let (gnb, _) = Endpoint::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let silent = peer(usize::MAX).await;
+    let echo = gnb.echo(silent.address);
+    let shutdown = async {
+        while silent.requests.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        gnb.shutdown().await.unwrap();
+    };
+    // Otherwise it waits 15 s for the response
+    let (error, ()) = timeout(WAIT, async { tokio::join!(echo, shutdown) })
+        .await
+        .expect("the echo ends");
+    assert_eq!(error.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    let error = gnb.echo(silent.address).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+}
+
+#[tokio::test]
 async fn a_supervised_path_goes_down_and_comes_back() {
     let (gnb, _) = Endpoint::bind("127.0.0.1:0".parse().unwrap())
         .await

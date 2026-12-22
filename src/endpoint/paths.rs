@@ -151,6 +151,8 @@ struct State {
     // Echo Requests without a response yet, by sequence number.
     outstanding: HashMap<u16, Outstanding>,
     supervised: HashMap<SocketAddr, Supervised>,
+    // The endpoint is shut down.
+    ended: bool,
 }
 
 struct Outstanding {
@@ -206,8 +208,15 @@ impl Paths {
     }
 
     // `start` spawns the task, unless the path is supervised already.
-    pub(super) fn supervise(&self, peer: SocketAddr, start: impl FnOnce() -> AbortHandle) {
+    pub(super) fn supervise(
+        &self,
+        peer: SocketAddr,
+        start: impl FnOnce() -> AbortHandle,
+    ) -> io::Result<()> {
         let mut state = lock(&self.state);
+        if state.ended {
+            return Err(super::stopped());
+        }
         state.supervised.entry(peer).or_insert_with(|| Supervised {
             state: PathState {
                 up: true,
@@ -216,6 +225,7 @@ impl Paths {
             },
             task: start(),
         });
+        Ok(())
     }
 
     pub(super) fn end_supervision(&self, peer: SocketAddr) {
@@ -224,8 +234,12 @@ impl Paths {
         }
     }
 
-    pub(super) fn end_supervisions(&self) {
-        for (_, path) in lock(&self.state).supervised.drain() {
+    // Ends each supervision, and each `echo` that waits. No other one starts.
+    pub(super) fn end(&self) {
+        let mut state = lock(&self.state);
+        state.ended = true;
+        state.outstanding.clear();
+        for (_, path) in state.supervised.drain() {
             path.task.abort();
         }
     }
@@ -233,6 +247,9 @@ impl Paths {
     // Picks an unused sequence number.
     fn register(&self, peer: IpAddr) -> io::Result<(u16, oneshot::Receiver<Duration>)> {
         let mut state = lock(&self.state);
+        if state.ended {
+            return Err(super::stopped());
+        }
         let (sender, receiver) = oneshot::channel();
         for _ in 0..=u16::MAX {
             let sequence = state.next_sequence;
@@ -367,7 +384,7 @@ pub(super) async fn exchange(
         }
         match tokio::time::timeout(timers.t3_response, &mut answer).await {
             Ok(Ok(round_trip)) => return Ok(round_trip),
-            // The registration went with the endpoint.
+            // `Paths::end` removed the registration.
             Ok(Err(_)) => return Err(super::stopped()),
             Err(_) => paths.expired(target),
         }
@@ -451,13 +468,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_supervisions_end_with_the_endpoint() {
+    async fn the_supervisions_and_requests_end_with_the_endpoint() {
         let paths = Paths::new();
+        let peer: SocketAddr = "192.0.2.1:2152".parse().unwrap();
         let task = tokio::spawn(std::future::pending::<()>());
-        paths.supervise("192.0.2.1:2152".parse().unwrap(), || task.abort_handle());
+        paths.supervise(peer, || task.abort_handle()).unwrap();
         assert_eq!(lock(&paths.state).supervised.len(), 1);
-        paths.end_supervisions();
+        let (_, answer) = paths.register(peer.ip()).unwrap();
+        paths.end();
         assert!(lock(&paths.state).supervised.is_empty());
         assert!(task.await.unwrap_err().is_cancelled());
+        assert!(answer.await.is_err());
+        // One that starts while the endpoint shuts down
+        let error = paths.register(peer.ip()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        let error = paths.supervise(peer, || panic!("no task")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
     }
 }

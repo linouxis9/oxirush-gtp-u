@@ -112,6 +112,7 @@ Test UPF:
 - `FastPath::add_tun` no longer fails with "File exists" right after a `remove_tun` of the same TUN, if the process starts another program at that moment.
 - Signals to the process no longer stop the fast path from following changes of the MTU.
 - `Endpoint::supervise` continues when the runtime that called it ends. It can also be called outside a runtime.
+- An `Endpoint::echo` that waits for its response ends with `BrokenPipe` when the endpoint is shut down. Before, it waited until its timers expired.
 - The errors of `TunPort` and `Vrf` no longer return the error of Linux from `source()`. Their text has it.
 - `rx-gro-list` on the network interface sent the whole downlink through userspace without a message. A warning now names the command that turns it off.
 - A TUN without IPv6 sends no MLD report on a host that forwards IPv6.
