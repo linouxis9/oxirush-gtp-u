@@ -933,6 +933,9 @@ impl Endpoint {
     /// # Errors
     ///
     /// - [`NotFound`](io::ErrorKind::NotFound): there is no such tunnel.
+    /// - [`PermissionDenied`](io::ErrorKind::PermissionDenied): the calling
+    ///   thread is in another network namespace than the endpoint, and has no
+    ///   `CAP_SYS_ADMIN`.
     /// - Another error: Linux has no route to the peer.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     pub fn tun_mtu(&self, ran_id: u32, session_id: u8) -> io::Result<u32> {
@@ -949,11 +952,13 @@ impl Endpoint {
             Payload::Ethernet => 14,
             Payload::Ip | Payload::Unstructured => 0,
         };
-        // Only an address of this host can be bound.
-        let mtu = match std::net::UdpSocket::bind((remote.ip(), 0)) {
-            Ok(_) => 1500,
-            Err(_) => crate::tun::path_mtu(local, remote)?,
-        };
+        let mtu = crate::datagram::reuse::beside(self.socket(), || {
+            // Only an address of this host can be bound.
+            match std::net::UdpSocket::bind((remote.ip(), 0)) {
+                Ok(_) => Ok(1500),
+                Err(_) => crate::tun::path_mtu(local, remote),
+            }
+        })?;
         Ok(mtu.saturating_sub(ip + 8 + gtp as u32 + frame))
     }
 

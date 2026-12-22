@@ -229,6 +229,14 @@ async fn a_tun_of_a_tunnel_has_the_mtu_of_its_path_less_the_headers() {
     }
     let error = endpoint.tun_mtu(2, 1).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    // The path is the endpoint's, also for a caller in another namespace.
+    std::thread::scope(|scope| {
+        let asked = scope.spawn(|| {
+            isolate();
+            endpoint.tun_mtu(1, 1)
+        });
+        assert_eq!(asked.join().unwrap().unwrap(), 1400 - 20 - 8 - 16);
+    });
 
     let (endpoint, _) = Endpoint::bind("[fd33::1]:0".parse().unwrap())
         .await
