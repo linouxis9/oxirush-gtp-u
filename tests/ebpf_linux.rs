@@ -4182,6 +4182,94 @@ async fn a_packet_goes_by_the_former_filters_or_the_new_ones_never_by_both() {
     assert_eq!(fast_path.stats().uplink_drops, 0);
 }
 
+/// The programs carry the QoS flows and the dedicated bearers of a session, also
+/// over tunnels to two UPFs: each uplink packet arrives at the UPF of its
+/// tunnel, with its TEID and its QFI, and the downlink of both tunnels reaches
+/// the TUN. Nobody reads the TUN here, so what the programs leave is lost.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn the_flows_and_the_bearers_of_a_session_go_to_two_upfs() {
+    isolate();
+    let fast_path = FastPath::load().unwrap();
+    let gnb = bind("127.0.0.1:2152").await;
+    let local = gnb.local_addr().unwrap();
+    let mut upfs = Vec::new();
+    let mut tunnels = Vec::new();
+    for (session, address) in [(5, UPF), (6, UPF_2)] {
+        let upf = UdpSocket::bind(address).await.unwrap();
+        let remote = RemoteTunnel::new(upf.local_addr().unwrap(), 0x6200 + u32::from(session));
+        let teid = gnb.install(1, session, remote, None, Payload::Ip).unwrap();
+        tunnels.push(Tunnel::new(teid, remote));
+        upfs.push(upf);
+    }
+    let routing = Routing::UePolicy {
+        addresses: Addresses::ipv4(UE),
+        table: 29100,
+        priority: 15100,
+    };
+    let port = TunPort::create(TunConfig::new("oxu1", routing)).unwrap();
+    add_tun(&fast_path, port.index());
+    let application = UdpSocket::bind((UE, 4000)).await.unwrap();
+    let mut buffer = vec![0; 2048];
+
+    // The QFIs of three flows of 5G, then two bearers of 4G, which have none.
+    for (turn, qfis) in (0u64..).zip([[Some(9), Some(6), Some(5)], [None; 3]]) {
+        // Port 9 and port 5061 go to the first UPF, port 5060 to the second.
+        let to = |index, qfi| Target::Tunnel { index, qfi };
+        let udp = |port| {
+            PacketFilter::new(Direction::Uplink)
+                .protocol(17)
+                .remote_ports(port, port)
+        };
+        let uplink = FilterList::new()
+            .with(udp(5061), to(0, qfis[1]))
+            .with(udp(5060), to(1, qfis[2]))
+            .otherwise(to(0, qfis[0]));
+        fast_path
+            .shortcut(port.index(), &Shortcut::new(local, tunnels.clone(), uplink))
+            .unwrap();
+        decap_on("lo", 1);
+
+        for (to_port, index, qfi) in [(9, 0, qfis[0]), (5061, 0, qfis[1]), (5060, 1, qfis[2])] {
+            application.send_to(b"uplink", (N6, to_port)).await.unwrap();
+            let (size, from) = timeout(SECOND, upfs[index].recv_from(&mut buffer))
+                .await
+                .expect("no uplink")
+                .unwrap();
+            let packet = Packet::decode(&buffer[..size]).unwrap();
+            assert_eq!(from, local);
+            assert_eq!(
+                (packet.teid, packet.qfi()),
+                (tunnels[index].remote.teid, qfi),
+                "port {to_port}"
+            );
+            let (_, destination, payload) = ip::parse_udp(&packet.payload).unwrap();
+            assert_eq!((destination.port(), payload), (to_port, &b"uplink"[..]));
+        }
+        for (index, upf) in upfs.iter().enumerate() {
+            let source = SocketAddrV4::new(N6, 9);
+            let payload = [index as u8; 32];
+            let datagram = ip::udp(source, SocketAddrV4::new(UE, 4000), &payload).unwrap();
+            let teid = tunnels[index].local_teid;
+            let g_pdu = match qfis[0] {
+                Some(qfi) => Packet::downlink(teid, qfi, datagram),
+                None => Packet::g_pdu(teid, datagram),
+            };
+            upf.send_to(&g_pdu.encode().unwrap(), local).await.unwrap();
+            let size = timeout(SECOND, application.recv(&mut buffer))
+                .await
+                .expect("no downlink")
+                .unwrap();
+            assert_eq!(buffer[..size], payload);
+        }
+        let stats = fast_path.stats();
+        assert_eq!(
+            (stats.uplink_packets, stats.downlink_packets),
+            (3 * (turn + 1), 2 * (turn + 1))
+        );
+    }
+}
+
 /// The remote TEID of the G-PDU that the test UPF observed of `payload`,
 /// sent from `application` to `to`, once its echo came back to
 /// `application`.
