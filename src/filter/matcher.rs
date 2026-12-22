@@ -44,14 +44,14 @@ pub struct Filter {
     pub padding: u8,
 }
 
-// The fields of a packet that a filter reads. `read` says whether the ports or
-// the SPI were read. `protocol` is the last Next Header in IPv6. Ports, SPI and
+// The fields of a packet that a filter reads. Each address is in the two words
+// of [`words`]. `read` says whether the ports or the SPI were read. `protocol` is the last Next Header in IPv6. Ports, SPI and
 // flow label are in host order.
 #[derive(Clone, Copy)]
 #[repr(C, align(8))]
 pub struct Key {
-    pub source: [u8; 16],
-    pub destination: [u8; 16],
+    pub source: [u64; 2],
+    pub destination: [u64; 2],
     pub flow_label: u32,
     pub spi: u32,
     // Source, then destination.
@@ -159,10 +159,16 @@ impl EthernetFilter {
     }
 }
 
-// Two words at a time.
 #[inline(always)]
-fn masked_equal(address: &[u8; 16], mask: &[u8; 16], value: &[u8; 16]) -> bool {
-    let half = |octets: &[u8; 16], at: usize| {
+fn masked_equal(address: &[u64; 2], mask: &[u8; 16], value: &[u8; 16]) -> bool {
+    let (mask, value) = (words(mask), words(value));
+    address[0] & mask[0] == value[0] && address[1] & mask[1] == value[1]
+}
+
+// The octets in the order of memory, as two words.
+#[inline(always)]
+pub fn words(octets: &[u8; 16]) -> [u64; 2] {
+    let word = |at: usize| {
         u64::from_ne_bytes([
             octets[at],
             octets[at + 1],
@@ -174,6 +180,5 @@ fn masked_equal(address: &[u8; 16], mask: &[u8; 16], value: &[u8; 16]) -> bool {
             octets[at + 7],
         ])
     };
-    half(address, 0) & half(mask, 0) == half(value, 0)
-        && half(address, 8) & half(mask, 8) == half(value, 8)
+    [word(0), word(8)]
 }

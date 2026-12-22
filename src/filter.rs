@@ -50,7 +50,7 @@ use matcher::{
     C_TAG, C_TAG_PCP_DEI, C_TAG_VID, DESTINATION_MAC, ETHERTYPE, EthernetFilter, EthernetKey,
     FLOW_LABEL, Filter, HAS_ETHERTYPE, HAS_SPI, IPV4, IPV6, Key, LOCAL_ADDRESS, LOCAL_PORTS,
     NOT_IP, PORTS, PROTOCOL, REMOTE_ADDRESS, REMOTE_PORTS, S_TAG, S_TAG_PCP_DEI, S_TAG_VID,
-    SOURCE_MAC, SPI, TRAFFIC_CLASS,
+    SOURCE_MAC, SPI, TRAFFIC_CLASS, words,
 };
 
 use crate::ethernet::{self, Frame};
@@ -641,8 +641,8 @@ fn frame_keys(frame: &[u8]) -> Option<(Key, EthernetKey)> {
         _ => None,
     };
     let ip = ip.unwrap_or(Key {
-        source: [0; 16],
-        destination: [0; 16],
+        source: [0; 2],
+        destination: [0; 2],
         flow_label: 0,
         spi: 0,
         ports: [0; 2],
@@ -668,13 +668,15 @@ fn ipv4_key(packet: &[u8]) -> Option<Key> {
     if header_length < 20 || packet.len() < header_length {
         return None;
     }
-    let (mut source, mut destination) = ([0; 16], [0; 16]);
-    source[..4].copy_from_slice(&packet[12..16]);
-    destination[..4].copy_from_slice(&packet[16..20]);
+    let address = |at: usize| {
+        let mut octets = [0; 16];
+        octets[..4].copy_from_slice(&packet[at..at + 4]);
+        words(&octets)
+    };
     let protocol = packet[9];
     let mut key = Key {
-        source,
-        destination,
+        source: address(12),
+        destination: address(16),
         flow_label: 0,
         spi: 0,
         ports: [0; 2],
@@ -722,8 +724,8 @@ fn ipv6_key(packet: &[u8]) -> Option<Key> {
         }
     }
     let mut key = Key {
-        source: header[8..24].try_into().ok()?,
-        destination: header[24..40].try_into().ok()?,
+        source: words(header[8..24].try_into().ok()?),
+        destination: words(header[24..40].try_into().ok()?),
         flow_label: u32::from_be_bytes([0, header[1] & 0x0f, header[2], header[3]]),
         spi: 0,
         ports: [0; 2],

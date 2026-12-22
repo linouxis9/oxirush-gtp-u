@@ -162,11 +162,26 @@ fn count(counter: u32) {
     }
 }
 
+// The two octets at `at` of a header, in network order. With single octets, the
+// compiler makes a load of each, and a shift and an OR to join them.
+#[inline(always)]
+fn half(header: &[u8], at: usize) -> u16 {
+    let octets = &header[at..at + 2];
+    // SAFETY: two octets. Every field of a header is at an even address, and the
+    // verifier refuses another one where the machine cannot read it.
+    unsafe { octets.as_ptr().cast::<u16>().read() }
+}
+
+// The four octets at `at` of a header, in network order.
+#[inline(always)]
+fn word(header: &[u8], at: usize) -> u32 {
+    u32::from(half(header, at)) | u32::from(half(header, at + 2)) << 16
+}
+
 // Mixes the four octets at `at` into `hash`.
 #[inline(always)]
-fn mix(hash: u32, octets: &[u8], at: usize) -> u32 {
-    let word = u32::from_be_bytes([octets[at], octets[at + 1], octets[at + 2], octets[at + 3]]);
-    (hash ^ word).wrapping_mul(0x9e37_79b1).rotate_left(13)
+fn mix(hash: u32, header: &[u8], at: usize) -> u32 {
+    (hash ^ word(header, at)).wrapping_mul(0x9e37_79b1).rotate_left(13)
 }
 
 // Whether the TCP segment at `offset` has a payload. `length` includes its
@@ -698,20 +713,21 @@ pub fn deliver(ctx: TcContext) -> i32 {
 #[inline(always)]
 fn outer_rules(h: &[u8; HEADERS], length: u32) -> Option<(u32, u8)> {
     let (ip, udp, g) = (ETH, ETH + IP, ETH + IP + UDP);
-    let datagram = u32::from(h[udp + 4]) << 8 | u32::from(h[udp + 5]);
-    let message = u32::from(h[g + GTP_LENGTH]) << 8 | u32::from(h[g + GTP_LENGTH + 1]);
+    let datagram = u32::from(u16::from_be(half(h, udp + 4)));
+    let message = u32::from(u16::from_be(half(h, g + GTP_LENGTH)));
     if message + 8 + UDP as u32 != datagram {
         return None;
     }
+    // The sum is the same in either order of the octets (RFC 1071 §2).
     let mut sum = 0u32;
-    let mut word = ip;
-    while word < ip + IP {
-        sum += (u32::from(h[word]) << 8) | u32::from(h[word + 1]);
-        word += 2;
+    let mut at = ip;
+    while at < ip + IP {
+        sum += u32::from(half(h, at));
+        at += 2;
     }
     sum = (sum & 0xffff) + (sum >> 16);
     sum = (sum & 0xffff) + (sum >> 16);
-    let total = u32::from(h[ip + 2]) << 8 | u32::from(h[ip + 3]);
+    let total = u32::from(u16::from_be(half(h, ip + 2)));
     if sum != 0xffff || total != IP as u32 + datagram || ETH as u32 + total > length {
         return None;
     }
@@ -751,14 +767,14 @@ fn inner_rules(
         4 if number & NO_IPV4 == 0 => {
             let header = usize::from(inner[0] & 0x0f) * 4;
             let protocol = inner[9];
-            let fragment = (u16::from(inner[6]) << 8 | u16::from(inner[7])) & 0x3fff;
+            let fragment = u16::from_be(half(inner, 6)) & 0x3fff;
             if protocol == IPPROTO_ICMP
                 && (fragment != 0
                     || at::<1>(ctx, offset + header).is_none_or(|kind| kind[0] == 0))
             {
                 return None;
             }
-            let total = u32::from(inner[2]) << 8 | u32::from(inner[3]);
+            let total = u32::from(u16::from_be(half(inner, 2)));
             let segment = total.saturating_sub(header as u32);
             let tcp = protocol == IPPROTO_TCP
                 && fragment == 0
@@ -797,7 +813,7 @@ fn inner_rules(
                 }
                 _ => {}
             }
-            let segment = u32::from(inner[4]) << 8 | u32::from(inner[5]);
+            let segment = u32::from(u16::from_be(half(inner, 4)));
             let tcp = protocol == IPPROTO_TCP && has_payload(ctx, offset + IPV6, segment);
             // The fifth and sixth bits of the second octet.
             let ecn = inner[1] >> 4 & 0b11;
@@ -821,8 +837,8 @@ fn inner_rules(
 #[inline(always)]
 fn g_pdu(h: &[u8; HEADERS]) -> Option<(usize, DownlinkKey)> {
     let (ip, udp, g) = (ETH, ETH + IP, ETH + IP + UDP);
-    let fragment = (u16::from(h[ip + 6]) << 8 | u16::from(h[ip + 7])) & 0x3fff;
-    let port = u16::from(h[udp + 2]) << 8 | u16::from(h[udp + 3]);
+    let fragment = u16::from_be(half(h, ip + 6)) & 0x3fff;
+    let port = u16::from_be(half(h, udp + 2));
     if h[ip] != 0x45 || h[ip + 9] != IPPROTO_UDP || fragment != 0 || port != GTPU_PORT {
         return None;
     }
@@ -841,13 +857,8 @@ fn g_pdu(h: &[u8; HEADERS]) -> Option<(usize, DownlinkKey)> {
         return None;
     };
     let key = DownlinkKey {
-        local: [h[ip + 16], h[ip + 17], h[ip + 18], h[ip + 19]],
-        teid: [
-            h[g + GTP_TEID],
-            h[g + GTP_TEID + 1],
-            h[g + GTP_TEID + 2],
-            h[g + GTP_TEID + 3],
-        ],
+        local: word(h, ip + 16).to_ne_bytes(),
+        teid: word(h, g + GTP_TEID).to_ne_bytes(),
     };
     Some((gtp, key))
 }
@@ -913,8 +924,8 @@ fn classify_frame(ctx: &TcContext, state: &TunState, number: u32) -> Option<Targ
     let keys = unsafe { &mut *FRAME_KEYS.get_ptr_mut(0)? };
     let payload = ethernet_key(ctx, ETH, &mut keys.ethernet)?;
     keys.ip = Key {
-        source: [0; 16],
-        destination: [0; 16],
+        source: [0; 2],
+        destination: [0; 2],
         flow_label: 0,
         spi: 0,
         ports: [0; 2],
@@ -1033,8 +1044,8 @@ const EXTENSIONS: usize = 4;
 #[inline(always)]
 fn key_of(ctx: &TcContext, ip: usize) -> Option<Key> {
     let mut key = Key {
-        source: [0; 16],
-        destination: [0; 16],
+        source: [0; 2],
+        destination: [0; 2],
         flow_label: 0,
         spi: 0,
         ports: [0; 2],
@@ -1060,14 +1071,10 @@ fn read_key(ctx: &TcContext, ip: usize, key: &mut Key) -> Option<()> {
         key.family = matcher::IPV4;
         key.protocol = h[9];
         key.traffic_class = h[1];
-        let mut octet = 0;
-        while octet < 4 {
-            key.source[octet] = h[12 + octet];
-            key.destination[octet] = h[16 + octet];
-            octet += 1;
-        }
+        key.source[0] = u64::from(word(h, 12));
+        key.destination[0] = u64::from(word(h, 16));
         // A fragment after the first has no transport header.
-        let fragment = (u16::from(h[6]) << 8 | u16::from(h[7])) & 0x1fff;
+        let fragment = u16::from_be(half(h, 6)) & 0x1fff;
         if fragment == 0 && !transport(ctx, ip + header, key) {
             return None;
         }
@@ -1080,12 +1087,9 @@ fn read_key(ctx: &TcContext, ip: usize, key: &mut Key) -> Option<()> {
     key.family = matcher::IPV6;
     key.traffic_class = h[0] << 4 | h[1] >> 4;
     key.flow_label = u32::from(h[1] & 0x0f) << 16 | u32::from(h[2]) << 8 | u32::from(h[3]);
-    let mut octet = 0;
-    while octet < 16 {
-        key.source[octet] = h[8 + octet];
-        key.destination[octet] = h[24 + octet];
-        octet += 1;
-    }
+    let long = |at: usize| u64::from(word(h, at)) | u64::from(word(h, at + 4)) << 32;
+    key.source = [long(8), long(16)];
+    key.destination = [long(24), long(32)];
     // Skips the extension headers. AH and ESP are read by `transport` (RFC 8200
     // §4).
     let (mut next, mut offset) = (h[6], ip + IPV6);
@@ -1128,10 +1132,7 @@ fn transport(ctx: &TcContext, offset: usize, key: &mut Key) -> bool {
             let Some(ports) = at::<4>(ctx, offset) else {
                 return false;
             };
-            key.ports = [
-                u16::from(ports[0]) << 8 | u16::from(ports[1]),
-                u16::from(ports[2]) << 8 | u16::from(ports[3]),
-            ];
+            key.ports = [u16::from_be(half(ports, 0)), u16::from_be(half(ports, 2))];
             key.read |= PORTS;
         }
         // The SPI is first in ESP (RFC 4303 §2), and after one word in AH (RFC 4302
@@ -1141,7 +1142,7 @@ fn transport(ctx: &TcContext, offset: usize, key: &mut Key) -> bool {
             let Some(spi) = at::<4>(ctx, at_spi) else {
                 return false;
             };
-            key.spi = u32::from_be_bytes(*spi);
+            key.spi = u32::from_be(word(spi, 0));
             key.read |= HAS_SPI;
         }
         _ => {}
@@ -1158,7 +1159,7 @@ fn flow_hash(ctx: &TcContext, inner: usize) -> Option<u32> {
     let hash = if first[0] >> 4 == 4 {
         let h = at::<IP>(ctx, inner)?;
         let header = usize::from(h[0] & 0x0f) * 4;
-        let fragment = (u16::from(h[6]) << 8 | u16::from(h[7])) & 0x3fff;
+        let fragment = u16::from_be(half(h, 6)) & 0x3fff;
         let mut hash = mix(mix(0, h, 12), h, 16);
         if has_ports(h[9])
             && fragment == 0
