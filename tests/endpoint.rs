@@ -5,6 +5,7 @@ use std::io;
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
+use oxirush_gtp_u::upf_sim::UpfSimulator;
 use oxirush_gtp_u::{
     Cause, Endpoint, Error, ExtensionHeader, ExtensionHeaderType, InformationElement, MessageType,
     OwnedPacket, Packet, Part, Payload, PduSessionContainer, ReceivedPacket, RemoteTunnel,
@@ -199,6 +200,27 @@ fn an_address_is_free_once_an_endpoint_was_shut_down_and_dropped() {
             let refused = refused_binds(threads, supervise);
             assert_eq!(refused, 0, "{threads} threads, supervise: {supervise}");
         }
+    }
+}
+
+/// Otherwise the first timer panics in a task, which nobody sees.
+#[test]
+fn bind_panics_in_a_runtime_without_timers() {
+    let bind = |upf: bool| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        let address = "127.0.0.1:0".parse().unwrap();
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match upf {
+            true => runtime.block_on(UpfSimulator::bind(address)).map(drop),
+            false => runtime.block_on(Endpoint::bind(address)).map(drop),
+        }));
+        *panic.unwrap_err().downcast::<String>().unwrap()
+    };
+    for upf in [false, true] {
+        let panic = bind(upf);
+        assert!(panic.contains("timers are disabled"), "{panic}");
     }
 }
 

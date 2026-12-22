@@ -469,6 +469,11 @@ impl UpfSimulator {
     /// - [`InvalidInput`](io::ErrorKind::InvalidInput): `address` is a wildcard
     ///   address, such as `0.0.0.0`.
     /// - The errors of binding a UDP socket.
+    ///
+    /// # Panics
+    ///
+    /// Panics outside a Tokio runtime, and in one without timers. Create it with
+    /// `enable_all`.
     pub async fn bind(address: SocketAddr) -> io::Result<(Self, mpsc::Receiver<UplinkPacket>)> {
         let socket = Arc::new(DatagramSocket::bind(address).await?);
         let sessions = Arc::new(Sessions::default());

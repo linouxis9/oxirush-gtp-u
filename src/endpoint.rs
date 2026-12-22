@@ -450,6 +450,11 @@ impl Endpoint {
     ///   address, such as `0.0.0.0`.
     /// - The errors of binding a UDP socket.
     ///
+    /// # Panics
+    ///
+    /// Panics outside a Tokio runtime, and in one without timers. Create it with
+    /// `enable_all`.
+    ///
     /// # Examples
     ///
     /// ```

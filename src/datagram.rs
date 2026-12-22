@@ -212,6 +212,9 @@ impl DatagramSocket {
                 "invalid address: expected the address of one interface, found the unspecified address",
             ));
         }
+        // Panics in a runtime without timers. The first timer would do it in a
+        // task, where nobody sees it.
+        drop(tokio::time::sleep(Duration::ZERO));
         let socket = UdpSocket::bind(address).await?;
         let ipv6 = socket.local_addr()?.is_ipv6();
         #[cfg(target_os = "linux")]
