@@ -942,8 +942,9 @@ fn source_route_message(route: SourceRoute) -> RouteMessage {
 const CHAINS: u32 = 256;
 
 // One bit per chain.
-static KEPT_CHAINS: [AtomicU64; (CHAINS / 64) as usize] =
-    [const { AtomicU64::new(0) }; (CHAINS / 64) as usize];
+type Chains = [AtomicU64; (CHAINS / 64) as usize];
+
+static KEPT_CHAINS: Chains = [const { AtomicU64::new(0) }; (CHAINS / 64) as usize];
 
 // Keeps new TUNs and VRFs of this process off the chain of device `index`, so
 // that Linux finds it as fast with many TUNs.
@@ -954,13 +955,17 @@ pub(crate) fn keep_chain(index: u32) {
 }
 
 pub(crate) fn chain_kept(index: u32) -> bool {
+    is_kept(&KEPT_CHAINS, index)
+}
+
+fn is_kept(kept: &Chains, index: u32) -> bool {
     let chain = index % CHAINS;
-    KEPT_CHAINS[(chain / 64) as usize].load(Ordering::Relaxed) & 1 << (chain % 64) != 0
+    kept[(chain / 64) as usize].load(Ordering::Relaxed) & 1 << (chain % 64) != 0
 }
 
 // An index for a new device, off the kept chains: the next of a range of this
-// process, far above those that Linux gives. 0 (Linux chooses) while no chain
-// is kept.
+// process, far above those that Linux gives. 0 (Linux chooses) if no chain is
+// kept, or every chain.
 pub(crate) fn free_index() -> u32 {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     if KEPT_CHAINS
@@ -978,12 +983,14 @@ pub(crate) fn free_index() -> u32 {
             .finish() as u32
             & 0x0fff_0000;
     let _ = NEXT.compare_exchange(0, start, Ordering::Relaxed, Ordering::Relaxed);
-    loop {
-        let index = NEXT.fetch_add(1, Ordering::Relaxed);
-        if !chain_kept(index) {
-            return index;
-        }
-    }
+    index_off(&KEPT_CHAINS, &NEXT)
+}
+
+fn index_off(kept: &Chains, next: &AtomicU32) -> u32 {
+    (0..CHAINS)
+        .map(|_| next.fetch_add(1, Ordering::Relaxed))
+        .find(|&index| !is_kept(kept, index))
+        .unwrap_or(0)
 }
 
 // How often to create a TUN again until it is off the kept chains. Linux gives
@@ -993,6 +1000,17 @@ pub(crate) const CHAIN_ATTEMPTS: usize = 8;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_index_is_off_the_kept_chains() {
+        let next = AtomicU32::new(0x2000_00fe);
+        let kept = [const { AtomicU64::new(u64::MAX) }; 4];
+        // Linux chooses if every chain is kept.
+        assert_eq!(index_off(&kept, &next), 0);
+        kept[1].store(!(1 << 5), Ordering::Relaxed);
+        assert_eq!(index_off(&kept, &next) % CHAINS, 64 + 5);
+        assert_eq!(index_off(&kept, &next) % CHAINS, 64 + 5);
+    }
 
     // Nothing can be sent from an address that Linux still checks.
     #[test]

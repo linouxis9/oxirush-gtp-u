@@ -3383,6 +3383,50 @@ fn a_load_works_after_one_without_descriptors() {
     }
 }
 
+/// A load that fails for want of descriptors leaves no thread and no descriptor,
+/// also where it fails late. So a later load has them.
+#[test]
+#[ignore = "needs root"]
+fn a_load_that_fails_leaves_nothing() {
+    if std::env::var_os("LIMITED").is_none() {
+        isolate();
+        // Its limit is not for the other tests of this process.
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "a_load_that_fails_leaves_nothing"])
+            .env("LIMITED", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let names = || {
+        let threads = std::fs::read_dir("/proc/self/task").unwrap().flatten();
+        let names = threads.map(|task| std::fs::read_to_string(task.path().join("comm")));
+        (names.flatten())
+            .filter(|name| name.starts_with("gtp-u fast path"))
+            .collect::<Vec<_>>()
+    };
+    let descriptors = next_descriptor();
+    let mut failed = 0;
+    for free in 0.. {
+        limit_descriptors(descriptors + free);
+        let loaded = FastPath::load();
+        limit_descriptors(1024);
+        if loaded.is_ok() {
+            break;
+        }
+        failed += 1;
+        // A thread looks each second whether it has to end.
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        while !names().is_empty() {
+            assert!(std::time::Instant::now() < end, "{free}: {:?}", names());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(next_descriptor(), descriptors, "{free} free descriptors");
+    }
+    assert!((8..60).contains(&failed), "{failed} loads failed");
+}
+
 /// A `BoundSockets` removes the empty cgroups of processes that have ended, and
 /// no other. Two containers can both have a process 1, and a container that
 /// starts again has the same one.

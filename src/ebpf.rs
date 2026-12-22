@@ -227,14 +227,13 @@ pub struct FastPath {
 }
 
 struct Inner {
+    _stop: Stop,
     // Dropped before the programs, because the packets in the stage need them.
     state: Mutex<State>,
     // An attach only locks this. Whoever locks this and `state` locks this
     // first.
     programs: Mutex<Ebpf>,
-    // Stops the thread that follows the network interfaces.
-    stop: Arc<AtomicBool>,
-    // The error that ended this thread, if any.
+    // The error that ended the thread that follows the network interfaces, if any.
     mtus: Arc<Mutex<Option<(io::ErrorKind, String)>>>,
     // For the thread of `follow_tuns`.
     tasks: std::sync::mpsc::Sender<Task>,
@@ -243,11 +242,20 @@ struct Inner {
     changed: tokio::sync::Notify,
 }
 
+// Ends the threads of `reclaim` and `follow_links` when it is dropped, also by a
+// `load` that fails. They look at it each second.
+struct Stop(Arc<AtomicBool>);
+
+impl Drop for Stop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 impl Drop for Inner {
     // Ends the shortcuts first. A TUN that still has one loses its uplink while
     // the programs and the stage are removed.
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
         let state = (self.state.get_mut()).unwrap_or_else(std::sync::PoisonError::into_inner);
         let tuns: Vec<u32> = state.tuns.keys().copied().collect();
         for tun in tuns {
@@ -533,14 +541,12 @@ const RECLAIM_EVERY: Duration = Duration::from_millis(10);
 // there, `reclaim` could delete a state that a program reads. No test can see
 // this: an expedited grace period takes about 15 µs on an idle host with Linux
 // 7.0.
-fn reclaim(shortcuts: &Mutex<Shortcuts>, retiring: &std::sync::Condvar, stop: &AtomicBool) {
-    let mut grace = match Grace::new() {
-        Ok(grace) => grace,
-        Err(error) => {
-            tracing::warn!("cannot free the memory of ended shortcuts: {error}");
-            return;
-        }
-    };
+fn reclaim(
+    mut grace: Grace,
+    shortcuts: &Mutex<Shortcuts>,
+    retiring: &std::sync::Condvar,
+    stop: &AtomicBool,
+) {
     while !stop.load(Ordering::Relaxed) {
         let batch = {
             let mut guard = lock(shortcuts);
@@ -903,16 +909,17 @@ impl FastPath {
             retiring: retiring.clone(),
             offloads: offloads.then(|| tasks.clone()),
         }));
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Stop(Arc::new(AtomicBool::new(false)));
         {
-            let (shortcuts, stop) = (shortcuts.clone(), stop.clone());
+            let grace = Grace::new()?;
+            let (shortcuts, stop) = (shortcuts.clone(), stop.0.clone());
             std::thread::Builder::new()
                 .name("gtp-u fast path states".into())
-                .spawn(move || reclaim(&shortcuts, &retiring, &stop))?;
+                .spawn(move || reclaim(grace, &shortcuts, &retiring, &stop))?;
         }
         let mtus = Arc::new(Mutex::new(None));
         let follow = {
-            let (shortcuts, stop, ended) = (shortcuts.clone(), stop.clone(), mtus.clone());
+            let (shortcuts, stop, ended) = (shortcuts.clone(), stop.0.clone(), mtus.clone());
             let mut links = Rtnetlink {
                 events,
                 requests: Netlink::new()?,
@@ -942,7 +949,7 @@ impl FastPath {
         let inner = Arc::new(Inner {
             programs: Mutex::new(ebpf),
             state: Mutex::new(state),
-            stop,
+            _stop: stop,
             mtus,
             tasks,
             uplink_attach_failures: AtomicU64::new(0),
@@ -2012,7 +2019,7 @@ mod tests {
             lock(&shortcuts).remove(9);
             assert_eq!(shortcuts.n3s(), BTreeSet::new());
 
-            let stop = fast_path.inner.stop.clone();
+            let stop = fast_path.inner._stop.0.clone();
             drop(fast_path);
             assert!(stop.load(Ordering::Relaxed));
         });

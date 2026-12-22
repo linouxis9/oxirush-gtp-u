@@ -108,6 +108,7 @@ Test UPF:
 - The fast path no longer loses the first uplink packets after `FastPath::load`, nor uplink packets when the last `FastPath` is dropped.
 - The fast path ignores frames for another host or for a VLAN.
 - `FastPath::load` works after an earlier call that lacked the capabilities, or free file descriptors. Before, each later call in the same process failed too.
+- A `FastPath::load` that fails leaves no thread and no file descriptor.
 - `FastPath::add_tun` no longer fails with "File exists" right after a `remove_tun` of the same TUN, if the process starts another program at that moment.
 - Signals to the process no longer stop the fast path from following changes of the MTU.
 - `Endpoint::supervise` continues when the runtime that called it ends. It can also be called outside a runtime.
