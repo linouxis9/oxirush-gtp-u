@@ -806,8 +806,8 @@ impl DataPath {
     /// Call [`shortcut`](Self::shortcut) to give the TUN its tunnels. For a
     /// session with
     /// [`Ipv6::InterfaceIdentifier`](crate::tun::Ipv6::InterfaceIdentifier),
-    /// also call [`TunPort::add_link_local`]. Otherwise, the device gets no
-    /// IPv6 address.
+    /// `recv` returns the Router Solicitations of Linux: send them into the
+    /// tunnel.
     ///
     /// A TAP ([`Routing::UeEthernet`](crate::tun::Routing::UeEthernet)) has no
     /// segmentation offload: Linux gives it each TCP segment as a frame of its
@@ -829,8 +829,11 @@ impl DataPath {
         let id = self.core.next.fetch_add(1, Ordering::Relaxed);
         // Otherwise, a G-PDU that arrives at once could go to the endpoint.
         let given = self.core.give(id, &port, &Owner::Program(left));
-        // Nobody reads the queue of a thread that failed meanwhile.
-        (given.and_then(|()| self.core.check())).inspect_err(|_| self.core.take_back(id))?;
+        // Nobody reads the queue of a thread that failed meanwhile. Linux sends a
+        // Router Solicitation once the TUN has its link-local address.
+        (given.and_then(|()| self.core.check()))
+            .and_then(|()| port.add_link_local())
+            .inspect_err(|_| self.core.take_back(id))?;
         lock(&self.core.tuns).insert(port.index(), (id, port.clone()));
         Ok(port)
     }

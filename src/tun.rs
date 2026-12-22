@@ -30,9 +30,9 @@
 //! for them before you send: Linux shows an address earlier, and a packet sent
 //! then does not go into the TUN.
 //!
-//! `attach_tun` starts the solicitation. For a device that you create yourself,
-//! call [`TunPort::add_link_local`] once something carries its packets. Without
-//! this call, the device gets no IPv6 address.
+//! `attach_tun` and `create_tun` start the solicitation. For a device of
+//! [`TunPort::create`], call [`TunPort::add_link_local`] once something carries
+//! its packets. Without this call, the device gets no IPv6 address.
 //!
 //! The crate sets the IPv6 options of each device, so the defaults of the host
 //! do not matter. Linux sends nothing through a TUN on its own, except these
@@ -161,7 +161,8 @@ pub enum Ipv6 {
     /// identifier.
     ///
     /// The network gives the identifier to the UE when it sets up the session.
-    /// [`Endpoint::attach_tun`](crate::Endpoint::attach_tun) or
+    /// [`Endpoint::attach_tun`](crate::Endpoint::attach_tun),
+    /// [`DataPath::create_tun`](crate::data_path::DataPath::create_tun) or
     /// [`TunPort::add_link_local`] starts the process: Linux sends a Router
     /// Solicitation from `fe80::IID`, and the Router Advertisement brings the
     /// prefix.
@@ -655,14 +656,12 @@ impl TunPort {
     /// [`Ipv6::InterfaceIdentifier`].
     ///
     /// Linux then sends a Router Solicitation through the device, within a
-    /// second. Call this once something carries the packets of the device. For
-    /// any other session, this does nothing.
+    /// second. Call this for a device of [`create`](Self::create), once something
+    /// carries its packets. For any other session, or if the device has the
+    /// address already, this does nothing.
     ///
     /// # Errors
     ///
-    /// - [`AlreadyExists`](io::ErrorKind::AlreadyExists): the device has the
-    ///   address, from an earlier call or from
-    ///   [`Endpoint::attach_tun`](crate::Endpoint::attach_tun).
     /// - [`NotConnected`](io::ErrorKind::NotConnected): the device is closed.
     /// - Any other error of Linux.
     pub fn add_link_local(&self) -> io::Result<()> {

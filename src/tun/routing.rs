@@ -510,9 +510,12 @@ impl RoutingLease {
             ));
         };
         let address = link_local(identifier);
-        netlink
-            .add_address(index, IpAddr::V6(address), 64)
-            .map_err(|e| context(e, format_args!("add {address}/64 to {}", self.name)))
+        match netlink.add_address(index, IpAddr::V6(address), 64) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            result => {
+                result.map_err(|e| context(e, format_args!("add {address}/64 to {}", self.name)))
+            }
+        }
     }
 
     // Removes the old name first, so that the new one can be a name that the

@@ -13,6 +13,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
+use oxirush_gtp_u::data_path::DataPath;
 use oxirush_gtp_u::icmp::{
     self, Icmpv6, Icmpv6Message, PrefixInformation, RouteInformation, RouterAdvertisement,
 };
@@ -496,6 +497,22 @@ async fn a_written_ipv6_address_needs_no_router() {
     let seen = until(&port, Duration::from_secs(2), |packet| is_udp(packet, 6)).await;
     let datagram = seen.last().expect("the datagram");
     assert!(is_udp(datagram, 6) && ipv6_source(datagram) == written);
+}
+
+/// The threads carry its packets already, and leave this one to `recv`.
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN"]
+async fn a_tun_of_a_data_path_solicits_a_router_without_another_call() {
+    isolate();
+    let data_path = DataPath::new().unwrap();
+    let addresses = Addresses::ipv6(Ipv6::InterfaceIdentifier(IID));
+    let config = TunConfig::new("oxu0000000501", policy(addresses, 501));
+    let tun = data_path.create_tun(config).unwrap();
+    let seen = until(&tun, Duration::from_secs(6), is_router_solicitation).await;
+    let solicitation = seen.last().expect("a Router Solicitation");
+    assert_eq!(ipv6_source(solicitation), of("fe80::"));
+    // A program that calls it as for `TunPort::create` gets no error.
+    tun.add_link_local().unwrap();
 }
 
 #[tokio::test]
