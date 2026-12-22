@@ -815,8 +815,14 @@ async fn delivers_end_markers() {
     assert!(quiet(&peer).await);
 }
 
-/// The task of the endpoint does not run before this one waits, so the socket
-/// holds the G-PDUs when the UE leaves.
+/// Waits until the socket of an endpoint holds what was sent to it, and blocks
+/// the runtime meanwhile, so that no task of the endpoint reads it. macOS and
+/// Windows may deliver a datagram on loopback after the send.
+fn arrive() {
+    std::thread::sleep(QUIET);
+}
+
+/// The socket holds the G-PDUs when the UE leaves.
 #[tokio::test]
 async fn a_drain_before_a_removal_delivers_what_the_socket_holds() {
     let (endpoint, mut received, peer, local_teid) = setup().await;
@@ -827,6 +833,7 @@ async fn a_drain_before_a_removal_delivers_what_the_socket_holds() {
         peer.send_to(&g_pdu.encode().unwrap(), local).unwrap();
     };
     (0..200).for_each(send);
+    arrive();
     timeout(WAIT, endpoint.drain()).await.unwrap();
     endpoint.remove_ue(7);
     for index in 0..200 {
@@ -836,12 +843,32 @@ async fn a_drain_before_a_removal_delivers_what_the_socket_holds() {
     assert_eq!(endpoint.stats().unknown_teid_g_pdus, 0);
     // A later one has no tunnel.
     send(200);
+    arrive();
     timeout(WAIT, endpoint.drain()).await.unwrap();
     assert_eq!(endpoint.stats().unknown_teid_g_pdus, 1);
     assert!(received.try_recv().is_err());
     // A stopped endpoint has nothing to wait for.
     endpoint.shutdown().await.unwrap();
     timeout(WAIT, endpoint.drain()).await.unwrap();
+}
+
+/// Windows reports the ICMP error of an earlier datagram on a receive.
+#[tokio::test]
+async fn a_drain_reads_on_after_an_icmp_error() {
+    let (endpoint, mut received, peer, local_teid) = setup().await;
+    // No system gives this port to a socket that asks for any.
+    let nobody = "127.0.0.1:1".parse().unwrap();
+    let g_pdu = Packet::downlink(local_teid, 9, b"last");
+    for _ in 0..3 {
+        endpoint.send_to(&g_pdu, nobody).await.unwrap();
+        send(&peer, &endpoint, &g_pdu).await;
+    }
+    arrive();
+    timeout(WAIT, endpoint.drain()).await.unwrap();
+    endpoint.remove_ue(7);
+    for _ in 0..3 {
+        assert_eq!(received.try_recv().unwrap().packet, g_pdu);
+    }
 }
 
 #[tokio::test]

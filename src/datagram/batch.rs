@@ -56,10 +56,7 @@ impl Batch {
             &mut self.received,
         )?;
         #[cfg(not(target_os = "linux"))]
-        {
-            let (size, from) = socket.try_recv_from(&mut self.buffer[..ROOM])?;
-            self.received.push((size, from, 0));
-        }
+        portable::read_now(socket, &mut self.buffer, &mut self.received)?;
         Ok(self.received.len())
     }
 
@@ -84,6 +81,47 @@ pub(crate) use linux::{receive_buffer, waiting};
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn waiting(_: &UdpSocket) -> usize {
     32768
+}
+
+// For the systems without `recvmmsg`. The tests run it on Linux too.
+#[cfg(any(not(target_os = "linux"), test))]
+mod portable {
+    use super::ROOM;
+    use std::io;
+    use std::net::SocketAddr;
+    use tokio::net::UdpSocket;
+
+    // Reads without waiting. [`WouldBlock`](io::ErrorKind::WouldBlock) if there
+    // is nothing.
+    //
+    // tokio's `try_recv_from` is no such read: until the runtime polls its
+    // driver, it fails with `WouldBlock` although datagrams wait. This reads a
+    // duplicate of the socket instead. tokio does not see these reads, so its
+    // next read of the empty socket waits for a datagram as before.
+    pub(super) fn read_now(
+        socket: &UdpSocket,
+        buffer: &mut [u8],
+        received: &mut Vec<(usize, SocketAddr, u8)>,
+    ) -> io::Result<()> {
+        #[cfg(unix)]
+        let duplicate = std::os::fd::AsFd::as_fd(socket).try_clone_to_owned()?;
+        #[cfg(windows)]
+        let duplicate = std::os::windows::io::AsSocket::as_socket(socket).try_clone_to_owned()?;
+        let socket = std::net::UdpSocket::from(duplicate);
+        // Windows does not document that a duplicate has the mode of its socket.
+        socket.set_nonblocking(true)?;
+        for room in buffer.chunks_mut(ROOM) {
+            match socket.recv_from(room) {
+                Ok((size, from)) => received.push((size, from, 0)),
+                Err(error) if received.is_empty() => return Err(error),
+                // The socket is empty, or the next read finds the error again.
+                // Windows reports the ICMP error of an earlier datagram once,
+                // and the endpoint skips it.
+                Err(_) => break,
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -330,6 +368,62 @@ mod tests {
             assert_eq!(batch.read(&socket).await.unwrap(), 3);
             // The next read waits, without a system call that finds nothing.
             assert!(readable().is_err(), "the read emptied the socket");
+        }
+    }
+
+    // tokio only learns of the datagrams when its runtime polls the driver.
+    // Afterwards, a read that waits must still get the next datagram.
+    #[tokio::test]
+    async fn a_read_without_waiting_does_not_depend_on_the_runtime() {
+        use std::time::Duration;
+        type Read = fn(&mut Batch, &UdpSocket) -> io::Result<usize>;
+        let portable: Read = |batch, socket| {
+            batch.received.clear();
+            portable::read_now(socket, &mut batch.buffer, &mut batch.received)?;
+            Ok(batch.received.len())
+        };
+        // macOS and Windows may deliver a datagram on loopback after the send.
+        let arrival = Duration::from_millis(100);
+        for (read, polled) in [
+            (Batch::try_read as Read, false),
+            (Batch::try_read, true),
+            (portable, false),
+            (portable, true),
+        ] {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let (from, to) = (peer.local_addr().unwrap(), socket.local_addr().unwrap());
+            let mut batch = Batch::new();
+            let nothing = |batch: &mut Batch| {
+                let error = read(batch, &socket).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+            };
+            nothing(&mut batch);
+            for index in 0..DATAGRAMS + 3 {
+                peer.send_to(&[index as u8], to).unwrap();
+            }
+            match polled {
+                true => tokio::time::sleep(arrival).await,
+                // Blocks the runtime
+                false => std::thread::sleep(arrival),
+            }
+            let mut index = 0;
+            for count in [DATAGRAMS, 3] {
+                assert_eq!(read(&mut batch, &socket).unwrap(), count);
+                for (datagram, source, ecn) in batch.datagrams() {
+                    assert_eq!((&*datagram, source, ecn), (&[index][..], from, 0));
+                    index += 1;
+                }
+            }
+            nothing(&mut batch);
+            let later = async {
+                tokio::time::sleep(arrival).await;
+                peer.send_to(b"next", to).unwrap();
+            };
+            let next = tokio::time::timeout(Duration::from_secs(5), batch.read(&socket));
+            let (next, ()) = tokio::join!(next, later);
+            assert_eq!(next.expect("the datagram is read").unwrap(), 1);
+            assert_eq!(batch.datagrams().next().unwrap().0, b"next");
         }
     }
 

@@ -793,6 +793,7 @@ impl Endpoint {
     ///
     /// // The last packet of the tunnel arrives, and the UE leaves
     /// upf.send_to(&Packet::downlink(teid, 9, b"last").encode().unwrap(), gnb.local_addr()?)?;
+    /// # std::thread::sleep(std::time::Duration::from_millis(100));
     /// gnb.drain().await;
     /// gnb.remove_ue(1);
     ///
