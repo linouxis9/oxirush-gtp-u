@@ -8,6 +8,18 @@ GTP-U for 5G and 4G networks (3GPP TS 29.281). Encode and decode messages, open 
 tunnels of a base station, and carry their packets through Linux TUN devices, on threads
 or in the kernel.
 
+The eBPF fast path carries all of these in the kernel, uplink and downlink:
+
+- **5G QoS flows**: each uplink packet takes the QoS flow that the packet filters give it.
+- **4G dedicated bearers**, beside the default bearer, each in its own tunnel.
+- **Split PDU sessions**: the QoS flows of one session over several tunnels, to one UPF or
+  to several.
+- **Split bearers** of dual connectivity (EN-DC, NR-DC): toward the core, such a bearer is
+  one tunnel like any other.
+- **IPv4, IPv6 and Ethernet** sessions.
+
+Without eBPF, threads of your process carry the same.
+
 ```rust
 use oxirush_gtp_u::Packet;
 
@@ -201,29 +213,50 @@ fn curl(tun: u32) -> std::io::Result<ExitStatus> {
 }
 ```
 
-## Pick the QoS flow or bearer of a packet
+## Carry QoS flows, bearers and split sessions
 
-A UE sends each uplink packet on the QoS flow or bearer of the first filter that
-matches it. For a TUN, put the filters into a `Shortcut`, and give it to
-`Endpoint::shortcut`.
+A `Shortcut` lists the tunnels of a TUN, and the filters that pick a tunnel and a QoS flow
+for each uplink packet. The first filter that matches decides. The downlink of every tunnel
+goes into the TUN.
 
 ```rust
 use oxirush_gtp_u::filter::{Direction, FilterList, PacketFilter};
-use oxirush_gtp_u::ip;
+use oxirush_gtp_u::shortcut::{Shortcut, Target, Tunnel};
+use oxirush_gtp_u::{RemoteTunnel, ip};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Bearer 7 takes UDP (protocol 17) to port 5060, and bearer 5 takes the rest
+    // A split PDU session: one tunnel to each of two UPFs
+    let gnb = "10.33.0.2:2152".parse()?;
+    let tunnels = vec![
+        Tunnel::new(0x0101, RemoteTunnel::new("10.33.0.8:2152".parse()?, 0x2001)),
+        Tunnel::new(0x0102, RemoteTunnel::new("10.33.0.9:2152".parse()?, 0x2002)),
+    ];
+
+    // QoS flow 5 takes UDP (protocol 17) to port 5060, and QoS flow 9 takes the rest
     let sip = PacketFilter::new(Direction::Uplink).protocol(17).remote_ports(5060, 5060);
-    let filters = FilterList::new().with(sip, 7).otherwise(5);
+    let calls = Target::Tunnel { index: 1, qfi: Some(5) };
+    let data = Target::Tunnel { index: 0, qfi: Some(9) };
+    let shortcut = Shortcut::new(gnb, tunnels, FilterList::new().with(sip, calls).otherwise(data));
 
     let ue = "10.45.0.2:4000".parse()?;
     let call = ip::udp(ue, "192.0.2.1:5060".parse()?, b"INVITE")?;
     let query = ip::udp(ue, "192.0.2.1:53".parse()?, b"query")?;
-    assert_eq!(filters.uplink(&call), Some(&7));
-    assert_eq!(filters.uplink(&query), Some(&5));
+    assert_eq!(shortcut.target(&call), calls);
+    assert_eq!(shortcut.target(&query), data);
     Ok(())
 }
 ```
+
+| To carry | List | `qfi` of a target |
+|---|---|---|
+| Several QoS flows | One tunnel | The QoS flow |
+| Dedicated bearers | One tunnel per bearer | `None` |
+| A split PDU session | Each of its tunnels | The QoS flow |
+
+Give the `Shortcut` to `FastPath::shortcut`, which carries up to 11 tunnels and 32 uplink
+filters for each TUN in the kernel. Give it to `Endpoint::shortcut` too, for the packets
+that stay in userspace. A new `Shortcut` replaces the old one at once, so no packet sees
+half of a change.
 
 ## Watch the path to a peer
 
@@ -353,6 +386,8 @@ arrives.
 - It has no control plane (NGAP, S1AP, PFCP), and no GTP′, GTPv0 or GTPv2.
 - GTP-U has no authentication. Anyone who reaches the port can send packets into a tunnel.
 - The fast path needs IPv4 and port 2152 for the endpoint and its peers. UEs can use IPv6.
+- All tunnels of a TUN end at one address of your host. In NR-DC, the two base stations
+  have an address each, so their tunnels cannot share a TUN yet.
 
 ## Performance
 

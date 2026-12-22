@@ -70,7 +70,8 @@ TUN:
 Fast path:
 
 - `data_path::DataPath` carries the packets of TUNs on threads, and leaves ping replies and router messages to your program.
-- The eBPF fast path carries IPv6 and TAPs. It classifies the uplink with up to 32 filters, for up to 11 tunnels.
+- The eBPF fast path carries IPv6 and Ethernet sessions.
+- The eBPF fast path carries several QoS flows, dedicated bearers and split PDU sessions: up to 11 tunnels and 32 uplink filters for each TUN.
 - `ebpf::BoundSockets` makes another program send through a TUN or a VRF. `BoundSockets::tagged` also marks the packets of that program for `TunPort::recv`.
 
 Test UPF:

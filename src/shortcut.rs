@@ -6,6 +6,12 @@
 //! one of them for an uplink packet. The downlink of every listed tunnel goes
 //! into the TUN.
 //!
+//! | To carry | List | `qfi` of a [`Target::Tunnel`] |
+//! | --- | --- | --- |
+//! | Several QoS flows | One tunnel | The QoS flow |
+//! | Dedicated bearers | One tunnel per bearer | `None` |
+//! | A split PDU session | Each of its tunnels | The QoS flow |
+//!
 //! # Examples
 //!
 //! ```

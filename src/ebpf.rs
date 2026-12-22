@@ -4,6 +4,13 @@
 //! your program. Give each TUN a [`Shortcut`], which says which tunnel each
 //! packet of the TUN takes.
 //!
+//! In the kernel, it carries both directions of:
+//!
+//! - Several QoS flows of a PDU session.
+//! - The default and the dedicated bearers of a 4G connection.
+//! - A split PDU session, with a tunnel to each of its UPFs.
+//! - IPv4, IPv6 and Ethernet sessions.
+//!
 //! [`BoundSockets`] makes another program send through a TUN or a VRF, without
 //! a change to that program.
 //!
