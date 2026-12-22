@@ -723,8 +723,8 @@ impl Endpoint {
     }
 
     /// Removes all tunnels of a UE, and closes their TUNs.
-    pub fn remove_ran(&self, ran_id: u32) {
-        self.shared.routes.remove_ran(ran_id);
+    pub fn remove_ue(&self, ran_id: u32) {
+        self.shared.routes.remove_ue(ran_id);
         self.steer_again();
     }
 

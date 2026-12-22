@@ -205,7 +205,7 @@ fn tunnels(criterion: &mut Criterion) {
             bencher.iter(|| {
                 gnb.install(u32::MAX, 5, remote, Some(QFI), Payload::Ip)
                     .expect("the tunnel");
-                gnb.remove_ran(black_box(u32::MAX))
+                gnb.remove_ue(black_box(u32::MAX))
             })
         });
     }

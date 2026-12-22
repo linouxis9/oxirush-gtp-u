@@ -966,7 +966,7 @@ impl FastPath {
     /// # Errors
     ///
     /// Returns the error that ended the thread.
-    pub fn follows_mtus(&self) -> io::Result<()> {
+    pub fn check_mtus(&self) -> io::Result<()> {
         match &*lock(&self.inner.mtus) {
             None => Ok(()),
             Some((kind, text)) => Err(io::Error::new(*kind, text.clone())),
@@ -1977,10 +1977,10 @@ mod tests {
         crate::bounded(|| {
             isolate();
             let fast_path = FastPath::load().unwrap();
-            fast_path.follows_mtus().unwrap();
+            fast_path.check_mtus().unwrap();
             let ended = (io::ErrorKind::BrokenPipe, "the links went".to_owned());
             *lock(&fast_path.inner.mtus) = Some(ended.clone());
-            let error = fast_path.follows_mtus().unwrap_err();
+            let error = fast_path.check_mtus().unwrap_err();
             assert_eq!((error.kind(), error.to_string()), ended);
 
             let shortcuts = lock(&fast_path.inner.state).shortcuts.clone();

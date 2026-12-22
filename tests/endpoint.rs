@@ -837,7 +837,7 @@ async fn install_and_remove_tunnels() {
         [local_teid, second, third].len(),
         std::collections::HashSet::from([local_teid, second, third]).len()
     );
-    endpoint.remove_ran(7);
+    endpoint.remove_ue(7);
     assert_eq!(endpoint.local_teid(7, 1), None);
     assert_eq!(endpoint.local_teid(7, 2), None);
     assert_eq!(endpoint.local_teid(8, 1), Some(third));

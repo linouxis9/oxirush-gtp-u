@@ -862,7 +862,7 @@ async fn an_endpoint_s_tuns_close_with_a_ue_s_tunnels_shutdown_and_the_last_clon
         gnb.attach_tun(ran_id, session_id, ue_tun(name, host))
             .unwrap();
     }
-    gnb.remove_ran(1);
+    gnb.remove_ue(1);
     assert!(gone("oxe1") && gone("oxe2") && exists("oxe3"));
     // Shutting a clone down closes the rest, and no TUN is made afterwards.
     gnb.clone().shutdown().await.unwrap();

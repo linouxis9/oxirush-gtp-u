@@ -557,7 +557,7 @@ impl RouteTable {
     }
 
     // Closes the TUNs of the tunnels, and returns their local TEIDs.
-    pub(super) fn remove_ran(&self, ran_id: u32) -> Vec<u32> {
+    pub(super) fn remove_ue(&self, ran_id: u32) -> Vec<u32> {
         let mut routes = lock(&self.routes);
         let keys: Vec<_> = routes
             .by_session
@@ -853,7 +853,7 @@ mod tests {
             8
         );
         assert_eq!(table.route((1, 5)).unwrap().qfi, Some(10));
-        table.remove_ran(1);
+        table.remove_ue(1);
         assert_eq!(table.session(8), None);
         assert_eq!(table.len(), 0);
     }
@@ -1092,7 +1092,7 @@ mod tests {
                 .shortcut((1, 5), last_of(&[teids[0], teids[3]]))
                 .unwrap();
             assert_eq!(owner(&table, (2, 6)), (1, 5));
-            table.remove_ran(1);
+            table.remove_ue(1);
             assert_eq!(owner(&table, (2, 6)), (2, 6));
             assert_eq!(short_cuts(&table), (0, 0));
 
@@ -1160,18 +1160,18 @@ mod tests {
             table
                 .install((8, 0), remote("192.0.2.1:2152", 44), Some(9), Payload::Ip)
                 .unwrap();
-            let mut removed = table.remove_ran(7);
+            let mut removed = table.remove_ue(7);
             removed.sort_unstable();
             teids.sort_unstable();
             assert_eq!(removed, teids);
-            assert!(table.remove_ran(7).is_empty());
+            assert!(table.remove_ue(7).is_empty());
             assert_indexed(&table, 2);
             assert!(table.route((6, 255)).is_some());
             assert!(table.route((8, 0)).is_some());
             assert_eq!(indicated(&table, 44, "192.0.2.1"), Some((6, 255)));
-            assert!(table.remove_ran(u32::MAX).is_empty());
-            assert_eq!(table.remove_ran(6).len(), 1);
-            assert_eq!(table.remove_ran(8).len(), 1);
+            assert!(table.remove_ue(u32::MAX).is_empty());
+            assert_eq!(table.remove_ue(6).len(), 1);
+            assert_eq!(table.remove_ue(8).len(), 1);
             assert_indexed(&table, 0);
         });
     }

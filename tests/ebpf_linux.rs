@@ -1122,7 +1122,7 @@ async fn the_short_cut_follows_handover_modification_and_release() {
         .await
         .unwrap();
     exchange("127.0.0.2:2152", 9).await;
-    source.remove_ran(1);
+    source.remove_ue(1);
     exchange("127.0.0.2:2152", 9).await;
     // Modification: the uplink gets another QFI, and its short-cut too.
     target.install(7, 1, remote, Some(5), Payload::Ip).unwrap();
@@ -1638,7 +1638,7 @@ async fn a_packet_that_no_longer_fits_n3_once_its_mtu_shrank_is_left_to_userspac
     assert_eq!(ip::parse_udp(&datagram[..size]).unwrap().2, [8; 1472]);
     let stats = fast_path.stats();
     assert_eq!((stats.uplink_packets, stats.uplink_oversized), (1, 1));
-    fast_path.follows_mtus().unwrap();
+    fast_path.check_mtus().unwrap();
 }
 
 /// A packet that a helper refuses to make longer, which leaves it as it

@@ -20,6 +20,8 @@
 | `endpoint.install(ran_id, session_id, remote, qfi)` | `endpoint.install(ran_id, session_id, remote, qfi, Payload::Ip)`, or another `Payload` |
 | `endpoint.install_with_teid(ran_id, session_id, teid, remote, qfi)` | `endpoint.install_with_teid(ran_id, session_id, teid, remote, qfi, Payload::Ip)` |
 | `endpoint.attach_tun(..)`, carried by the Tokio task of the endpoint | The same call, carried by threads. Without threads: `TunPort::create`, `Endpoint::send` and the receiver of `Endpoint::bind` |
+| `endpoint.remove_ran(ran_id)` | `endpoint.remove_ue(ran_id)` |
+| `fast_path.follows_mtus()?` | `fast_path.check_mtus()?` |
 | `fast_path.shortcut(tun, local, teid, remote, qfi)` | `fast_path.shortcut(tun, &Shortcut::one(local.into(), teid, remote, qfi))` |
 | `Routing::UePolicy { address, .. }` | `Routing::UePolicy { addresses: Addresses::ipv4(address), .. }` |
 | `Routing::UeVrf { address, table, vrf_name }` | `Routing::UeVrf { vrf: Vrf::create(vrf_name, table)?, addresses: Addresses::ipv4(address), metric }`. The session with the lowest `metric` is the default |

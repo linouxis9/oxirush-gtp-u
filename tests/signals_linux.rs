@@ -132,5 +132,5 @@ async fn two_signals_do_not_end_the_thread_that_follows_the_mtus() {
     sleep(Duration::from_millis(100)).await;
     // Linux keeps 15 characters of a name.
     interrupt("gtp-u fast path").await;
-    fast_path.follows_mtus().unwrap();
+    fast_path.check_mtus().unwrap();
 }
