@@ -48,8 +48,9 @@ go tool pprof -top target/criterion/endpoint/round-trip/1400/profile/profile.pb
 [go-gtp](https://github.com/wmnsk/go-gtp) v0.8.12 is a GTP library for Go. Both
 programs handle the same G-PDUs of 1,400 octets, in turn, on one CPU.
 
-Times are medians of five rounds of commit a699b17, on 2026-12-21. Cycles,
-instructions and allocations are per operation. "About the same" means that the
+Times are medians of five rounds of commit a699b17, on 2026-12-21. The last two
+rows were measured again on 2026-12-22, when a send began to keep its buffer.
+Cycles, instructions and allocations are per operation. "About the same" means that the
 medians are within 10 %, or that the ranges overlap.
 
 | Operation | | ns | Lowest and highest | Cycles | Instructions | Allocations | Octets allocated | Peak memory | go-gtp against this crate |
@@ -68,8 +69,8 @@ medians are within 10 %, or that the ranges overlap.
 | Decode, PDU Session Container | oxirush-gtp-u | 11.5 | 11.5 to 12.4 | 33 | 93 | 0 | 0 | 3.4 MiB | |
 | | go-gtp | 101.3 | 99.9 to 106.8 | 296 | 841 | 2 | 56 | 10.0 MiB | 8.8× slower |
 | The same, then read the QFI | oxirush-gtp-u | 16.5 | 16.4 to 16.7 | 47 | 151 | 0 | 0 | 3.4 MiB | go-gtp has none |
-| Endpoint to endpoint and back, no extension header, loopback | oxirush-gtp-u | 20,204 | 19,230 to 27,285 | 63,108 | 51,808 | 4 | 5,826 | 3.8 MiB | |
-| | go-gtp | 39,850 | 38,616 to 49,074 | 110,922 | 92,080 | 82 | 8,736 | 10.3 MiB | 2.0× slower |
+| Endpoint to endpoint and back, no extension header, loopback | oxirush-gtp-u | 20,584 | 19,838 to 22,500 | 62,605 | 52,438 | 2 | 3,010 | 3.9 MiB | |
+| | go-gtp | 39,939 | 39,293 to 42,784 | 111,339 | 92,558 | 82 | 8,736 | 10.3 MiB | 1.94× slower |
 
 - **On a cache line**: the payload is copied to the start of a cache line, which
   is faster.

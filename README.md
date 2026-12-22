@@ -419,9 +419,9 @@ against [go-gtp](https://github.com/wmnsk/go-gtp) v0.8.12:
 |---|---|---|---|
 | Encode, with a PDU Session Container | 39.7 ns | 60.0 ns | 1.51× |
 | Decode, with a PDU Session Container | 11.5 ns | 101.3 ns | 8.8× |
-| Round trip between two endpoints, over loopback | 20.2 µs | 39.9 µs | 2.0× |
+| Round trip between two endpoints, over loopback | 20.6 µs | 39.9 µs | 1.9× |
 
-Medians of five rounds on a KVM guest (Intel Xeon E5-2680 v4), on 2026-12-21.
+Medians of five rounds on a KVM guest (Intel Xeon E5-2680 v4), on 2026-12-21 and 22.
 [`benches/README.md`](benches/README.md) has the versions, more results and the commands.
 
 ## Contributing
