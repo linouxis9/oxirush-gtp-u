@@ -423,16 +423,29 @@ pub(crate) fn tag_of(packet: &[u8]) -> &[u8] {
     }
 }
 
-// The IP versions of each TUN of this process, by the cookie of its network
-// namespace and its index. The fast path only knows the index.
+// Each TUN of this process, by the cookie of its network namespace and its
+// index. The fast path only knows the index.
 #[cfg(fast_path)]
-static MADE: std::sync::Mutex<std::collections::BTreeMap<(u64, u32), Versions>> =
+static MADE: std::sync::Mutex<std::collections::BTreeMap<(u64, u32), Known>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(fast_path)]
+struct Known {
+    versions: Versions,
+    // Whether the caller has the port, and can read the TUN.
+    readable: bool,
+}
 
 // `None` for a TUN of another program.
 #[cfg(fast_path)]
 pub(crate) fn versions_of(namespace: u64, index: u32) -> Option<Versions> {
-    (crate::path::lock(&MADE).get(&(namespace, index))).copied()
+    (crate::path::lock(&MADE).get(&(namespace, index))).map(|tun| tun.versions)
+}
+
+// `true` for a TUN of another program.
+#[cfg(fast_path)]
+pub(crate) fn readable(namespace: u64, index: u32) -> bool {
+    (crate::path::lock(&MADE).get(&(namespace, index))).is_none_or(|tun| tun.readable)
 }
 
 // Removes the entry of a TUN in [`MADE`] when it is dropped.
@@ -445,7 +458,11 @@ impl Made {
     fn new(netlink: &Netlink, index: u32, versions: Versions) -> Self {
         let key = (netlink.namespace().ok()).map(|namespace| (namespace, index));
         if let Some(key) = key {
-            crate::path::lock(&MADE).insert(key, versions);
+            let tun = Known {
+                versions,
+                readable: true,
+            };
+            crate::path::lock(&MADE).insert(key, tun);
         }
         Self(key)
     }
@@ -462,7 +479,7 @@ impl Drop for Made {
 
 struct Inner {
     #[cfg(fast_path)]
-    _made: Made,
+    made: Made,
     routing: RoutingLease,
     device: TunDevice,
     index: u32,
@@ -553,7 +570,7 @@ impl TunPort {
         Ok(Self {
             inner: Arc::new(Inner {
                 #[cfg(fast_path)]
-                _made: made,
+                made,
                 routing,
                 device,
                 index,
@@ -561,6 +578,16 @@ impl TunPort {
                 left: left.map(tokio::sync::Mutex::new),
             }),
         })
+    }
+
+    // For a TUN of `attach_tun`, whose port the caller does not get.
+    #[cfg(fast_path)]
+    pub(crate) fn not_readable(&self) {
+        if let Some(key) = &self.inner.made.0
+            && let Some(tun) = crate::path::lock(&MADE).get_mut(key)
+        {
+            tun.readable = false;
+        }
     }
 
     // `None` without a `virtio_net_hdr`, else whether the TUN takes joined UDP

@@ -672,6 +672,8 @@ impl Core {
         let mut carried = Carried::new(endpoint, ipv6, shortcut, frames)?;
         carried.attached = true;
         let (port, _) = self.device(config, self.descriptors_of_next())?;
+        #[cfg(fast_path)]
+        port.not_readable();
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         self.descriptors
             .fetch_add(port.queues().len(), Ordering::Relaxed);

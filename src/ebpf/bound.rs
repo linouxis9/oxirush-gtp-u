@@ -12,8 +12,12 @@ use aya::maps::{Array, CgroupArray, MapData};
 use aya::programs::{CgroupSock, CgroupSockAddr, ProgramFd, SchedClassifier};
 use aya::{Ebpf, EbpfLoader};
 
-use super::{BPF_LINK_CREATE, BPF_TCX_EGRESS, CAP_BPF, CAP_NET_ADMIN, Rights, bpf, loading};
-use crate::tun::{TAG, is_random_name, random_name};
+use super::{
+    BPF_LINK_CREATE, BPF_TCX_EGRESS, CAP_BPF, CAP_NET_ADMIN, Rights, bpf, has_frames, loading,
+    name_of,
+};
+use crate::netlink::Netlink;
+use crate::tun::{TAG, is_random_name, random_name, readable};
 
 // Built from `src/ebpf/sockets.rs`.
 static OBJECT: &[u8] = aya::include_bytes_aligned!("sockets.o");
@@ -126,10 +130,15 @@ impl BoundSockets {
     /// The first octet of `tag` must be less than 16. No IP packet begins with
     /// such an octet. The others are yours.
     ///
-    /// `tun` is the interface index of a TUN that you read with
-    /// [`TunPort::recv`](crate::tun::TunPort::recv). It can also be a TUN of
-    /// [`DataPath::create_tun`](crate::data_path::DataPath::create_tun), or one on
-    /// a [`FastPath`](crate::ebpf::FastPath). It cannot be a TAP or a VRF.
+    /// `tun` is the interface index of a TUN of
+    /// [`TunPort::create`](crate::tun::TunPort::create) or
+    /// [`DataPath::create_tun`](crate::data_path::DataPath::create_tun), which can
+    /// also be on a [`FastPath`](crate::ebpf::FastPath). It cannot be a TUN of
+    /// [`Endpoint::attach_tun`](crate::Endpoint::attach_tun), which has no reader,
+    /// a TAP or a VRF.
+    ///
+    /// This call cannot see how another process made a TUN. Then make sure
+    /// yourself that it is not one of `attach_tun`.
     ///
     /// These packets have no tag:
     ///
@@ -145,7 +154,9 @@ impl BoundSockets {
     /// # Errors
     ///
     /// Returns [`InvalidInput`](io::ErrorKind::InvalidInput) if the first octet
-    /// of `tag` is 16 or more, and the errors of [`new`](Self::new).
+    /// of `tag` is 16 or more, if `tun` is a TAP or a VRF, or if this process
+    /// made the TUN with `attach_tun`. Otherwise, returns the errors of
+    /// [`new`](Self::new).
     ///
     /// # Examples
     ///
@@ -172,13 +183,20 @@ impl BoundSockets {
     /// # }
     /// ```
     pub fn tagged(tun: u32, tag: [u8; TAG]) -> io::Result<Self> {
+        let invalid = |what| Err(io::Error::new(io::ErrorKind::InvalidInput, what));
         if tag[0] >= 16 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "invalid first octet of the tag: {}, expected 0 to 15",
-                    tag[0]
-                ),
+            return invalid(format!(
+                "invalid first octet of the tag: {}, expected 0 to 15",
+                tag[0]
+            ));
+        }
+        let name = name_of(tun)?;
+        if has_frames(&name)? {
+            return invalid(format!("invalid device for a tag: {name} is not a TUN"));
+        }
+        if !readable(Netlink::new()?.namespace()?, tun) {
+            return invalid(format!(
+                "invalid TUN for a tag: {name} is of `attach_tun`, so no `TunPort` reads it"
             ));
         }
         Self::make(&[tun], Some(tag))

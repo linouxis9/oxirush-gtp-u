@@ -3753,6 +3753,43 @@ fn flood_in(bound: &BoundSockets, port: u16) {
     assert!(command.status().unwrap().success());
 }
 
+/// A tag is refused where nobody takes it off: on a TUN of `attach_tun`, whose
+/// endpoint would send it to the peer, on a TAP and on a VRF.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn a_tag_needs_a_tun_with_a_reader() {
+    isolate();
+    // The `/sys` of `isolate` hides the cgroups.
+    mount(Some(c"cgroup2"), c"/sys/fs/cgroup", Some(c"cgroup2"), 0);
+    let (gnb, _received) = Endpoint::bind("127.0.0.1:2152".parse().unwrap())
+        .await
+        .unwrap();
+    let remote = RemoteTunnel::new("127.0.0.9:2152".parse().unwrap(), 0x3001);
+    gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
+    let routing = |table| Routing::UePolicy {
+        addresses: Addresses::ipv4(UE),
+        table,
+        priority: table,
+    };
+    let attached = gnb.attach_tun(1, 1, TunConfig::new("oxu1", routing(15100)));
+    let vrf = Vrf::create("oxu2", 29200).unwrap();
+    let tap = TunPort::create(TunConfig::new("oxu3", Routing::UeEthernet { vrf: None })).unwrap();
+    for (device, named) in [
+        (attached.unwrap(), "attach_tun"),
+        (vrf.index(), "oxu2 is not a TUN"),
+        (tap.index(), "oxu3 is not a TUN"),
+    ] {
+        let error = BoundSockets::tagged(device, TAG).err().expect(named);
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+        assert!(error.to_string().contains(named), "{error}");
+        // Without a tag, each is a device like others.
+        BoundSockets::new(device).unwrap();
+    }
+    gnb.remove(1, 1);
+    let read = TunPort::create(TunConfig::new("oxu4", routing(15200))).unwrap();
+    BoundSockets::tagged(read.index(), TAG).unwrap();
+}
+
 /// The packets of a process have the tag after the `BoundSockets` is dropped,
 /// and the program leaves the TUN with the process.
 #[tokio::test]
