@@ -815,6 +815,35 @@ async fn delivers_end_markers() {
     assert!(quiet(&peer).await);
 }
 
+/// The task of the endpoint does not run before this one waits, so the socket
+/// holds the G-PDUs when the UE leaves.
+#[tokio::test]
+async fn a_drain_before_a_removal_delivers_what_the_socket_holds() {
+    let (endpoint, mut received, peer, local_teid) = setup().await;
+    let peer = peer.into_std().unwrap();
+    let local = endpoint.local_addr().unwrap();
+    let send = |index: u8| {
+        let g_pdu = Packet::downlink(local_teid, 9, vec![index]);
+        peer.send_to(&g_pdu.encode().unwrap(), local).unwrap();
+    };
+    (0..200).for_each(send);
+    timeout(WAIT, endpoint.drain()).await.unwrap();
+    endpoint.remove_ue(7);
+    for index in 0..200 {
+        let packet = received.try_recv().expect("a G-PDU was lost").packet;
+        assert_eq!(*packet.payload, [index]);
+    }
+    assert_eq!(endpoint.stats().unknown_teid_g_pdus, 0);
+    // A later one has no tunnel.
+    send(200);
+    timeout(WAIT, endpoint.drain()).await.unwrap();
+    assert_eq!(endpoint.stats().unknown_teid_g_pdus, 1);
+    assert!(received.try_recv().is_err());
+    // A stopped endpoint has nothing to wait for.
+    endpoint.shutdown().await.unwrap();
+    timeout(WAIT, endpoint.drain()).await.unwrap();
+}
+
 #[tokio::test]
 async fn s1u_tunnels_send_plain_g_pdus() {
     let (endpoint, mut received, peer, _) = setup().await;

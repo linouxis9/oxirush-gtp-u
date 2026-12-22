@@ -25,7 +25,7 @@ pub(crate) mod reuse;
 
 pub(crate) use batch::Batch;
 #[cfg(all(target_os = "linux", feature = "tun"))]
-pub(crate) use batch::DATAGRAMS;
+pub(crate) use batch::{DATAGRAMS, waiting};
 #[cfg(all(target_os = "linux", feature = "tun"))]
 pub(crate) use ecn::{CE, decapsulate, of as ecn_of};
 
@@ -313,6 +313,23 @@ impl DatagramSocket {
                 Err(error) => return Err(error),
             }
         }
+    }
+
+    // Reads without waiting. Returns whether there were datagrams.
+    pub(crate) fn read_waiting(&self, batch: &mut Batch) -> io::Result<bool> {
+        loop {
+            match batch.try_read(&self.socket) {
+                Ok(_) => return Ok(true),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(error) if path::transient(&error) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    // The most datagrams that can wait in the socket now.
+    pub(crate) fn waiting(&self) -> usize {
+        batch::waiting(&self.socket)
     }
 
     // Handles a datagram that was read. `capturing` keeps the datagram as

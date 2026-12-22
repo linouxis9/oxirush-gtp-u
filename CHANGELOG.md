@@ -55,6 +55,7 @@ Endpoint:
 - `Endpoint::shortcut` sends the packets of one TUN to several tunnels, by the filters of a `Shortcut`.
 - `ReceiveStats::tun_drops` counts the packets that were lost between a tunnel and its TUN.
 - `Endpoint::tun_mtu` returns the MTU for a TUN, so that a packet fits one G-PDU.
+- `Endpoint::drain` waits until the endpoint has handled the datagrams that its socket holds. Call it before you remove a tunnel, so that its last packets arrive.
 - `Endpoint::data_path_ended` waits until a thread or the socket of the endpoint fails, and returns the reason.
 
 TUN:

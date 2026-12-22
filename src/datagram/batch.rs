@@ -46,6 +46,23 @@ impl Batch {
         Ok(self.received.len())
     }
 
+    // As `read`, without waiting.
+    pub(crate) fn try_read(&mut self, socket: &UdpSocket) -> io::Result<usize> {
+        self.received.clear();
+        #[cfg(target_os = "linux")]
+        linux::read_now(
+            std::os::fd::AsRawFd::as_raw_fd(socket),
+            &mut self.buffer,
+            &mut self.received,
+        )?;
+        #[cfg(not(target_os = "linux"))]
+        {
+            let (size, from) = socket.try_recv_from(&mut self.buffer[..ROOM])?;
+            self.received.push((size, from, 0));
+        }
+        Ok(self.received.len())
+    }
+
     // Waits for at least one datagram.
     pub(crate) async fn read(&mut self, socket: &UdpSocket) -> io::Result<usize> {
         self.received.clear();
@@ -61,7 +78,13 @@ impl Batch {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::receive_buffer;
+pub(crate) use linux::{receive_buffer, waiting};
+
+// The most datagrams that wait in a socket.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn waiting(_: &UdpSocket) -> usize {
+    32768
+}
 
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
@@ -112,6 +135,31 @@ mod linux {
             return Err(io::Error::last_os_error());
         }
         Ok(got as usize)
+    }
+
+    // The most datagrams that can wait in the socket now, by the memory that
+    // Linux accounts for them.
+    pub(crate) fn waiting(socket: &impl AsRawFd) -> usize {
+        // Linux accounts more than this for an empty datagram.
+        const SMALLEST: usize = 512;
+        // The first is `SK_MEMINFO_RMEM_ALLOC`.
+        let mut memory = [0u32; 9];
+        let mut length = size_of::<[u32; 9]>() as libc::socklen_t;
+        // SAFETY: an array and its length, which the call writes.
+        let status = unsafe {
+            libc::getsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_MEMINFO,
+                memory.as_mut_ptr().cast(),
+                &raw mut length,
+            )
+        };
+        let octets = match status {
+            0 => memory[0] as usize,
+            _ => 2 * super::RECEIVE_BUFFER,
+        };
+        octets.div_ceil(SMALLEST)
     }
 
     pub(super) async fn read(

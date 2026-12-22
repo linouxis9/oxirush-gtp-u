@@ -113,7 +113,7 @@ use numbers::Numbers;
 
 use crate::capture::{Disposition, Reason};
 use crate::datagram::{Batch, Held, reuse};
-use crate::endpoint::{Delivery, Left};
+use crate::endpoint::{Delivery, Drained, Left};
 use crate::path::lock;
 use crate::shortcut::{Shortcut, Target};
 use crate::tun::{TunConfig, TunPort, Versions};
@@ -338,6 +338,9 @@ enum Command {
         waits: Arc<AtomicUsize>,
         home: Arc<OwnedFd>,
     },
+    // As `Drain`, for `Endpoint::drain`. The End Markers that the thread holds go
+    // to the endpoint before it drops `Drained`.
+    Empty(usize, Drained),
     Stop,
     // Makes the thread fail.
     #[cfg(test)]
@@ -605,6 +608,14 @@ impl Core {
         // Before the place is free for another endpoint.
         for thread in &self.threads {
             thread.send(Command::Leave(endpoint));
+        }
+    }
+
+    // Lets each thread carry what its socket of `endpoint` holds, and drop a
+    // clone of `drained` then.
+    pub(crate) fn drain(&self, endpoint: usize, drained: &Drained) {
+        for thread in &self.threads {
+            thread.send(Command::Empty(endpoint, drained.clone()));
         }
     }
 
@@ -1406,8 +1417,11 @@ impl Worker {
                 );
             }
             if let Some(Some(member)) = self.sockets.get(round.endpoint) {
-                for datagram in round.markers {
-                    match member.left.try_send(datagram) {
+                for marker in round.markers {
+                    if let Left::Drained(_) = marker {
+                        continue;
+                    }
+                    match member.left.try_send(marker) {
                         Ok(()) => leaving += 1,
                         Err(channel::error::TrySendError::Full(_)) => drops += 1,
                         Err(channel::error::TrySendError::Closed(_)) => {}
@@ -1535,13 +1549,16 @@ impl Worker {
                 } => {
                     // What the socket held when the End Marker arrived, and what
                     // the thread had already read.
-                    for _ in 0..16 {
-                        if self.downlink(endpoint) < 4 * crate::datagram::DATAGRAMS {
-                            break;
-                        }
-                    }
+                    self.empty(endpoint);
                     waits.fetch_sub(1, Ordering::AcqRel);
                     wake(&home);
+                }
+                Command::Empty(endpoint, drained) => {
+                    self.empty(endpoint);
+                    let round = (self.rounds.iter_mut()).find(|round| round.endpoint == endpoint);
+                    if let Some(round) = round {
+                        round.next.push(Left::Drained(drained));
+                    }
                 }
                 Command::Stop => {
                     self.stopped = true;
@@ -1561,6 +1578,19 @@ impl Worker {
     fn remove_tun(&mut self, id: u32) {
         if let Some(queue) = self.tuns.remove(&id) {
             self.unwatch(queue.fd);
+        }
+    }
+
+    // Carries what the socket of the endpoint holds now.
+    fn empty(&mut self, endpoint: usize) {
+        let member = self.sockets.get(endpoint).and_then(Option::as_ref);
+        let mut most = member.map_or(0, |member| crate::datagram::waiting(&member.socket));
+        while most > 0 {
+            let read = self.downlink(endpoint);
+            if read < 4 * crate::datagram::DATAGRAMS {
+                break;
+            }
+            most = most.saturating_sub(read);
         }
     }
 
@@ -1704,10 +1734,10 @@ impl Worker {
                                     .is_some_and(|member| member.delivery.has_tunnel(teid))
                             })
                         {
-                            markers.push((datagram.to_vec(), from, outer));
+                            markers.push(Left::Datagram(datagram.to_vec(), from, outer));
                             continue;
                         }
-                        match left.try_send((datagram.to_vec(), from, outer)) {
+                        match left.try_send(Left::Datagram(datagram.to_vec(), from, outer)) {
                             Ok(()) => leaving += 1,
                             Err(channel::error::TrySendError::Full(_)) => {
                                 add(&self.counters.downlink_drops, 1);
@@ -3637,6 +3667,56 @@ mod tests {
         // The first octets of a TAP's frame can look like a tag.
         let frame = [&[2, 0, 0, 0, 0, 1][..], &[7; 60]].concat();
         assert_eq!(left([0; offload::VNET], &frame), [frame]);
+    }
+
+    // Each thread reads its share of 100 flows late, and an End Marker waits for
+    // the others. One flow has more than the 128 datagrams of a round of
+    // `downlink`. Without a right to more, a socket holds about 400.
+    #[test]
+    fn a_drain_waits_for_every_thread_and_for_the_end_markers() {
+        crate::bounded(|| {
+            runtime().block_on(async {
+                let (gnb, mut received) = Endpoint::bind("127.0.0.1:0".parse().unwrap())
+                    .await
+                    .unwrap();
+                let local = gnb.local_addr().unwrap();
+                let data_path = DataPath::new().unwrap();
+                data_path.add_endpoint(&gnb).unwrap();
+                let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x3001);
+                let teid = gnb.install(1, 1, remote, None, Payload::Ip).unwrap();
+                for thread in &data_path.core.threads {
+                    thread.send(Command::Pause(Duration::from_millis(50)));
+                }
+                let ue = std::net::Ipv4Addr::new(198, 19, 1, 4);
+                let send = |packet: OwnedPacket| {
+                    peer.send_to(&packet.encode().unwrap(), local).unwrap();
+                };
+                for index in 0..300u16 {
+                    let port = if index < 100 { index } else { 0 };
+                    send(Packet::g_pdu(teid, tcp(1000 + port, ue, index)));
+                }
+                send(Packet::end_marker(teid));
+                let reader = tokio::spawn(async move {
+                    let (mut g_pdus, mut last) = (0, None);
+                    while let Some(message) = received.recv().await {
+                        last = Some(message.packet.message_type);
+                        g_pdus += u64::from(last == Some(crate::MessageType::G_PDU));
+                    }
+                    (g_pdus, last)
+                });
+                gnb.drain().await;
+                gnb.remove_ue(1);
+                let stats = gnb.stats();
+                gnb.shutdown().await.unwrap();
+                drop(gnb);
+                let (g_pdus, last) = reader.await.unwrap();
+                assert_eq!(stats.unknown_teid_g_pdus, 0);
+                assert_eq!(stats.ignored_messages, 0, "the End Marker had no tunnel");
+                assert_eq!(g_pdus + stats.queue_full_drops, 300);
+                assert_eq!(last, Some(crate::MessageType::END_MARKER));
+            });
+        });
     }
 
     // Before that, no other socket can have its address (`SO_REUSEPORT`).

@@ -1,12 +1,16 @@
+use std::convert::Infallible;
 use std::fmt;
+use std::future::poll_fn;
 use std::io;
 #[cfg(all(target_os = "linux", feature = "tun"))]
 use std::net::Ipv6Addr;
 use std::net::SocketAddr;
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(all(target_os = "linux", feature = "tun"))]
 use std::sync::{Mutex, Weak};
+use std::task::Poll;
 use std::time::Duration;
 
 use tokio::sync::{broadcast, mpsc, watch};
@@ -50,7 +54,14 @@ const LEFT: usize = 4096;
 // A datagram that a thread leaves to the endpoint's task: the octets, the
 // source and the outer ECN field.
 #[cfg(all(target_os = "linux", feature = "tun"))]
-pub(crate) type Left = (Vec<u8>, SocketAddr, u8);
+pub(crate) enum Left {
+    Datagram(Vec<u8>, SocketAddr, u8),
+    // The datagrams before it are handled once the task drops this.
+    Drained(Drained),
+}
+
+// A part of the work that `drain` waits for. Its owner drops it at the end.
+pub(crate) type Drained = mpsc::Sender<Infallible>;
 
 /// The peer's end of a tunnel: its address and TEID (an F-TEID).
 ///
@@ -281,6 +292,8 @@ pub struct Endpoint {
 
 struct Shared {
     socket: Arc<DatagramSocket>,
+    // Asks the task of the socket to read what it holds.
+    drains: mpsc::UnboundedSender<Drained>,
     // For the datagrams that the threads leave.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     left: mpsc::Sender<Left>,
@@ -515,8 +528,9 @@ impl Endpoint {
         let left_worker = tokio::spawn(take_left(receiving.clone(), left_rx)).abort_handle();
         let ended = Arc::new(watch::Sender::new(Ended::default()));
         let end = End(ended.clone());
+        let (drains, asked) = mpsc::unbounded_channel();
         let completion = tokio::spawn(async move {
-            let result = receive(receiving).await;
+            let result = receive(receiving, asked).await;
             let error = (result.as_ref()).map_err(|error| (error.kind(), error.to_string()));
             end.set(error.copied());
             result
@@ -524,6 +538,7 @@ impl Endpoint {
         let worker = completion.abort_handle();
         let shared = Shared {
             socket,
+            drains,
             #[cfg(all(target_os = "linux", feature = "tun"))]
             left,
             #[cfg(all(target_os = "linux", feature = "tun"))]
@@ -740,7 +755,8 @@ impl Endpoint {
     /// Removes a tunnel, and closes its TUN if it has one.
     ///
     /// The endpoint then answers the G-PDUs of the tunnel with an Error
-    /// Indication.
+    /// Indication, also those that wait in its socket. To handle these first,
+    /// call [`drain`](Self::drain) before.
     pub fn remove(&self, ran_id: u32, session_id: u8) {
         self.shared.routes.remove((ran_id, session_id));
         self.steer_again();
@@ -750,6 +766,59 @@ impl Endpoint {
     pub fn remove_ue(&self, ran_id: u32) {
         self.shared.routes.remove_ue(ran_id);
         self.steer_again();
+    }
+
+    /// Waits until the endpoint has handled the datagrams that its socket holds
+    /// now.
+    ///
+    /// The packets are then in the TUNs, in the capture or in the receiver of
+    /// [`bind`](Self::bind). Read the capture and the receiver meanwhile,
+    /// because they drop what they have no room for.
+    ///
+    /// Datagrams that arrive during the wait can be handled too. But the wait
+    /// ends even if they keep coming. If the endpoint has stopped, it ends at
+    /// once.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxirush_gtp_u::{Endpoint, Packet, Payload, RemoteTunnel};
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> std::io::Result<()> {
+    /// let (gnb, mut received) = Endpoint::bind("127.0.0.1:0".parse().unwrap()).await?;
+    /// let upf = std::net::UdpSocket::bind("127.0.0.1:0")?;
+    /// let remote = RemoteTunnel::new(upf.local_addr()?, 0x1001);
+    /// let teid = gnb.install(1, 5, remote, Some(9), Payload::Ip)?;
+    ///
+    /// // The last packet of the tunnel arrives, and the UE leaves
+    /// upf.send_to(&Packet::downlink(teid, 9, b"last").encode().unwrap(), gnb.local_addr()?)?;
+    /// gnb.drain().await;
+    /// gnb.remove_ue(1);
+    ///
+    /// assert_eq!(&*received.recv().await.unwrap().packet.payload, b"last");
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn drain(&self) {
+        let (drained, wait) = mpsc::channel(1);
+        // A task or a thread that ended drops it.
+        let _ = self.shared.drains.send(drained.clone());
+        #[cfg(all(target_os = "linux", feature = "tun"))]
+        if let Some(joined) = lock(&self.shared.joined).as_ref()
+            && let Some(core) = joined.core.upgrade()
+        {
+            core.drain(joined.endpoint, &drained);
+        }
+        drop(drained);
+        dropped(wait).await;
+        // Then what the threads left to the endpoint's task.
+        #[cfg(all(target_os = "linux", feature = "tun"))]
+        {
+            let (drained, wait) = mpsc::channel(1);
+            let _ = self.shared.left.send(Left::Drained(drained)).await;
+            dropped(wait).await;
+        }
     }
 
     /// Creates a TUN for a tunnel, and carries its packets in both directions.
@@ -1493,21 +1562,58 @@ struct Receiving {
     tx: mpsc::Sender<ReceivedPacket>,
 }
 
-async fn receive(receiving: Receiving) -> io::Result<()> {
+// Waits until every clone of a [`Drained`] is gone.
+async fn dropped(mut wait: mpsc::Receiver<Infallible>) {
+    if let Some(never) = wait.recv().await {
+        match never {}
+    }
+}
+
+async fn receive(
+    receiving: Receiving,
+    mut drains: mpsc::UnboundedReceiver<Drained>,
+) -> io::Result<()> {
+    let socket = &receiving.socket;
     let mut batch = Batch::new();
     loop {
-        receiving.socket.read(&mut batch).await?;
-        for (datagram, from, outer) in batch.datagrams() {
-            take(&receiving, datagram, from, outer).await;
+        // `None` once the socket has datagrams.
+        let drained = {
+            let mut read = pin!(socket.read(&mut batch));
+            poll_fn(|cx| match drains.poll_recv(cx) {
+                Poll::Ready(Some(drained)) => Poll::Ready(Ok(Some(drained))),
+                _ => read.as_mut().poll(cx).map(|read| read.map(|()| None)),
+            })
+            .await?
+        };
+        if drained.is_none() {
+            handle(&receiving, &mut batch).await;
+            continue;
         }
+        let mut most = socket.waiting();
+        while most > 0 && socket.read_waiting(&mut batch)? {
+            most = most.saturating_sub(batch.datagrams().count());
+            handle(&receiving, &mut batch).await;
+        }
+        drop(drained);
+    }
+}
+
+async fn handle(receiving: &Receiving, batch: &mut Batch) {
+    for (datagram, from, outer) in batch.datagrams() {
+        take(receiving, datagram, from, outer).await;
     }
 }
 
 // Handles the datagrams that the threads leave.
 #[cfg(all(target_os = "linux", feature = "tun"))]
 async fn take_left(receiving: Receiving, mut left: mpsc::Receiver<Left>) {
-    while let Some((mut datagram, from, outer)) = left.recv().await {
-        take(&receiving, &mut datagram, from, outer).await;
+    while let Some(left) = left.recv().await {
+        match left {
+            Left::Datagram(mut datagram, from, outer) => {
+                take(&receiving, &mut datagram, from, outer).await;
+            }
+            Left::Drained(drained) => drop(drained),
+        }
     }
 }
 
