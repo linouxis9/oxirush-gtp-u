@@ -147,7 +147,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use aya::maps::{
@@ -230,13 +230,48 @@ pub struct FastPathStats {
 ///
 /// Clones share the programs. Dropping the last clone removes them, and
 /// userspace carries the packets again.
+///
+/// This drop blocks. It also waits for a program that is being attached, so in
+/// async code drop the last clone with `tokio::task::spawn_blocking`.
 #[derive(Clone)]
 pub struct FastPath {
+    // Dropped first: they use `inner`.
+    threads: Arc<Threads>,
     inner: Arc<Inner>,
 }
 
+// The threads that attach programs and set offloads. They end when this is
+// dropped, so the drop of the last `FastPath` removes the programs itself.
+struct Threads {
+    stop: Stop,
+    // For the thread of `follow_tuns`.
+    tasks: std::sync::mpsc::Sender<Task>,
+    running: Mutex<Vec<std::thread::JoinHandle<()>>>,
+}
+
+impl Threads {
+    fn spawn(&self, name: &str, thread: impl FnOnce() + Send + 'static) -> io::Result<()> {
+        let thread = std::thread::Builder::new()
+            .name(name.into())
+            .spawn(thread)?;
+        let mut running = lock(&self.running);
+        running.retain(|thread| !thread.is_finished());
+        running.push(thread);
+        Ok(())
+    }
+}
+
+impl Drop for Threads {
+    fn drop(&mut self) {
+        self.stop.0.store(true, Ordering::Relaxed);
+        let _ = self.tasks.send(Task::End);
+        for thread in lock(&self.running).drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
 struct Inner {
-    _stop: Stop,
     // Dropped before the programs, because the packets in the stage need them.
     state: Mutex<State>,
     // An attach only locks this. Whoever locks this and `state` locks this
@@ -244,8 +279,6 @@ struct Inner {
     programs: Mutex<Ebpf>,
     // The error that ended the thread that follows the network interfaces, if any.
     mtus: Arc<Mutex<Option<(io::ErrorKind, String)>>>,
-    // For the thread of `follow_tuns`.
-    tasks: std::sync::mpsc::Sender<Task>,
     uplink_attach_failures: AtomicU64,
     // Signals each change of `Tun::uplink`, and each TUN that goes.
     changed: tokio::sync::Notify,
@@ -279,6 +312,8 @@ enum Task {
     Attach(u32, u64),
     // Look at the offload of this TUN: it has a first shortcut now, or none.
     Offload(u32),
+    // The fast path is dropped.
+    End,
 }
 
 // The bits of a state number, without those of its TUN.
@@ -951,17 +986,21 @@ impl FastPath {
         let inner = Arc::new(Inner {
             programs: Mutex::new(ebpf),
             state: Mutex::new(state),
-            _stop: stop,
             mtus,
-            tasks,
             uplink_attach_failures: AtomicU64::new(0),
             changed: tokio::sync::Notify::new(),
         });
-        let following = Arc::downgrade(&inner);
-        std::thread::Builder::new()
-            .name("gtp-u fast path TUNs".into())
-            .spawn(move || follow_tuns(&following, &to_do))?;
-        Ok(Self { inner })
+        let stopped = stop.0.clone();
+        let threads = Arc::new(Threads {
+            stop,
+            tasks,
+            running: Mutex::default(),
+        });
+        let following = inner.clone();
+        threads.spawn("gtp-u fast path TUNs", move || {
+            follow_tuns(&following, &to_do, &stopped);
+        })?;
+        Ok(Self { threads, inner })
     }
 
     /// Returns an error if the fast path no longer follows the changes of the
@@ -1047,7 +1086,7 @@ impl FastPath {
             (state.spreads, added)
         };
         // The thread only ends with the last clone.
-        let _ = self.inner.tasks.send(Task::Attach(tun, added));
+        let _ = self.threads.tasks.send(Task::Attach(tun, added));
         if spreads && let Err(error) = rps::spread(&name, tun) {
             tracing::warn!("TUN {name} does not spread the downlink over the CPUs: {error}");
         }
@@ -1223,10 +1262,7 @@ impl FastPath {
             lock(&inner.state).n3s.insert(n3, attached);
             inner.changed.notify_waiters();
         };
-        std::thread::Builder::new()
-            .name("gtp-u fast path attach".into())
-            .spawn(attach_it)
-            .map(drop)
+        self.threads.spawn("gtp-u fast path attach", attach_it)
     }
 
     /// Waits until the program of each network interface of a TUN's shortcut is
@@ -1645,7 +1681,7 @@ fn program<'a>(ebpf: &'a mut Ebpf, name: &str) -> io::Result<&'a mut SchedClassi
 //
 // The offloads wait until no TUN came or went for `QUIET`: the calls would make
 // the set-up of the next TUNs slower, which needs the same lock.
-fn follow_tuns(inner: &Weak<Inner>, tasks: &std::sync::mpsc::Receiver<Task>) {
+fn follow_tuns(inner: &Inner, tasks: &std::sync::mpsc::Receiver<Task>, stop: &AtomicBool) {
     const QUIET: Duration = Duration::from_millis(100);
     let mut offloads = Offloads::default();
     let mut waiting = BTreeSet::new();
@@ -1656,18 +1692,20 @@ fn follow_tuns(inner: &Weak<Inner>, tasks: &std::sync::mpsc::Receiver<Task>) {
         } else {
             tasks.recv_timeout(quiet)
         };
-        let Some(inner) = inner.upgrade() else {
+        // Tasks can still wait before the last one, `End`.
+        if stop.load(Ordering::Relaxed) {
             return;
-        };
+        }
         match task {
             Ok(task) => {
                 quiet = QUIET;
                 let tun = match task {
                     Task::Attach(tun, added) => {
-                        attach_uplink_of(&inner, tun, added);
+                        attach_uplink_of(inner, tun, added);
                         tun
                     }
                     Task::Offload(tun) => tun,
+                    Task::End => return,
                 };
                 waiting.insert(tun);
             }
@@ -2021,7 +2059,7 @@ mod tests {
             lock(&shortcuts).remove(9);
             assert_eq!(shortcuts.n3s(), BTreeSet::new());
 
-            let stop = fast_path.inner._stop.0.clone();
+            let stop = fast_path.threads.stop.0.clone();
             drop(fast_path);
             assert!(stop.load(Ordering::Relaxed));
         });
@@ -2297,8 +2335,59 @@ mod tests {
             fast_path.shortcut(first, &two).unwrap();
             std::thread::sleep(Duration::from_millis(300));
             drop(fast_path);
-            until("on after the drop", || all("oxf2", true));
+            assert!(all("oxf2", true), "off after the drop");
             assert!(all("oxf1", false), "turned on what the user turned off");
+        });
+    }
+
+    // The uplink's program, then the downlink's, is held in its attach while the
+    // last clone is dropped.
+    #[test]
+    #[ignore = "needs root"]
+    fn a_drop_waits_for_the_program_that_is_being_attached() {
+        crate::bounded(|| {
+            isolate();
+            for args in [
+                "link set lo up",
+                "link add n3d type veth peer name n3d-peer",
+                "address add 192.0.2.1/24 dev n3d",
+                "link set n3d up",
+                "link set n3d-peer up",
+                "tuntap add name oxd1 mode tun",
+                "link set oxd1 up",
+            ] {
+                let status = std::process::Command::new("ip")
+                    .args(args.split(' '))
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "ip {args}");
+            }
+            let tun = Netlink::new().unwrap().index_of("oxd1").unwrap();
+            for held in ["oxd1", "n3d"] {
+                let fast_path = FastPath::load().unwrap();
+                let stage = lock(&fast_path.inner.state).stage.index;
+                assert!(name_of(stage).is_ok());
+                ATTACHES.close(held);
+                fast_path.add_tun(tun).unwrap();
+                let remote = RemoteTunnel::new("192.0.2.8:2152".parse().unwrap(), 0x2001);
+                let local = "192.0.2.1:2152".parse().unwrap();
+                fast_path
+                    .shortcut(tun, &Shortcut::one(local, 2, remote, Some(9)))
+                    .unwrap();
+                ATTACHES.held(held);
+                let opening = std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(200));
+                    ATTACHES.open(held);
+                });
+                drop(fast_path);
+                assert!(
+                    name_of(stage).is_err(),
+                    "{held}: the fast path is there after its drop"
+                );
+                let left = SchedClassifier::query_tcx("oxd1", TcAttachType::Egress);
+                assert_eq!((left.unwrap().1.len(), decap_on("n3d")), (0, 0), "{held}");
+                opening.join().unwrap();
+            }
         });
     }
 
