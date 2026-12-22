@@ -412,15 +412,15 @@ async fn an_unanswered_g_pdu_of_no_tunnel_is_left_out() {
     gnb.flood(&g_pdu, 1500).await;
     let stats = gnb.endpoint.capture_stats();
     assert!(gnb.endpoint.stats().suppressed_replies > 0);
-    assert!(stats.undelivered_g_pdus_left_out >= gnb.endpoint.stats().suppressed_replies);
+    assert!(stats.refused_g_pdus_left_out >= gnb.endpoint.stats().suppressed_replies);
     let mut answered = 0;
     while let Ok(datagram) = gnb.capture.try_recv() {
         assert_eq!(sent(&datagram.reply).0, MessageType::ERROR_INDICATION);
         answered += 1;
     }
     assert_eq!(answered, 768);
-    let kept = answered + stats.undelivered_g_pdu_drops;
-    assert_eq!(kept + stats.undelivered_g_pdus_left_out, 1500);
+    let kept = answered + stats.refused_g_pdu_drops;
+    assert_eq!(kept + stats.refused_g_pdus_left_out, 1500);
 }
 
 /// A test peer with sessions 0x1001, of IPv4, and 0x1002 from a gNB at

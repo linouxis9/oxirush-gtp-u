@@ -77,8 +77,8 @@ impl<T: fmt::Debug> fmt::Debug for CapturedDatagram<T> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Disposition {
-    /// The datagram belongs to a tunnel. The packet of a G-PDU went to its
-    /// usual destination.
+    /// The datagram belongs to a tunnel. If the tunnel has a TUN, the packet of
+    /// a G-PDU went there.
     Tunnel,
     /// The socket handled the message itself, for example an Echo Request.
     Path,
@@ -175,19 +175,19 @@ pub struct CaptureStats {
     /// full.
     pub tunnel_g_pdu_drops: u64,
     /// Refused G-PDUs that were dropped because the capture was full.
-    pub undelivered_g_pdu_drops: u64,
+    pub refused_g_pdu_drops: u64,
     /// Other messages that were dropped because the capture was full.
     pub other_drops: u64,
-    /// Refused G-PDUs that the capture left out because of the limit of 1,000
-    /// per second.
-    pub undelivered_g_pdus_left_out: u64,
+    /// Refused G-PDUs that the capture left out: more than 1,000 per second, or
+    /// their reply could not be sent.
+    pub refused_g_pdus_left_out: u64,
 }
 
 // Decides which places a datagram can take and which counter counts its drop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Class {
     TunnelGPdu,
-    UndeliveredGPdu,
+    RefusedGPdu,
     Other,
 }
 
@@ -197,7 +197,7 @@ pub(crate) struct Capture<T> {
     open: AtomicBool,
     sender: Mutex<Option<mpsc::Sender<CapturedDatagram<T>>>>,
     tunnel_g_pdu_drops: AtomicU64,
-    undelivered_g_pdu_drops: AtomicU64,
+    refused_g_pdu_drops: AtomicU64,
     other_drops: AtomicU64,
     left_out: AtomicU64,
     // Limits the G-PDUs of TEID 0, which get no reply, to the rate of the
@@ -211,7 +211,7 @@ impl<T> Capture<T> {
             open: AtomicBool::new(false),
             sender: Mutex::new(None),
             tunnel_g_pdu_drops: AtomicU64::new(0),
-            undelivered_g_pdu_drops: AtomicU64::new(0),
+            refused_g_pdu_drops: AtomicU64::new(0),
             other_drops: AtomicU64::new(0),
             left_out: AtomicU64::new(0),
             unanswered: Bucket::new(),
@@ -248,7 +248,7 @@ impl<T> Capture<T> {
         };
         let room = match class {
             Class::Other => 1,
-            Class::TunnelGPdu | Class::UndeliveredGPdu => KEPT + 1,
+            Class::TunnelGPdu | Class::RefusedGPdu => KEPT + 1,
         };
         if sender.capacity() >= room
             && let Ok(permit) = sender.try_reserve()
@@ -258,7 +258,7 @@ impl<T> Capture<T> {
         }
         let drops = match class {
             Class::TunnelGPdu => &self.tunnel_g_pdu_drops,
-            Class::UndeliveredGPdu => &self.undelivered_g_pdu_drops,
+            Class::RefusedGPdu => &self.refused_g_pdu_drops,
             Class::Other => &self.other_drops,
         };
         drops.fetch_add(1, Ordering::Relaxed);
@@ -267,7 +267,7 @@ impl<T> Capture<T> {
 
     // Takes a G-PDU that was answered, or one of TEID 0 within the limit.
     // Counts the others.
-    pub(crate) fn give_undelivered(
+    pub(crate) fn give_refused(
         &self,
         reply: &Option<Reply>,
         build: impl FnOnce() -> CapturedDatagram<T>,
@@ -278,7 +278,7 @@ impl<T> Capture<T> {
             None => self.unanswered.take(),
         };
         if kept {
-            self.give(Class::UndeliveredGPdu, build);
+            self.give(Class::RefusedGPdu, build);
         } else {
             self.left_out.fetch_add(1, Ordering::Relaxed);
         }
@@ -296,7 +296,7 @@ impl<T> Capture<T> {
         match g_pdu {
             true => {
                 let kept = reply.clone();
-                self.give_undelivered(&kept, || whole.captured(tunnel, disposition, reply));
+                self.give_refused(&kept, || whole.captured(tunnel, disposition, reply));
             }
             false => {
                 self.give(Class::Other, || whole.captured(tunnel, disposition, reply));
@@ -307,9 +307,9 @@ impl<T> Capture<T> {
     pub(crate) fn stats(&self) -> CaptureStats {
         CaptureStats {
             tunnel_g_pdu_drops: self.tunnel_g_pdu_drops.load(Ordering::Relaxed),
-            undelivered_g_pdu_drops: self.undelivered_g_pdu_drops.load(Ordering::Relaxed),
+            refused_g_pdu_drops: self.refused_g_pdu_drops.load(Ordering::Relaxed),
             other_drops: self.other_drops.load(Ordering::Relaxed),
-            undelivered_g_pdus_left_out: self.left_out.load(Ordering::Relaxed),
+            refused_g_pdus_left_out: self.left_out.load(Ordering::Relaxed),
         }
     }
 }
@@ -338,7 +338,7 @@ mod tests {
             .filter(|_| capture.give(Class::TunnelGPdu, || datagram(&[1])))
             .count();
         assert_eq!(given, PLACES - KEPT);
-        assert!(!capture.give(Class::UndeliveredGPdu, || datagram(&[2])));
+        assert!(!capture.give(Class::RefusedGPdu, || datagram(&[2])));
         let given = (0..PLACES)
             .filter(|_| capture.give(Class::Other, || datagram(&[3])))
             .count();
@@ -347,7 +347,7 @@ mod tests {
         assert_eq!(
             (
                 stats.tunnel_g_pdu_drops,
-                stats.undelivered_g_pdu_drops,
+                stats.refused_g_pdu_drops,
                 stats.other_drops
             ),
             ((PLACES - (PLACES - KEPT)) as u64, 1, (PLACES - KEPT) as u64)
@@ -376,26 +376,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_undelivered_g_pdu_is_in_the_capture_when_it_was_answered() {
+    async fn a_refused_g_pdu_is_in_the_capture_when_it_was_answered() {
         let capture = Capture::new();
         let _receiver = capture.open();
         let sent = Some(Reply::Sent {
             octets: vec![0x32],
             to: "192.0.2.1:2152".parse().unwrap(),
         });
-        capture.give_undelivered(&sent, || datagram(&[1]));
-        capture.give_undelivered(&Some(Reply::Suppressed), || datagram(&[2]));
-        capture.give_undelivered(&Some(Reply::Failed), || datagram(&[3]));
-        assert_eq!(capture.stats().undelivered_g_pdus_left_out, 2);
+        capture.give_refused(&sent, || datagram(&[1]));
+        capture.give_refused(&Some(Reply::Suppressed), || datagram(&[2]));
+        capture.give_refused(&Some(Reply::Failed), || datagram(&[3]));
+        assert_eq!(capture.stats().refused_g_pdus_left_out, 2);
         // The burst, then no more than the rate
         for _ in 0..crate::datagram::REPLIES_PER_SECOND {
-            capture.give_undelivered(&None, || datagram(&[4]));
+            capture.give_refused(&None, || datagram(&[4]));
         }
-        assert_eq!(capture.stats().undelivered_g_pdus_left_out, 2);
+        assert_eq!(capture.stats().refused_g_pdus_left_out, 2);
         let more = (0..100_000)
             .position(|_| {
-                capture.give_undelivered(&None, || datagram(&[4]));
-                capture.stats().undelivered_g_pdus_left_out == 3
+                capture.give_refused(&None, || datagram(&[4]));
+                capture.stats().refused_g_pdus_left_out == 3
             })
             .expect("a G-PDU of TEID 0 left out past the rate");
         assert!(more < 1000, "{more} G-PDUs of TEID 0 more in the capture");
