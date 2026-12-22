@@ -220,13 +220,15 @@ impl<'a> Packet<'a> {
         }
     }
 
-    /// Adds a PDU Session Container after the other extension headers.
+    /// Sets the PDU Session Container, before the other extension headers.
     ///
-    /// Use it when the container has more fields than a QFI.
+    /// It replaces a container that the packet has. Use it when the container has
+    /// more fields than a QFI.
     #[inline]
     pub fn with_pdu_session_container(mut self, container: PduSessionContainer<'a>) -> Self {
-        self.extension_headers
-            .push(ExtensionHeader::PduSessionContainer(container));
+        let headers = self.extension_headers.to_mut();
+        headers.retain(|header| !matches!(header, ExtensionHeader::PduSessionContainer(_)));
+        headers.insert(0, ExtensionHeader::PduSessionContainer(container));
         self
     }
 
@@ -882,6 +884,31 @@ mod tests {
         }
     }
 
+    // TS 29.281 section 5.2.1, note 4: it should be the first header.
+    #[test]
+    fn a_packet_has_one_pdu_session_container_before_its_other_headers() {
+        let container = || PduSessionContainer::downlink(5);
+        let port = || ExtensionHeader::UdpPort(2152);
+        let mut others = Packet::downlink(1, 9, b"ip");
+        others.extension_headers.push(port());
+        let mut behind = Packet::g_pdu(1, b"ip");
+        behind.extension_headers.push(port());
+        let received = others.encode().unwrap();
+        for (packet, headers) in [
+            (Packet::g_pdu(1, b"ip"), 1),
+            (Packet::downlink(1, 9, b"ip"), 1),
+            (others.clone(), 2),
+            (behind, 2),
+            (Packet::decode(&received).unwrap(), 2),
+        ] {
+            let packet = packet.with_pdu_session_container(container());
+            assert_eq!(packet.qfi(), Some(5));
+            let expected = [ExtensionHeader::PduSessionContainer(container()), port()];
+            let written: Vec<_> = packet.extension_headers.iter().collect();
+            assert_eq!(written, expected[..headers], "{packet:?}");
+        }
+    }
+
     // For any container, field, payload length and room.
     #[test]
     fn a_header_written_at_once_is_the_one_written_by_field() {
@@ -923,7 +950,9 @@ mod tests {
             n_pdu_number: Some(3),
             ..packet.clone()
         });
-        let twice = packet.with_pdu_session_container(PduSessionContainer::uplink(1));
+        let mut twice = packet;
+        let second = ExtensionHeader::PduSessionContainer(PduSessionContainer::uplink(1));
+        twice.extension_headers.push(second);
         others.push(twice);
         for packet in &others {
             let header = packet.header_len().unwrap();

@@ -88,6 +88,7 @@ Test UPF:
 - The socket of an endpoint asks for a receive buffer of 8 MiB. The default of Linux lost packets in bursts. If Linux gives less, a warning is logged.
 - The socket reads up to 32 datagrams with one system call on Linux.
 - An endpoint's round trip over loopback takes longer: 23.7 µs, before 18.0 µs. The [benchmark](benches/results/round-trip-0.4.0.md) explains why.
+- `Packet::with_pdu_session_container` replaces the container that the packet has, and puts it before the other extension headers. Before, it added another one at the end.
 - `Packet::encode` is faster for a G-PDU without extension headers, or with one PDU Session Container.
 - `ip::checksum` is faster: 480 instructions for 1,400 octets, before 3,300.
 - `FastPath::add_tun` and `FastPath::shortcut` return before their programs are attached. `FastPath::attached` and `FastPath::downlink_attached` wait for them.
