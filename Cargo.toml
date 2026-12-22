@@ -1,6 +1,6 @@
 [package]
 name = "oxirush-gtp-u"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.88"
 description = "GTP-U for 5G and 4G (3GPP TS 29.281): a codec, the tunnels of a gNB or an eNB, a test UPF, Linux TUN devices and an eBPF fast path."
