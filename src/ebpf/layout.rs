@@ -59,7 +59,7 @@ pub struct Entry {
 }
 
 // All that the programs know about a TUN, in `STATES`. A change of the TUN
-// writes a new state. The old one never changes.
+// writes a new state. In the old one, only `merged` changes.
 #[derive(Clone, Copy)]
 #[repr(C, align(8))]
 pub struct TunState {
@@ -75,8 +75,10 @@ pub struct TunState {
     // 1 if `FRAME_FILTERS` has Ethernet filters for this state.
     pub ethernet: u8,
     pub padding: [u8; 3],
+    // When `decap` last saw a merged datagram of this TUN, or 0. For a while
+    // after it, all datagrams of the TUN go through the stage, to stay in order.
+    pub merged: u32,
     pub tunnel: [Carried; TUNNELS],
-    pub padding_entries: [u8; 4],
     // In order of evaluation.
     pub entry: [Entry; FILTERS],
 }

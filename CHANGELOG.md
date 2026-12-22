@@ -123,7 +123,7 @@ Test UPF:
 - The test UPF carries its TUN after the runtime that called `UpfSimulator::attach_tun` ends. The call also works outside a runtime.
 - An `Endpoint::echo` that waits for its response ends with `BrokenPipe` when the endpoint is shut down. Before, it waited until its timers expired.
 - The errors of `TunPort` and `Vrf` no longer return the error of Linux from `source()`. Their text has it.
-- `rx-gro-list` on the network interface sent the whole downlink through userspace without a message. A warning now names the command that turns it off.
+- The downlink of the fast path keeps its order when a peer on the same host sends several G-PDUs with one system call (`UDP_SEGMENT`). A UPF in a container can do so, and the endpoints of this crate do. Before, packets overtook each other, and TCP was much slower. The programs now also carry the downlink with `rx-gro-list` on.
 - A TUN without IPv6 sends no MLD report on a host that forwards IPv6.
 - `FastPath::end_shortcut` no longer waits while a program is attached.
 - An Echo Response from the wrong address is ignored. It made `Endpoint::echo` fail with `BrokenPipe`.

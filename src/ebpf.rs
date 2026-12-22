@@ -55,10 +55,6 @@
 //!   namespace, so not in a rootless container.
 //! - IPv4 and port 2152 for the endpoint and its peers. The packets of the UE
 //!   can be IPv6.
-//! - `rx-gro-list` off on the network interface toward the peer. This is the
-//!   default. If it is on, the downlink stays in userspace, and a warning is
-//!   logged. Turn it off before you call `load`: the fast path does not look at
-//!   it again.
 //!
 //! Without the first two, [`FastPath::load`] returns an error. Without the
 //! third, [`FastPath::shortcut`] does.
@@ -77,6 +73,8 @@
 //! - ICMP Echo Replies and router messages.
 //! - IPv6 packets with a Hop-by-Hop Options, Routing or Destination Options
 //!   header.
+//! - On loopback, the packets of a peer that sends several G-PDUs with one system
+//!   call (`UDP_SEGMENT`).
 //!
 //! And some uplink packets, such as:
 //!
@@ -99,6 +97,10 @@
 //! same namespace removes them. The programs always end with the process.
 //!
 //! The programs run on the TUNs and on the network interface toward the peer.
+//!
+//! A peer in a container on this host can send several G-PDUs with one system call.
+//! They arrive as one datagram, which the veth pair splits. tcpdump then shows the
+//! G-PDUs again on the network interface toward the peer.
 //!
 //! The programs send G-PDUs with a UDP checksum of 0, and do not check the UDP
 //! checksum of the G-PDUs that they receive.
@@ -297,12 +299,17 @@ impl Drop for Stop {
 
 impl Drop for Inner {
     // Ends the shortcuts first. A TUN that still has one loses its uplink while
-    // the programs and the stage are removed.
+    // the programs and the stage are removed. Then `decap`, which would send the
+    // merged datagrams of the peers to a stage that is gone.
     fn drop(&mut self) {
         let state = (self.state.get_mut()).unwrap_or_else(std::sync::PoisonError::into_inner);
         let tuns: Vec<u32> = state.tuns.keys().copied().collect();
         for tun in tuns {
             state.end_shortcut(tun);
+        }
+        let programs = (self.programs.get_mut()).unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Ok(decap) = program(programs, "decap") {
+            let _ = decap.unload();
         }
     }
 }
@@ -718,8 +725,6 @@ enum DownlinkProgram {
     On,
     // The next shortcut through the interface tries again.
     Failed(io::ErrorKind, String),
-    // For `rx-gro-list`. It is not tried again.
-    Refused(String),
 }
 
 enum UplinkProgram {
@@ -1232,33 +1237,21 @@ impl FastPath {
         result
     }
 
-    // Attaches `decap` on a thread of its own. An interface with `rx-gro-list`
-    // gets none: `decap` leaves merged datagrams to userspace, and all G-PDUs of
-    // a peer would be merged.
+    // Attaches `decap` on a thread of its own.
     fn attach_decap(&self, n3: u32) -> io::Result<()> {
         let inner = self.inner.clone();
         let attach_it = move || {
-            let attached = match name_of(n3) {
-                Ok(name) if feature_on(&name, MERGES_DATAGRAMS).unwrap_or(false) => {
-                    DownlinkProgram::Refused(format!(
-                        "the downlink through interface {name} stays in userspace, because \
-                         {MERGES_DATAGRAMS} is on: run `ethtool -K {name} {MERGES_DATAGRAMS} off` \
-                         before you load the fast path"
-                    ))
+            let attached = match name_of(n3)
+                .and_then(|name| attach(&mut lock(&inner.programs), "decap", &name))
+            {
+                Ok(()) => DownlinkProgram::On,
+                Err(error) => {
+                    let why =
+                        format!("the downlink through interface {n3} stays in userspace: {error}");
+                    tracing::warn!("{why}");
+                    DownlinkProgram::Failed(error.kind(), why)
                 }
-                name => match name
-                    .and_then(|name| attach(&mut lock(&inner.programs), "decap", &name))
-                {
-                    Ok(()) => DownlinkProgram::On,
-                    Err(error) => DownlinkProgram::Failed(
-                        error.kind(),
-                        format!("the downlink through interface {n3} stays in userspace: {error}"),
-                    ),
-                },
             };
-            if let DownlinkProgram::Refused(why) | DownlinkProgram::Failed(_, why) = &attached {
-                tracing::warn!("{why}");
-            }
             lock(&inner.state).n3s.insert(n3, attached);
             inner.changed.notify_waiters();
         };
@@ -1274,8 +1267,6 @@ impl FastPath {
     ///
     /// - [`NotFound`](io::ErrorKind::NotFound): the TUN is not on the fast path,
     ///   or [`remove_tun`](Self::remove_tun) took it off meanwhile.
-    /// - [`Unsupported`](io::ErrorKind::Unsupported): the feature `rx-gro-list`
-    ///   of an interface is on. The fast path does not try again.
     /// - The error of Linux if a program could not be attached. The next
     ///   [`shortcut`](Self::shortcut) through the interface tries again.
     pub async fn downlink_attached(&self, tun: u32) -> io::Result<()> {
@@ -1448,9 +1439,6 @@ impl State {
                 Some(DownlinkProgram::On) => {}
                 Some(DownlinkProgram::Failed(kind, why)) => {
                     return Err(io::Error::new(*kind, why.clone()));
-                }
-                Some(DownlinkProgram::Refused(why)) => {
-                    return Err(io::Error::new(io::ErrorKind::Unsupported, why.clone()));
                 }
                 Some(DownlinkProgram::Waiting) | None => attached = false,
             }
@@ -1842,18 +1830,10 @@ fn name_of(index: u32) -> io::Result<String> {
 }
 
 const ETHTOOL_STXCSUM: u32 = 0x17;
-const ETHTOOL_GSTRINGS: u32 = 0x1b;
 const ETHTOOL_STSO: u32 = 0x1f;
 const ETHTOOL_SGRO: u32 = 0x2c;
-const ETHTOOL_GSSET_INFO: u32 = 0x37;
-const ETHTOOL_GFEATURES: u32 = 0x3a;
 const ETHTOOL_GCHANNELS: u32 = 0x3c;
 const ETHTOOL_SCHANNELS: u32 = 0x3d;
-// The string set with the feature names of `ethtool -k`.
-const ETH_SS_FEATURES: u32 = 4;
-// Linux merges the UDP datagrams of a flow, whatever the socket asks
-// (`NETIF_F_GRO_FRAGLIST`).
-const MERGES_DATAGRAMS: &str = "rx-gro-list";
 
 // `data` starts with the command. `what` names it in an error.
 fn ethtool(name: &str, data: &mut [u32], what: &str) -> io::Result<()> {
@@ -1902,37 +1882,6 @@ fn has_frames(name: &str) -> io::Result<bool> {
     // SAFETY: the call wrote the hardware address.
     let family = unsafe { request.ifr_ifru.ifru_hwaddr.sa_family };
     Ok(family == libc::ARPHRD_ETHER)
-}
-
-// By its name in `ethtool -k`. An unknown feature is off.
-fn feature_on(name: &str, feature: &str) -> io::Result<bool> {
-    const NAME: usize = 32;
-    // The command, a reserved word, the mask of the sets (64 bits), then the
-    // number of names in each set.
-    let mut info = [ETHTOOL_GSSET_INFO, 0, 1 << ETH_SS_FEATURES, 0, 0];
-    ethtool(name, &mut info, "count the device's features")?;
-    let count = info[4] as usize;
-    // The command, the set, the number of names, then the names.
-    let mut names = vec![0u32; 3 + count * NAME / 4];
-    names[..3].copy_from_slice(&[ETHTOOL_GSTRINGS, ETH_SS_FEATURES, count as u32]);
-    ethtool(name, &mut names, "name the device's features")?;
-    let octets: Vec<u8> = names[3..]
-        .iter()
-        .flat_map(|word| word.to_ne_bytes())
-        .collect();
-    let Some(index) = octets
-        .chunks(NAME)
-        .position(|named| named.split(|&octet| octet == 0).next() == Some(feature.as_bytes()))
-    else {
-        return Ok(false);
-    };
-    // The command, the number of blocks, then for each 32 features: available,
-    // requested, active and never changed.
-    let blocks = count.div_ceil(32);
-    let mut features = vec![0u32; 2 + 4 * blocks];
-    features[..2].copy_from_slice(&[ETHTOOL_GFEATURES, blocks as u32]);
-    ethtool(name, &mut features, "read the device's features")?;
-    Ok(features[2 + 4 * (index / 32) + 2] & 1 << (index % 32) != 0)
 }
 
 // Merges what the far end sends to the near end (GRO), with a NAPI per CPU.
@@ -1988,6 +1937,42 @@ mod tests {
                 mtu.trim().parse::<u32>().unwrap()
             );
         });
+    }
+
+    // By its name in `ethtool -k`. An unknown feature is off.
+    fn feature_on(name: &str, feature: &str) -> io::Result<bool> {
+        const ETHTOOL_GSTRINGS: u32 = 0x1b;
+        const ETHTOOL_GSSET_INFO: u32 = 0x37;
+        const ETHTOOL_GFEATURES: u32 = 0x3a;
+        // The string set with the feature names of `ethtool -k`.
+        const ETH_SS_FEATURES: u32 = 4;
+        const NAME: usize = 32;
+        // The command, a reserved word, the mask of the sets (64 bits), then the
+        // number of names in each set.
+        let mut info = [ETHTOOL_GSSET_INFO, 0, 1 << ETH_SS_FEATURES, 0, 0];
+        ethtool(name, &mut info, "count the device's features")?;
+        let count = info[4] as usize;
+        // The command, the set, the number of names, then the names.
+        let mut names = vec![0u32; 3 + count * NAME / 4];
+        names[..3].copy_from_slice(&[ETHTOOL_GSTRINGS, ETH_SS_FEATURES, count as u32]);
+        ethtool(name, &mut names, "name the device's features")?;
+        let octets: Vec<u8> = names[3..]
+            .iter()
+            .flat_map(|word| word.to_ne_bytes())
+            .collect();
+        let Some(index) = octets
+            .chunks(NAME)
+            .position(|named| named.split(|&octet| octet == 0).next() == Some(feature.as_bytes()))
+        else {
+            return Ok(false);
+        };
+        // The command, the number of blocks, then for each 32 features: available,
+        // requested, active and never changed.
+        let blocks = count.div_ceil(32);
+        let mut features = vec![0u32; 2 + 4 * blocks];
+        features[..2].copy_from_slice(&[ETHTOOL_GFEATURES, blocks as u32]);
+        ethtool(name, &mut features, "read the device's features")?;
+        Ok(features[2 + 4 * (index / 32) + 2] & 1 << (index % 32) != 0)
     }
 
     fn isolate() {
@@ -2902,7 +2887,7 @@ mod tests {
         assert_eq!(size_of::<Entry>(), size_of::<Filter>() + 2 + 6);
         assert_eq!(
             size_of::<TunState>(),
-            4 + 1 + 1 + 2 + 4 + size_of::<Carried>() * TUNNELS + 4 + size_of::<Entry>() * FILTERS
+            4 + 1 + 1 + 2 + 4 + 4 + size_of::<Carried>() * TUNNELS + size_of::<Entry>() * FILTERS
         );
         assert_eq!(std::mem::offset_of!(TunState, entry) % 8, 0);
         assert_eq!(size_of::<DownlinkKey>(), 8);

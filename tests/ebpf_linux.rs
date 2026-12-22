@@ -2661,46 +2661,245 @@ async fn the_stage_merges_at_its_near_end_alone() {
     assert_eq!(gro, [1, 0], "{ends:?}");
 }
 
-/// An N3 interface where Linux merges the UDP datagrams of a flow
-/// (`rx-gro-list`) gets no `decap`: the G-PDUs of a peer share their
-/// addresses and ports, and `decap` leaves to userspace what Linux merged.
+/// The datagrams of a peer reach their TUNs in the order in which it sent
+/// them, where some arrive merged: from a veth, if the peer sends them with
+/// `UDP_SEGMENT`, or because the interface merges them (`rx-gro-list`).
+///
+/// The programs carry them all and count each once, also where a merged
+/// datagram has those of two tunnels. An Echo Reply among them goes to
+/// userspace, which checks the UDP checksum of its G-PDU.
+async fn merged_datagrams_arrive_in_order(by_the_interface: bool) {
+    const ROUNDS: usize = 200;
+    const PARTS: usize = 8;
+    isolate();
+    let peer_namespace = n3_veth("1500");
+    if by_the_interface {
+        ethtool(&["-K", "oxn3a", "gro", "on", "rx-gro-list", "on"]);
+    }
+    // One receive queue. Otherwise, a veth receives on the CPU of the sender.
+    std::fs::write("/sys/class/net/oxn3a/queues/rx-0/rps_cpus", "1").unwrap();
+    let peer = std::thread::spawn(move || {
+        enter(&peer_namespace);
+        if by_the_interface {
+            ethtool(&["-K", "oxn3b", "tx-udp-segmentation", "off"]);
+        }
+        std::net::UdpSocket::bind("10.98.0.2:2152").unwrap()
+    })
+    .join()
+    .unwrap();
+    // Linux 6.6 keeps a part of the sender's buffer for each datagram that
+    // `rx-gro-list` merged and that is cut again. The buffer lasts for all.
+    set(&peer, libc::SOL_SOCKET, libc::SO_SNDBUFFORCE, 8 << 20);
+    let capture = capture("oxn3a");
+
+    let fast_path = FastPath::load().unwrap();
+    let (gnb, mut received) = Endpoint::bind("10.98.0.1:2152".parse().unwrap())
+        .await
+        .unwrap();
+    let mut ues = Vec::new();
+    for (ran_id, address) in [(1, UE), (2, Ipv4Addr::new(198, 19, 3, 2))] {
+        let remote = RemoteTunnel::new("10.98.0.2:2152".parse().unwrap(), 0x7000 + ran_id);
+        let teid = gnb
+            .install(ran_id, 1, remote, Some(9), Payload::Ip)
+            .unwrap();
+        let name = format!("oxu{ran_id}");
+        let port = policy_tun(&fast_path, &name, address, 29100 + ran_id);
+        shortcut(&fast_path, &gnb, (ran_id, 1), remote, Some(9), port.index()).unwrap();
+        let socket = UdpSocket::bind((address, 4000)).await.unwrap();
+        ues.push((teid, address, port, socket));
+    }
+
+    let server = Ipv4Addr::new(203, 0, 113, 9);
+    let sending = async {
+        let mut sent = [0u32; 2];
+        let mut next = |ue: usize| {
+            let (teid, address, ..) = &ues[ue];
+            let mut payload = [0; 100];
+            payload[..4].copy_from_slice(&sent[ue].to_be_bytes());
+            sent[ue] += 1;
+            let to = SocketAddrV4::new(*address, 4000);
+            let packet = ip::udp(SocketAddrV4::new(server, 9), to, &payload).unwrap();
+            Packet::downlink(*teid, 9, packet).encode().unwrap()
+        };
+        for round in 0..ROUNDS {
+            // The first datagram of a merged one is of either tunnel in turn, and
+            // so is the single datagram behind it.
+            let first = round % 2;
+            let mut parts: Vec<_> = (0..PARTS).map(|part| next((first + part) % 2)).collect();
+            if round == ROUNDS / 2 {
+                let (teid, address, ..) = &ues[first];
+                let request =
+                    icmp::echo_request((*address).into(), server.into(), 7, 1, &[0; 100]).unwrap();
+                let reply = icmp::reply_to(&request).unwrap();
+                parts.insert(3, Packet::downlink(*teid, 9, reply).encode().unwrap());
+            }
+            segment_size(&peer, parts[0].len());
+            peer.send_to(&parts.concat(), "10.98.0.1:2152").unwrap();
+            segment_size(&peer, 0);
+            peer.send_to(&next(first), "10.98.0.1:2152").unwrap();
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let (left, replies) = (AtomicU64::new(0), AtomicU64::new(0));
+    let userspace = async {
+        while let Some(packet) = received.recv().await {
+            let payload = &packet.packet.payload;
+            if icmp::parse_echo(payload).is_ok() {
+                replies.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            // As a program does with what the fast path leaves.
+            left.fetch_add(1, Ordering::Relaxed);
+            let (.., port, _) = &ues[packet.ran_id as usize - 1];
+            port.send(payload).await.unwrap();
+        }
+    };
+    // Half of the parts of each round, and the single datagram of every other.
+    let expected = ROUNDS * PARTS / 2 + ROUNDS / 2;
+    let arriving = async |socket: &UdpSocket| {
+        let mut numbers = Vec::new();
+        let mut payload = [0; 128];
+        while numbers.len() < expected {
+            let Ok(length) = timeout(SECOND, socket.recv(&mut payload)).await else {
+                break;
+            };
+            assert_eq!(length.unwrap(), 100);
+            numbers.push(u32::from_be_bytes(payload[..4].try_into().unwrap()));
+        }
+        numbers
+    };
+    let arrived = tokio::select! {
+        () = userspace => unreachable!("the endpoint is open"),
+        ((), first, second) = async {
+            tokio::join!(sending, arriving(&ues[0].3), arriving(&ues[1].3))
+        } => [first, second],
+    };
+
+    for (ue, numbers) in arrived.iter().enumerate() {
+        let overtaken = numbers.windows(2).filter(|pair| pair[1] < pair[0]).count();
+        assert_eq!((numbers.len(), overtaken), (expected, 0), "UE {}", ue + 1);
+    }
+    let left = left.into_inner();
+    assert_eq!((left, replies.into_inner()), (0, 1), "in userspace");
+    assert_eq!(fast_path.stats().downlink_packets, 2 * expected as u64);
+    let longest = captured(&capture).iter().map(Vec::len).max();
+    assert!(longest > Some(1_000), "no datagram was merged: {longest:?}");
+}
+
 #[tokio::test]
 #[ignore = "needs root"]
-async fn an_n3_interface_that_merges_datagrams_gets_no_decap() {
+async fn the_merged_datagrams_of_a_peer_arrive_in_order() {
+    merged_datagrams_arrive_in_order(false).await;
+}
+
+#[tokio::test]
+#[ignore = "needs root"]
+async fn what_the_interface_merges_arrives_in_order() {
+    merged_datagrams_arrive_in_order(true).await;
+}
+
+/// Runs `ethtool` with these arguments.
+fn ethtool(args: &[&str]) {
+    let status = std::process::Command::new("ethtool").args(args).status();
+    assert!(status.expect("ethtool").success(), "ethtool {args:?}");
+}
+
+/// Linux cuts what this socket sends to datagrams of `size` octets, or sends it
+/// whole with 0.
+fn segment_size(socket: &std::net::UdpSocket, size: usize) {
+    set(
+        socket,
+        libc::SOL_UDP,
+        libc::UDP_SEGMENT,
+        size as libc::c_int,
+    );
+}
+
+/// No downlink is lost when the fast path is dropped while merged datagrams
+/// arrive: userspace carries what the programs no longer do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root"]
+async fn a_drop_of_the_fast_path_loses_no_merged_datagram() {
+    const SENDS: u32 = 4_000;
+    const PARTS: u32 = 4;
     isolate();
-    let _upf_namespace = n3_veth("1500");
-    let ethtool = std::process::Command::new("ethtool")
-        .args(["-K", "oxn3a", "rx-gro-list", "on"])
-        .status()
-        .expect("ethtool");
-    assert!(ethtool.success());
+    let peer_namespace = n3_veth("1500");
+    let peer = std::thread::spawn(move || {
+        enter(&peer_namespace);
+        std::net::UdpSocket::bind("10.98.0.2:2152").unwrap()
+    })
+    .join()
+    .unwrap();
     let fast_path = FastPath::load().unwrap();
-    let gnb = bind("10.98.0.1:2152").await;
-    let remote = RemoteTunnel {
-        address: "10.98.0.2:2152".parse().unwrap(),
-        teid: 0x7001,
-    };
+    let (gnb, mut received) = Endpoint::bind("10.98.0.1:2152".parse().unwrap())
+        .await
+        .unwrap();
+    let remote = RemoteTunnel::new("10.98.0.2:2152".parse().unwrap(), 0x7001);
     let teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
     let port = policy_tun(&fast_path, "oxu1", UE, 29100);
-    let SocketAddr::V4(local) = gnb.local_addr().unwrap() else {
-        panic!("an IPv4 endpoint");
+    shortcut(&fast_path, &gnb, (1, 1), remote, Some(9), port.index()).unwrap();
+    let ue = UdpSocket::bind((UE, 4000)).await.unwrap();
+    set(&ue, libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, 8 << 20);
+
+    let sending = std::thread::spawn(move || {
+        for send in 0..SENDS {
+            let parts: Vec<_> = (send * PARTS..(send + 1) * PARTS)
+                .map(|number| {
+                    let mut payload = [0; 100];
+                    payload[..4].copy_from_slice(&number.to_be_bytes());
+                    let (from, to) = ("203.0.113.9:9".parse(), SocketAddrV4::new(UE, 4000));
+                    let packet = ip::udp(from.unwrap(), to, &payload).unwrap();
+                    Packet::downlink(teid, 9, packet).encode().unwrap()
+                })
+                .collect();
+            segment_size(&peer, parts[0].len());
+            peer.send_to(&parts.concat(), "10.98.0.1:2152").unwrap();
+            std::thread::sleep(Duration::from_micros(100));
+        }
+    });
+    let left = AtomicU64::new(0);
+    let userspace = async {
+        while let Some(packet) = received.recv().await {
+            left.fetch_add(1, Ordering::Relaxed);
+            port.send(&packet.packet.payload).await.unwrap();
+        }
     };
-    fast_path
-        .shortcut(
-            port.index(),
-            &Shortcut::one(local.into(), teid, remote, Some(9)),
-        )
-        .unwrap();
-    let attached = fast_path.downlink_attached(port.index()).await;
-    let error = attached.expect_err("the interface merges datagrams");
-    assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
-    assert!(error.to_string().contains("rx-gro-list"), "{error}");
-    assert_eq!(ingress_programs("oxn3a"), 0);
+    let arriving = async {
+        let mut fast_path = Some(fast_path);
+        let mut numbers = std::collections::BTreeSet::new();
+        let mut payload = [0; 128];
+        while numbers.len() < (SENDS * PARTS) as usize {
+            let Ok(length) = timeout(SECOND, ue.recv(&mut payload)).await else {
+                break;
+            };
+            assert_eq!(length.unwrap(), 100);
+            numbers.insert(u32::from_be_bytes(payload[..4].try_into().unwrap()));
+            if numbers.len() as u32 > SENDS * PARTS / 2
+                && let Some(fast_path) = fast_path.take()
+            {
+                assert!(fast_path.stats().downlink_packets > 0);
+                std::thread::spawn(move || drop(fast_path));
+            }
+        }
+        numbers
+    };
+    let arrived = tokio::select! {
+        () = userspace => unreachable!("the endpoint is open"),
+        arrived = arriving => arrived,
+    };
+    sending.join().unwrap();
+    let lost: Vec<u32> = (0..SENDS * PARTS)
+        .filter(|n| !arrived.contains(n))
+        .collect();
+    // This test reads the endpoint's queue, and may be late on a busy host.
+    let late = gnb.stats().queue_full_drops;
+    assert_eq!(lost.len() as u64, late, "lost: {lost:?}");
+    assert!(left.into_inner() > 0, "userspace carried none");
 }
 
 /// The endpoint's socket does not ask Linux to merge the datagrams that it
 /// receives (`UDP_GRO`): the G-PDUs of a peer would reach `decap` merged,
-/// which leaves them to userspace.
+/// which would send them through the stage to cut them.
 #[tokio::test]
 #[ignore = "needs root"]
 async fn the_endpoint_s_socket_does_not_merge_datagrams() {
@@ -3209,11 +3408,11 @@ async fn no_packet_of_a_large_send_is_lost_where_the_fast_path_is_dropped() {
 }
 
 /// Set option `name` of `level` of `socket` to `value`.
-fn set(socket: &std::net::UdpSocket, level: libc::c_int, name: libc::c_int, value: libc::c_int) {
+fn set(socket: &impl AsRawFd, level: libc::c_int, name: libc::c_int, value: libc::c_int) {
     // SAFETY: an int that outlives the call.
     let status = unsafe {
         libc::setsockopt(
-            std::os::fd::AsRawFd::as_raw_fd(socket),
+            socket.as_raw_fd(),
             level,
             name,
             (&raw const value).cast(),

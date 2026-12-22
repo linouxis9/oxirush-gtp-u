@@ -18,13 +18,13 @@ The crate logs its warnings with
 
 | What you see | What to do |
 | --- | --- |
-| A warning about `rx-gro-list` | `ethtool -K eth0 rx-gro-list off`, then load the fast path again |
 | One CPU is busy with all the downlink | Several peers: [queues](#network-card). One peer: [its limit](#one-peer-one-cpu) |
 | `nstat -az UdpRcvbufErrors` grows | [Raise `rmem_max`](#sysctls), or give the process `CAP_NET_ADMIN` |
 | `ethtool -S eth0` shows drops | [A longer receive ring](#network-card) |
 | The third column of `/proc/net/softnet_stat` grows | [Raise `netdev_budget`](#sysctls) |
 | Thousands of TUNs take long to set up | [NetworkManager and RCU](#thousands-of-tuns) |
 | The fast path carries packets, but conntrack is busy | [No connection tracking](#netfilter) |
+| A peer in a container on this host stops sending, and `rx-gro-list` is on for its veth | An error of older kernels, such as Linux 6.6: `ethtool -K veth0 rx-gro-list off` |
 
 ## What the crate sets
 
@@ -58,7 +58,6 @@ you.
 | Longer receive ring | Loses fewer packets in a burst, but uses more cache | `ethtool -G eth0 rx 4096` |
 | Interrupt coalescing | Fewer interrupts, but more latency | `ethtool -C eth0 adaptive-rx on` |
 | Jumbo frames | Fewer, longer packets. Every hop must support them | `ip link set eth0 mtu 9000` |
-| `rx-gro-list` | Must stay off, as by default: it keeps the downlink in userspace | `ethtool -K eth0 rx-gro-list off` |
 
 Give each queue its own CPU, on the NUMA node of the card. Stop `irqbalance`
 first, or it moves the interrupts again:
