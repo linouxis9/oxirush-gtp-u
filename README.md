@@ -8,6 +8,21 @@ GTP-U for 5G and 4G networks (3GPP TS 29.281). Encode and decode messages, open 
 tunnels of a base station, and carry their packets through Linux TUN devices, on threads
 or in the kernel.
 
+| A TUN for each UE, packets of 1,400 octets | eBPF | Userspace | go-gtp |
+|---|---|---|---|
+| Uplink, 1 UE | at least 1.70 Mpps, 19.0 Gbit/s, 27× | 0.71 Mpps, 7.9 Gbit/s, 11× | 0.06 Mpps, 0.71 Gbit/s |
+| Downlink, 1 UE | 1.86 Mpps, 20.8 Gbit/s, 13× | 0.70 Mpps, 7.8 Gbit/s, 5.0× | 0.14 Mpps, 1.6 Gbit/s |
+| Uplink, 1,000 UEs | at least 1.98 Mpps, 22.2 Gbit/s, 24× | 1.31 Mpps, 14.6 Gbit/s, 16× | 0.08 Mpps, 0.93 Gbit/s |
+| Downlink, 1,000 UEs | 1.00 Mpps, 11.1 Gbit/s, 5.2× | 0.48 Mpps, 5.4 Gbit/s, 2.5× | 0.19 Mpps, 2.1 Gbit/s |
+
+Packets per second with at most 0.1 % lost, and the factor against
+[go-gtp](https://github.com/wmnsk/go-gtp) v0.8.12. "At least" means that the sending
+programs were the limit.
+
+Medians of three rounds between two network namespaces of one KVM guest (Intel Xeon E5-2680
+v4), commit 0713110, 2026-12-22. See [all results](benches/README.md#packets-per-second),
+also for 64 and 512 octets.
+
 The eBPF fast path carries all of these in the kernel, uplink and downlink:
 
 - **5G QoS flows**: each uplink packet takes the QoS flow that the packet filters give it.
@@ -391,7 +406,8 @@ arrives.
 
 ## Performance
 
-A G-PDU of 1,400 octets, against [go-gtp](https://github.com/wmnsk/go-gtp) v0.8.12:
+The rates through TUNs are at the top of this page. The codec, with a G-PDU of 1,400 octets,
+against [go-gtp](https://github.com/wmnsk/go-gtp) v0.8.12:
 
 | | This crate | go-gtp | Factor |
 |---|---|---|---|
@@ -400,8 +416,7 @@ A G-PDU of 1,400 octets, against [go-gtp](https://github.com/wmnsk/go-gtp) v0.8.
 | Round trip between two endpoints, over loopback | 20.2 µs | 39.9 µs | 2.0× |
 
 Medians of five rounds on a KVM guest (Intel Xeon E5-2680 v4), on 2026-12-21.
-[`benches/README.md`](benches/README.md) has the versions, more results and the commands,
-also for the rates through TUNs.
+[`benches/README.md`](benches/README.md) has the versions, more results and the commands.
 
 ## Contributing
 

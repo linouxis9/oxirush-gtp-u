@@ -11,9 +11,9 @@ part of the published crate.
 
 ## The machine
 
-All figures are from a KVM guest of an Intel Xeon E5-2680 v4 (Broadwell,
-2.4 GHz), bound to one NUMA node. It ran Linux 7.0, Rust 1.100.0 and Go 1.27.5,
-with the code of commit a699b17, on 2026-12-21. No other program ran beside it.
+All figures are from a KVM guest of an Intel Xeon E5-2680 v4 (Broadwell, 2.4 GHz),
+bound to one NUMA node. It ran Linux 7.0, Rust 1.100.0 and Go 1.27.5. No other
+program ran beside it.
 
 ## Codec and endpoint
 
@@ -48,9 +48,9 @@ go tool pprof -top target/criterion/endpoint/round-trip/1400/profile/profile.pb
 [go-gtp](https://github.com/wmnsk/go-gtp) v0.8.12 is a GTP library for Go. Both
 programs handle the same G-PDUs of 1,400 octets, in turn, on one CPU.
 
-Times are medians of five rounds. Cycles, instructions and allocations are per
-operation. "About the same" means that the medians are within 10 %, or that the
-ranges overlap.
+Times are medians of five rounds of commit a699b17, on 2026-12-21. Cycles,
+instructions and allocations are per operation. "About the same" means that the
+medians are within 10 %, or that the ranges overlap.
 
 | Operation | | ns | Lowest and highest | Cycles | Instructions | Allocations | Octets allocated | Peak memory | go-gtp against this crate |
 |---|---|---|---|---|---|---|---|---|---|
@@ -87,10 +87,42 @@ PERF="sudo -n perf" ./compare.sh 3
 This benchmark connects a gNB and its peer with a veth pair, on one machine. Each
 UE has a TUN in its own VRF. Programs of the UEs send and receive UDP datagrams.
 
-A rate is the highest at which at most 0.1 % of the packets is lost. Userspace is
-`Endpoint::attach_tun`. The figures for 0.4.0 are not measured yet.
+A rate is the highest at which at most 0.1 % of the packets is lost, in millions
+of packets per second. With a *, the sending programs were the limit: the path
+carries at least this rate.
 
-To compare the rates:
+Each figure is the median of three rounds of commit 0713110 on 2026-12-22, with
+the lowest and the highest.
+
+Userspace is `Endpoint::attach_tun`. With a TUN for each UE:
+
+| 1 tunnel | eBPF | Userspace | go-gtp |
+|---|---|---|---|
+| Uplink, 64 octets | 1.89 (1.76 to 1.89)* | 0.81 (0.61 to 0.93) | 0.06 (0.06 to 0.07) |
+| Uplink, 512 octets | 1.80 (1.73 to 1.85)* | 0.82 (0.75 to 0.86) | 0.06 (0.06 to 0.07) |
+| Uplink, 1,400 octets | 1.70 (1.68 to 1.72)* | 0.71 (0.63 to 0.79) | 0.06 (0.06 to 0.06) |
+| Downlink, 64 octets | 1.44 (1.22 to 1.69) | 0.59 (0.46 to 0.68) | 0.15 (0.15 to 0.16) |
+| Downlink, 512 octets | 1.56 (1.32 to 1.74) | 0.68 (0.52 to 0.73) | 0.14 (0.14 to 0.15) |
+| Downlink, 1,400 octets | 1.86 (1.47 to 1.90) | 0.70 (0.37 to 0.71) | 0.14 (0.13 to 0.14) |
+| Round trip of 64 octets, median (µs) | 48 (46 to 51) | 94 (82 to 96) | 114 (114 to 122) |
+| Round trip of 512 octets, median (µs) | 49 (43 to 53) | 80 (73 to 120) | 122 (120 to 122) |
+| Round trip of 1,400 octets, median (µs) | 54 (50 to 57) | 77 (76 to 115) | 127 (111 to 134) |
+| Setup of the tunnels (s) | 0.026 (0.025 to 0.031) | 0.011 (0.010 to 0.012) | 0.009 (0.009 to 0.012) |
+
+| 1,000 tunnels | eBPF | Userspace | go-gtp |
+|---|---|---|---|
+| Uplink, 64 octets | 2.35 (2.28 to 2.42)* | 1.50 (1.50 to 1.50) | 0.08 (0.08 to 0.08) |
+| Uplink, 512 octets | 2.22 (2.10 to 2.24)* | 1.43 (1.36 to 1.46) | 0.09 (0.08 to 0.09) |
+| Uplink, 1,400 octets | 1.98 (1.97 to 2.05)* | 1.31 (1.27 to 1.35) | 0.08 (0.08 to 0.08) |
+| Downlink, 64 octets | 0.70 (0.69 to 0.83) | 0.64 (0.43 to 0.82) | 0.21 (0.19 to 0.22) |
+| Downlink, 512 octets | 0.77 (0.67 to 0.88) | 0.44 (0.40 to 0.55) | 0.21 (0.17 to 0.21) |
+| Downlink, 1,400 octets | 1.00 (0.82 to 1.05) | 0.48 (0.39 to 0.79) | 0.19 (0.16 to 0.19) |
+| Round trip of 64 octets, median (µs) | 54 (47 to 63) | 82 (79 to 85) | 111 (103 to 113) |
+| Round trip of 512 octets, median (µs) | 52 (48 to 61) | 86 (76 to 112) | 113 (112 to 122) |
+| Round trip of 1,400 octets, median (µs) | 59 (54 to 60) | 81 (81 to 84) | 117 (108 to 118) |
+| Setup of the tunnels (s) | 9.3 (8.3 to 9.5) | 1.6 (1.6 to 1.7) | 1.3 (1.2 to 1.3) |
+
+To read the tables:
 
 - With eBPF, the uplink runs on the four CPUs of the sending programs. The threads
   of the other two run on six more CPUs.
@@ -127,7 +159,7 @@ The most useful options:
 | `--directions uplink` | Only one direction |
 | `--tcp --mtu 1400` | One TCP stream instead of UDP. `--streams N` for more |
 | `--family 6` | IPv6 packets of the UEs |
-| `--app-cpus`, `--path-cpus`, `--n3-cpus`, `--far-gen-cpus`, `--far-cpu` | The CPUs of each role, such as `--far-gen-cpus 13-17 --far-cpu 1` |
+| `--app-cpus`, `--path-cpus`, `--n3-cpus`, `--far-gen-cpus`, `--far-cpu` | The CPUs of each role. The tables use `--far-gen-cpus 13-17 --far-cpu 1` |
 
 The other options, the method and the output are described in
 [`src/bin/fast_path/linux.rs`](src/bin/fast_path/linux.rs).
