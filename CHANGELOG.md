@@ -94,6 +94,7 @@ Test UPF:
 - An endpoint's round trip over loopback takes longer: it reads the congestion marks of each datagram, and up to 32 datagrams with one system call.
 - `Packet::with_pdu_session_container` replaces the container that the packet has, and puts it before the other extension headers. Before, it added another one at the end.
 - `Packet::encode` is faster for a G-PDU without extension headers, or with one PDU Session Container.
+- `Endpoint::send` allocates nothing: a thread keeps the buffer of its last message, up to 16 KiB. Before, each send allocated its message.
 - `ip::checksum` is faster. For 1,400 octets, it runs about a third of the instructions.
 - `FastPath::add_tun` and `FastPath::shortcut` return before their programs are attached. `FastPath::attached` and `FastPath::downlink_attached` wait for them. If the program of the network interface cannot be attached, the downlink stays in userspace, with a warning, and the next shortcut tries again.
 - The fast path merges the TCP segments of the downlink before the TUN (GRO).

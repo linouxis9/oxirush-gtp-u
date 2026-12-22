@@ -1,5 +1,6 @@
 // The UDP socket of an endpoint and of the test UPF.
 
+use std::cell::Cell;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -27,6 +28,15 @@ pub(crate) use batch::Batch;
 pub(crate) use batch::DATAGRAMS;
 #[cfg(all(target_os = "linux", feature = "tun"))]
 pub(crate) use ecn::{CE, decapsulate, of as ecn_of};
+
+thread_local! {
+    // The buffer of the last send of this thread, so that a send allocates nothing.
+    static BUFFER: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+}
+
+// A longer buffer is not kept: one long message would hold the memory of each
+// thread.
+const KEPT: usize = 16 * 1024;
 
 // A received datagram, and what the socket did with it.
 pub(crate) struct Taken<'a> {
@@ -382,14 +392,20 @@ impl DatagramSocket {
         to: SocketAddr,
         ip: bool,
     ) -> io::Result<()> {
-        let bytes = packet
-            .encode()
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let ecn = match packet.message_type {
             MessageType::G_PDU if ip => ecn::of(&packet.payload),
             _ => 0,
         };
-        self.send_marked(&bytes, ecn, to).await
+        // Taken: another send of this thread can run while this one waits.
+        let mut bytes = BUFFER.take();
+        (packet.encode_into(&mut bytes))
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let sent = self.send_marked(&bytes, ecn, to).await;
+        if bytes.capacity() <= KEPT {
+            bytes.clear();
+            BUFFER.set(bytes);
+        }
+        sent
     }
 
     // Sends with outer ECN field `ecn`, which only Linux can set.
@@ -522,6 +538,36 @@ mod tests {
         assert_eq!(packet.payload, b"payload");
         assert_eq!(packet.payload.as_ptr(), payload_start);
         assert_eq!(from, peer.local_addr().unwrap());
+    }
+
+    // Also after a longer message, whose buffer a send can find.
+    #[tokio::test]
+    async fn the_octets_of_a_send_are_those_of_encode() {
+        let echo = |tos| [&[0x45, tos, 0, 24], [7; 20].as_slice()].concat();
+        let packets = [
+            Packet::g_pdu(1, vec![1; 40_000]),
+            Packet::g_pdu(2, echo(0)),
+            Packet::uplink(3, 9, echo(2)),
+            Packet::downlink(4, 5, vec![0; 1400]),
+            Packet::uplink(5, 9, vec![]),
+            Packet::echo_request(6),
+        ];
+        for local in ["127.0.0.1:0", "[::1]:0"] {
+            let bind = || DatagramSocket::bind(local.parse().unwrap());
+            let (socket, peer) = (bind().await.unwrap(), bind().await.unwrap());
+            let to = peer.local_addr().unwrap();
+            let mut buffer = vec![0; 65_535];
+            for _ in 0..2 {
+                for packet in &packets {
+                    socket.send(packet, to).await.unwrap();
+                    let (size, _, ecn) = peer.receive_ecn(&mut buffer).await.unwrap();
+                    assert_eq!(buffer[..size], packet.encode().unwrap());
+                    let marked = cfg!(target_os = "linux") && packet.teid == 3;
+                    assert_eq!(ecn, if marked { 2 } else { 0 });
+                }
+            }
+        }
+        assert!(BUFFER.take().capacity() <= KEPT);
     }
 
     // The runtime of this socket has ended, so nothing can wake it.
