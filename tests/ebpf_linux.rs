@@ -31,6 +31,7 @@ use tokio::process::Command;
 use tokio::time::timeout;
 
 mod arrival;
+mod base_stations;
 mod downlink;
 mod packet_socket;
 #[path = "../src/ebpf/tests/rights.rs"]
@@ -4400,6 +4401,41 @@ async fn the_flows_and_the_bearers_of_a_session_go_to_two_upfs() {
             (3 * (turn + 1), 2 * (turn + 1))
         );
     }
+}
+
+/// The programs carry the tunnels of two endpoints in one TUN: each uplink
+/// packet leaves from the address of its tunnel, and a flow moves between them.
+/// Without the programs, the data path does the same.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn a_tun_with_the_tunnels_of_two_base_stations_is_carried_in_the_kernel() {
+    isolate();
+    let fast_path = FastPath::load().unwrap();
+    let data_path = Arc::new(DataPath::new().unwrap());
+    let stations = base_stations::BaseStations::new(&data_path).await;
+    let tun = stations.tun.index();
+    add_tun(&fast_path, tun);
+    let set = {
+        let (fast_path, data_path) = (fast_path.clone(), data_path.clone());
+        move |shortcut: &Shortcut| {
+            data_path.shortcut(tun, shortcut).unwrap();
+            fast_path.shortcut(tun, shortcut).unwrap();
+        }
+    };
+    set(&stations.shortcut(0, 5));
+    fast_path.downlink_attached(tun).await.unwrap();
+    let few = stations.a_flow_moves(&set).await;
+    let many = stations.a_flow_moves_under_traffic(set).await;
+    let stats = fast_path.stats();
+    let carried = (stats.uplink_packets, stats.downlink_packets);
+    assert_eq!(carried, (few.0 + many.0, few.1 + many.1), "{stats:?}");
+    assert_eq!((stats.uplink_drops, stats.uplink_discards), (0, 0));
+
+    fast_path.end_shortcut(tun);
+    stations
+        .a_flow_moves(|shortcut| data_path.shortcut(tun, shortcut).unwrap())
+        .await;
+    assert_eq!(fast_path.stats().uplink_packets, carried.0);
 }
 
 /// The remote TEID of the G-PDU that the test UPF observed of `payload`,

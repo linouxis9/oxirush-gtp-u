@@ -19,6 +19,7 @@ use oxirush_gtp_u::{Endpoint, Packet, Payload, RemoteTunnel, ip};
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
+mod base_stations;
 mod downlink;
 mod outer_ecn;
 mod packet_socket;
@@ -1008,6 +1009,43 @@ async fn a_tun_short_cuts_several_tunnels_by_their_local_teids() {
         (stats.uplink_drops, stats.downlink_drops),
         (0, 0),
         "{stats:?}"
+    );
+}
+
+/// A TUN carries the tunnels of two endpoints: each uplink packet leaves from
+/// the address of its tunnel, and a flow moves between them. Without one of the
+/// endpoints, the TUN has no shortcut.
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN"]
+async fn a_tun_carries_the_tunnels_of_two_base_stations() {
+    isolate();
+    let data_path = Arc::new(DataPath::new().unwrap());
+    let mut stations = base_stations::BaseStations::new(&data_path).await;
+    let tun = stations.tun.index();
+    let set = {
+        let data_path = data_path.clone();
+        move |shortcut: &Shortcut| data_path.shortcut(tun, shortcut).unwrap()
+    };
+    stations.a_flow_moves(&set).await;
+    stations.a_flow_moves_under_traffic(set).await;
+    let stats = data_path.stats();
+    let lost = (
+        stats.uplink_drops,
+        stats.uplink_discards,
+        stats.downlink_drops,
+    );
+    assert_eq!(lost, (0, 0, 0), "{stats:?}");
+
+    stations.stop_the_secondary_node().await;
+    assert!(stations.the_reader_gets_the_uplink().await);
+    // A tunnel at an address without an endpoint is refused.
+    let error = data_path
+        .shortcut(tun, &stations.shortcut(0, 5))
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    assert_eq!(
+        error.to_string(),
+        "the data path has no endpoint 127.0.0.2:2152"
     );
 }
 

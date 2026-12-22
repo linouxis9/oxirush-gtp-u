@@ -201,14 +201,17 @@ struct Uplink {
     // Its Length field counts the header alone.
     header: [u8; HEADER],
     length: usize,
+    // Whose socket sends it.
+    endpoint: usize,
     to: SocketAddr,
 }
 
 // What a TUN with a shortcut carries. It is replaced as a whole: a thread uses
 // the same one for a burst of packets.
 struct Carried {
-    endpoint: usize,
     shortcut: Shortcut,
+    // The endpoint of each tunnel.
+    endpoints: Vec<usize>,
     // Whether the TUN is a TAP.
     frames: bool,
     // The G-PDU of each tunnel among the targets.
@@ -228,9 +231,17 @@ enum Owner {
 }
 
 impl Carried {
-    // [`Shortcut::check`] has accepted `shortcut`. `ipv6` is for the endpoint,
-    // and `frames` for a TAP.
-    fn new(endpoint: usize, ipv6: bool, shortcut: &Shortcut, frames: bool) -> io::Result<Self> {
+    // [`Shortcut::check`] has accepted `shortcut`. `frames` is for a TAP.
+    // `endpoint_at` gives the endpoint at an address, and whether its socket is
+    // one of IPv6.
+    fn new(
+        shortcut: &Shortcut,
+        frames: bool,
+        endpoint_at: impl Fn(SocketAddr) -> io::Result<(usize, bool)>,
+    ) -> io::Result<Self> {
+        let endpoints = (shortcut.tunnels.iter())
+            .map(|tunnel| endpoint_at(shortcut.local_of(tunnel)))
+            .collect::<io::Result<Vec<_>>>()?;
         let mut targets: Vec<(Target, Uplink)> = Vec::new();
         let listed = (shortcut.uplink.entries().iter())
             .map(|(_, target)| target)
@@ -243,6 +254,7 @@ impl Carried {
                 continue;
             }
             let remote = shortcut.tunnels[index].remote;
+            let (endpoint, ipv6) = endpoints[index];
             let packet = match qfi {
                 Some(qfi) => Packet::uplink(remote.teid, qfi, &[][..]),
                 None => Packet::g_pdu(remote.teid, &[][..]),
@@ -253,17 +265,24 @@ impl Carried {
             let uplink = Uplink {
                 header,
                 length: encoded.len(),
+                endpoint,
                 to: crate::path::destination(ipv6, remote.address),
             };
             targets.push((*target, uplink));
         }
         Ok(Self {
-            endpoint,
             shortcut: shortcut.clone(),
+            endpoints: endpoints.into_iter().map(|(number, _)| number).collect(),
             frames,
             targets,
             attached: false,
         })
+    }
+
+    // The endpoint and the local TEID of each tunnel.
+    fn downlinks(&self) -> impl Iterator<Item = (usize, u32)> {
+        let teids = self.shortcut.tunnels.iter().map(|tunnel| tunnel.local_teid);
+        self.endpoints.iter().copied().zip(teids)
     }
 
     // `None` discards the packet, or the frame of a TAP.
@@ -570,10 +589,14 @@ impl Core {
             return;
         };
         let mut tables = self.tables();
+        let tuns: Vec<u32> = (tables.uplinks.iter())
+            .filter(|(_, carried)| carried.endpoints.contains(&endpoint))
+            .map(|(tun, _)| *tun)
+            .collect();
+        for tun in tuns {
+            forget(&mut tables, tun);
+        }
         tables.downlinks.retain(|(of, _), _| *of != endpoint);
-        tables
-            .uplinks
-            .retain(|_, carried| carried.endpoint != endpoint);
         drop(tables);
         address.stop();
         address.close();
@@ -669,7 +692,7 @@ impl Core {
             .and_then(Option::as_ref)
             .is_some_and(|address| address.ipv6);
         let frames = matches!(config.routing, crate::tun::Routing::UeEthernet { .. });
-        let mut carried = Carried::new(endpoint, ipv6, shortcut, frames)?;
+        let mut carried = Carried::new(shortcut, frames, |_| Ok((endpoint, ipv6)))?;
         carried.attached = true;
         let (port, _) = self.device(config, self.descriptors_of_next())?;
         #[cfg(fast_path)]
@@ -728,7 +751,7 @@ impl Core {
             let Some(old) = tables.uplinks.get_mut(&tun) else {
                 continue;
             };
-            match Carried::new(endpoint, ipv6, &shortcut, old.frames) {
+            match Carried::new(&shortcut, old.frames, |_| Ok((endpoint, ipv6))) {
                 Ok(mut carried) => {
                     carried.attached = true;
                     *old = Arc::new(carried);
@@ -846,6 +869,10 @@ impl DataPath {
     /// the TUN. Each uplink packet goes to the tunnel that [`Shortcut::target`]
     /// picks, or [`Shortcut::target_frame`] for a TAP.
     ///
+    /// The tunnels can be of several endpoints of this data path, for example of
+    /// the two base stations of a UE with dual connectivity: see
+    /// [`Tunnel::local`](crate::shortcut::Tunnel::local()).
+    ///
     /// The call replaces the former shortcut of the TUN in one step. If another
     /// TUN of `create_tun` had one of the tunnels, that TUN loses its whole
     /// shortcut. A TUN of [`Endpoint::attach_tun`] keeps its uplink, and loses
@@ -863,58 +890,31 @@ impl DataPath {
     /// - [`InvalidInput`](io::ErrorKind::InvalidInput): the shortcut has no
     ///   tunnel, a target without a tunnel, or a QFI above 63.
     /// - [`NotFound`](io::ErrorKind::NotFound): `tun` is not a TUN of this data
-    ///   path, or no endpoint of this data path has the address of the
-    ///   shortcut.
+    ///   path, or no endpoint of this data path has the address of a tunnel.
     pub fn shortcut(&self, tun: u32, shortcut: &Shortcut) -> io::Result<()> {
         let made = (lock(&self.core.tuns).get(&tun)).map(|(id, port)| (*id, port.frames()));
-        let carried = self.carried(tun, made.map(|(_, frames)| frames), shortcut);
+        // Until the tables have the shortcut, so that none of its endpoints leaves.
+        let addresses = lock(&self.core.addresses);
+        let carried = carried(&addresses, tun, made.map(|(_, frames)| frames), shortcut);
         let mut tables = self.core.tables();
         let Some((id, _)) = made else {
             return carried.map(drop);
         };
         forget(&mut tables, id);
         let carried = carried?;
-        let endpoint = carried.endpoint;
-        for tunnel in &carried.shortcut.tunnels {
-            let teid = (endpoint, tunnel.local_teid);
+        for at in carried.downlinks() {
             // A TUN of `attach_tun` keeps its uplink.
-            if let Some(&other) = tables.downlinks.get(&teid)
+            if let Some(&other) = tables.downlinks.get(&at)
                 && !(tables.uplinks.get(&other)).is_some_and(|other| other.attached)
             {
                 forget(&mut tables, other);
             }
         }
-        for tunnel in &carried.shortcut.tunnels {
-            tables.downlinks.insert((endpoint, tunnel.local_teid), id);
+        for at in carried.downlinks() {
+            tables.downlinks.insert(at, id);
         }
         tables.uplinks.insert(id, Arc::new(carried));
         Ok(())
-    }
-
-    // `frames` is `None` if the data path does not have the TUN, and
-    // `Some(true)` for a TAP.
-    fn carried(&self, tun: u32, frames: Option<bool>, shortcut: &Shortcut) -> io::Result<Carried> {
-        shortcut.check()?;
-        let Some(frames) = frames else {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("the data path has no TUN {tun}"),
-            ));
-        };
-        let (endpoint, ipv6) = lock(&self.core.addresses)
-            .iter()
-            .enumerate()
-            .find_map(|(index, address)| {
-                let address = address.as_ref()?;
-                (address.local == shortcut.local).then_some((index, address.ipv6))
-            })
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("the data path has no endpoint {}", shortcut.local),
-                )
-            })?;
-        Carried::new(endpoint, ipv6, shortcut, frames)
     }
 
     /// Ends the shortcut of a TUN.
@@ -1020,13 +1020,36 @@ impl std::fmt::Debug for DataPath {
     }
 }
 
+// The shortcut of a TUN of `create_tun`, with the endpoints among `addresses`.
+// `frames` is `None` if the data path does not have the TUN, and `Some(true)`
+// for a TAP.
+fn carried(
+    addresses: &[Option<Address>],
+    tun: u32,
+    frames: Option<bool>,
+    shortcut: &Shortcut,
+) -> io::Result<Carried> {
+    shortcut.check()?;
+    let not_found = |what| io::Error::new(io::ErrorKind::NotFound, what);
+    let Some(frames) = frames else {
+        return Err(not_found(format!("the data path has no TUN {tun}")));
+    };
+    Carried::new(shortcut, frames, |local| {
+        (addresses.iter().enumerate())
+            .find_map(|(index, address)| {
+                let address = address.as_ref()?;
+                (address.local == local).then_some((index, address.ipv6))
+            })
+            .ok_or_else(|| not_found(format!("the data path has no endpoint {local}")))
+    })
+}
+
 // Ends the shortcut of a TUN.
 fn forget(tables: &mut Tables, tun: u32) {
     let Some(carried) = tables.uplinks.remove(&tun) else {
         return;
     };
-    for tunnel in &carried.shortcut.tunnels {
-        let at = (carried.endpoint, tunnel.local_teid);
+    for at in carried.downlinks() {
         if tables.downlinks.get(&at) == Some(&tun) {
             tables.downlinks.remove(&at);
         }
@@ -1185,6 +1208,8 @@ struct Message {
     segment: u16,
     count: usize,
     ecn: u8,
+    // Whose socket sends it.
+    endpoint: usize,
     to: SocketAddr,
 }
 
@@ -1813,12 +1838,12 @@ impl Worker {
             .uplinks
             .get(&tun)
             .cloned();
-        let socket = carried.and_then(|carried| {
-            let member = self.sockets.get(carried.endpoint)?.as_ref()?;
-            Some((carried, member.socket.as_raw_fd()))
+        let carried = carried.filter(|carried| {
+            let has = |endpoint: &usize| matches!(self.sockets.get(*endpoint), Some(Some(_)));
+            carried.endpoints.iter().all(has)
         });
         let at = HEADER + offload::VNET;
-        let Some((carried, socket)) = socket else {
+        let Some(carried) = carried else {
             self.leave(tun, &lengths[..count]);
             return;
         };
@@ -1867,6 +1892,7 @@ impl Worker {
                     segment: 0,
                     count: 1,
                     ecn,
+                    endpoint: uplink.endpoint,
                     to: uplink.to,
                 });
                 continue;
@@ -1902,19 +1928,33 @@ impl Worker {
                     segment,
                     count: group.len(),
                     ecn,
+                    endpoint: uplink.endpoint,
                     to: uplink.to,
                 });
                 start += length;
             }
         }
-        let (sent, unsent) = send(
-            socket,
-            &self.packets,
-            &self.cut,
-            &self.messages,
-            buffers,
-            &mut self.waits,
-        );
+        // One endpoint after the other. The packets of a flow keep their order,
+        // because they all take the same tunnel.
+        if !self.messages.is_sorted_by_key(|message| message.endpoint) {
+            self.messages.sort_by_key(|message| message.endpoint);
+        }
+        let (mut sent, mut unsent) = (0, 0);
+        for messages in (self.messages).chunk_by(|one, next| one.endpoint == next.endpoint) {
+            let Some(Some(member)) = self.sockets.get(messages[0].endpoint) else {
+                continue;
+            };
+            let (gone, left) = send(
+                member.socket.as_raw_fd(),
+                &self.packets,
+                &self.cut,
+                messages,
+                buffers,
+                &mut self.waits,
+            );
+            sent += gone;
+            unsent += left;
+        }
         add(&self.counters.uplink_packets, sent as u64);
         add(&self.counters.uplink_drops, unsent as u64);
         add(&self.counters.uplink_discards, discards as u64);
@@ -3173,6 +3213,7 @@ mod tests {
                     segment: 0,
                     count: 1,
                     ecn: 0,
+                    endpoint: 0,
                     to,
                 })
                 .collect();
@@ -3223,6 +3264,7 @@ mod tests {
                     segment: 0,
                     count: 1,
                     ecn: 0,
+                    endpoint: 0,
                     to,
                 })
                 .collect();
@@ -3312,6 +3354,7 @@ mod tests {
                         segment: 0,
                         count: 1,
                         ecn: 0,
+                        endpoint: 0,
                         to: "10.98.0.2:2152".parse().unwrap(),
                     })
                     .collect();
@@ -3400,6 +3443,7 @@ mod tests {
                         segment: if count > 1 { segment as u16 } else { 0 },
                         count,
                         ecn,
+                        endpoint: 0,
                         to: to[peer],
                     });
                 }
@@ -3454,6 +3498,7 @@ mod tests {
                 segment: 100,
                 count: 3,
                 ecn: 0,
+                endpoint: 0,
                 to: "10.99.0.2:2152".parse().unwrap(),
             };
             let sent = send(
@@ -3474,7 +3519,7 @@ mod tests {
     fn each_uplink_packet_goes_in_the_g_pdu_of_its_target() {
         use crate::shortcut::corpus::{TEIDS, corpus};
         for (list, (shortcut, packets)) in corpus(32).iter().enumerate() {
-            let carried = Carried::new(0, false, shortcut, false).unwrap();
+            let carried = Carried::new(shortcut, false, |_| Ok((0, false))).unwrap();
             for packet in packets {
                 let found = carried.uplink(packet).map(|uplink| {
                     let g_pdu = Packet::decode(&uplink.header[..uplink.length]).unwrap();
@@ -3497,7 +3542,7 @@ mod tests {
     fn each_uplink_frame_goes_in_the_g_pdu_of_its_target() {
         use crate::shortcut::corpus::{TEIDS, frame_corpus};
         for (list, (shortcut, frames)) in frame_corpus().iter().enumerate() {
-            let carried = Carried::new(0, false, shortcut, true).unwrap();
+            let carried = Carried::new(shortcut, true, |_| Ok((0, false))).unwrap();
             for frame in frames {
                 let found = carried.uplink(frame).map(|uplink| {
                     let g_pdu = Packet::decode(&uplink.header[..uplink.length]).unwrap();

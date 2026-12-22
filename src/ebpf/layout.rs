@@ -38,7 +38,8 @@ pub struct Target {
 #[derive(Clone, Copy, PartialEq)]
 #[repr(C)]
 pub struct Carried {
-    // In network order, as the fields below.
+    // The endpoint's address, in network order, as the fields below.
+    pub local: [u8; 4],
     pub local_teid: [u8; 4],
     pub peer: [u8; 4],
     pub teid: [u8; 4],
@@ -66,8 +67,6 @@ pub struct TunState {
     // with the packet's mark, because an element of `UPLINKS` can be reused for
     // another TUN while they read it.
     pub tun: u32,
-    // The endpoint's address, in network order.
-    pub local: [u8; 4],
     // How many elements of `tunnel` and `entry` are in use.
     pub tunnels: u8,
     pub filters: u8,

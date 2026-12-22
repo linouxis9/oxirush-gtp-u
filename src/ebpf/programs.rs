@@ -458,7 +458,7 @@ fn send(ctx: &TcContext, state: &TunState, target: Target, mark: u32, frames: bo
 
     // Words of 32 bits, because the compiler would write an array of octets
     // twice, octet by octet.
-    let local = u32::from_be_bytes(state.local);
+    let local = u32::from_be_bytes(up.local);
     let peer = u32::from_be_bytes(up.peer);
     let ip = [
         // Version 4, five words, DSCP 0, and the ECN field.
@@ -861,15 +861,13 @@ fn short_cut(headers: &[u8; HEADERS]) -> Option<(usize, u32, u32)> {
     let number = unsafe { *DOWNLINKS.get_ptr(&key)? };
     let state = state(number)?;
     // The element of `DOWNLINKS` may have been reused for another key.
-    if state.local != key.local {
-        return None;
-    }
     let mut index = 0;
     while index < TUNNELS {
         if index >= usize::from(state.tunnels) {
             return None;
         }
-        if state.tunnel[index].local_teid == key.teid {
+        let tunnel = &state.tunnel[index];
+        if tunnel.local_teid == key.teid && tunnel.local == key.local {
             return Some((gtp, state.tun, number));
         }
         index += 1;

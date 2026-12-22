@@ -1037,7 +1037,8 @@ impl Endpoint {
     /// - [`InvalidInput`](io::ErrorKind::InvalidInput): the shortcut has no
     ///   tunnel, a target without a tunnel, a QFI above 63, or an address other
     ///   than the endpoint's. Or one of its tunnels has another [`Payload`]
-    ///   than the tunnel of the TUN.
+    ///   than the tunnel of the TUN. For tunnels of several endpoints, use
+    ///   [`DataPath::create_tun`](crate::data_path::DataPath::create_tun).
     /// - [`NotFound`](io::ErrorKind::NotFound): the endpoint does not have the
     ///   tunnel, or one of the tunnels of the shortcut.
     ///
@@ -1080,14 +1081,17 @@ impl Endpoint {
     pub fn shortcut(&self, ran_id: u32, session_id: u8, shortcut: &Shortcut) -> io::Result<()> {
         shortcut.check()?;
         let local = self.local_addr()?;
-        if shortcut.local != local {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "invalid address of the shortcut: expected {local}, found {}",
-                    shortcut.local
-                ),
-            ));
+        let of_tunnels = (shortcut.tunnels.iter()).map(|tunnel| shortcut.local_of(tunnel));
+        for found in std::iter::once(shortcut.local).chain(of_tunnels) {
+            if found != local {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "invalid address in the shortcut: expected {local}, found {found} (for \
+                         tunnels of several endpoints, use a TUN of `DataPath::create_tun`)"
+                    ),
+                ));
+            }
         }
         (self.shared.routes).shortcut((ran_id, session_id), shortcut.clone())
     }

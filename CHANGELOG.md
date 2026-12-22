@@ -72,6 +72,7 @@ Fast path:
 - `data_path::DataPath` carries the packets of TUNs on threads, and leaves ping replies and router messages to your program.
 - The eBPF fast path carries IPv6 and Ethernet sessions.
 - The eBPF fast path carries several QoS flows, dedicated bearers and split PDU sessions: up to 11 tunnels and 32 uplink filters for each TUN.
+- `shortcut::Tunnel::local` gives a tunnel the address of its endpoint. A TUN can carry the tunnels of both base stations of a UE in NR-DC.
 - `ebpf::BoundSockets` makes another program send through a TUN or a VRF. `BoundSockets::tagged` also marks the packets of that program for `TunPort::recv`.
 
 Test UPF:

@@ -11,6 +11,7 @@
 //! | Several QoS flows | One tunnel | The QoS flow |
 //! | Dedicated bearers | One tunnel per bearer | `None` |
 //! | A split PDU session | Each of its tunnels | The QoS flow |
+//! | NR-DC | The tunnels of both base stations, with [`Tunnel::local`](Tunnel::local()) for the second | The QoS flow |
 //!
 //! # Examples
 //!
@@ -65,6 +66,9 @@ pub enum Target {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Tunnel {
+    /// The address of the tunnel's endpoint, or `None` for
+    /// [`Shortcut::local`].
+    pub local: Option<SocketAddr>,
     /// The TEID of the downlink, which the endpoint assigned.
     pub local_teid: u32,
     /// The peer's address and TEID, for the uplink.
@@ -72,9 +76,21 @@ pub struct Tunnel {
 }
 
 impl Tunnel {
-    /// Creates a tunnel.
+    /// Creates a tunnel of the endpoint at [`Shortcut::local`].
     pub fn new(local_teid: u32, remote: RemoteTunnel) -> Self {
-        Self { local_teid, remote }
+        Self {
+            local: None,
+            local_teid,
+            remote,
+        }
+    }
+
+    /// Sets the endpoint of the tunnel, if it is another one: with dual
+    /// connectivity, the master node and the secondary node each have tunnels
+    /// of the UE.
+    pub fn local(mut self, address: SocketAddr) -> Self {
+        self.local = Some(address);
+        self
     }
 }
 
@@ -82,7 +98,8 @@ impl Tunnel {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Shortcut {
-    /// The address of the endpoint.
+    /// The address of the endpoint. A tunnel can have
+    /// [another one](Tunnel::local()).
     pub local: SocketAddr,
     /// The tunnels. Their downlink goes into the TUN.
     pub tunnels: Vec<Tunnel>,
@@ -112,6 +129,12 @@ impl Shortcut {
             vec![Tunnel::new(local_teid, remote)],
             FilterList::new().otherwise(Target::Tunnel { index: 0, qfi }),
         )
+    }
+
+    // The address of the endpoint of `tunnel`.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    pub(crate) fn local_of(&self, tunnel: &Tunnel) -> SocketAddr {
+        tunnel.local.unwrap_or(self.local)
     }
 
     /// Returns the destination of an uplink IP packet.

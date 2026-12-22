@@ -9,6 +9,7 @@
 //! - Several QoS flows of a PDU session.
 //! - The default and the dedicated bearers of a 4G connection.
 //! - A split PDU session, with a tunnel to each of its UPFs.
+//! - The tunnels of both base stations of a UE in NR-DC.
 //! - IPv4, IPv6 and Ethernet sessions.
 //!
 //! [`BoundSockets`] makes another program send through a TUN or a VRF, without
@@ -359,8 +360,6 @@ struct Resolved {
     // Whether this is a TAP.
     frames: bool,
     versions: Versions,
-    // The endpoint's address, in network order.
-    local: [u8; 4],
     tunnels: Vec<Carried>,
     entries: Vec<Entry>,
     // The Ethernet filters of a TAP, if any.
@@ -372,7 +371,7 @@ impl Resolved {
     fn keys(&self) -> Vec<DownlinkKey> {
         (self.tunnels.iter())
             .map(|tunnel| DownlinkKey {
-                local: self.local,
+                local: tunnel.local,
                 teid: tunnel.local_teid,
             })
             .collect()
@@ -397,7 +396,6 @@ impl Resolved {
         let mut state: Box<TunState> = Box::new(unsafe { std::mem::zeroed() });
         state.tun = self.mark(tun);
         state.ethernet = u8::from(self.ethernet.is_some());
-        state.local = self.local;
         state.tunnels = self.tunnels.len() as u8;
         state.filters = self.entries.len() as u8;
         state.otherwise = self.otherwise;
@@ -1174,11 +1172,13 @@ impl FastPath {
     ///
     /// It replaces the former shortcut of the TUN at once. A tunnel belongs to
     /// one TUN: if another TUN had one of these tunnels, that TUN goes back to
-    /// userspace.
+    /// userspace. The tunnels can be of
+    /// [several endpoints](crate::shortcut::Tunnel::local()).
     ///
     /// If the shortcut has several tunnels, also give it to the endpoint, with
-    /// [`Endpoint::shortcut`](crate::Endpoint::shortcut). The endpoint then
-    /// sends the packets that stay in userspace into the same tunnels.
+    /// [`Endpoint::shortcut`](crate::Endpoint::shortcut), or to
+    /// [`DataPath::shortcut`](crate::data_path::DataPath::shortcut) for its TUNs.
+    /// They then send the packets that stay in userspace into the same tunnels.
     ///
     /// Set the shortcut again after an `install` that changes a tunnel, and
     /// after a change of the QoS rules. Otherwise, the uplink still goes to the
@@ -1313,13 +1313,14 @@ impl State {
     fn shortcut(&mut self, tun: u32, shortcut: &Shortcut) -> io::Result<Vec<u32>> {
         shortcut.check()?;
         let unsupported = |what: String| Err(io::Error::new(io::ErrorKind::Unsupported, what));
-        let local = match shortcut.local {
-            SocketAddr::V4(local) if local.port() == crate::PORT => local,
-            _ => {
-                return unsupported(
-                    "invalid endpoint address: the fast path needs IPv4 and port 2152".into(),
-                );
-            }
+        let local = |tunnel| match shortcut.local_of(tunnel) {
+            SocketAddr::V4(local) if local.port() == crate::PORT => Some(*local.ip()),
+            _ => None,
+        };
+        let Some(locals) = (shortcut.tunnels.iter().map(local)).collect::<Option<Vec<_>>>() else {
+            return unsupported(
+                "invalid endpoint address: the fast path needs IPv4 and port 2152".into(),
+            );
         };
         let Some((frames, versions)) = self.tuns.get(&tun).map(|tun| (tun.frames, tun.versions))
         else {
@@ -1360,13 +1361,14 @@ impl State {
         let shortcuts = self.shortcuts.clone();
         let mut shortcuts = lock(&shortcuts);
         let mut tunnels = Vec::with_capacity(shortcut.tunnels.len());
-        for tunnel in &shortcut.tunnels {
-            let (peer, n3) = self.n3(*local.ip(), tunnel.remote)?;
+        for (tunnel, local) in shortcut.tunnels.iter().zip(locals) {
+            let (peer, n3) = self.n3(local, tunnel.remote)?;
             let mtu = match shortcuts.mtu_of(n3) {
                 Some(mtu) => mtu,
                 None => u16::try_from(self.stage.netlink.mtu_of(n3)?).unwrap_or(u16::MAX),
             };
             tunnels.push(Carried {
+                local: local.octets(),
                 local_teid: tunnel.local_teid.to_be_bytes(),
                 peer: peer.octets(),
                 teid: tunnel.remote.teid.to_be_bytes(),
@@ -1389,7 +1391,6 @@ impl State {
             number: 0,
             frames,
             versions,
-            local: local.ip().octets(),
             tunnels,
             entries,
             ethernet,
@@ -2796,6 +2797,7 @@ mod tests {
 
     fn carried(teid: u32, n3: u32, mtu: u16) -> Carried {
         Carried {
+            local: [127, 0, 0, 1],
             local_teid: teid.to_be_bytes(),
             peer: [127, 0, 0, 9],
             teid: [0, 0, 0x10, 1],
@@ -2810,7 +2812,6 @@ mod tests {
             number: 0,
             frames: false,
             versions: Versions::ALL,
-            local: [127, 0, 0, 1],
             tunnels,
             entries: Vec::new(),
             ethernet: None,
@@ -2896,19 +2897,12 @@ mod tests {
 
     #[test]
     fn map_layouts_have_no_implicit_padding() {
-        assert_eq!(size_of::<Carried>(), 4 * 3 + 4 + 2 + 2);
+        assert_eq!(size_of::<Carried>(), 4 * 4 + 4 + 2 + 2);
         assert_eq!(size_of::<Target>(), 2);
         assert_eq!(size_of::<Entry>(), size_of::<Filter>() + 2 + 6);
         assert_eq!(
             size_of::<TunState>(),
-            4 + 4
-                + 1
-                + 1
-                + 2
-                + 4
-                + size_of::<Carried>() * TUNNELS
-                + 4
-                + size_of::<Entry>() * FILTERS
+            4 + 1 + 1 + 2 + 4 + size_of::<Carried>() * TUNNELS + 4 + size_of::<Entry>() * FILTERS
         );
         assert_eq!(std::mem::offset_of!(TunState, entry) % 8, 0);
         assert_eq!(size_of::<DownlinkKey>(), 8);

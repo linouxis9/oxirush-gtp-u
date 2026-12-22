@@ -30,6 +30,8 @@ The eBPF fast path carries all of these in the kernel, uplink and downlink:
 - **4G dedicated bearers**, beside the default bearer, each in its own tunnel.
 - **Split PDU sessions**: the QoS flows of one session over several tunnels, to one UPF or
   to several.
+- **NR-DC**: the tunnels of both base stations of a UE in one TUN, each from the address of
+  its base station. A flow can move from one to the other.
 - **Split bearers** of dual connectivity (EN-DC, NR-DC): toward the core, such a bearer is
   one tunnel like any other.
 - **IPv4, IPv6 and Ethernet** sessions.
@@ -268,11 +270,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | Several QoS flows | One tunnel | The QoS flow |
 | Dedicated bearers | One tunnel per bearer | `None` |
 | A split PDU session | Each of its tunnels | The QoS flow |
+| NR-DC | The tunnels of both base stations, with `Tunnel::local` for the second | The QoS flow |
 
 Give the `Shortcut` to `FastPath::shortcut`, which carries up to 11 tunnels and 32 uplink
 filters for each TUN in the kernel. Give it to `Endpoint::shortcut` too, for the packets
 that stay in userspace. A new `Shortcut` replaces the old one at once, so no packet sees
 half of a change.
+
+In NR-DC, each base station is an `Endpoint` with its own address. Add both to a `DataPath`,
+create the TUN with `DataPath::create_tun`, and give the `Shortcut` to `DataPath::shortcut`
+in place of `Endpoint::shortcut`.
 
 ## Watch the path to a peer
 
@@ -402,8 +409,6 @@ arrives.
 - It has no control plane (NGAP, S1AP, PFCP), and no GTP′, GTPv0 or GTPv2.
 - GTP-U has no authentication. Anyone who reaches the port can send packets into a tunnel.
 - The fast path needs IPv4 and port 2152 for the endpoint and its peers. UEs can use IPv6.
-- All tunnels of a TUN end at one address of your host. In NR-DC, the two base stations
-  have an address each, so their tunnels cannot share a TUN yet.
 
 ## Performance
 

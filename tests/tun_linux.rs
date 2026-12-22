@@ -1476,8 +1476,8 @@ async fn a_short_cut_that_the_endpoint_cannot_carry_is_refused() {
     gnb.attach_tun(1, 5, ue_tun("oxe1", 1)).unwrap();
     gnb.shortcut(1, 5, &shortcut).unwrap();
 
-    // A local TEID of no tunnel, another address, a target of no tunnel,
-    // and a tunnel of frames.
+    // A local TEID of no tunnel, another address of the shortcut or of a
+    // tunnel, a target of no tunnel, and a tunnel of frames.
     let refused = [
         (
             sip_shortcut(local, vec![both[0], Tunnel::new(0xdead, remotes[1])]),
@@ -1485,6 +1485,13 @@ async fn a_short_cut_that_the_endpoint_cannot_carry_is_refused() {
         ),
         (
             sip_shortcut("127.0.0.2:2152".parse().unwrap(), both.clone()),
+            io::ErrorKind::InvalidInput,
+        ),
+        (
+            sip_shortcut(
+                local,
+                vec![both[0], both[1].local("127.0.0.2:2152".parse().unwrap())],
+            ),
             io::ErrorKind::InvalidInput,
         ),
         (
