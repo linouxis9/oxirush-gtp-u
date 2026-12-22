@@ -544,8 +544,14 @@ mod tests {
     #[tokio::test]
     async fn the_octets_of_a_send_are_those_of_encode() {
         let echo = |tos| [&[0x45, tos, 0, 24], [7; 20].as_slice()].concat();
+        // macOS sends no UDP datagram longer than 9,216 octets by default.
+        let long = if cfg!(target_os = "macos") {
+            9_000
+        } else {
+            40_000
+        };
         let packets = [
-            Packet::g_pdu(1, vec![1; 40_000]),
+            Packet::g_pdu(1, vec![1; long]),
             Packet::g_pdu(2, echo(0)),
             Packet::uplink(3, 9, echo(2)),
             Packet::downlink(4, 5, vec![0; 1400]),
