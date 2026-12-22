@@ -3342,6 +3342,47 @@ fn a_process_that_outlives_its_bound_sockets_stays_bound() {
     assert_eq!(status.code(), Some(0), "the socket is not bound");
 }
 
+/// This process can open descriptors below `limit`.
+fn limit_descriptors(limit: u64) {
+    let limit = libc::rlimit {
+        rlim_cur: limit,
+        rlim_max: 4096,
+    };
+    // SAFETY: a limit, which the call copies.
+    let set = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+    assert_eq!(set, 0, "{}", io::Error::last_os_error());
+}
+
+/// The descriptor that Linux gives next.
+fn next_descriptor() -> u64 {
+    std::fs::File::open("/dev/null").unwrap().as_raw_fd() as u64
+}
+
+/// aya looks for the features of Linux at the first load of a process, and keeps
+/// the answer. Each number of free descriptors has a process of its own.
+#[test]
+#[ignore = "needs root"]
+fn a_load_works_after_one_without_descriptors() {
+    if let Ok(free) = std::env::var("FREE") {
+        limit_descriptors(next_descriptor() + free.parse::<u64>().unwrap());
+        FastPath::load().expect_err("too few descriptors");
+        limit_descriptors(1024);
+        FastPath::load().unwrap();
+        return;
+    }
+    isolate();
+    for free in 0..10 {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact"])
+            .arg("a_load_works_after_one_without_descriptors")
+            .env("FREE", free.to_string())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{free} free: {said}");
+    }
+}
+
 /// A `BoundSockets` removes the empty cgroups of processes that have ended, and
 /// no other. Two containers can both have a process 1, and a container that
 /// starts again has the same one.

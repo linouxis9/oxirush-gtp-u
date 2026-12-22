@@ -1542,11 +1542,16 @@ const RIGHTS: Rights = Rights {
 
 impl Rights {
     // Call this before aya. It looks for the features of Linux once in a
-    // process, and without the rights it finds none.
+    // process. Without the rights, or without a free descriptor, it finds none.
     fn check(&self, what: &str) -> io::Result<()> {
         if self.missing() {
             return Err(self.refused(what));
         }
+        // Eight descriptors, closed again: more than aya needs. Another thread
+        // can still take them before aya does.
+        let free: io::Result<Vec<_>> = (0..4).map(|_| io::pipe()).collect();
+        drop(free.map_err(|error| context(error, what))?);
+        aya::features();
         Ok(())
     }
 
