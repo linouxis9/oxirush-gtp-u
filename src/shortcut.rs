@@ -42,6 +42,7 @@ pub(crate) mod corpus;
 
 /// The destination of an uplink packet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Target {
     /// Sends the packet into a tunnel.
     Tunnel {

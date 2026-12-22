@@ -156,6 +156,7 @@ pub(crate) fn routing_error(error: io::Error, what: &str) -> io::Error {
 /// }
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Ipv6 {
     /// Linux builds the address from an advertised prefix and this interface
     /// identifier.
@@ -577,12 +578,10 @@ impl TunPort {
         self.inner.device.tap()
     }
 
-    /// Returns whether Linux joins the UDP datagrams of a flow into one packet
-    /// for this TUN.
-    ///
-    /// This is so for the TUN of a [`DataPath`](crate::data_path::DataPath) on
-    /// Linux 6.2 or later, except while a `FastPath` carries its uplink. If Linux
-    /// drops such a packet, its counters show one drop for all the datagrams.
+    // Whether Linux joins the UDP datagrams of a flow into one packet for this
+    // TUN. This is so for the TUN of a `DataPath` on Linux 6.2 or later, except
+    // while a `FastPath` carries its uplink. For the tests.
+    #[doc(hidden)]
     pub fn takes_joined_udp(&self) -> bool {
         self.offloads() == Some(true)
     }
