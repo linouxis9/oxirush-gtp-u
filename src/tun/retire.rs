@@ -136,7 +136,7 @@ pub(super) fn clear(names: &[&str], table: Option<u32>) {
 ///
 /// A VRF takes about 25 ms. It is faster if the host expedites RCU
 /// (`/sys/kernel/rcu_expedited`).
-pub fn retired(timeout: Duration) -> usize {
+pub fn wait_removed(timeout: Duration) -> usize {
     let deadline = Instant::now().checked_add(timeout);
     let mut state = lock(&STATE);
     loop {

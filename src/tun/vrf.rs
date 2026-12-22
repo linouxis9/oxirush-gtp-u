@@ -89,7 +89,7 @@ pub(crate) fn is_random_name(name: &str) -> bool {
 /// [`Unsupported`](io::ErrorKind::Unsupported).
 ///
 /// Clones share the VRF, and each of its TUNs holds a clone. Dropping the last
-/// clone removes the VRF. [`retired`](super::retired) waits for the removal.
+/// clone removes the VRF. [`wait_removed`](super::wait_removed) waits for the removal.
 ///
 /// # Examples
 ///

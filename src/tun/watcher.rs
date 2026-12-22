@@ -578,7 +578,7 @@ mod tests {
             .expect_err("a TUN whose address has no rule");
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
         assert!(error.to_string().contains("2001:db8:46::2"), "{error}");
-        crate::tun::retired(Duration::from_secs(10));
+        crate::tun::wait_removed(Duration::from_secs(10));
         let devices = std::fs::read_to_string("/proc/thread-self/net/dev").unwrap();
         assert!(!devices.contains("oxrefused"), "{devices}");
     }

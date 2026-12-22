@@ -120,7 +120,7 @@ fn exists(name: &str) -> bool {
 /// Whether device `name` is gone, once the devices that this process
 /// dropped are removed.
 fn gone(name: &str) -> bool {
-    let left = oxirush_gtp_u::tun::retired(std::time::Duration::from_secs(30));
+    let left = oxirush_gtp_u::tun::wait_removed(std::time::Duration::from_secs(30));
     assert_eq!(left, 0, "{left} devices still to remove after 30 s");
     !exists(name)
 }
@@ -917,13 +917,13 @@ async fn a_datagram_from_a_session_s_ipv6_address_leaves_by_that_session_s_tun()
     assert_eq!((by_a, by_b), (false, true), "from {new}");
 
     b.close().unwrap();
-    assert_eq!(oxirush_gtp_u::tun::retired(Duration::from_secs(30)), 0);
+    assert_eq!(oxirush_gtp_u::tun::wait_removed(Duration::from_secs(30)), 0);
     assert_eq!(
         routes_by_source(100),
         ["default from 2001:db8:46::/64 dev oxu0000000101 metric 10 pref medium"]
     );
     a.close().unwrap();
-    assert_eq!(oxirush_gtp_u::tun::retired(Duration::from_secs(30)), 0);
+    assert_eq!(oxirush_gtp_u::tun::wait_removed(Duration::from_secs(30)), 0);
     assert_eq!(routes_by_source(100), Vec::<String>::new());
 }
 

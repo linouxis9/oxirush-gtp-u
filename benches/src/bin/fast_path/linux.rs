@@ -596,7 +596,7 @@ pub fn main() {
     // The time that the TUNs, their VRFs and the tunnels take to go.
     let at = Instant::now();
     drop(gnb);
-    let left = oxirush_gtp_u::tun::retired(Duration::from_secs(3600));
+    let left = oxirush_gtp_u::tun::wait_removed(Duration::from_secs(3600));
     assert_eq!(left, 0, "{left} devices left after an hour");
     println!(
         "{{\"case\":\"teardown\",\"backend\":\"{:?}\",\"tuns\":{},\"seconds\":{:.3}}}",

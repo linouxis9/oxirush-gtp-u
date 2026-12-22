@@ -126,7 +126,7 @@ fn exists(name: &str) -> bool {
 /// Whether device `name` is gone, once the devices that this process
 /// dropped are removed.
 fn gone(name: &str) -> bool {
-    let left = oxirush_gtp_u::tun::retired(std::time::Duration::from_secs(30));
+    let left = oxirush_gtp_u::tun::wait_removed(std::time::Duration::from_secs(30));
     assert_eq!(left, 0, "{left} devices still to remove after 30 s");
     !exists(name)
 }

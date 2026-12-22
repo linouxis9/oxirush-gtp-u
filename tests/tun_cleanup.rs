@@ -48,7 +48,7 @@ fn exists(name: &str) -> bool {
 /// Whether device `name` is gone, once the devices that this process
 /// dropped are removed.
 fn gone(name: &str) -> bool {
-    let left = oxirush_gtp_u::tun::retired(std::time::Duration::from_secs(30));
+    let left = oxirush_gtp_u::tun::wait_removed(std::time::Duration::from_secs(30));
     assert_eq!(left, 0, "{left} devices still to remove after 30 s");
     !exists(name)
 }
@@ -127,7 +127,7 @@ async fn close_accepts_externally_removed_resources() {
     ip(&["link", "add", "gone_tun", "type", "dummy"]);
     port.close().unwrap();
     port.close().unwrap();
-    let left = tun::retired(Duration::from_secs(30));
+    let left = tun::wait_removed(Duration::from_secs(30));
     assert_eq!(left, 0, "{left} devices still to remove after 30 s");
     assert!(
         exists("gone_tun"),
@@ -155,10 +155,10 @@ const UES: u32 = 50;
 
 /// The TUNs and VRFs that a process drops go in batches, each in the
 /// namespace of its creation, with the routes of the VRFs' tables, and
-/// `retired` waits for them: a device of another program stays.
+/// `wait_removed` waits for them: a device of another program stays.
 #[tokio::test]
 #[ignore = "needs CAP_NET_ADMIN"]
-async fn dropped_tuns_and_vrfs_go_in_their_namespaces_and_retired_waits_for_them() {
+async fn dropped_tuns_and_vrfs_go_in_their_namespaces_and_wait_removed_waits_for_them() {
     isolate();
     let first = namespace();
     let mut ues: Vec<_> = (0..UES).map(|i| ue(i, None)).collect();
@@ -169,10 +169,10 @@ async fn dropped_tuns_and_vrfs_go_in_their_namespaces_and_retired_waits_for_them
     ip(&["link", "set", "oxkeep", "group", "7"]);
     drop(ues);
     assert!(
-        tun::retired(Duration::ZERO) > 0,
+        tun::wait_removed(Duration::ZERO) > 0,
         "the devices went before the drop returned"
     );
-    assert_eq!(tun::retired(Duration::from_secs(60)), 0);
+    assert_eq!(tun::wait_removed(Duration::from_secs(60)), 0);
     for namespace in [&first, &second] {
         enter(namespace);
         for i in 0..UES {

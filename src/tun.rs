@@ -41,7 +41,7 @@
 //! # Cleanup
 //!
 //! Dropping the last clone of a [`TunPort`] or a [`Vrf`] removes its device.
-//! The removal runs on a background thread. Call [`retired`] at the end of
+//! The removal runs on a background thread. Call [`wait_removed`] at the end of
 //! `main` to wait for it. Otherwise, VRFs may stay.
 //!
 //! A process that is killed or calls `std::process::exit` leaves its VRFs and
@@ -91,7 +91,7 @@
 //!     println!("a packet of {length} octets from the UE");
 //!
 //!     drop(port);
-//!     tun::retired(Duration::from_secs(1));
+//!     tun::wait_removed(Duration::from_secs(1));
 //!     Ok(())
 //! }
 //! ```
@@ -114,7 +114,7 @@ pub(crate) mod rps;
 mod vrf;
 mod watcher;
 use device::TunDevice;
-pub use retire::retired;
+pub use retire::wait_removed;
 use routing::RoutingLease;
 pub use vrf::Vrf;
 #[cfg(fast_path)]
@@ -702,7 +702,7 @@ impl TunPort {
     /// Removes the device and its routing, also if there are other clones.
     ///
     /// Dropping the last clone does the same, but only logs an error. The
-    /// removal runs on a background thread: [`retired`] waits for it. After
+    /// removal runs on a background thread: [`wait_removed`] waits for it. After
     /// that, the other clones return errors.
     ///
     /// It blocks until Linux answers, and needs `CAP_NET_ADMIN` in the network

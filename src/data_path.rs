@@ -4181,7 +4181,7 @@ mod tests {
                     [&sockets, &thread, &mtu, &tunnel];
                 for (case, attach) in attaches.iter().enumerate() {
                     let error = attach().unwrap_err();
-                    crate::tun::retired(Duration::from_secs(3));
+                    crate::tun::wait_removed(Duration::from_secs(3));
                     assert!(!has_tun(1), "{case}: {error}");
                     let process = lock(&PROCESS).upgrade();
                     assert!(process.is_none(), "{case}: threads of {error}");
@@ -4538,7 +4538,7 @@ mod tests {
                 assert_eq!(status, 0, "{}", io::Error::last_os_error());
                 gnb.attach_tun(2, 1, ue_tun(2)).unwrap();
                 gnb.remove(1, 1);
-                crate::tun::retired(Duration::from_secs(3));
+                crate::tun::wait_removed(Duration::from_secs(3));
                 let holders: Vec<String> = std::fs::read_dir("/proc/self/task")
                     .unwrap()
                     .map(|task| task.unwrap().path())

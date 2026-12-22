@@ -38,7 +38,7 @@ async fn gone() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(threads(), 0);
-    assert_eq!(tun::retired(3 * SECOND), 0);
+    assert_eq!(tun::wait_removed(3 * SECOND), 0);
 }
 
 /// Take the turn of one test, once what the test before had is gone: they
@@ -192,7 +192,7 @@ async fn the_tuns_take_no_more_of_the_process_than_they_need() {
     for number in 1..=200 {
         gnb.remove(number, 1);
     }
-    tun::retired(3 * SECOND);
+    tun::wait_removed(3 * SECOND);
     for number in 1..=200 {
         attach(&gnb, number);
     }
@@ -227,7 +227,7 @@ async fn many_endpoints_with_a_tun_each_fit_in_the_limit_of_files() {
         both_ways(&endpoints[usize::from(number) - 1].0, &peer, number).await;
     }
     drop(endpoints);
-    tun::retired(3 * SECOND);
+    tun::wait_removed(3 * SECOND);
 }
 
 /// Also with a TUN, whose tasks and threads use the socket too. A process that
@@ -392,7 +392,7 @@ async fn one_socket_serves_every_thread() {
     }
     assert_eq!(sockets(&gnb), 2, "its own socket, and that of the threads");
     drop(others);
-    assert_eq!(tun::retired(3 * SECOND), 0);
+    assert_eq!(tun::wait_removed(3 * SECOND), 0);
     attach(&gnb, 110);
     for number in 101..=110 {
         for port in 4000..4016 {

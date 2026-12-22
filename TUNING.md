@@ -198,7 +198,7 @@ echo 1 > /sys/kernel/rcu_expedited
 The [benchmarks](benches/README.md#device-scale) measure the setup and the
 removal. TUNs without a VRF are removed faster.
 
-Closed TUNs and VRFs are removed in the background. Call `tun::retired` before
+Closed TUNs and VRFs are removed in the background. Call `tun::wait_removed` before
 your program ends, or its VRFs stay.
 
 ### NetworkManager and udev

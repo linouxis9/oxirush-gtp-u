@@ -63,7 +63,7 @@ TUN:
 - `Routing::UeEthernet` creates a TAP for an Ethernet session.
 - `tun::Vrf` is a VRF that the TUNs of a UE share.
 - `TunConfig::mtu` and `TunConfig::altname` set the MTU and an alternative name.
-- `tun::retired` waits until the closed TUNs and VRFs are gone.
+- `tun::wait_removed` waits until the closed TUNs and VRFs are gone.
 
 Fast path:
 
