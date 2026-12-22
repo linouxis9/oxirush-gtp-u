@@ -601,14 +601,18 @@ impl UpfSimulator {
         self.shared.sessions.stop();
         self.shared.worker.abort();
         self.shared.socket.returned().await?;
-        let Some(task) = self.shared.receiver.lock().await.take() else {
+        let mut receiver = self.shared.receiver.lock().await;
+        let Some(task) = receiver.as_mut() else {
             return Ok(());
         };
-        match task.await {
+        let result = match task.await {
             Ok(result) => result,
             Err(error) if error.is_cancelled() => Ok(()),
             Err(error) => Err(io::Error::other(error)),
-        }
+        };
+        // Afterwards, so that a dropped call leaves the error to the next one.
+        receiver.take();
+        result
     }
 
     /// Adds a session, or replaces the one with the same uplink TEID.

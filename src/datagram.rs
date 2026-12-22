@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::net::UdpSocket;
-use tokio::sync::Notify;
 use tokio::sync::mpsc::{Sender, error::TrySendError};
+use tokio::sync::watch;
 use tracing::debug;
 
 use crate::capture::{CapturedDatagram, Disposition, Reason, Reply};
@@ -111,15 +111,20 @@ pub(crate) struct DatagramSocket {
     ipv6: bool,
     counters: Arc<Counters>,
     replies: Replies,
-    returned: Arc<Notify>,
+    // Its receivers are the `Held` of the socket.
+    held: watch::Sender<()>,
 }
 
-// The socket, for a task of its owner. See [`DatagramSocket::returned`].
+// Everything that keeps the address in use has one: see
+// [`DatagramSocket::returned`].
+pub(crate) type Held = watch::Receiver<()>;
+
+// The socket, for a task of its owner.
 #[derive(Clone)]
 pub(crate) struct Lent {
-    // Dropped before the signal.
+    // Dropped before `_held`.
     socket: Arc<DatagramSocket>,
-    _returned: Returned,
+    _held: Held,
 }
 
 impl std::ops::Deref for Lent {
@@ -127,15 +132,6 @@ impl std::ops::Deref for Lent {
 
     fn deref(&self) -> &DatagramSocket {
         &self.socket
-    }
-}
-
-#[derive(Clone)]
-struct Returned(Arc<Notify>);
-
-impl Drop for Returned {
-    fn drop(&mut self) {
-        self.0.notify_waiters();
     }
 }
 
@@ -225,35 +221,32 @@ impl DatagramSocket {
             ipv6,
             counters: Arc::default(),
             replies: Replies::new(),
-            returned: Arc::default(),
+            held: watch::Sender::new(()),
         })
     }
 
     pub(crate) fn lend(self: &Arc<Self>) -> Lent {
         Lent {
             socket: self.clone(),
-            _returned: Returned(self.returned.clone()),
+            _held: self.held(),
         }
     }
 
-    // Waits until no task has the socket. When the caller then drops it, the
-    // address is free.
-    pub(crate) async fn returned(self: &Arc<Self>) -> io::Result<()> {
-        let returned = async {
-            loop {
-                let next = self.returned.notified();
-                if Arc::strong_count(self) == 1 {
-                    return;
-                }
-                next.await;
-            }
-        };
+    // For a socket of a thread that shares the address.
+    pub(crate) fn held(&self) -> Held {
+        self.held.subscribe()
+    }
+
+    // Waits until no task and no thread uses the address. When the caller then
+    // drops the socket, the address is free.
+    pub(crate) async fn returned(&self) -> io::Result<()> {
+        let returned = self.held.closed();
         (tokio::time::timeout(RETURNED, returned).await).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!(
-                    "a task did not stop within {RETURNED:?}: its Tokio runtime is blocked or no \
-                     longer runs"
+                    "a task or thread still runs after {RETURNED:?}. Its Tokio runtime may be \
+                     blocked, or no longer run"
                 ),
             )
         })

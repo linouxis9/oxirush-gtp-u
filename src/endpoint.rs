@@ -18,7 +18,7 @@ use tracing::{debug, trace, warn};
 use crate::ReceiveStats;
 use crate::capture::{Capture, CaptureStats, CapturedDatagram, Class, Disposition, Reason};
 #[cfg(all(target_os = "linux", feature = "tun"))]
-use crate::data_path::{Core, Released};
+use crate::data_path::Core;
 use crate::datagram::{Batch, DatagramSocket, Lent, Outcome, Taken};
 #[cfg(all(target_os = "linux", feature = "tun"))]
 use crate::path::lock;
@@ -346,14 +346,17 @@ fn stopped() -> io::Error {
 
 // Takes an endpoint off its data path.
 #[cfg(all(target_os = "linux", feature = "tun"))]
-fn leave(joined: Option<Joined>, socket: &DatagramSocket) -> Option<Released> {
-    let joined = joined?;
-    let released = (joined.core.upgrade()).and_then(|core| core.leave(joined.endpoint));
+fn leave(joined: Option<Joined>, socket: &DatagramSocket) {
+    let Some(joined) = joined else {
+        return;
+    };
+    if let Some(core) = joined.core.upgrade() {
+        core.leave(joined.endpoint);
+    }
     joined.watch.abort();
     if let Err(error) = socket.share(false) {
         debug!("cannot clear SO_REUSEPORT of an endpoint: {error}");
     }
-    released
 }
 
 // What the threads need of an endpoint.
@@ -1292,9 +1295,9 @@ impl Endpoint {
     ///
     /// - The error that stopped the endpoint before this call, for example an
     ///   error of its socket.
-    /// - [`TimedOut`](io::ErrorKind::TimedOut): a task did not stop within 5
-    ///   seconds, because its Tokio runtime is blocked or no longer runs. The
-    ///   port can still be in use.
+    /// - [`TimedOut`](io::ErrorKind::TimedOut): a task or a thread did not stop
+    ///   within 5 seconds, for example because the Tokio runtime is blocked or
+    ///   no longer runs. The port can still be in use.
     ///
     /// # Panics
     ///
@@ -1311,7 +1314,7 @@ impl Endpoint {
         self.shared.paths.end_supervisions();
         self.shared.routes.close_tuns();
         #[cfg(all(target_os = "linux", feature = "tun"))]
-        let released = leave(lock(&self.shared.joined).take(), &self.shared.socket);
+        leave(lock(&self.shared.joined).take(), &self.shared.socket);
         self.shared.socket.returned().await?;
         let mut completion = self.shared.completion.lock().await;
         let result = match completion.as_mut() {
@@ -1323,11 +1326,6 @@ impl Endpoint {
             None => Ok(()),
         };
         completion.take();
-        // The threads' sockets too: the last drop then frees the address.
-        #[cfg(all(target_os = "linux", feature = "tun"))]
-        if let Some(mut released) = released {
-            released.recv().await;
-        }
         result
     }
 

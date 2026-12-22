@@ -113,7 +113,7 @@ mod offload;
 use numbers::Numbers;
 
 use crate::capture::{Disposition, Reason};
-use crate::datagram::{Batch, reuse};
+use crate::datagram::{Batch, Held, reuse};
 use crate::endpoint::{Delivery, Left};
 use crate::path::lock;
 use crate::shortcut::{Shortcut, Target};
@@ -300,8 +300,8 @@ enum Command {
         // Gets the result once the thread has the socket.
         taken: Taken,
     },
-    // Drops the socket of an endpoint, then the sender.
-    Leave(usize, channel::Sender<std::convert::Infallible>),
+    // Drops the socket of an endpoint.
+    Leave(usize),
     Tun {
         id: u32,
         queue: RawFd,
@@ -385,9 +385,6 @@ static PROCESS: Mutex<Weak<Core>> = Mutex::new(Weak::new());
 // and one test makes a thread fail.
 #[cfg(test)]
 pub(crate) static SHARED: Mutex<()> = Mutex::new(());
-
-// Never gets a value. It closes once the threads have left an endpoint.
-pub(crate) type Released = channel::Receiver<std::convert::Infallible>;
 
 // The shared data path. The first caller starts it, and it starts anew after a
 // thread failed.
@@ -516,6 +513,7 @@ impl Core {
                     delivery: delivery.clone(),
                     steering: endpoint.steering(),
                     fault: fault.clone(),
+                    _held: endpoint.socket().held(),
                 },
                 taken: taken.clone(),
             });
@@ -550,8 +548,8 @@ impl Core {
         Ok(())
     }
 
-    // Stops the threads from reading an endpoint, without waiting for them. The
-    // returned receiver closes once all threads have left the endpoint.
+    // Stops the threads from reading an endpoint, without waiting for them. Each
+    // drops the `Held` of the endpoint once it has left.
     //
     // Until then, a thread can still be in a system call, or hold packets:
     //
@@ -567,9 +565,11 @@ impl Core {
     //   none for this endpoint. If another endpoint takes the place, the thread
     //   does not know its TUNs before it handles the commands, which come in
     //   order. Numbers of TUNs are never used again.
-    pub(crate) fn leave(&self, endpoint: usize) -> Option<Released> {
+    pub(crate) fn leave(&self, endpoint: usize) {
         let mut addresses = lock(&self.addresses);
-        let address = addresses.get_mut(endpoint)?.take()?;
+        let Some(address) = addresses.get_mut(endpoint).and_then(Option::take) else {
+            return;
+        };
         let mut tables = self.tables();
         tables.downlinks.retain(|(of, _), _| *of != endpoint);
         tables
@@ -580,12 +580,10 @@ impl Core {
         address.close();
         self.descriptors
             .fetch_sub(address.members.len(), Ordering::Relaxed);
-        let (held, released) = channel::channel(1);
         // Before the place is free for another endpoint.
         for thread in &self.threads {
-            thread.send(Command::Leave(endpoint, held.clone()));
+            thread.send(Command::Leave(endpoint));
         }
-        Some(released)
     }
 
     // Creates a TUN of `queues` queues with offloads. If Linux refuses that,
@@ -1110,6 +1108,8 @@ struct Member {
     steering: Arc<reuse::Steering>,
     // Takes the reason when the thread fails.
     fault: channel::Sender<String>,
+    // Dropped after `socket`: a shutdown waits for it.
+    _held: Held,
 }
 
 // The state of a thread. `sockets` is indexed by endpoint.
@@ -1453,7 +1453,7 @@ impl Worker {
                     }
                     let _ = taken.send(watched);
                 }
-                Command::Leave(endpoint, _held) => {
+                Command::Leave(endpoint) => {
                     self.rounds.retain(|round| round.endpoint != endpoint);
                     if let Some(member) = self.sockets.get_mut(endpoint) {
                         *member = None;
@@ -3675,6 +3675,33 @@ mod tests {
                 (0, 0),
                 "{stats:?}"
             );
+        });
+    }
+
+    // For example after a timeout of the program.
+    #[test]
+    fn a_shutdown_after_a_dropped_one_waits_for_the_threads_too() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (gnb, _received) = crate::Endpoint::bind("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
+            let data_path = DataPath::new().unwrap();
+            data_path.add_endpoint(&gnb).unwrap();
+            let pause = Duration::from_millis(500);
+            for thread in &data_path.core.threads {
+                thread.send(Command::Pause(pause));
+            }
+            let since = std::time::Instant::now();
+            let first = tokio::time::timeout(Duration::from_millis(10), gnb.shutdown()).await;
+            assert!(first.is_err(), "the threads are not ready");
+            for _ in 0..2 {
+                gnb.shutdown().await.unwrap();
+                assert!(since.elapsed() >= pause, "{:?}", since.elapsed());
+            }
         });
     }
 
