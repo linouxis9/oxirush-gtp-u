@@ -325,7 +325,13 @@ pub fn enter(namespace: &std::fs::File) {
 
 /// A network namespace for a UPF, behind a veth of MTU `mtu` from this
 /// thread's: 10.98.0.1 here (`oxn3a`), 10.98.0.2 there (`oxn3b`).
+///
+/// Both ends know each other's Ethernet address from the start. Otherwise, the
+/// first datagrams wait for an ARP reply, and Linux lets a datagram that is
+/// sent as the reply arrives overtake them.
 pub fn n3_veth(mtu: &str) -> std::fs::File {
+    const HERE: &str = "02:00:00:00:00:01";
+    const THERE: &str = "02:00:00:00:00:02";
     let ip = |args: &[&str]| {
         let output = std::process::Command::new("ip")
             .args(args)
@@ -339,19 +345,20 @@ pub fn n3_veth(mtu: &str) -> std::fs::File {
     let namespace = std::thread::spawn(move || {
         // SAFETY: unshare only changes this thread's namespace.
         assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0);
-        let peer = ["peer", "name", "oxn3a", "mtu", &mtu, "netns", &here];
-        ip(&[
-            &["link", "add", "oxn3b", "mtu", &mtu, "type", "veth"],
-            &peer[..],
-        ]
-        .concat());
+        let end = ["oxn3b", "address", THERE, "mtu", &mtu, "type", "veth"];
+        let peer = [
+            "peer", "name", "oxn3a", "address", HERE, "mtu", &mtu, "netns", &here,
+        ];
+        ip(&[&["link", "add"], &end[..], &peer[..]].concat());
         ip(&["addr", "add", "10.98.0.2/24", "dev", "oxn3b"]);
         ip(&["link", "set", "oxn3b", "up"]);
+        ip(&["neigh", "add", "10.98.0.1", "lladdr", HERE, "dev", "oxn3b"]);
         std::fs::File::open("/proc/thread-self/ns/net").unwrap()
     })
     .join()
     .unwrap();
     ip(&["addr", "add", "10.98.0.1/24", "dev", "oxn3a"]);
     ip(&["link", "set", "oxn3a", "up"]);
+    ip(&["neigh", "add", "10.98.0.2", "lladdr", THERE, "dev", "oxn3a"]);
     namespace
 }

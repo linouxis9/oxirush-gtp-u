@@ -38,7 +38,9 @@ mod packet_socket;
 mod rights;
 mod versions;
 use arrival::Before;
-use downlink::{N6, SERVER6, UE, UE6, checksummed, fragments, fragments4, ipv6, udp6};
+use downlink::{
+    N6, SERVER6, UE, UE6, checksummed, enter, fragments, fragments4, ipv6, n3_veth, udp6,
+};
 use packet_socket::{capture, captured, inject_as};
 use rights::with_rights;
 
@@ -1484,45 +1486,6 @@ async fn short_cut_tunnel_with(
     (gnb, peer, port, local_teid)
 }
 
-/// An N3 interface `oxn3a`, 10.98.0.1/24, of MTU `mtu`: a veth whose other
-/// end, `oxn3b`, 10.98.0.2/24, is in a network namespace of its own, which
-/// this returns.
-fn n3_veth(mtu: &str) -> std::fs::File {
-    // SAFETY: gettid has no preconditions.
-    let here = unsafe { libc::gettid() }.to_string();
-    let mtu = mtu.to_owned();
-    let namespace = std::thread::spawn(move || {
-        // SAFETY: unshare only changes this thread's namespace.
-        assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0);
-        let peer = ["peer", "name", "oxn3a", "mtu", &mtu, "netns", &here];
-        ip(&[
-            &["link", "add", "oxn3b", "mtu", &mtu, "type", "veth"],
-            &peer[..],
-        ]
-        .concat());
-        ip(&["addr", "add", "10.98.0.2/24", "dev", "oxn3b"]);
-        ip(&["link", "set", "oxn3b", "up"]);
-        std::fs::File::open("/proc/thread-self/ns/net").unwrap()
-    })
-    .join()
-    .unwrap();
-    ip(&["addr", "add", "10.98.0.1/24", "dev", "oxn3a"]);
-    ip(&["link", "set", "oxn3a", "up"]);
-    namespace
-}
-
-/// Move this thread to network namespace `namespace`.
-fn enter(namespace: &std::fs::File) {
-    // SAFETY: setns only changes this thread's namespace.
-    let status = unsafe {
-        libc::setns(
-            std::os::fd::AsRawFd::as_raw_fd(namespace),
-            libc::CLONE_NEWNET,
-        )
-    };
-    assert_eq!(status, 0, "setns: {}", io::Error::last_os_error());
-}
-
 /// A TCP stream through a TUN of the MTU that its tunnel gives it, 8,956
 /// octets, behind an N3 of 9,000, both ways, carried by the fast path
 /// (`fast`) or by the endpoint in userspace: it arrives byte for byte, and
@@ -2818,8 +2781,13 @@ async fn merged_datagrams_arrive_in_order(by_the_interface: bool) {
     };
 
     for (ue, numbers) in arrived.iter().enumerate() {
-        let overtaken = numbers.windows(2).filter(|pair| pair[1] < pair[0]).count();
-        assert_eq!((numbers.len(), overtaken), (expected, 0), "UE {}", ue + 1);
+        // Where a datagram came after a later one, and those around it.
+        let overtaken: Vec<_> = (1..numbers.len())
+            .filter(|&at| numbers[at] < numbers[at - 1])
+            .map(|at| &numbers[at.saturating_sub(4)..(at + 4).min(numbers.len())])
+            .collect();
+        assert!(overtaken.is_empty(), "UE {}: {overtaken:?}", ue + 1);
+        assert_eq!(numbers.len(), expected, "UE {}", ue + 1);
     }
     let left = left.into_inner();
     assert_eq!((left, replies.into_inner()), (0, 1), "in userspace");
