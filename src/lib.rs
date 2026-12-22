@@ -128,8 +128,8 @@ pub mod icmp;
 #[cfg(all(target_os = "linux", feature = "tun"))]
 pub mod shortcut;
 // The `ebpf` feature on Linux, on a little-endian architecture of aya: see
-// build.rs.
-#[cfg(fast_path)]
+// build.rs. With `feature`, the compiler names it to a program without it.
+#[cfg(all(feature = "ebpf", fast_path))]
 #[cfg_attr(docsrs, doc(cfg(all(target_os = "linux", feature = "ebpf"))))]
 #[allow(unsafe_code)]
 pub mod ebpf;
