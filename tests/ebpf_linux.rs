@@ -2687,8 +2687,8 @@ async fn merged_datagrams_arrive_in_order(by_the_interface: bool) {
     })
     .join()
     .unwrap();
-    // Linux 6.6 keeps a part of the sender's buffer for each datagram that
-    // `rx-gro-list` merged and that is cut again. The buffer lasts for all.
+    // Linux before 6.6.121 keeps a part of the sender's buffer for each datagram
+    // that `rx-gro-list` merged and that is cut again. The buffer lasts for all.
     set(&peer, libc::SOL_SOCKET, libc::SO_SNDBUFFORCE, 8 << 20);
     let capture = capture("oxn3a");
 

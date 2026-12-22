@@ -24,7 +24,7 @@ The crate logs its warnings with
 | The third column of `/proc/net/softnet_stat` grows | [Raise `netdev_budget`](#sysctls) |
 | Thousands of TUNs take long to set up | [NetworkManager and RCU](#thousands-of-tuns) |
 | The fast path carries packets, but conntrack is busy | [No connection tracking](#netfilter) |
-| A peer in a container on this host stops sending, and `rx-gro-list` is on for its veth | An error of older kernels, such as Linux 6.6: `ethtool -K veth0 rx-gro-list off` |
+| A peer in a container on this host stops sending, and `rx-gro-list` is on for its veth | An error of Linux before 6.6.121, 6.12.66 and 6.18.6. Update it, or `ethtool -K veth0 rx-gro-list off` |
 
 ## What the crate sets
 

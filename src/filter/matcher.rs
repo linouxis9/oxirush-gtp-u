@@ -45,8 +45,8 @@ pub struct Filter {
 }
 
 // The fields of a packet that a filter reads. Each address is in the two words
-// of [`words`]. `read` says whether the ports or the SPI were read. `protocol` is the last Next Header in IPv6. Ports, SPI and
-// flow label are in host order.
+// of [`words`]. `read` says whether the ports or the SPI were read. `protocol`
+// is the last Next Header in IPv6. Ports, SPI and flow label are in host order.
 #[derive(Clone, Copy)]
 #[repr(C, align(8))]
 pub struct Key {
