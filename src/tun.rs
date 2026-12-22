@@ -105,6 +105,8 @@ use tokio::sync::watch;
 
 pub(crate) mod device;
 mod error;
+#[cfg(test)]
+mod mounts;
 mod retire;
 mod routing;
 #[cfg_attr(not(fast_path), allow(dead_code))]
@@ -116,7 +118,7 @@ pub use retire::retired;
 use routing::RoutingLease;
 pub use vrf::Vrf;
 #[cfg(fast_path)]
-pub(crate) use vrf::{is_random_name, random_name};
+pub(crate) use vrf::{is_random_name, random_name, without_ipv6};
 
 // Whether Linux refused the device itself with EINVAL, and not its routing. It
 // does this for multiple queues or offloads.

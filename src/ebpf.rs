@@ -821,14 +821,7 @@ impl FastPath {
         for end in [index, far_index] {
             // Otherwise Linux announces their IPv6 addresses to the programs.
             match stage.netlink.disable_ipv6_addresses(end) {
-                Err(error)
-                    if !matches!(
-                        error.raw_os_error(),
-                        Some(libc::EAFNOSUPPORT | libc::EOPNOTSUPP)
-                    ) =>
-                {
-                    return Err(error);
-                }
+                Err(error) if !crate::tun::without_ipv6(&error) => return Err(error),
                 _ => {}
             }
         }

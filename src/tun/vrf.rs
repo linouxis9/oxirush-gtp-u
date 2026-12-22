@@ -215,9 +215,17 @@ impl Vrf {
         netlink
             .set_alias(*index, &alias)
             .map_err(|e| context(e, format_args!("set the alias of VRF {name}")))?;
-        // A host that disables IPv6 by default also disables it on the VRF.
-        write_setting(name, "disable_ipv6", "0")
-            .map_err(|e| context(e, format_args!("enable IPv6 on VRF {name}")))?;
+        // A host that disables IPv6 by default also disables it on the VRF. Without
+        // IPv6 in the kernel, or with a read-only /proc/sys, the VRF still carries
+        // IPv4, and a TUN with IPv6 returns an error.
+        match write_setting(name, "disable_ipv6", "0") {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ReadOnlyFilesystem
+                ) => {}
+            result => result.map_err(|e| context(e, format_args!("enable IPv6 on VRF {name}")))?,
+        }
         netlink
             .set_up(*index)
             .map_err(|e| context(e, format_args!("set VRF {name} up")))
@@ -323,6 +331,15 @@ thread_local! {
     static WITHOUT_SUBTREES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+// Whether Linux refused a request because the kernel has no IPv6: it is built
+// without it, or started with `ipv6.disable=1`.
+pub(crate) fn without_ipv6(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EAFNOSUPPORT | libc::EOPNOTSUPP)
+    )
+}
+
 // Adds the two unreachable routes. If the table already has one, it belongs to
 // another VRF (an error) or to a process that ended (replaced).
 fn own_table(netlink: &mut Netlink, index: u32, name: &str, table: u32) -> io::Result<()> {
@@ -347,7 +364,7 @@ fn own_table(netlink: &mut Netlink, index: u32, name: &str, table: u32) -> io::R
         };
         match result {
             // A kernel without IPv6 has no IPv6 to refuse.
-            Err(error) if ipv6 && error.raw_os_error() == Some(libc::EAFNOSUPPORT) => Ok(()),
+            Err(error) if ipv6 && without_ipv6(&error) => Ok(()),
             Err(error) => Err(context(
                 error,
                 format_args!("add the unreachable default route of table {table}"),
@@ -446,12 +463,9 @@ fn remove_stale(netlink: &mut Netlink, name: &str) -> io::Result<()> {
 pub(super) fn remove_routes(netlink: &mut Netlink, table: u32, name: &str) {
     for ipv6 in [false, true] {
         match netlink.delete_unreachable_default_route(ipv6, table) {
-            // Gone already, or no IPv6 in the kernel.
-            Err(error)
-                if matches!(
-                    error.raw_os_error(),
-                    Some(libc::ESRCH | libc::ENOENT | libc::EAFNOSUPPORT)
-                ) => {}
+            Err(error) if without_ipv6(&error) => {}
+            // Gone already.
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ESRCH | libc::ENOENT)) => {}
             Err(error) => tracing::warn!(
                 "cannot remove the unreachable default route of table {table} of VRF {name}: {error}"
             ),
@@ -507,7 +521,7 @@ impl fmt::Debug for Vrf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tun::{Addresses, Ipv6, Routing, TunConfig, TunPort};
+    use crate::tun::{Addresses, Ipv6, Routing, TunConfig, TunPort, mounts};
 
     #[test]
     fn a_device_of_another_program_is_named_with_its_alias() {
@@ -516,6 +530,49 @@ mod tests {
             "another program has a device with this name (alias \"uplink\")"
         );
         assert_eq!(foreign(None), "another program has a device with this name");
+    }
+
+    // A VRF and a TUN of an IPv4 session in it, for which `hide` leaves no setting
+    // of IPv6 to write.
+    fn ipv4_works_without_the_settings_of_ipv6(hide: fn(), n: u8) {
+        crate::bounded(move || {
+            mounts::isolate();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _in_runtime = runtime.enter();
+            // A host that has no IPv6 on a new device: the VRF cannot change it.
+            std::fs::write("/proc/sys/net/ipv6/conf/default/disable_ipv6", "1").unwrap();
+            hide();
+            let vrf = Vrf::create(format!("oxgvs{n}"), 28_700 + u32::from(n)).unwrap();
+            let addresses = Addresses::ipv4([10, 77, 0, n].into());
+            let routing = |vrf: &Vrf, addresses| Routing::UeVrf {
+                vrf: vrf.clone(),
+                addresses,
+                metric: 100,
+            };
+            let config = TunConfig::new(format!("oxgts{n}"), routing(&vrf, addresses));
+            let port = TunPort::create(config).unwrap();
+            // A session with IPv6 reports that it cannot have it.
+            let addresses = Addresses::ipv6(Ipv6::InterfaceIdentifier(1));
+            let config = TunConfig::new(format!("oxgtx{n}"), routing(&vrf, addresses));
+            let error = TunPort::create(config).unwrap_err().to_string();
+            assert!(error.contains("IPv6"), "{error}");
+            port.close().unwrap();
+        });
+    }
+
+    #[test]
+    #[ignore = "needs root"]
+    fn a_vrf_for_ipv4_works_with_a_read_only_proc_sys() {
+        ipv4_works_without_the_settings_of_ipv6(mounts::make_proc_sys_read_only, 1);
+    }
+
+    #[test]
+    #[ignore = "needs root"]
+    fn a_vrf_for_ipv4_works_without_the_settings_of_ipv6() {
+        ipv4_works_without_the_settings_of_ipv6(mounts::hide_ipv6_settings, 2);
     }
 
     #[test]

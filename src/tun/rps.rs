@@ -204,6 +204,7 @@ fn bitmap(has: impl Fn(usize) -> bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tun::mounts::{isolate, make_proc_sys_read_only, mount};
 
     #[test]
     fn a_fast_path_that_goes_leaves_the_next_its_spread() {
@@ -222,14 +223,6 @@ mod tests {
         let above = bitmap(|cpu| [0, 1, 3, 33].contains(&cpu));
         assert_eq!(above, "00000002,0000000b");
         assert_eq!(bitmap(|_| false), "00000000");
-    }
-
-    // Moves this thread to a new network namespace and a new mount namespace.
-    // The threads that it starts are there too.
-    fn isolate() {
-        // SAFETY: this thread's namespaces alone.
-        let status = unsafe { libc::unshare(libc::CLONE_NEWNET | libc::CLONE_NEWNS) };
-        assert_eq!(status, 0, "{}", io::Error::last_os_error());
     }
 
     // Also if several threads create devices at once, and if one panics.
@@ -291,30 +284,11 @@ mod tests {
     fn the_lock_is_that_of_the_network_namespace() {
         crate::bounded(|| {
             isolate();
-            let mount = |source: &std::ffi::CStr, target: &std::ffi::CStr, kind, flags| {
-                // SAFETY: the C strings outlive the call.
-                let status = unsafe {
-                    libc::mount(
-                        source.as_ptr(),
-                        target.as_ptr(),
-                        kind,
-                        flags,
-                        std::ptr::null(),
-                    )
-                };
-                assert_eq!(status, 0, "{}", io::Error::last_os_error());
-            };
-            mount(
-                c"/",
-                c"/",
-                std::ptr::null(),
-                libc::MS_REC | libc::MS_PRIVATE,
-            );
             let _held = lock_mask().unwrap();
             let refused = std::thread::spawn(move || {
                 // SAFETY: this thread's mounts alone.
                 assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNS) }, 0);
-                mount(c"proc", c"/proc", c"proc".as_ptr(), 0);
+                mount(Some(c"proc"), c"/proc", Some(c"proc"), 0);
                 spread_from_the_start(|| ()).0
             });
             let refused = refused.join().unwrap().unwrap_err();
@@ -328,18 +302,7 @@ mod tests {
     fn a_device_is_made_where_the_default_mask_is_refused() {
         crate::bounded(|| {
             isolate();
-            let mount = |source: Option<&std::ffi::CStr>, target: &std::ffi::CStr, flags| {
-                let source = source.map_or(std::ptr::null(), std::ffi::CStr::as_ptr);
-                let none = std::ptr::null();
-                // SAFETY: the C strings outlive the call.
-                let status =
-                    unsafe { libc::mount(source, target.as_ptr(), none, flags, none.cast()) };
-                assert_eq!(status, 0, "{}", io::Error::last_os_error());
-            };
-            mount(None, c"/", libc::MS_REC | libc::MS_PRIVATE);
-            mount(Some(c"/proc/sys"), c"/proc/sys", libc::MS_BIND);
-            let read_only = libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY;
-            mount(None, c"/proc/sys", read_only);
+            make_proc_sys_read_only();
             let (refused, made) = spread_from_the_start(|| "a device");
             assert_eq!(
                 refused.unwrap_err().kind(),
