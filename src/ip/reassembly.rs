@@ -121,7 +121,7 @@ impl Reassembly {
             return Some(Cow::Borrowed(packet));
         };
         if fragment.offset == 0 && !fragment.more {
-            return Some(Cow::Owned(fragment.whole()));
+            return fragment.whole().map(Cow::Owned);
         }
         let at = (self.datagrams.iter()).position(|datagram| datagram.key == fragment.key);
         let end = fragment.offset + fragment.data.len();
@@ -151,7 +151,11 @@ impl Reassembly {
                 self.datagrams.swap_remove(at);
                 None
             }
-            Added::Whole => Some(Cow::Owned(self.datagrams.swap_remove(at).whole())),
+            Added::Whole => {
+                let packet = self.datagrams.swap_remove(at).whole();
+                self.dropped += u64::from(packet.is_none());
+                packet.map(Cow::Owned)
+            }
         }
     }
 
@@ -257,19 +261,20 @@ impl<'a> Fragment<'a> {
     }
 
     // For a fragment with all the data of its datagram (RFC 6946).
-    fn whole(&self) -> Vec<u8> {
+    fn whole(&self) -> Option<Vec<u8>> {
         let mut datagram = Vec::with_capacity(self.header.len() + self.data.len());
         datagram.extend_from_slice(self.header);
         datagram.extend_from_slice(self.data);
-        finish(&mut datagram, self.header.len(), self.protocol);
-        datagram
+        finish(datagram, self.header.len(), self.protocol)
     }
 }
 
 // Writes the final length, and removes the fragmentation from the header.
-fn finish(datagram: &mut [u8], header_len: usize, protocol: u8) {
+// Returns `None` if the length does not fit in its field: the header is the first
+// fragment's, and can be longer than the header that a later fragment had.
+fn finish(mut datagram: Vec<u8>, header_len: usize, protocol: u8) -> Option<Vec<u8>> {
     if datagram[0] >> 4 == 4 {
-        let total = u16::try_from(datagram.len()).expect("a datagram of the bound");
+        let total = u16::try_from(datagram.len()).ok()?;
         datagram[2..4].copy_from_slice(&total.to_be_bytes());
         // Don't Fragment and the reserved flag stay.
         datagram[6] &= 0xc0;
@@ -278,11 +283,11 @@ fn finish(datagram: &mut [u8], header_len: usize, protocol: u8) {
         let sum = checksum(&[&datagram[..header_len]]);
         datagram[10..12].copy_from_slice(&sum.to_be_bytes());
     } else {
-        let length = datagram.len() - header_len;
-        let length = u16::try_from(length).expect("a datagram of the bound");
+        let length = u16::try_from(datagram.len() - header_len).ok()?;
         datagram[4..6].copy_from_slice(&length.to_be_bytes());
         datagram[6] = protocol;
     }
+    Some(datagram)
 }
 
 enum Added {
@@ -353,14 +358,13 @@ impl Datagram {
         }
     }
 
-    fn whole(self) -> Vec<u8> {
+    fn whole(self) -> Option<Vec<u8>> {
         let (mut datagram, protocol) = self
             .header
             .expect("a whole datagram has its first fragment");
         let header_len = datagram.len();
         datagram.extend_from_slice(&self.data);
-        finish(&mut datagram, header_len, protocol);
-        datagram
+        finish(datagram, header_len, protocol)
     }
 }
 
@@ -618,6 +622,46 @@ mod tests {
             assert_eq!(reassembly.push(&last(65_535 - 1448 + 1), now), None);
             assert!(reassembly.datagrams.is_empty(), "dropped with its datagram");
             assert_eq!(reassembly.dropped(), 1);
+        });
+    }
+    // One fragment: its header and the length of its data.
+    fn sized(header_words: u8, ecn: u8, offset: usize, more: bool, length: usize) -> Vec<u8> {
+        let header_len = usize::from(header_words) * 4;
+        let mut packet = vec![0; header_len + length];
+        packet[0] = 0x40 | header_words;
+        packet[1] = ecn;
+        let total = u16::try_from(packet.len()).unwrap();
+        packet[2..4].copy_from_slice(&total.to_be_bytes());
+        let field = u16::try_from(offset / 8).unwrap() | if more { 0x2000 } else { 0 };
+        packet[6..8].copy_from_slice(&field.to_be_bytes());
+        packet[9] = 17;
+        let sum = checksum(&[&packet[..header_len]]);
+        packet[10..12].copy_from_slice(&sum.to_be_bytes());
+        packet
+    }
+
+    // The packet gets the header of the first fragment, which can be longer than
+    // the header of the last.
+    #[test]
+    fn a_packet_that_is_too_long_with_its_first_header_is_dropped() {
+        crate::bounded(|| {
+            let now = Instant::now();
+            for (end, whole) in [(65_475, Some(65_535)), (65_476, None), (65_515, None)] {
+                let first = sized(15, 0, 0, true, 32_768);
+                let last = sized(5, 0, 32_768, false, end - 32_768);
+                for order in [[&first, &last], [&last, &first]] {
+                    let mut reassembly = Reassembly::new();
+                    assert_eq!(reassembly.push(order[0], now), None);
+                    let packet = reassembly.push(order[1], now).map(Cow::into_owned);
+                    assert_eq!(packet.as_ref().map(Vec::len), whole, "data to {end}");
+                    assert_eq!(reassembly.dropped(), u64::from(whole.is_none()));
+                    assert!(reassembly.datagrams.is_empty());
+                    if let Some(packet) = packet {
+                        assert_eq!(packet[2..4], [0xff, 0xff]);
+                        assert_eq!(checksum(&[&packet[..60]]), 0);
+                    }
+                }
+            }
         });
     }
 }
