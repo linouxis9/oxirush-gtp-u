@@ -9,6 +9,9 @@ const FRAGMENT_HEADER_LEN: usize = 8;
 const FRAGMENT: u8 = 44;
 /// Also the longest payload of an IPv6 packet.
 const LONGEST: usize = 65_535;
+/// The codepoints of ECN (RFC 3168 §5).
+const NOT_ECT: u8 = 0b00;
+const CE: u8 = 0b11;
 /// The defaults of Linux: `ipfrag_time` and `ip6frag_time`.
 const IPV4_LIFETIME: Duration = Duration::from_secs(30);
 const IPV6_LIFETIME: Duration = Duration::from_secs(60);
@@ -48,12 +51,16 @@ pub fn fragment_protocol(packet: &[u8]) -> Option<u8> {
 ///
 /// - It is not complete 30 seconds after its first fragment in IPv4, or 60
 ///   seconds in IPv6.
-/// - Its fragments contradict each other, for example because they overlap.
+/// - Its fragments contradict each other: they overlap, or only some of them
+///   support ECN.
 /// - It would be longer than its length field allows.
 /// - [`DATAGRAMS`](Self::DATAGRAMS) other packets are waiting when its first
 ///   fragment arrives.
 ///
 /// [`dropped`](Self::dropped) counts the fragments of the last two cases.
+///
+/// If a fragment has the mark Congestion Experienced, the packet has it too
+/// (RFC 3168 §5.3).
 ///
 /// An IPv6 packet whose Fragment header follows another extension header is
 /// returned unchanged.
@@ -187,6 +194,8 @@ struct Fragment<'a> {
     // In octets.
     offset: usize,
     more: bool,
+    // The codepoint of ECN.
+    ecn: u8,
     // Without the IPv6 Fragment header.
     header: &'a [u8],
     data: &'a [u8],
@@ -226,6 +235,7 @@ impl<'a> Fragment<'a> {
             protocol: header[9],
             offset,
             more,
+            ecn: header[1] & 0b11,
             header,
             data: &packet[header_len..total],
             longest: LONGEST - header_len,
@@ -253,6 +263,7 @@ impl<'a> Fragment<'a> {
             protocol: fragment[0],
             offset: usize::from(field >> 3) * 8,
             more: field & 1 != 0,
+            ecn: first[1] >> 4 & 0b11,
             header: &first[..IPV6_HEADER_LEN],
             data: &packet[start..IPV6_HEADER_LEN + length],
             longest: LONGEST,
@@ -307,6 +318,8 @@ struct Datagram {
     ranges: Vec<(usize, usize)>,
     // Known from the last fragment.
     length: Option<usize>,
+    // One bit for each codepoint of ECN that a fragment had.
+    ecn: u8,
 }
 
 impl Datagram {
@@ -318,6 +331,7 @@ impl Datagram {
             data: Vec::new(),
             ranges: Vec::new(),
             length: None,
+            ecn: 0,
         }
     }
 
@@ -334,6 +348,11 @@ impl Datagram {
             None => !fragment.more && self.data.len() > end,
         };
         if overlaps || inconsistent || fragment.more && !fragment.data.len().is_multiple_of(8) {
+            return Added::Abandoned;
+        }
+        // Linux drops the packet too if a Not-ECT fragment is among the others.
+        self.ecn |= 1 << fragment.ecn;
+        if self.ecn & 1 << NOT_ECT != 0 && self.ecn != 1 << NOT_ECT {
             return Added::Abandoned;
         }
         if !fragment.more {
@@ -362,6 +381,12 @@ impl Datagram {
         let (mut datagram, protocol) = self
             .header
             .expect("a whole datagram has its first fragment");
+        if self.ecn & 1 << CE != 0 {
+            match datagram[0] >> 4 {
+                4 => datagram[1] |= CE,
+                _ => datagram[1] |= CE << 4,
+            }
+        }
         let header_len = datagram.len();
         datagram.extend_from_slice(&self.data);
         finish(datagram, header_len, protocol)
@@ -660,6 +685,51 @@ mod tests {
                         assert_eq!(packet[2..4], [0xff, 0xff]);
                         assert_eq!(checksum(&[&packet[..60]]), 0);
                     }
+                }
+            }
+        });
+    }
+
+    // As Linux does it: the table `ip_frag_ecn_table`.
+    #[test]
+    fn a_packet_keeps_the_congestion_that_a_fragment_reports() {
+        crate::bounded(|| {
+            let now = Instant::now();
+            const ECT_1: u8 = 1;
+            const ECT_0: u8 = 2;
+            for (codepoints, whole) in [
+                ([NOT_ECT, NOT_ECT, NOT_ECT], Some(NOT_ECT)),
+                ([ECT_0, ECT_0, ECT_0], Some(ECT_0)),
+                ([ECT_1, ECT_1, ECT_1], Some(ECT_1)),
+                ([CE, CE, CE], Some(CE)),
+                ([ECT_0, CE, ECT_0], Some(CE)),
+                ([ECT_1, ECT_1, CE], Some(CE)),
+                ([CE, ECT_0, ECT_0], Some(CE)),
+                ([ECT_0, ECT_1, ECT_1], Some(ECT_0)),
+                ([NOT_ECT, NOT_ECT, CE], None),
+                ([CE, NOT_ECT, CE], None),
+                ([ECT_0, NOT_ECT, ECT_0], None),
+            ] {
+                let mut v6 = fragments6(&reply6(2952), &[1000, 2000], 7);
+                let mut v4 = Vec::new();
+                for (index, codepoint) in codepoints.into_iter().enumerate() {
+                    v4.push(sized(5, 0xb8 | codepoint, index * 1000, index < 2, 1000));
+                    v6[index][1] |= codepoint << 4;
+                }
+                for (parts, version) in [(&v4, 4), (&v6, 6)] {
+                    let mut reassembly = Reassembly::new();
+                    let parts: Vec<_> = parts.iter().collect();
+                    let packets = push_all(&mut reassembly, &parts, now);
+                    let ecn = packets.first().map(|packet| match version {
+                        4 => {
+                            assert_eq!(packet[1] & 0xfc, 0xb8, "the DSCP");
+                            assert_eq!(checksum(&[&packet[..20]]), 0);
+                            packet[1] & 0b11
+                        }
+                        _ => packet[1] >> 4 & 0b11,
+                    });
+                    assert_eq!(ecn, whole, "IPv{version}, {codepoints:?}");
+                    assert_eq!(reassembly.dropped(), 0);
                 }
             }
         });
