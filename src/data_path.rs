@@ -134,8 +134,10 @@ const TAKEN: std::time::Duration = std::time::Duration::from_secs(1);
 const DRAIN: std::time::Duration = std::time::Duration::from_millis(100);
 // The most End Markers of an endpoint that a thread keeps for its next round.
 const NEXT: usize = 1024;
-// The room for a packet of a TUN, and for the GTP-U header in front of it.
-const ROOM: usize = 65536;
+// The room for a packet of a TUN, and for the GTP-U header in front of it. The
+// longest is an IPv6 packet that Linux joined, with a tag. From Linux 6.6.9 on, one
+// of 65,536 octets or more is cut before it reaches the TUN.
+const ROOM: usize = 40 + 65_535 + crate::tun::TAG;
 const HEADER: usize = 16;
 
 /// Counters of a [`DataPath`], from [`DataPath::stats`].
