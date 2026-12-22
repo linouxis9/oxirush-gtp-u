@@ -37,6 +37,22 @@ pub(crate) fn member(address: SocketAddr) -> io::Result<OwnedFd> {
     Ok(socket)
 }
 
+// Takes the socket of a thread out of the group of its address, for good: it
+// gets no datagram any more, and the program finds the others as if it were
+// closed. To close it is not enough. It stays until the system call of a thread
+// returns, and until each child process with a copy of it runs its program.
+//
+// Linux takes a UDP socket out of its group when it binds it to a network
+// interface (`udp_lib_rehash`). No interface has this index.
+pub(crate) fn leave(socket: &impl AsRawFd) -> io::Result<()> {
+    set_int(
+        socket,
+        libc::SOL_SOCKET,
+        libc::SO_BINDTOIFINDEX,
+        libc::c_int::MAX,
+    )
+}
+
 // Needs `CAP_NET_ADMIN` in the network namespace of the socket.
 fn namespace(socket: &impl AsRawFd) -> io::Result<std::fs::File> {
     // SAFETY: a call without an argument, whose descriptor is checked.

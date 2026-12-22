@@ -970,11 +970,19 @@ impl DataPath {
 }
 
 impl Address {
-    // Gives the endpoint's socket all datagrams again.
+    // Gives the endpoint's socket all datagrams again, and lets another data path
+    // take the endpoint.
     fn stop(&self) {
-        if let Some(member) = self.members.iter().find_map(Weak::upgrade)
-            && let Err(error) = self.steering.stop(&*member)
-        {
+        let members: Vec<_> = self.members.iter().filter_map(Weak::upgrade).collect();
+        let stop = || {
+            if let Some(member) = members.first() {
+                self.steering.stop(&**member)?;
+            }
+            members
+                .iter()
+                .try_for_each(|member| reuse::leave(&**member))
+        };
+        if let Err(error) = stop() {
             warn!(
                 "cannot give all datagrams back to endpoint {}: {error}",
                 self.local
@@ -3794,6 +3802,54 @@ mod tests {
             // It is shared once a data path reads it.
             data_path.add_endpoint(&gnb).unwrap();
             reuse::member(local).unwrap();
+        });
+    }
+
+    // A child process has copies of all descriptors until it runs its program:
+    // here for 50 ms, those of the sockets of the former threads among them.
+    #[test]
+    fn an_endpoint_joins_again_while_a_child_process_starts() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (gnb, mut received) = crate::Endpoint::bind("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
+            let local = gnb.local_addr().unwrap();
+            let remote = RemoteTunnel::new("127.0.0.1:9".parse().unwrap(), 0x2001);
+            let teid = gnb.install(1, 1, remote, None, Payload::Ip).unwrap();
+            let former = DataPath::new().unwrap();
+            former.add_endpoint(&gnb).unwrap();
+            // SAFETY: the child only makes system calls that are safe after a fork.
+            let child = unsafe { libc::fork() };
+            if child == 0 {
+                unsafe {
+                    libc::usleep(50_000);
+                    libc::_exit(0);
+                }
+            }
+            assert!(child > 0);
+            drop(former);
+            let data_path = DataPath::new().unwrap();
+            data_path.add_endpoint(&gnb).unwrap();
+            let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            for port in 0..64 {
+                let server = SocketAddrV4::new([192, 0, 2, 1].into(), 1000 + port);
+                let ue = SocketAddrV4::new([198, 51, 100, 7].into(), 9);
+                let packet = ip::udp(server, ue, b"data").unwrap();
+                let g_pdu = Packet::g_pdu(teid, packet).encode().unwrap();
+                peer.send_to(&g_pdu, local).unwrap();
+            }
+            let mut arrived = 0;
+            let second = Duration::from_secs(1);
+            while arrived < 64 && tokio::time::timeout(second, received.recv()).await.is_ok() {
+                arrived += 1;
+            }
+            // SAFETY: the child of this test, which nothing else waits for.
+            unsafe { libc::waitpid(child, std::ptr::null_mut(), 0) };
+            assert_eq!(arrived, 64);
         });
     }
 

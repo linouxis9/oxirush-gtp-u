@@ -1406,9 +1406,13 @@ impl Endpoint {
     /// [`BrokenPipe`](io::ErrorKind::BrokenPipe). Calling this again is safe.
     ///
     /// Then drop every clone: the UDP port stays in use until the last one is
-    /// gone. If you drop it without calling this, the endpoint stops too, but
-    /// the port can stay in use for a moment. A new [`bind`](Self::bind) then
-    /// returns [`AddrInUse`](io::ErrorKind::AddrInUse).
+    /// gone. A new [`bind`](Self::bind) before that returns
+    /// [`AddrInUse`](io::ErrorKind::AddrInUse). The port can stay in use for a
+    /// moment longer:
+    ///
+    /// - If you drop the endpoint without calling this. It stops too.
+    /// - While your process starts another program. The new process has copies of
+    ///   all descriptors until it runs the program.
     ///
     /// # Errors
     ///
