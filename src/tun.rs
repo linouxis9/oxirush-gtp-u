@@ -300,9 +300,9 @@ pub struct TunConfig {
     /// `ip link show` accepts it. Many other tools do not, such as `ping -I`
     /// and `tcpdump -i`.
     pub altname: Option<String>,
-    /// The MTU. `None` keeps the default of Linux, 1,500.
-    /// [`Endpoint::tun_mtu`](crate::Endpoint::tun_mtu) returns one that fits the
-    /// path to the peer.
+    /// The MTU. With `None`, a TUN of
+    /// [`Endpoint::attach_tun`](crate::Endpoint::attach_tun) gets the MTU of its
+    /// tunnel. Any other TUN gets the default of Linux, 1,500.
     ///
     /// A TUN with IPv6 needs at least 1,280.
     pub mtu: Option<u32>,

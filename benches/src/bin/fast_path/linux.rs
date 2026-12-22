@@ -1437,10 +1437,7 @@ impl Gnb {
                     metric: 1,
                 }
             };
-            let mut config = TunConfig::new(name.clone(), routing);
-            if let Some(mtu) = args.mtu {
-                config = config.with_mtu(mtu);
-            }
+            let config = TunConfig::new(name.clone(), routing).with_mtu(args.mtu.unwrap_or(1500));
             let tun = endpoint.attach_tun(ran, 1, config).unwrap();
             // The TUN's threads class what the programs leave to them, or
             // every packet without them, as they would.

@@ -80,6 +80,7 @@ Test UPF:
 
 ### Changed
 
+- A TUN of `Endpoint::attach_tun` gets the MTU of its tunnel, so that each packet fits in one G-PDU. On an IPv4 path of 1,500 octets, this is 1,456 for 5G. Before, it had 1,500: use `TunConfig::with_mtu(1500)` to keep that.
 - The echo service of `UpfSimulator` answers in the QoS flow of the request. Before, each answer had the QoS flow of the session.
 - `Endpoint::shutdown` and `UpfSimulator::shutdown` wait until no task or thread uses the UDP port, for 5 seconds at most.
 - `Endpoint::bind` and `UpfSimulator::bind` panic in a Tokio runtime without timers. Create it with `enable_all`.

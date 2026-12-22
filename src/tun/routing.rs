@@ -112,6 +112,16 @@ pub(super) fn validate(config: &TunConfig) -> io::Result<()> {
 // RFC 8200 §5.
 const IPV6_MIN_MTU: u32 = 1280;
 
+impl Routing {
+    // The smallest MTU that a session of this routing can have.
+    pub(crate) fn least_mtu(&self) -> u32 {
+        match ipv6_of(self) {
+            Some(_) => IPV6_MIN_MTU,
+            None => 0,
+        }
+    }
+}
+
 fn ipv6_of(routing: &Routing) -> Option<Ipv6> {
     match routing {
         Routing::UePolicy { addresses, .. } | Routing::UeVrf { addresses, .. } => addresses.ipv6,

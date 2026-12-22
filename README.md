@@ -115,8 +115,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         table: 100, // a routing table for this session alone
         priority: 100,
     };
-    // With this MTU, each packet fits in one G-PDU
-    let config = TunConfig::new("ue0", routing).with_mtu(gnb.tun_mtu(1, 5)?);
+    let config = TunConfig::new("ue0", routing);
     gnb.attach_tun(1, 5, config)?;
 
     // The test UPF echoes the datagram

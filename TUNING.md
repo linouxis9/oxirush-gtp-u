@@ -30,10 +30,11 @@ The crate logs its warnings with
 
 The crate changes only the devices that it creates, except in the last point:
 
-- Each TUN gets the MTU of its `TunConfig`. `Endpoint::tun_mtu` returns the
-  MTU that fits one G-PDU. For 5G over an IPv4 network interface of 1,500
-  octets, this is 1,456. A longer packet takes the slower way through
-  userspace.
+- Each TUN of `Endpoint::attach_tun` gets an MTU whose packets fit in one G-PDU.
+  For 5G over an IPv4 network interface of 1,500 octets, this is 1,456. If you
+  give the TUN a larger one, a longer packet takes the slower way through
+  userspace. For a TUN of `DataPath::create_tun`, take the MTU of
+  `Endpoint::tun_mtu`.
 - Each TUN gets its own IPv6 settings. The TUN of a UE session with IPv4 also
   gets a loose `rp_filter`.
 - The packets of the TUNs on the fast path are spread over the CPUs that the

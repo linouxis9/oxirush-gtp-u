@@ -716,6 +716,64 @@ fn ue_tun(name: &str, host: u8) -> TunConfig {
     TunConfig::new(name, routing)
 }
 
+/// Of `attach_tun`, if the program gives none.
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN"]
+async fn a_tun_gets_the_mtu_of_its_tunnel() {
+    isolate();
+    ip(&[
+        "link", "add", "oxn3", "type", "veth", "peer", "name", "oxn3p",
+    ]);
+    ip(&["link", "set", "oxn3", "mtu", "1400", "up"]);
+    ip(&["addr", "add", "10.33.0.1/24", "dev", "oxn3"]);
+    for (network, mtu) in [("10.33.1.0/24", "1300"), ("10.33.2.0/24", "1280")] {
+        ip(&["route", "add", network, "via", "10.33.0.2", "mtu", mtu]);
+    }
+    let link_mtu = |name: &str| {
+        let link = ip_output(&["link", "show", name]);
+        let mtu = link.split(" mtu ").nth(1).unwrap();
+        mtu.split(' ').next().unwrap().parse::<u32>().unwrap()
+    };
+    let (gnb, _received) = Endpoint::bind("10.33.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let upf = |address: &str| RemoteTunnel::new(address.parse().unwrap(), 1);
+    let ipv6 = |name: &str, host: u8| {
+        let routing = Routing::UePolicy {
+            addresses: Addresses::ipv6(Ipv6::InterfaceIdentifier(1)),
+            table: 29100 + u32::from(host),
+            priority: 15100 + u32::from(host),
+        };
+        TunConfig::new(name, routing)
+    };
+    for (session, peer, config, mtu) in [
+        (1, "10.33.0.2:2152", ue_tun("oxe1", 1), 1400 - 44),
+        (2, "10.33.1.2:2152", ue_tun("oxe2", 2), 1300 - 44),
+        // IPv6 needs 1,280.
+        (3, "10.33.1.2:2152", ipv6("oxe3", 3), 1280),
+        // No route to the peer: the default of Linux.
+        (4, "10.44.0.2:2152", ue_tun("oxe4", 4), 1500),
+        (5, "10.33.0.2:2152", ue_tun("oxe5", 5).with_mtu(1500), 1500),
+    ] {
+        gnb.install(1, session, upf(peer), Some(9), Payload::Ip)
+            .unwrap();
+        let name = config.name.clone();
+        gnb.attach_tun(1, session, config).unwrap();
+        assert_eq!(link_mtu(&name), mtu, "{name}");
+    }
+    let tap = TunConfig::new("oxe6", Routing::UeEthernet { vrf: None });
+    gnb.install(1, 6, upf("10.33.0.2:2152"), Some(9), Payload::Ethernet)
+        .unwrap();
+    gnb.attach_tun(1, 6, tap).unwrap();
+    assert_eq!(link_mtu("oxe6"), 1400 - 44 - 14);
+
+    // The TUN keeps its MTU when the tunnel gets another peer.
+    gnb.install(1, 1, upf("10.33.2.2:2152"), Some(9), Payload::Ip)
+        .unwrap();
+    assert_eq!(gnb.tun_mtu(1, 1).unwrap(), 1280 - 44);
+    assert_eq!(link_mtu("oxe1"), 1400 - 44);
+}
+
 /// The TUN `name` of the test UPF, for the UE at 198.19.1.`host`.
 fn upf_tun(name: &str, host: u8) -> TunConfig {
     let ue_address = Ipv4Addr::new(198, 19, 1, host);

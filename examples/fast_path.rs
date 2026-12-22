@@ -39,7 +39,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         table: 100,
         priority: 100,
     };
-    let config = TunConfig::new("ue0", routing).with_mtu(gnb.tun_mtu(1, 5)?);
+    let config = TunConfig::new("ue0", routing);
     let tun = gnb.attach_tun(1, 5, config)?;
     fast_path.add_tun(tun)?;
     // The endpoint still carries what the programs leave, such as ping replies.

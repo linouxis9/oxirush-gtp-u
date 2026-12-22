@@ -748,6 +748,11 @@ impl Endpoint {
     /// and uses them. A TUN with a shortcut keeps the former ones until you set
     /// the [`shortcut`](Self::shortcut) again.
     ///
+    /// If `config` has no MTU, the TUN gets the one of
+    /// [`tun_mtu`](Self::tun_mtu), but at least 1,280 for IPv6. So each packet
+    /// fits in one G-PDU. If Linux has no route to the peer, the MTU is 1,500.
+    /// The TUN keeps its MTU when you install the tunnel again.
+    ///
     /// For a session with
     /// [`Ipv6::InterfaceIdentifier`](crate::tun::Ipv6::InterfaceIdentifier),
     /// Linux sends a Router Solicitation through the tunnel, and takes its
@@ -838,13 +843,19 @@ impl Endpoint {
     fn attach(
         &self,
         key: SessionKey,
-        config: TunConfig,
+        mut config: TunConfig,
         joined: &mut Option<Joined>,
     ) -> io::Result<u32> {
         let routes = &self.shared.routes;
         let frames = matches!(config.routing, Routing::UeEthernet { .. });
         let local = self.local_addr()?;
         let shortcut = routes.tun_slot(key, frames, local)?;
+        if config.mtu.is_none() {
+            match self.tun_mtu(key.0, key.1) {
+                Ok(mtu) => config.mtu = Some(mtu.max(config.routing.least_mtu())),
+                Err(error) => debug!("{} gets the default MTU of Linux: {error}", config.name),
+            }
+        }
         let known =
             (joined.as_ref()).and_then(|joined| Some((joined.core.upgrade()?, joined.endpoint)));
         let (core, endpoint) = match known {
