@@ -105,7 +105,7 @@ pub(crate) fn is_random_name(name: &str) -> bool {
 ///     addresses: Addresses::ipv4("10.45.0.2".parse().unwrap()),
 ///     metric: 1,
 /// };
-/// let tun = TunPort::create(TunConfig::new("oxu0000000101", routing))?;
+/// let tun = TunPort::create(TunConfig::new("ue1", routing))?;
 /// # Ok(())
 /// # }
 /// ```

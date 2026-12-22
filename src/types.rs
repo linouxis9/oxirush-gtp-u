@@ -152,8 +152,8 @@ impl MessageType {
 }
 
 impl ExtensionHeaderType {
-    /// Returns whether a node that does not know this type must discard the
-    /// message (TS 29.281 §5.2.1).
+    /// Returns whether the endpoint of a tunnel that does not know this type must
+    /// discard the message (TS 29.281 §5.2.1).
     pub const fn comprehension_required(self) -> bool {
         self.0 & 0x80 != 0
     }

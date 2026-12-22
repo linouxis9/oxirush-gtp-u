@@ -15,9 +15,8 @@
 //! In 5G, an answer to a ping or to UDP has the QoS flow of its request. The
 //! rest of the downlink has the QoS flow of the session.
 //!
-//! With `attach_tun`, the other uplink packets of a session, pings and UDP
-//! included, go to a TUN. The test UPF still answers Router and Neighbor
-//! Solicitations.
+//! With `attach_tun`, the uplink packets of a session go to a TUN. The test UPF
+//! then answers only ARP, and Router and Neighbor Solicitations.
 //!
 //! It is not a real UPF: it has no PFCP, no QoS and no charging.
 
@@ -464,8 +463,8 @@ impl UpfSimulator {
     /// Opens the socket, and returns the test UPF and a receiver of uplink
     /// G-PDUs.
     ///
-    /// If you do not need the G-PDUs, drop the receiver. When too many wait,
-    /// new ones do not reach the receiver, but the test UPF still answers them.
+    /// If you do not need the G-PDUs, drop the receiver. When 256 G-PDUs wait, new
+    /// ones do not reach the receiver, but the test UPF still answers them.
     ///
     /// # Errors
     ///
@@ -591,9 +590,9 @@ impl UpfSimulator {
 
     /// Stops the test UPF for all clones, and closes the TUNs.
     ///
-    /// It waits for the tasks of the test UPF. The UDP port is free as soon as
-    /// the last clone is dropped. If you drop it without calling this, the port
-    /// can stay in use for a moment.
+    /// It waits for the tasks of the test UPF. Then drop every clone: the UDP
+    /// port stays in use until the last one is gone. If you drop it without
+    /// calling this, the port can stay in use for a moment.
     ///
     /// # Errors
     ///

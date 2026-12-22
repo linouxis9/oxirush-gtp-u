@@ -8,7 +8,7 @@ use super::{EthernetFilter, Filter};
 pub const SHORTCUTS: u32 = 65536;
 // One state per TUN, and as many that wait for their deletion.
 pub const STATE_NUMBERS: u32 = 2 * SHORTCUTS;
-// The 11 EPS bearers of a UE, 5 to 15.
+// The EPS bearer identities 5 to 15.
 pub const TUNNELS: usize = 11;
 // Twice the 16 that an SMF may assume for a PDU session (TS 24.501 §6.4.1.2).
 pub const FILTERS: usize = 32;

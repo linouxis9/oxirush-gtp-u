@@ -97,8 +97,9 @@
 //!
 //! While the programs carry the uplink of a TUN that this process created, the
 //! checksum and segmentation offloads of the TUN are off, as `ethtool -k` shows.
-//! This makes the uplink of UDP faster. When the shortcut ends, they are on
-//! again. Offloads that you turned off stay off. Each change waits until no TUN
+//! This makes the uplink of UDP faster.
+//!
+//! When the shortcut ends, they are on again. Offloads that you turned off stay off. Each change waits until no TUN
 //! was added or removed for 100 ms. Before Linux 6.11, the offloads stay on,
 //! because an application cannot use `UDP_SEGMENT` without them.
 //!
@@ -119,7 +120,7 @@
 //!    may use.
 //!
 //! Packets of one flow stay in order, except if only some of them are
-//! fragments.
+//! fragments, or if the flow moves to the fast path or back.
 //!
 //! The second step uses receive packet steering (RPS). If Linux refuses it,
 //! `load` logs a warning, and one CPU does both steps.
@@ -1115,8 +1116,7 @@ impl FastPath {
         drop(removed);
     }
 
-    /// The largest number of tunnels in a [`Shortcut`]: the 11 bearers that a
-    /// 4G UE can have.
+    /// The largest number of tunnels in a [`Shortcut`]: 11.
     pub const TUNNELS: usize = TUNNELS;
 
     /// The largest number of uplink filters in a [`Shortcut`]: 32.

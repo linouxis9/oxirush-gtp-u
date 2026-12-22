@@ -7,7 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ReceiveStats {
-    /// UDP datagrams received, valid or not.
+    /// UDP datagrams received, valid or not. Those that a
+    /// [`FastPath`](crate::ebpf::FastPath) or a TUN of
+    /// [`DataPath::create_tun`](crate::data_path::DataPath::create_tun) carried do
+    /// not count.
     pub received_datagrams: u64,
     /// Datagrams that did not decode.
     pub malformed_datagrams: u64,

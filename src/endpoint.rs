@@ -777,6 +777,7 @@ impl Endpoint {
     /// - A UDP flow had no downlink for 3 seconds. Its uplink can be reordered
     ///   for a moment when the downlink starts again, because Linux can move
     ///   the flow to another queue of the TUN.
+    /// - The flow moves to the [fast path](crate::ebpf), or back.
     ///
     /// A TUN uses one file descriptor per thread. An endpoint with a TUN also
     /// uses one socket per thread. If these would take more than a quarter of
@@ -784,8 +785,8 @@ impl Endpoint {
     /// single thread reads it.
     ///
     /// If an endpoint has more than 200 tunnels of [`Payload::Ethernet`] and
-    /// [`Payload::Unstructured`], a single thread carries the downlink of each
-    /// of its tunnels.
+    /// [`Payload::Unstructured`], the downlink of one tunnel is no longer spread
+    /// over the threads.
     ///
     /// The threads stay in the network namespace of the endpoint that started
     /// them.
@@ -1301,10 +1302,10 @@ impl Endpoint {
     /// TUNs to close their sockets. After that, sending returns
     /// [`BrokenPipe`](io::ErrorKind::BrokenPipe). Calling this again is safe.
     ///
-    /// The UDP port is free as soon as the last clone is dropped. If you drop it
-    /// without calling this, the endpoint stops too, but the port can stay in
-    /// use for a moment. A new [`bind`](Self::bind) then returns
-    /// [`AddrInUse`](io::ErrorKind::AddrInUse).
+    /// Then drop every clone: the UDP port stays in use until the last one is
+    /// gone. If you drop it without calling this, the endpoint stops too, but
+    /// the port can stay in use for a moment. A new [`bind`](Self::bind) then
+    /// returns [`AddrInUse`](io::ErrorKind::AddrInUse).
     ///
     /// # Errors
     ///

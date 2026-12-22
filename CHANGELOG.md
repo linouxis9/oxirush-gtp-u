@@ -14,7 +14,7 @@
 | `packet.payload` as a `Vec<u8>` | `packet.payload`, an `Octets`: a slice, `into_vec()`, `to_mut()` |
 | `content: vec![..]`, `PduSessionContainer::Other(vec![..])`, `UnknownNewIes { flags: vec![..], .. }` | `vec![..].into()` |
 | `packet.extension_headers` as a `Vec<ExtensionHeader>` | `packet.extension_headers`, an `ExtensionHeaders`: `iter()`, `get(i)`, `to_mut()`, and `vec![..].into()` to set it. `OwnedExtensionHeaders` in a struct |
-| `for header in &packet.extension_headers`, each a `&ExtensionHeader` | The same loop, each an `ExtensionHeader` |
+| `for header in &packet.extension_headers`, each a `&ExtensionHeader` | The same loop, each an `ExtensionHeader`. To keep one: `header.into_owned()`, not `header.clone()` |
 | `packet.pdu_session_container()`, an `Option<&PduSessionContainer>` | An `Option<PduSessionContainer<'_>>` |
 | `Some(Box::new(UnknownNewIes { .. }))` | `Some(UnknownNewIes { .. })` |
 | `endpoint.install(ran_id, session_id, remote, qfi)` | `endpoint.install(ran_id, session_id, remote, qfi, Payload::Ip)`, or another `Payload` |
@@ -48,7 +48,7 @@ Codec:
 Endpoint:
 
 - `Payload` is what a tunnel carries: `Ip`, `Ethernet` or `Unstructured`.
-- `Endpoint::capture` and `UpfSimulator::capture` return the received datagrams as they came, for a log or a pcap file.
+- `Endpoint::capture` and `UpfSimulator::capture` return the received datagrams as they came, for a log or a pcap file. A capture takes them from the receiver of `bind`: End Markers and Error Indications then come to the capture alone.
 - `Endpoint::send_octets` and `UpfSimulator::send_octets` send a datagram of any content.
 - `Endpoint::shortcut` sends the packets of one TUN to several tunnels, by the filters of a `Shortcut`.
 - `ReceiveStats::tun_drops` counts the packets that were lost between a tunnel and its TUN.
@@ -83,7 +83,7 @@ Test UPF:
 
 - A TUN of `Endpoint::attach_tun` gets the MTU of its tunnel, so that each packet fits in one G-PDU. On an IPv4 path of 1,500 octets, this is 1,456 for 5G. Before, it had 1,500: use `TunConfig::with_mtu(1500)` to keep that.
 - The echo service of `UpfSimulator` answers in the QoS flow of the request. Before, each answer had the QoS flow of the session.
-- `Endpoint::shutdown` and `UpfSimulator::shutdown` wait until no task or thread uses the UDP port, for 5 seconds at most.
+- `Endpoint::shutdown` and `UpfSimulator::shutdown` wait until no task or thread uses the UDP port, for 5 seconds at most. Drop the endpoint after it, and the port is free.
 - `Endpoint::bind` and `UpfSimulator::bind` panic in a Tokio runtime without timers. Create it with `enable_all`.
 - The socket of an endpoint asks for a receive buffer of 8 MiB. The default of Linux lost packets in bursts. If Linux gives less, a warning is logged.
 - The socket reads up to 32 datagrams with one system call on Linux.
@@ -91,7 +91,7 @@ Test UPF:
 - `Packet::with_pdu_session_container` replaces the container that the packet has, and puts it before the other extension headers. Before, it added another one at the end.
 - `Packet::encode` is faster for a G-PDU without extension headers, or with one PDU Session Container.
 - `ip::checksum` is faster: 480 instructions for 1,400 octets, before 3,300.
-- `FastPath::add_tun` and `FastPath::shortcut` return before their programs are attached. `FastPath::attached` and `FastPath::downlink_attached` wait for them.
+- `FastPath::add_tun` and `FastPath::shortcut` return before their programs are attached. `FastPath::attached` and `FastPath::downlink_attached` wait for them. If the program of the network interface cannot be attached, the downlink stays in userspace, with a warning, and the next shortcut tries again.
 - The fast path merges the TCP segments of the downlink before the TUN (GRO).
 - The UDP uplink of the fast path is about 13 % faster, with 1,000 TUNs. While the programs carry the uplink of a TUN, its checksum and segmentation offloads are off, as `ethtool -k` shows. Before Linux 6.11, they stay on.
 - Closed TUNs and VRFs are removed in the background, in batches.
@@ -121,16 +121,7 @@ Test UPF:
 - The errors of `TunPort` and `Vrf` no longer return the error of Linux from `source()`. Their text has it.
 - `rx-gro-list` on the network interface sent the whole downlink through userspace without a message. A warning now names the command that turns it off.
 - A TUN without IPv6 sends no MLD report on a host that forwards IPv6.
-
-## 0.3.1 - 2026-12-05
-
-### Changed
-
-- `FastPath::shortcut` returns `Ok` if the program of the network interface cannot be attached. The downlink then stays in userspace, with a warning, and the next shortcut tries again.
-
-### Fixed
-
-- `FastPath::shortcut` and `end_shortcut` no longer wait while a program is attached.
+- `FastPath::end_shortcut` no longer waits while a program is attached.
 - An Echo Response from the wrong address is ignored. It made `Endpoint::echo` fail with `BrokenPipe`.
 - An Error Indication no longer slows down an endpoint with many tunnels.
 

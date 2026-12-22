@@ -198,8 +198,8 @@ impl ExtensionHeader<'_> {
         }
     }
 
-    /// Returns whether a node that does not know this type must discard the
-    /// message (TS 29.281 §5.2.1).
+    /// Returns whether the endpoint of a tunnel that does not know this type must
+    /// discard the message (TS 29.281 §5.2.1).
     pub fn comprehension_required(&self) -> bool {
         self.kind().comprehension_required()
     }
@@ -1166,13 +1166,13 @@ pub struct UplinkPduSessionInformation<'a> {
     pub qfi: u8,
     /// The time stamps of QoS monitoring.
     pub time_stamps: Option<UplinkTimeStamps>,
-    /// The DL Delay Result.
+    /// The DL Delay Result, in milliseconds.
     pub dl_delay_result: Option<u32>,
-    /// The UL Delay Result.
+    /// The UL Delay Result, in milliseconds.
     pub ul_delay_result: Option<u32>,
     /// The UL QFI Sequence Number, 24 bits.
     pub ul_qfi_sequence_number: Option<u32>,
-    /// The N3/N9 Delay Result.
+    /// The N3/N9 Delay Result, in milliseconds.
     pub n3_n9_delay_result: Option<u32>,
     /// The D1 UL PDCP Delay Result Ind.
     ///

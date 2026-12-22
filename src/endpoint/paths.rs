@@ -66,8 +66,8 @@ impl Default for PathTimers {
 pub struct PathState {
     /// Whether the path is up.
     ///
-    /// A path goes down when too many requests in a row get no response. The
-    /// next response brings it up again.
+    /// A path goes down when more than [`PathTimers::n3_requests`] requests in a
+    /// row get no response. The next response brings it up again.
     pub up: bool,
     /// The number of requests without a response since the last response.
     pub unanswered: u32,

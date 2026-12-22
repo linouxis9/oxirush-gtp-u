@@ -21,7 +21,8 @@ static OBJECT: &[u8] = aya::include_bytes_aligned!("sockets.o");
 /// Binds every socket of a program to a TUN or a VRF.
 ///
 /// The program and its children then send and receive through this device only,
-/// without a change of their code. It works like `ip vrf exec`.
+/// without a change of their code. It works like `ip vrf exec`. The program
+/// cannot reach this host, such as its DNS server at 127.0.0.53.
 ///
 /// `BoundSockets` creates a cgroup under the cgroup of your process, and binds
 /// each socket that is created in it. It needs `CAP_BPF`, `CAP_NET_ADMIN`,
@@ -125,11 +126,10 @@ impl BoundSockets {
     /// The first octet of `tag` must be less than 16. No IP packet begins with
     /// such an octet. The others are yours.
     ///
-    /// `tun` is the interface index of a TUN that you read, from
-    /// [`TunPort::create`](crate::tun::TunPort::create),
-    /// [`DataPath::create_tun`](crate::data_path::DataPath::create_tun) or
-    /// [`FastPath::add_tun`](crate::ebpf::FastPath::add_tun). It cannot be a TAP
-    /// or a VRF.
+    /// `tun` is the interface index of a TUN that you read with
+    /// [`TunPort::recv`](crate::tun::TunPort::recv). It can also be a TUN of
+    /// [`DataPath::create_tun`](crate::data_path::DataPath::create_tun), or one on
+    /// a [`FastPath`](crate::ebpf::FastPath). It cannot be a TAP or a VRF.
     ///
     /// These packets have no tag:
     ///
@@ -338,7 +338,9 @@ impl BoundSockets {
 
     /// Makes `command` start in the cgroup.
     ///
-    /// Spawn the command before you drop `self`.
+    /// Spawn the command before you drop `self`. `Command::status` and
+    /// `Command::output` block: in async code, call them with
+    /// `tokio::task::spawn_blocking`.
     pub fn enter<'c>(&self, command: &'c mut Command) -> &'c mut Command {
         let procs = self.procs.as_raw_fd();
         let link = self.tag.as_ref().map(|tag| tag.link.as_raw_fd());

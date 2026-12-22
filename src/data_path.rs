@@ -12,9 +12,8 @@
 //! The threads leave some packets to your program. If the UE needs them, write
 //! them to the TUN. Without this, a `ping` through the TUN gets no reply.
 //!
-//! In the downlink, the endpoint handles them as it does without a data path.
-//! The receiver of [`Endpoint::bind`] gets those that belong to a tunnel. They
-//! are packets such as:
+//! In the downlink, the endpoint gets them, and the receiver of
+//! [`Endpoint::bind`] those of a tunnel. The threads leave packets such as:
 //!
 //! - ICMP Echo Replies, and fragments of ICMP messages, in IPv4 and IPv6.
 //! - Router Solicitations and Router Advertisements.

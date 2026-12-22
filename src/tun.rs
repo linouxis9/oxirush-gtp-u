@@ -299,8 +299,8 @@ pub struct TunConfig {
     /// An alternative name for people, of 1 to 127 octets, without `/`, `:` or
     /// white space.
     ///
-    /// `ip link show` accepts it. Many other tools do not, such as `ping -I`
-    /// and `tcpdump -i`.
+    /// `ip link show` accepts it. Many other tools accept only 15 octets, such as
+    /// `ping -I` and `tcpdump -i`.
     pub altname: Option<String>,
     /// The MTU. With `None`, a TUN of
     /// [`Endpoint::attach_tun`](crate::Endpoint::attach_tun) gets the MTU of its
@@ -327,7 +327,7 @@ impl TunConfig {
         self
     }
 
-    /// Sets the MTU. Use the one that the network gives the session.
+    /// Sets the MTU, for example the one that the network gives the session.
     pub fn with_mtu(mut self, mtu: u32) -> Self {
         self.mtu = Some(mtu);
         self

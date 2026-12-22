@@ -145,8 +145,8 @@ There are three ways to carry the packets of a TUN:
 | `ebpf::FastPath` | You need the highest rate. The kernel carries the packets | `ebpf` |
 | `data_path::DataPath` | Your program must see ping replies and IPv6 router messages | `tun` |
 
-A `Shortcut` tells a `FastPath` or a `DataPath` which tunnel each packet of a TUN takes. To
-carry the TUN above in the kernel:
+A `Shortcut` tells an `Endpoint`, a `FastPath` or a `DataPath` which tunnel each packet of a
+TUN takes. To carry the TUN above in the kernel:
 
 ```rust,no_run
 use oxirush_gtp_u::ebpf::FastPath;
@@ -191,7 +191,8 @@ use std::process::{Command, ExitStatus};
 
 use oxirush_gtp_u::ebpf::BoundSockets;
 
-/// `tun` is the interface index that `attach_tun` returns
+/// `tun` is the interface index that `attach_tun` returns. This blocks: in async code, call
+/// it with `tokio::task::spawn_blocking`
 fn curl(tun: u32) -> std::io::Result<ExitStatus> {
     let bound = BoundSockets::new(tun)?;
     bound.enter(Command::new("curl").arg("http://192.0.2.1/")).status()
@@ -201,7 +202,8 @@ fn curl(tun: u32) -> std::io::Result<ExitStatus> {
 ## Pick the QoS flow or bearer of a packet
 
 A UE sends each uplink packet on the QoS flow or bearer of the first filter that
-matches it.
+matches it. For a TUN, put the filters into a `Shortcut`, and give it to
+`Endpoint::shortcut`.
 
 ```rust
 use oxirush_gtp_u::filter::{Direction, FilterList, PacketFilter};
@@ -223,18 +225,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Watch the path to a peer
 
-`supervise` sends Echo Requests regularly. `path_events` reports when the path goes down or
-comes back.
+`supervise` sends an Echo Request every 60 seconds. `path_events` reports when the path
+goes down, about a minute after the first request without a response, or comes back.
 
 ```rust,no_run
 use oxirush_gtp_u::{Endpoint, PathEvent};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (gnb, _received) = Endpoint::bind("192.0.2.1:2152".parse()?).await?;
+    let (gnb, _received) = Endpoint::bind("127.0.0.1:2152".parse()?).await?;
 
     let mut events = gnb.path_events();
-    gnb.supervise("192.0.2.2:2152".parse()?)?;
+    gnb.supervise("127.0.0.8:2152".parse()?)?;
     while let Ok(event) = events.recv().await {
         match event {
             PathEvent::Down { peer } => println!("{peer} does not answer"),
@@ -248,8 +250,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Capture received datagrams
 
-A capture gets the received datagrams as they came, also invalid ones. The receiver of
-`bind` does not get them. `capture_tunnel` adds the G-PDUs of a tunnel.
+A capture gets the received datagrams as they came, also invalid ones, instead of the
+receiver of `bind`. End Markers and Error Indications then come to the capture alone. It
+gets the G-PDUs of a tunnel only after `capture_tunnel`.
 
 ```rust
 use oxirush_gtp_u::capture::{Disposition, Reason};
@@ -336,11 +339,11 @@ arrives.
 
 | What you see | What it means |
 |---|---|
-| `received_datagrams` stays 0 | The peer sends to another address or port, or a firewall drops the datagrams |
+| `received_datagrams` stays 0, without a fast path | The peer sends to another address or port, or a firewall drops the datagrams |
 | `unknown_teid_g_pdus` grows | The peer does not use the TEID that `install` returned |
 | You receive an Error Indication | The peer does not know the TEID of your `RemoteTunnel` |
 | `ping`: "Network is unreachable" | Use the address of the UE: `ping -I 10.45.0.2 192.0.2.1` |
-| `attach_tun`: "File exists" | A killed process left its routing rule: `ip rule del priority 100` |
+| `attach_tun`: "File exists" | Another session uses the same `table` or address. If a killed process left its rule, the error says how to remove it |
 | `attach_tun`: "Too many open files" | A TUN uses up to eight file descriptors: raise `ulimit -n` |
 
 ## Limits
