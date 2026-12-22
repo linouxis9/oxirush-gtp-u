@@ -6,6 +6,7 @@
 // Linux, on a little-endian architecture of aya: see build.rs.
 #![cfg(fast_path)]
 
+use std::cell::RefCell;
 use std::ffi::{CStr, CString};
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
@@ -3451,47 +3452,26 @@ fn send_in(bound: &BoundSockets, octet: u8, size: usize, segment: u16) {
     assert!(command.status().unwrap().success());
 }
 
-/// The next UDP datagram from `UE` that `tun` returns, with its tag. If there
-/// is none, the error says what `tun` returned, and what Linux did with the
-/// packets of the TUN.
-async fn next_datagram(tun: &TunPort) -> Result<(Vec<u8>, Vec<u8>), String> {
+/// Returns the next UDP datagram from `UE` that `tun` returns, with its tag, and
+/// adds each other packet to `others`.
+async fn next_datagram(tun: &TunPort, others: &RefCell<Vec<String>>) -> (Vec<u8>, Vec<u8>) {
     let mut buffer = vec![0; 65535];
-    let mut others = Vec::new();
-    let next = timeout(SECOND, async {
-        loop {
-            let length = tun.recv(&mut buffer).await.unwrap();
-            let tagged = buffer[..length].strip_prefix(&TAG);
-            let (tag, packet) = match tagged {
-                Some(packet) => (TAG.to_vec(), packet),
-                None => (Vec::new(), &buffer[..length]),
-            };
-            match ip::parse_udp(packet) {
-                Ok((source, _, payload)) if *source.ip() == UE => return (tag, payload.to_vec()),
-                parsed => {
-                    let parsed = parsed.map(|(source, to, _)| (source, to));
-                    let start = &buffer[..length.min(48)];
-                    others.push(format!("{length} octets {start:02x?}: {parsed:?}"));
-                }
+    loop {
+        let length = tun.recv(&mut buffer).await.unwrap();
+        let tagged = buffer[..length].strip_prefix(&TAG);
+        let (tag, packet) = match tagged {
+            Some(packet) => (TAG.to_vec(), packet),
+            None => (Vec::new(), &buffer[..length]),
+        };
+        match ip::parse_udp(packet) {
+            Ok((source, _, payload)) if *source.ip() == UE => return (tag, payload.to_vec()),
+            parsed => {
+                let parsed = parsed.map(|(source, to, _)| (source, to));
+                let start = &buffer[..length.min(48)];
+                (others.borrow_mut()).push(format!("{length} octets {start:02x?}: {parsed:?}"));
             }
         }
-    })
-    .await;
-    next.map_err(|_| {
-        let said = |program: &str, args: &str| {
-            let output = std::process::Command::new(program)
-                .args(args.split(' '))
-                .output();
-            output.map_or_else(
-                |error| format!("{program}: {error}"),
-                |output| String::from_utf8_lossy(&output.stdout).into_owned(),
-            )
-        };
-        format!(
-            "no datagram; the reader got {others:#?}\n{}{}",
-            said("ip", "-s link show dev oxu1"),
-            said("tc", "-s qdisc show dev oxu1"),
-        )
-    })
+    }
 }
 
 /// The packets of a program in a tagged cgroup come to the TUN's reader with
@@ -3538,29 +3518,26 @@ async fn the_packets_of_a_tagged_cgroup_come_to_the_reader_with_the_tag() {
             _ => {}
         }
         let second = BoundSockets::tagged(tun.index(), TAG).unwrap();
+        let others = RefCell::default();
+        let counted = || {
+            let (first, second) = (first.stats(), second.stats());
+            let (programs, threads) = (fast_path.stats(), data_path.stats());
+            format!("{first:?} {second:?} {programs:?} {threads:?}, others: {others:#?}")
+        };
         for bound in [&first, &second] {
-            let next = async |what: String| {
-                next_datagram(&tun).await.unwrap_or_else(|error| {
-                    let carried = std::iter::from_fn(|| peer.try_recv(&mut [0; 2048]).ok());
-                    panic!(
-                        "{path}, {what}: {error}first {:?}, second {:?}\n{:?}\n{:?}\n\
-                         G-PDUs at the peer: {:?}",
-                        first.stats(),
-                        second.stats(),
-                        fast_path.stats(),
-                        data_path.stats(),
-                        carried.collect::<Vec<_>>(),
-                    )
-                })
-            };
             // One of normal size, then the most that Linux joins.
+            let before = Before::now(counted);
             send_in(bound, 1, 100, 0);
-            let one = next("the first".to_owned()).await;
+            let one = before
+                .arrival(&format!("{path}: the first"), next_datagram(&tun, &others))
+                .await;
             assert_eq!(one, (TAG.to_vec(), vec![1; 100]), "{path}");
+            let before = Before::now(counted);
             send_in(bound, 2, 65_507, 1300);
             for n in 0..51 {
                 let size = if n < 50 { 1300 } else { 507 };
-                let one = next(format!("{n} of the joined ones")).await;
+                let what = format!("{path}: joined datagram {n}");
+                let one = before.arrival(&what, next_datagram(&tun, &others)).await;
                 assert_eq!(one, (TAG.to_vec(), vec![2; size]), "{path}");
             }
             let stats = bound.stats();
@@ -3572,13 +3549,16 @@ async fn the_packets_of_a_tagged_cgroup_come_to_the_reader_with_the_tag() {
         assert!(peer.try_recv(&mut [0; 2048]).is_err(), "{path} carried one");
 
         let other = UdpSocket::bind((UE, 4001)).await.unwrap();
+        let before = Before::now(counted);
         other.send_to(&[3; 100], (N6, 9)).await.unwrap();
+        let what = format!("{path}: the datagram without a tag");
         if path == "none" {
-            assert_eq!(next_datagram(&tun).await.unwrap(), (vec![], vec![3; 100]));
+            let one = before.arrival(&what, next_datagram(&tun, &others)).await;
+            assert_eq!(one, (vec![], vec![3; 100]));
         } else {
             let mut datagram = vec![0; 2048];
-            let size = timeout(SECOND, peer.recv(&mut datagram)).await;
-            let packet = Packet::decode(&datagram[..size.expect(path).unwrap()]).unwrap();
+            let size = before.arrival(&what, peer.recv(&mut datagram)).await;
+            let packet = Packet::decode(&datagram[..size.unwrap()]).unwrap();
             let (.., payload) = ip::parse_udp(&packet.payload).unwrap();
             assert_eq!(payload, [3; 100], "{path}");
         }
@@ -3615,11 +3595,13 @@ async fn a_process_that_outlives_its_bound_sockets_keeps_the_tag() {
     command.args(["-c", &send]).stdin(Stdio::piped());
     let mut process = bound.enter(&mut command).spawn().unwrap();
     drop(bound);
+    let others = RefCell::default();
+    let before = Before::now(|| format!("others: {others:#?}"));
     process.stdin.take().unwrap().write_all(b"\n").unwrap();
-    assert_eq!(
-        next_datagram(&tun).await.unwrap(),
-        (TAG.to_vec(), b"late\n".to_vec())
-    );
+    let one = before
+        .arrival("the datagram", next_datagram(&tun, &others))
+        .await;
+    assert_eq!(one, (TAG.to_vec(), b"late\n".to_vec()));
     assert!(process.wait().unwrap().success());
     detached("oxu1", TcAttachType::Egress);
     std::fs::remove_dir(cgroup).unwrap();
