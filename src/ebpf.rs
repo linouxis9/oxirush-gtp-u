@@ -301,18 +301,16 @@ impl Drop for Stop {
 
 impl Drop for Inner {
     // Ends the shortcuts first. A TUN that still has one loses its uplink while
-    // the programs and the stage are removed. Then `decap`, which would send the
-    // merged datagrams of the peers to a stage that is gone.
+    // the programs and the stage are removed. Then takes `decap` off the network
+    // interfaces: it would send the merged datagrams of the peers to a stage that
+    // is gone.
     fn drop(&mut self) {
         let state = (self.state.get_mut()).unwrap_or_else(std::sync::PoisonError::into_inner);
         let tuns: Vec<u32> = state.tuns.keys().copied().collect();
         for tun in tuns {
             state.end_shortcut(tun);
         }
-        let programs = (self.programs.get_mut()).unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Ok(decap) = program(programs, "decap") {
-            let _ = decap.unload();
-        }
+        state.n3s.clear();
     }
 }
 
@@ -727,38 +725,40 @@ impl Tun {
 
 enum DownlinkProgram {
     Waiting,
-    On,
+    On { _link: TcxLink },
     // The next shortcut through the interface tries again.
     Failed(io::ErrorKind, String),
 }
 
 enum UplinkProgram {
     Waiting,
-    On { _link: Uplink },
+    On { _link: TcxLink },
     Failed(io::ErrorKind, String),
 }
 
 // Attaches a program and returns its link.
 const BPF_LINK_CREATE: libc::c_long = 28;
-// The outgoing packets of a network interface.
+// The incoming and the outgoing packets of a network interface.
+const BPF_TCX_INGRESS: u32 = 46;
 const BPF_TCX_EGRESS: u32 = 47;
 
-// The TCX link of a program on a TUN. The program leaves the TUN when this drops,
-// or when the process ends.
-struct Uplink(OwnedFd);
+// The TCX link of a program on a network interface. The program leaves the
+// interface when this drops, or when the process ends.
+struct TcxLink(OwnedFd);
 
-impl Uplink {
-    fn attach(program: &SchedClassifier, tun: u32) -> io::Result<Self> {
+impl TcxLink {
+    // `packets` is `BPF_TCX_INGRESS` or `BPF_TCX_EGRESS`.
+    fn attach(program: &SchedClassifier, interface: u32, packets: u32) -> io::Result<Self> {
         let program = program.fd().map_err(io::Error::other)?;
         let program = program.as_fd().as_raw_fd() as u32;
         // The last number is for flags. Without one, the program comes last.
-        let fd = bpf(BPF_LINK_CREATE, &[program, tun, BPF_TCX_EGRESS, 0])?;
+        let fd = bpf(BPF_LINK_CREATE, &[program, interface, packets, 0])?;
         // SAFETY: a descriptor that the system call just opened.
         Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
     }
 }
 
-impl Drop for Uplink {
+impl Drop for TcxLink {
     // To close the descriptor is not enough: a child process has a copy of it
     // until it runs its program.
     fn drop(&mut self) {
@@ -1250,10 +1250,9 @@ impl FastPath {
     fn attach_decap(&self, n3: u32) -> io::Result<()> {
         let inner = self.inner.clone();
         let attach_it = move || {
-            let attached = match name_of(n3)
-                .and_then(|name| attach(&mut lock(&inner.programs), "decap", &name))
-            {
-                Ok(()) => DownlinkProgram::On,
+            let attached = attach_link(&mut lock(&inner.programs), "decap", n3, BPF_TCX_INGRESS);
+            let attached = match attached {
+                Ok(link) => DownlinkProgram::On { _link: link },
                 Err(error) => {
                     let why =
                         format!("the downlink through interface {n3} stays in userspace: {error}");
@@ -1451,7 +1450,7 @@ impl State {
         let mut attached = true;
         for tunnel in &resolved.tunnels {
             match self.n3s.get(&tunnel.n3) {
-                Some(DownlinkProgram::On) => {}
+                Some(DownlinkProgram::On { .. }) => {}
                 Some(DownlinkProgram::Failed(kind, why)) => {
                     return Err(io::Error::new(*kind, why.clone()));
                 }
@@ -1742,7 +1741,7 @@ fn attach_uplink_of(inner: &Inner, tun: u32, added: u64) {
     let Some(name) = waits(&lock(&inner.state)) else {
         return;
     };
-    let attached = attach_uplink(&mut programs, name, tun);
+    let attached = attach_link(&mut programs, name, tun, BPF_TCX_EGRESS);
     let mut state = lock(&inner.state);
     let waited = waits(&state).is_some();
     if waited {
@@ -1775,11 +1774,12 @@ fn attach_uplink_of(inner: &Inner, tun: u32, added: u64) {
     inner.changed.notify_waiters();
 }
 
-fn attach_uplink(ebpf: &mut Ebpf, name: &str, tun: u32) -> io::Result<Uplink> {
-    let interface = name_of(tun)?;
+// Attaches a program to an interface until the link drops.
+fn attach_link(ebpf: &mut Ebpf, name: &str, index: u32, packets: u32) -> io::Result<TcxLink> {
+    let interface = name_of(index)?;
     #[cfg(test)]
     tests::ATTACHES.pass(&interface)?;
-    Uplink::attach(program(ebpf, name)?, tun)
+    TcxLink::attach(program(ebpf, name)?, index, packets)
         .map_err(|error| context(error, &format!("attach {name} to {interface}")))
 }
 

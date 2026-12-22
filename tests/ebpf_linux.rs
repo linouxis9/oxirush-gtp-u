@@ -2858,7 +2858,8 @@ fn segment_size(socket: &std::net::UdpSocket, size: usize) {
 }
 
 /// No downlink is lost when the fast path is dropped while merged datagrams
-/// arrive: userspace carries what the programs no longer do.
+/// arrive, also while a child process starts: userspace carries what the programs
+/// no longer do.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs root"]
 async fn a_drop_of_the_fast_path_loses_no_merged_datagram() {
@@ -2920,7 +2921,11 @@ async fn a_drop_of_the_fast_path_loses_no_merged_datagram() {
                 && let Some(fast_path) = fast_path.take()
             {
                 assert!(fast_path.stats().downlink_packets > 0);
-                std::thread::spawn(move || drop(fast_path));
+                std::thread::spawn(move || {
+                    let _child = Child::start();
+                    drop(fast_path);
+                    std::thread::sleep(Duration::from_millis(50));
+                });
             }
         }
         numbers
@@ -3169,8 +3174,39 @@ impl Stream {
     }
 }
 
-// A child process has copies of all descriptors until it runs its program.
-// They must not keep the uplink program on the TUN.
+/// A child process that has copies of all descriptors, as each has until it runs
+/// its program.
+struct Child(libc::pid_t);
+
+impl Child {
+    fn start() -> Self {
+        // SAFETY: the child only makes system calls, and the signal of `alarm` ends
+        // it if the test does not.
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            unsafe {
+                libc::alarm(30);
+                loop {
+                    libc::pause();
+                }
+            }
+        }
+        assert!(child > 0);
+        Self(child)
+    }
+}
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        // SAFETY: the child of this test, which nothing else waits for.
+        unsafe {
+            libc::kill(self.0, libc::SIGKILL);
+            libc::waitpid(self.0, std::ptr::null_mut(), 0);
+        }
+    }
+}
+
+/// A child process that starts must not keep the uplink program on the TUN.
 #[tokio::test]
 #[ignore = "needs root"]
 async fn a_tun_comes_back_while_a_child_process_starts() {
@@ -3183,25 +3219,10 @@ async fn a_tun_comes_back_while_a_child_process_starts() {
     let tun = TunPort::create(TunConfig::new("oxu1", routing)).unwrap();
     let fast_path = FastPath::load().unwrap();
     add_tun(&fast_path, tun.index());
-    // SAFETY: the child only makes system calls, and the signal of `alarm` ends
-    // it if this test does not.
-    let child = unsafe { libc::fork() };
-    if child == 0 {
-        unsafe {
-            libc::alarm(30);
-            loop {
-                libc::pause();
-            }
-        }
-    }
-    assert!(child > 0);
+    let child = Child::start();
     fast_path.remove_tun(tun.index());
     add_tun(&fast_path, tun.index());
-    // SAFETY: the child of this test, which nothing else waits for.
-    unsafe {
-        libc::kill(child, libc::SIGKILL);
-        libc::waitpid(child, std::ptr::null_mut(), 0);
-    }
+    drop(child);
     assert_eq!(fast_path.stats().uplink_attach_failures, 0);
 }
 
