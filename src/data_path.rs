@@ -4384,8 +4384,8 @@ mod tests {
                 core.threads[0].send(Command::Pause(Duration::from_millis(100)));
                 core.threads[0].send(Command::Fail);
                 core.threads[1].send(Command::Pause(Duration::from_millis(400)));
-                let _ = gnb.attach_tun(2, 1, ue_tun(2));
-                assert!(core.faulted());
+                let error = gnb.attach_tun(2, 1, ue_tun(2)).unwrap_err();
+                assert_eq!(error.to_string(), "a thread of the data path ended");
                 drop(core);
                 while has_tun(1) || has_tun(2) {
                     tokio::time::sleep(Duration::from_millis(5)).await;

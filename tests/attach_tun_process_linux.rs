@@ -234,7 +234,7 @@ async fn many_endpoints_with_a_tun_each_fit_in_the_limit_of_files() {
 /// another test starts would hold the socket for a moment, before its `exec`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs root"]
-async fn an_address_is_free_once_its_owner_was_shut_down_and_dropped() {
+async fn an_address_is_free_once_an_endpoint_was_shut_down_and_dropped() {
     let _turn = turn().await;
     isolate();
     let address = "127.0.0.1:2152".parse().unwrap();
@@ -246,14 +246,23 @@ async fn an_address_is_free_once_its_owner_was_shut_down_and_dropped() {
         gnb.install(1, 1, remote, None, Payload::Ip).unwrap();
         gnb.attach_tun(1, 1, ue_tun(1)).unwrap();
         gnb.shutdown().await.unwrap();
-        drop(gnb);
+    }
+}
 
+/// The task of its TUN has the socket too. Few of the rounds fail without the wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs root"]
+async fn an_address_is_free_once_a_test_upf_was_shut_down_and_dropped() {
+    let _turn = turn().await;
+    isolate();
+    let address = "127.0.0.8:2152".parse().unwrap();
+    for round in 0..300 {
         let bound = UpfSimulator::bind(address).await;
         let (upf, _observed) = bound.unwrap_or_else(|error| panic!("round {round}: {error}"));
-        upf.set_session(Session::new(1, 2, peer, 9)).unwrap();
-        let ue_address = ue(1);
-        let tun = TunConfig::new("oxupf", Routing::Upf { ue_address });
-        upf.attach_tun(1, tun).unwrap();
+        let gnb = "127.0.0.1:2152".parse().unwrap();
+        upf.set_session(Session::new(1, 1, gnb, 9)).unwrap();
+        let routing = Routing::Upf { ue_address: ue(1) };
+        upf.attach_tun(1, TunConfig::new("oxu1", routing)).unwrap();
         upf.shutdown().await.unwrap();
     }
 }
