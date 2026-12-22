@@ -1122,6 +1122,7 @@ impl FastPath {
         };
         // Detach the program without `state`, and before the next attach.
         drop(removed);
+        self.inner.changed.notify_waiters();
     }
 
     /// The largest number of tunnels in a [`Shortcut`]: 11.

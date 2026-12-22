@@ -3483,6 +3483,34 @@ fn the_cgroup_of_a_process_that_was_killed_is_removed_later() {
     }
 }
 
+/// `downlink_attached` ends when its TUN leaves the fast path, before and after
+/// the uplink's program is attached.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn a_removed_tun_ends_the_wait_for_its_downlink() {
+    isolate();
+    let fast_path = FastPath::load().unwrap();
+    let routing = Routing::UePolicy {
+        addresses: Addresses::ipv4(UE),
+        table: 29100,
+        priority: 15100,
+    };
+    let port = TunPort::create(TunConfig::new("oxu1", routing)).unwrap();
+    let tun = port.index();
+    for attached in [false, true] {
+        fast_path.add_tun(tun).unwrap();
+        if attached {
+            fast_path.attached(tun).await.unwrap();
+        }
+        let wait = timeout(Duration::from_secs(5), fast_path.downlink_attached(tun));
+        // The wait is polled first, so that it waits when the TUN goes.
+        let remove = async { fast_path.remove_tun(tun) };
+        let (ended, ()) = tokio::join!(wait, remove);
+        let error = ended.expect("it still waits").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+    }
+}
+
 /// A process of a `BoundSockets` cannot create another: the sockets would
 /// have the device of the outer one.
 #[test]
