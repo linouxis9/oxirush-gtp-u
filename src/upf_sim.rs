@@ -291,6 +291,9 @@ struct Shared {
     socket: Arc<DatagramSocket>,
     sessions: Arc<Sessions>,
     capture: Arc<Capture<Session>>,
+    // The runtime of `bind`, where the tasks of the test UPF run.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    runtime: tokio::runtime::Handle,
     worker: AbortHandle,
     receiver: tokio::sync::Mutex<Option<JoinHandle<io::Result<()>>>>,
 }
@@ -489,6 +492,8 @@ impl UpfSimulator {
             socket,
             sessions,
             capture,
+            #[cfg(all(target_os = "linux", feature = "tun"))]
+            runtime: tokio::runtime::Handle::current(),
             worker: task.abort_handle(),
             receiver: tokio::sync::Mutex::new(Some(task)),
         };
@@ -786,10 +791,6 @@ impl UpfSimulator {
     ///   session.
     /// - [`BrokenPipe`](io::ErrorKind::BrokenPipe): the test UPF is shut down.
     /// - The errors of [`TunPort::create`].
-    ///
-    /// # Panics
-    ///
-    /// Panics outside a Tokio runtime.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     pub fn attach_tun(&self, uplink_teid: u32, config: TunConfig) -> io::Result<()> {
         if !self.is_running() {
@@ -797,6 +798,8 @@ impl UpfSimulator {
         }
         let sessions = &self.shared.sessions;
         tun_slot(&mut lock(&sessions.entries), uplink_teid)?;
+        // The caller's runtime may end before the test UPF.
+        let _entered = self.shared.runtime.enter();
         let port = TunPort::create(config)?;
         let task = tokio::spawn(forward_tun_downlink(
             port.clone(),

@@ -708,6 +708,12 @@ fn ue_tun(name: &str, host: u8) -> TunConfig {
     TunConfig::new(name, routing)
 }
 
+/// The TUN `name` of the test UPF, for the UE at 198.19.1.`host`.
+fn upf_tun(name: &str, host: u8) -> TunConfig {
+    let ue_address = Ipv4Addr::new(198, 19, 1, host);
+    TunConfig::new(name, Routing::Upf { ue_address })
+}
+
 #[tokio::test]
 #[ignore = "needs CAP_NET_ADMIN"]
 async fn an_endpoint_carries_a_tunnel_s_tun_and_closes_it_with_the_tunnel() {
@@ -810,6 +816,45 @@ async fn an_endpoint_s_tuns_close_with_a_ue_s_tunnels_shutdown_and_the_last_clon
     drop(clone);
     assert!(gone("oxe4"));
     assert!(!rules().contains("15104:"), "{}", rules());
+}
+
+/// `UpfSimulator::attach_tun` may be called in another runtime than `bind`.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN"]
+fn the_test_upf_carries_its_tun_after_the_end_of_the_caller_s_runtime() {
+    isolate();
+    ip(&["addr", "add", "203.0.113.1/32", "dev", "lo"]);
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let (own, caller) = (runtime(), runtime());
+    let (gnb, upf, _observed) = own.block_on(async {
+        let gnb = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let bound = UpfSimulator::bind("127.0.0.8:0".parse().unwrap()).await;
+        let (upf, observed) = bound.unwrap();
+        (gnb, upf, observed)
+    });
+    let session = Session::new(0x1001, 0x2001, gnb.local_addr().unwrap(), 9);
+    upf.set_session(session).unwrap();
+    caller
+        .block_on(async { upf.attach_tun(0x1001, upf_tun("oxu1", 1)) })
+        .unwrap();
+    drop(caller);
+    let server = std::net::UdpSocket::bind("203.0.113.1:0").unwrap();
+    server.send_to(b"downlink", "198.19.1.1:9").unwrap();
+    let mut buffer = [0; 2048];
+    let received =
+        own.block_on(async { timeout(Duration::from_secs(3), gnb.recv(&mut buffer)).await });
+    let length = received.expect("the G-PDU of the packet").unwrap();
+    let packet = Packet::decode(&buffer[..length]).unwrap();
+    assert_eq!(packet.teid, 0x2001);
+    assert!(packet.payload.ends_with(b"downlink"));
+    // Also outside a runtime
+    upf.set_session(session).unwrap();
+    upf.attach_tun(0x1001, upf_tun("oxu2", 1)).unwrap();
 }
 
 #[tokio::test]
