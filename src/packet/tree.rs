@@ -1118,15 +1118,15 @@ mod tests {
             );
             refused(
                 oxirush_utils::tree!({"message": "Echo", "header": {"TEID": 0}}),
-                "\"Echo\" is none of its names",
+                "unknown name \"Echo\", expected one of Echo Request, Echo Response",
             );
             refused(
                 oxirush_utils::tree!({"message": "G-PDU", "header": {"TEID": 0, "QFI": 9}}),
-                "\"QFI\" is not a member",
+                "unknown member \"QFI\", expected ",
             );
             refused(
                 oxirush_utils::tree!({"message": "G-PDU", "header": {"Sequence Number": 1}}),
-                "the member is missing, at header/TEID",
+                "missing member at /header/TEID",
             );
             refused(
                 oxirush_utils::tree!({"message": "Echo Request", "header": {"TEID": 0}, "ies": {"Recovry": 0}}),
@@ -1150,7 +1150,7 @@ mod tests {
             );
             refused(
                 oxirush_utils::tree!({"message": "Error Indication", "header": {"TEID": 0}, "ies": {"GTP-U Peer Address": "here"}}),
-                "an IPv4 or IPv6 address is expected",
+                "expected an IPv4 or IPv6 address",
             );
             let header = |extension: Value| oxirush_utils::tree!({"message": "G-PDU", "header": {"TEID": 1, "Extension Headers": [extension]}});
             refused(
@@ -1169,7 +1169,7 @@ mod tests {
                 header(
                     oxirush_utils::tree!({"PDU Session Container": {"PDU Type": 1, "QoS Flow Identifier": 64}}),
                 ),
-                "a number from 0 to 63 is expected, and 64 is written, at header/Extension Headers/0/PDU Session Container/QoS Flow Identifier",
+                "expected a number from 0 to 63, found 64 at /header/Extension Headers/0/PDU Session Container/QoS Flow Identifier",
             );
             refused(
                 header(

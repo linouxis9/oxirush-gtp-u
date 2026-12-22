@@ -649,11 +649,12 @@ mod tests {
             let refused = |value| read(&value).unwrap_err();
             assert_eq!(
                 refused(oxirush_utils::tree!({"Source Address": "fe80::1"})),
-                "this is not a value of ICMPv6 message: the member is missing, at message"
+                "invalid ICMPv6 message: missing member at /message"
             );
             assert!(
-                refused(oxirush_utils::tree!({"message": "Router Advert"}))
-                    .contains("\"Router Advert\" is none of its names: Echo Request, Echo Reply")
+                refused(oxirush_utils::tree!({"message": "Router Advert"})).contains(
+                    "unknown name \"Router Advert\", expected one of Echo Request, Echo Reply"
+                )
             );
             let unknown = refused(oxirush_utils::tree!({
                 "message": "Router Solicitation",
@@ -662,7 +663,7 @@ mod tests {
                 "Prefix Information": [],
             }));
             assert!(
-                unknown.contains("\"Prefix Information\" is not a member that its type has"),
+                unknown.contains("unknown member \"Prefix Information\", expected "),
                 "{unknown}"
             );
             assert_eq!(
@@ -671,8 +672,8 @@ mod tests {
                     "Source Address": "fe80::1",
                     "Destination Address": "ff02::1",
                 })),
-                "this is not a value of ICMPv6 message: expected the name Router \
-                 Advertisement, found type 134 and code 0"
+                "invalid ICMPv6 message: expected the name Router Advertisement, \
+                 found type 134 and code 0"
             );
             assert!(
                 refused(oxirush_utils::tree!({
@@ -681,9 +682,7 @@ mod tests {
                     "Destination Address": "ff02::1",
                     "Target Address": "10.45.0.2",
                 }))
-                .ends_with(
-                    "an IPv6 address is expected, and \"10.45.0.2\" is written, at Target Address"
-                )
+                .ends_with("expected an IPv6 address, found \"10.45.0.2\" at /Target Address")
             );
             assert!(
                 refused(oxirush_utils::tree!({
@@ -692,7 +691,7 @@ mod tests {
                     "Destination Address": "ff02::1",
                     "Prefix Information": [{"Prefix Length": 64}],
                 }))
-                .ends_with("the member is missing, at Prefix Information/0/Prefix")
+                .ends_with("missing member at /Prefix Information/0/Prefix")
             );
             assert!(
                 refused(oxirush_utils::tree!({
@@ -701,7 +700,7 @@ mod tests {
                     "Destination Address": "ff02::1",
                     "Flow Label": 1048576,
                 }))
-                .contains("a number from 0 to 1048575 is expected")
+                .contains("expected a number from 0 to 1048575")
             );
         });
     }

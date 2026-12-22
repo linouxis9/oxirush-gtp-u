@@ -155,7 +155,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo package --locked
+      # oxirush-utils 0.6.0 is not on crates.io yet, and a package takes its
+      # dependencies from there: until its release, the package is made
+      # without its lockfile and is not built. Once it is there, this step is
+      # `cargo package --locked` again.
+      - run: cargo package --locked --no-verify --exclude-lockfile
       # The published crate has what rebuilds the eBPF object it ships.
       - name: The eBPF build files are in the package
         run: |

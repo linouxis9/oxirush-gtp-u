@@ -278,9 +278,8 @@ dependencies = [
 
 [[package]]
 name = "oxirush-utils"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09f784b305e47c736a339b13303466400d3e4aa6e34992805eb8f0b2a7420895"
+version = "0.6.0"
+source = "git+https://github.com/linouxis9/oxirush-utils?rev=6b43791055fad47ff81dce5336c4738462ebc59e#6b43791055fad47ff81dce5336c4738462ebc59e"
 dependencies = [
  "serde_core",
  "serde_json",
