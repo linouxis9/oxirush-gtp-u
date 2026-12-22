@@ -4,6 +4,7 @@
 use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
+use std::sync::Arc;
 use std::time::Duration;
 
 use oxirush_gtp_u::icmp::{
@@ -16,6 +17,7 @@ use oxirush_gtp_u::{
     OwnedPacket, Packet, Part, Payload, PduSessionContainer, RemoteTunnel, ip,
 };
 use tokio::net::UdpSocket;
+use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
 #[cfg(target_os = "linux")]
@@ -418,6 +420,72 @@ async fn error_indication_from_the_upf_reaches_the_tunnel() {
         MessageType::ERROR_INDICATION
     );
     assert_eq!(indication.from.ip(), remote.address.ip());
+}
+
+/// The datagrams that `socket`, of IPv4, dropped because it was full. Only
+/// Linux says it.
+fn dropped(socket: &UdpSocket) -> Option<u64> {
+    let std::net::SocketAddr::V4(local) = socket.local_addr().unwrap() else {
+        return None;
+    };
+    let address = u32::from_ne_bytes(local.ip().octets());
+    let local = format!("{address:08X}:{:04X}", local.port());
+    let sockets = std::fs::read_to_string("/proc/net/udp").ok()?;
+    let mut lines = sockets.lines().map(str::split_whitespace);
+    let mut fields = lines.find(|fields| fields.clone().nth(1) == Some(&local))?;
+    fields.next_back()?.parse().ok()
+}
+
+/// The test UPF answers on one thread while another switches the path. Each path
+/// has its own TEID.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_g_pdu_of_a_former_path_comes_after_its_end_marker() {
+    let (upf, _received) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let gnb = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = gnb.local_addr().unwrap();
+    upf.set_session(Session::new(1, 1, address, 9)).unwrap();
+    let to = upf.local_addr().unwrap();
+    let request = Packet::uplink(1, 9, udp(b"x")).encode().unwrap();
+    // At most 16 requests wait for their answer: together a tenth of the
+    // smallest receive buffer. A full socket would lose an End Marker.
+    let room = Arc::new(Semaphore::new(16));
+    let free = room.clone();
+    let ue = tokio::spawn(async move {
+        let ue = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        loop {
+            free.acquire().await.unwrap().forget();
+            ue.send_to(&request, to).await.unwrap();
+        }
+    });
+    let mut buffer = [0; 2048];
+    let (mut ended, mut answers) = (0, 0);
+    for teid in 2..=5000 {
+        upf.switch_downlink(1, address, teid).await.unwrap();
+        let marker = async {
+            while ended < teid - 1 {
+                let size = gnb.recv(&mut buffer).await.unwrap();
+                let packet = Packet::decode(&buffer[..size]).unwrap();
+                match packet.message_type {
+                    MessageType::END_MARKER => ended = packet.teid,
+                    _ => {
+                        assert!(packet.teid > ended, "path {} after its end", packet.teid);
+                        answers += 1;
+                        room.add_permits(1);
+                    }
+                }
+            }
+        };
+        assert!(
+            timeout(5 * WAIT, marker).await.is_ok(),
+            "no End Marker of path {}; datagrams that the socket dropped: {:?}",
+            teid - 1,
+            dropped(&gnb)
+        );
+    }
+    ue.abort();
+    assert!(answers > 0);
 }
 
 #[tokio::test]

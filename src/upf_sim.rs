@@ -24,8 +24,10 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::net::{Ipv6Addr, SocketAddr};
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 
 use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinHandle};
@@ -362,13 +364,50 @@ impl Sessions {
             .ok_or_else(|| unknown_session(uplink_teid))
     }
 
+    // Sends a packet to the UE of a session, in the QoS flow of `uplink` if there
+    // is one.
+    //
+    // The lock is held until the socket has the packet. So the packets of the
+    // former path go before the End Marker of a switch.
+    async fn send(
+        &self,
+        socket: &DatagramSocket,
+        uplink_teid: u32,
+        drop: bool,
+        uplink: Option<&Packet<'_>>,
+        packet: &[u8],
+    ) -> io::Result<()> {
+        loop {
+            {
+                let mut entries = lock(&self.entries);
+                let session = self.downlink(&mut entries, uplink_teid, drop)?;
+                let session = match uplink {
+                    Some(uplink) => session.in_flow_of(uplink),
+                    None => session,
+                };
+                let sending = pin!(tokio::task::unconstrained(send_downlink(
+                    socket, session, packet
+                )));
+                // Not ready if the socket has no room.
+                if let Poll::Ready(sent) = sending.poll(&mut Context::from_waker(Waker::noop())) {
+                    return sent;
+                }
+            }
+            socket.writable().await?;
+        }
+    }
+
     // Fails with `NotConnected` for a suspended session, and counts the packet
     // if `drop` is set.
-    fn downlink(&self, uplink_teid: u32, drop: bool) -> io::Result<Session> {
+    fn downlink(
+        &self,
+        entries: &mut HashMap<u32, Entry>,
+        uplink_teid: u32,
+        drop: bool,
+    ) -> io::Result<Session> {
         if self.stopped.load(Ordering::Relaxed) {
             return Err(stopped());
         }
-        let mut entries = lock(&self.entries);
         let entry = entries
             .get_mut(&uplink_teid)
             .ok_or_else(|| unknown_session(uplink_teid))?;
@@ -831,8 +870,10 @@ impl UpfSimulator {
         uplink_teid: u32,
         packet: P,
     ) -> io::Result<()> {
-        let session = self.shared.sessions.downlink(uplink_teid, false)?;
-        send_downlink(&self.shared.socket, session, packet.as_ref()).await
+        let Shared {
+            socket, sessions, ..
+        } = &*self.shared;
+        (sessions.send(socket, uplink_teid, false, None, packet.as_ref())).await
     }
 }
 
@@ -1029,8 +1070,7 @@ async fn receive(
                 disposition = discarded(Reason::OtherFamily);
             }
             if let Some(answer) = answer
-                && let Ok(session) = sessions.downlink(packet.teid, true)
-                && let Err(error) = send_downlink(&socket, session, &answer).await
+                && let Err(error) = (sessions.send(&socket, packet.teid, true, None, &answer)).await
             {
                 debug!(
                     "UPF answer on uplink TEID {:#010x} failed: {error}",
@@ -1047,9 +1087,8 @@ async fn receive(
                     true => echo_frame(&packet.payload),
                     false => echo_service(&packet.payload),
                 }
-                && let Ok(session) = sessions.downlink(packet.teid, true)
                 && let Err(error) =
-                    send_downlink(&socket, session.in_flow_of(&packet), &reply).await
+                    (sessions.send(&socket, packet.teid, true, Some(&packet), &reply)).await
             {
                 debug!(
                     "UPF echo reply on uplink TEID {:#010x} failed: {error}",
@@ -1227,19 +1266,11 @@ async fn forward_tun_downlink(
                 return;
             }
         };
-        let sent = match sessions.downlink(uplink_teid, true) {
-            Ok(session) => send_downlink(&socket, session, &buffer[..size]).await,
-            Err(error) if error.kind() == io::ErrorKind::NotConnected => continue,
-            Err(error) => Err(error),
-        };
-        if let Err(error) = sent {
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::BrokenPipe
-            ) {
-                return;
-            }
-            warn!("UPF TUN {} downlink failed: {error}", port.name());
+        let sent = (sessions.send(&socket, uplink_teid, true, None, &buffer[..size])).await;
+        match sent.map_err(|error| (error.kind(), error)) {
+            Ok(()) | Err((io::ErrorKind::NotConnected, _)) => {}
+            Err((io::ErrorKind::NotFound | io::ErrorKind::BrokenPipe, _)) => return,
+            Err((_, error)) => warn!("UPF TUN {} downlink failed: {error}", port.name()),
         }
     }
 }

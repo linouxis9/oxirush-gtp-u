@@ -441,6 +441,11 @@ impl DatagramSocket {
         Ok(())
     }
 
+    // Waits until the socket has room for a datagram.
+    pub(crate) async fn writable(&self) -> io::Result<()> {
+        self.socket.writable().await
+    }
+
     pub(crate) async fn send_octets(&self, octets: &[u8], to: SocketAddr) -> io::Result<()> {
         self.socket.send_to(octets, self.destination(to)).await?;
         Ok(())
