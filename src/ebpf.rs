@@ -99,9 +99,10 @@
 //! checksum and segmentation offloads of the TUN are off, as `ethtool -k` shows.
 //! This makes the uplink of UDP faster.
 //!
-//! When the shortcut ends, they are on again. Offloads that you turned off stay off. Each change waits until no TUN
-//! was added or removed for 100 ms. Before Linux 6.11, the offloads stay on,
-//! because an application cannot use `UDP_SEGMENT` without them.
+//! When the shortcut ends, they are on again. Offloads that you turned off stay
+//! off. Each change waits until no TUN was added or removed for 100 ms. Before
+//! Linux 6.11, the offloads stay on, because an application cannot use
+//! `UDP_SEGMENT` without them.
 //!
 //! [TUNING.md](https://github.com/linouxis9/oxirush-gtp-u/blob/master/TUNING.md)
 //! lists the host settings that make the fast path faster.
