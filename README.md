@@ -35,9 +35,11 @@ GTP-U carries the packets of users over UDP, between a base station and the core
 
 ## Installation
 
+Version 0.4 is not released yet. Until then, take it from Git:
+
 ```toml
 [dependencies]
-oxirush-gtp-u = { version = "0.4", features = ["tun"] }
+oxirush-gtp-u = { git = "https://github.com/linouxis9/oxirush-gtp-u", features = ["tun"] }
 tokio = { version = "1", features = ["macros", "rt", "net"] }
 ```
 
