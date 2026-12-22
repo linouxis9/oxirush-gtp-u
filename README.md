@@ -14,10 +14,11 @@ or in the kernel.
 | Downlink, 1 UE | 1.86 Mpps, 20.8 Gbit/s, 13× | 0.70 Mpps, 7.8 Gbit/s, 5.0× | 0.14 Mpps, 1.6 Gbit/s |
 | Uplink, 1,000 UEs | at least 1.98 Mpps, 22.2 Gbit/s, 24× | 1.31 Mpps, 14.6 Gbit/s, 16× | 0.08 Mpps, 0.93 Gbit/s |
 | Downlink, 1,000 UEs | 1.00 Mpps, 11.1 Gbit/s, 5.2× | 0.48 Mpps, 5.4 Gbit/s, 2.5× | 0.19 Mpps, 2.1 Gbit/s |
+| One TCP stream, uplink and downlink | 8.6 and 8.3 Gbit/s, 10× and 8.6× | 1.5 and 5.4 Gbit/s, 1.8× and 5.7× | 0.84 and 0.96 Gbit/s |
 
 Packets per second with at most 0.1 % lost, and the factor against
-[go-gtp](https://github.com/wmnsk/go-gtp) v0.8.12. "At least" means that the sending
-programs were the limit.
+[go-gtp](https://github.com/wmnsk/go-gtp) v0.8.12. The TCP row is the data rate of the
+stream. "At least" means that the sending programs were the limit.
 
 Medians of three rounds between two network namespaces of one KVM guest (Intel Xeon E5-2680
 v4), commit 0713110, 2026-12-22. See [all results](benches/README.md#packets-per-second),

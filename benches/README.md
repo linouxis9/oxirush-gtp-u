@@ -122,6 +122,13 @@ Userspace is `Endpoint::attach_tun`. With a TUN for each UE:
 | Round trip of 1,400 octets, median (µs) | 59 (54 to 60) | 81 (81 to 84) | 117 (108 to 118) |
 | Setup of the tunnels (s) | 9.3 (8.3 to 9.5) | 1.6 (1.6 to 1.7) | 1.3 (1.2 to 1.3) |
 
+One TCP stream through one TUN with an MTU of 1,400, in Gbit/s:
+
+| | eBPF | Userspace | go-gtp |
+|---|---|---|---|
+| Uplink | 8.6 (8.2 to 8.6) | 1.5 (1.4 to 1.9) | 0.84 (0.80 to 0.88) |
+| Downlink | 8.3 (7.7 to 8.4) | 5.4 (4.8 to 6.6) | 0.96 (0.94 to 0.96) |
+
 To read the tables:
 
 - With eBPF, the uplink runs on the four CPUs of the sending programs. The threads
