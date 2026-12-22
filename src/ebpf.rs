@@ -70,7 +70,9 @@
 //! - All packets of a network interface, until the first shortcut through it
 //!   has attached its program.
 //! - Messages other than G-PDUs.
-//! - ICMP Echo Replies and router messages.
+//! - ICMP Echo Replies and router messages. With
+//!   [`TunConfig::echo_replies`](crate::tun::TunConfig::echo_replies), the
+//!   programs carry the Echo Replies.
 //! - IPv6 packets with a Hop-by-Hop Options, Routing or Destination Options
 //!   header.
 //! - On loopback, the packets of a peer that sends several G-PDUs with one system
@@ -166,16 +168,16 @@ use crate::filter::matcher::{EthernetFilter, Filter};
 use crate::netlink::{Link, LinkEvents, Netlink};
 use crate::path::lock;
 use crate::shortcut::{self, Shortcut};
-use crate::tun::{Versions, rps, versions_of};
+use crate::tun::{Versions, made, rps};
 
 mod bound;
 pub use bound::{BoundSockets, BoundSocketsStats};
 mod layout;
 mod offloads;
 use layout::{
-    Carried, DISCARD, DOWNLINK_PACKETS, DownlinkKey, Entry, FILTERS, FRAMES, FrameFilters,
-    NO_CONTAINER, NO_IPV4, NO_IPV6, STATE_NUMBERS, TUNNELS, Target, TunState, UPLINK_DISCARDS,
-    UPLINK_DROPS, UPLINK_OVERSIZED, UPLINK_PACKETS,
+    Carried, DISCARD, DOWNLINK_PACKETS, DownlinkKey, ECHO_REPLIES, Entry, FILTERS, FRAMES,
+    FrameFilters, NO_CONTAINER, NO_IPV4, NO_IPV6, STATE_NUMBERS, TUNNELS, Target, TunState,
+    UPLINK_DISCARDS, UPLINK_DROPS, UPLINK_OVERSIZED, UPLINK_PACKETS,
 };
 use offloads::Offloads;
 
@@ -325,7 +327,7 @@ enum Task {
 }
 
 // The bits of a state number, without those of its TUN.
-const NUMBER: u32 = NO_IPV6 - 1;
+const NUMBER: u32 = ECHO_REPLIES - 1;
 const _: () = assert!(STATE_NUMBERS <= NUMBER);
 
 // The maps, with a copy in memory. The thread that follows the network
@@ -367,6 +369,7 @@ struct Resolved {
     // Whether this is a TAP.
     frames: bool,
     versions: Versions,
+    echo_replies: bool,
     tunnels: Vec<Carried>,
     entries: Vec<Entry>,
     // The Ethernet filters of a TAP, if any.
@@ -388,7 +391,8 @@ impl Resolved {
     fn bits(&self) -> u32 {
         let lacks = |version: u8, bit| if self.versions.has(version) { 0 } else { bit };
         let frames = if self.frames { FRAMES } else { 0 };
-        frames | lacks(4, NO_IPV4) | lacks(6, NO_IPV6)
+        let echo_replies = if self.echo_replies { ECHO_REPLIES } else { 0 };
+        frames | lacks(4, NO_IPV4) | lacks(6, NO_IPV6) | echo_replies
     }
 
     // The TUN's key in `UPLINKS` and the mark of its packets at the stage: its
@@ -706,6 +710,7 @@ struct Tun {
     // Whether this is a TAP.
     frames: bool,
     versions: Versions,
+    echo_replies: bool,
     // Whether this process made it.
     made_here: bool,
 }
@@ -1072,7 +1077,10 @@ impl FastPath {
                 return Ok(());
             }
             let namespace = state.stage.netlink.namespace();
-            let versions = (namespace.ok()).and_then(|space| versions_of(space, tun));
+            let made = (namespace.ok()).and_then(|space| made(space, tun));
+            let (versions, echo_replies) = made
+                .map(|tun| (tun.versions, tun.echo_replies))
+                .unwrap_or((Versions::ALL, false));
             state.added += 1;
             state.waiting += 1;
             let added = state.added;
@@ -1082,8 +1090,9 @@ impl FastPath {
                     uplink: UplinkProgram::Waiting,
                     added,
                     frames,
-                    versions: versions.unwrap_or(Versions::ALL),
-                    made_here: versions.is_some(),
+                    versions,
+                    echo_replies,
+                    made_here: made.is_some(),
                 },
             );
             (state.spreads, added)
@@ -1313,7 +1322,12 @@ impl State {
                 "invalid endpoint address: the fast path needs IPv4 and port 2152".into(),
             );
         };
-        let Some((frames, versions)) = self.tuns.get(&tun).map(|tun| (tun.frames, tun.versions))
+        let Some(&Tun {
+            frames,
+            versions,
+            echo_replies,
+            ..
+        }) = self.tuns.get(&tun)
         else {
             return Err(not_there(tun));
         };
@@ -1382,6 +1396,7 @@ impl State {
             number: 0,
             frames,
             versions,
+            echo_replies,
             tunnels,
             entries,
             ethernet,
@@ -2797,6 +2812,7 @@ mod tests {
             number: 0,
             frames: false,
             versions: Versions::ALL,
+            echo_replies: false,
             tunnels,
             entries: Vec::new(),
             ethernet: None,

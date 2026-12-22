@@ -867,7 +867,8 @@ fn outer_rules(h: &[u8; HEADERS], length: u32) -> Option<(u32, u8)> {
 // `None` leaves these packets to userspace, where a caller of the endpoint may
 // wait for them:
 //
-// - ICMP and ICMPv6 Echo Replies, and all fragments of ICMP messages.
+// - ICMP and ICMPv6 Echo Replies, and all fragments of ICMP messages, unless the
+//   state number has `ECHO_REPLIES`.
 // - Router Solicitations and Router Advertisements.
 // - IPv6 packets with another extension header than Fragment, which could hide
 //   one of these.
@@ -882,6 +883,9 @@ fn inner_rules(
 ) -> Option<(bool, bool, Option<([u8; 2], u8)>)> {
     let inner = at::<IP>(ctx, offset)?;
     let congested = outer == 0b11;
+    // The last condition for a packet to stay: LLVM moves an earlier one before
+    // the test of the protocol, and then all packets take its instructions.
+    let echo_replies = || number & ECHO_REPLIES != 0;
     // The ECN field that an inner packet of field `ecn` takes.
     let down = |ecn: u8| match (outer, ecn) {
         (0b11, _) => 0b11,
@@ -896,6 +900,7 @@ fn inner_rules(
             if protocol == IPPROTO_ICMP
                 && (fragment != 0
                     || at::<1>(ctx, offset + header).is_none_or(|kind| kind[0] == 0))
+                && !echo_replies()
             {
                 return None;
             }
@@ -923,7 +928,9 @@ fn inner_rules(
                 // §4.5).
                 44 => {
                     let next = at::<1>(ctx, offset + IPV6);
-                    if next.is_none_or(|next| next[0] == IPPROTO_ICMPV6 || extension(next[0])) {
+                    if next.is_none_or(|next| {
+                        next[0] == IPPROTO_ICMPV6 && !echo_replies() || extension(next[0])
+                    }) {
                         return None;
                     }
                 }
@@ -932,7 +939,9 @@ fn inner_rules(
                     // Echo Reply, Router Solicitation, Router Advertisement (RFC
                     // 4443 §4.2, RFC 4861 §4.1 and §4.2).
                     let kind = at::<1>(ctx, offset + IPV6);
-                    if kind.is_none_or(|kind| matches!(kind[0], 129 | 133 | 134)) {
+                    if kind.is_none_or(|kind| {
+                        matches!(kind[0], 133 | 134) || kind[0] == 129 && !echo_replies()
+                    }) {
                         return None;
                     }
                 }

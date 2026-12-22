@@ -12,7 +12,8 @@ fuzz_target!(|bytes: &[u8]| {
         return;
     };
     let frames = first & 0b100 != 0;
-    let Some((teid, start)) = carried_downlink(datagram, first & 0b11, frames) else {
+    let echo_replies = first & 0b1000 != 0;
+    let Some((teid, start)) = carried_downlink(datagram, first & 0b11, frames, echo_replies) else {
         return;
     };
     assert_eq!(datagram[0] >> 4, 3);

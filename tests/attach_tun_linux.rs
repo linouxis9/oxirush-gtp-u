@@ -105,8 +105,10 @@ async fn uplink(peer: &UdpSocket) -> OwnedPacket {
 /// and those that the threads carry for it too.
 fn every_kind(teid: u32) -> Vec<(&'static str, OwnedPacket)> {
     let rare = downlink::left(teid, teid ^ 1).into_iter();
+    let echo_replies = downlink::echo_replies(teid);
     let plain = downlink::carried(teid).into_iter();
     rare.filter(|(_, packet)| packet.teid == teid)
+        .chain(echo_replies)
         .chain(plain.map(|packet| ("a packet that every path carries", packet)))
         .collect()
 }

@@ -21,6 +21,9 @@ pub const FRAMES: u32 = 1 << 31;
 // number before the state.
 pub const NO_IPV4: u32 = 1 << 30;
 pub const NO_IPV6: u32 = 1 << 29;
+// Set in the state numbers of a TUN whose Echo Replies and fragments of ICMP
+// messages the programs carry.
+pub const ECHO_REPLIES: u32 = 1 << 28;
 // The tunnel index of a [`Target`] that discards the packet.
 pub const DISCARD: u8 = 0xff;
 // The QFI of a G-PDU without a PDU Session Container.

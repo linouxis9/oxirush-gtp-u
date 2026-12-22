@@ -287,6 +287,8 @@ impl RoutingLease {
             routing,
             altname,
             mtu,
+            // Only a fast path reads it.
+            echo_replies: _,
         } = config;
         let ipv6 = ipv6_of(&routing);
         let identifier = match ipv6 {

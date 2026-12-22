@@ -308,6 +308,15 @@ pub struct TunConfig {
     ///
     /// A TUN with IPv6 needs at least 1,280.
     pub mtu: Option<u32>,
+    /// Whether a [`DataPath`](crate::data_path::DataPath) and a
+    /// [`FastPath`](crate::ebpf::FastPath) carry the ICMP and ICMPv6 Echo
+    /// Replies of a TUN, and its fragments of ICMP messages.
+    ///
+    /// With `false`, they leave these packets to the endpoint. Your program can
+    /// then read the replies to its own Echo Requests. A TUN of
+    /// [`Endpoint::attach_tun`](crate::Endpoint::attach_tun) gets them either
+    /// way.
+    pub echo_replies: bool,
 }
 
 impl TunConfig {
@@ -318,12 +327,20 @@ impl TunConfig {
             routing,
             altname: None,
             mtu: None,
+            echo_replies: false,
         }
     }
 
     /// Sets the alternative name.
     pub fn with_altname(mut self, altname: impl Into<String>) -> Self {
         self.altname = Some(altname.into());
+        self
+    }
+
+    /// Sets [`echo_replies`](Self::echo_replies). A `ping` through the TUN then
+    /// gets its replies without your program.
+    pub fn with_echo_replies(mut self) -> Self {
+        self.echo_replies = true;
         self
     }
 
@@ -430,22 +447,24 @@ static MADE: std::sync::Mutex<std::collections::BTreeMap<(u64, u32), Known>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 #[cfg(fast_path)]
-struct Known {
-    versions: Versions,
+#[derive(Clone, Copy)]
+pub(crate) struct Known {
+    pub(crate) versions: Versions,
+    pub(crate) echo_replies: bool,
     // Whether the caller has the port, and can read the TUN.
     readable: bool,
 }
 
 // `None` for a TUN of another program.
 #[cfg(fast_path)]
-pub(crate) fn versions_of(namespace: u64, index: u32) -> Option<Versions> {
-    (crate::path::lock(&MADE).get(&(namespace, index))).map(|tun| tun.versions)
+pub(crate) fn made(namespace: u64, index: u32) -> Option<Known> {
+    crate::path::lock(&MADE).get(&(namespace, index)).copied()
 }
 
 // `true` for a TUN of another program.
 #[cfg(fast_path)]
 pub(crate) fn readable(namespace: u64, index: u32) -> bool {
-    (crate::path::lock(&MADE).get(&(namespace, index))).is_none_or(|tun| tun.readable)
+    made(namespace, index).is_none_or(|tun| tun.readable)
 }
 
 // Removes the entry of a TUN in [`MADE`] when it is dropped.
@@ -455,11 +474,12 @@ struct Made(Option<(u64, u32)>);
 #[cfg(fast_path)]
 impl Made {
     // Linux before 5.14 has no such cookie, and no fast path.
-    fn new(netlink: &Netlink, index: u32, versions: Versions) -> Self {
+    fn new(netlink: &Netlink, index: u32, versions: Versions, echo_replies: bool) -> Self {
         let key = (netlink.namespace().ok()).map(|namespace| (namespace, index));
         if let Some(key) = key {
             let tun = Known {
                 versions,
+                echo_replies,
                 readable: true,
             };
             crate::path::lock(&MADE).insert(key, tun);
@@ -484,6 +504,7 @@ struct Inner {
     device: TunDevice,
     index: u32,
     versions: Versions,
+    echo_replies: bool,
     // The packets of a `DataPath`'s TUN that the threads do not carry.
     left: Option<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Vec<u8>>>>,
 }
@@ -564,8 +585,9 @@ impl TunPort {
             index = netlink.index_of(&config.name)?;
         }
         let versions = Versions::of(&config.routing);
+        let echo_replies = config.echo_replies;
         #[cfg(fast_path)]
-        let made = Made::new(&netlink, index, versions);
+        let made = Made::new(&netlink, index, versions, echo_replies);
         let routing = RoutingLease::create(config, netlink, index, device.fd())?;
         Ok(Self {
             inner: Arc::new(Inner {
@@ -575,6 +597,7 @@ impl TunPort {
                 device,
                 index,
                 versions,
+                echo_replies,
                 left: left.map(tokio::sync::Mutex::new),
             }),
         })
@@ -598,6 +621,10 @@ impl TunPort {
 
     pub(crate) fn versions(&self) -> Versions {
         self.inner.versions
+    }
+
+    pub(crate) fn echo_replies(&self) -> bool {
+        self.inner.echo_replies
     }
 
     // Whether the device is a TAP, whose packets are Ethernet frames.

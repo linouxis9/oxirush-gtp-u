@@ -14,10 +14,10 @@ pub const N6: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
 pub const UE: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
 pub const UE6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0x18, 0, 0, 0, 0, 2);
 
-/// What the fast path leaves to the endpoint, with what each is, of a
-/// short-cut tunnel of local TEID `teid` and of another, `other`.
-pub fn left(teid: u32, other: u32) -> Vec<(&'static str, OwnedPacket)> {
-    let inner = ip::udp(SocketAddrV4::new(N6, 9), SocketAddrV4::new(UE, 9), b"x").unwrap();
+/// The Echo Replies and the fragments of ICMP messages of the tunnel of local
+/// TEID `teid`, with what each is: left to the endpoint, but for a TUN with
+/// `echo_replies`.
+pub fn echo_replies(teid: u32) -> Vec<(&'static str, OwnedPacket)> {
     // What `decap` reads of an ICMP Echo Reply: protocol 1, and type 0 where
     // the source port of a UDP datagram is.
     let udp = ip::udp(SocketAddrV4::new(N6, 0), SocketAddrV4::new(UE, 0), b"ping");
@@ -30,28 +30,10 @@ pub fn left(teid: u32, other: u32) -> Vec<(&'static str, OwnedPacket)> {
     let mut long = udp.unwrap();
     long[9] = 1;
     let icmp = fragments4(&checksummed(long), 16);
-    // In IPv6: the ICMPv6 Echo Reply, Router Solicitation and Router
-    // Advertisement, for `ping` and the words of a router; a packet with an
-    // extension header, which may hide one of them; and a fragment of an
-    // ICMPv6 message, or of a packet that begins with an extension header.
     let n6 = *SERVER6.ip();
-    let icmpv6 = |kind: u8| ipv6(n6, UE6, 58, &[kind, 0, 0, 0, 0, 0, 0, 0]);
-    let behind = |next: u8| ipv6(n6, UE6, next, &[58, 0, 0, 0, 0, 0, 0, 0, 129, 0, 0, 0]);
-    let echo = ipv6(
-        n6,
-        UE6,
-        58,
-        &[129, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-    );
-    // A Destination Options header, with a PadN option, before an Echo Reply.
-    let options = ipv6(
-        n6,
-        UE6,
-        60,
-        &[58, 0, 1, 4, 0, 0, 0, 0, 129, 0, 0, 0, 0, 0, 0, 0],
-    );
+    let echo = |more: usize| ipv6(n6, UE6, 58, &[&[129][..], &vec![0; 7 + more]].concat());
+    let echo_fragments = fragments(&echo(8), 8, 1);
     vec![
-        ("another tunnel", Packet::downlink(other, 9, inner.clone())),
         ("an Echo Reply", Packet::downlink(teid, 9, echo_reply)),
         (
             "the first fragment of an ICMP message",
@@ -61,10 +43,37 @@ pub fn left(teid: u32, other: u32) -> Vec<(&'static str, OwnedPacket)> {
             "the last fragment of an ICMP message",
             Packet::downlink(teid, 9, icmp[1].clone()),
         ),
+        ("an ICMPv6 Echo Reply", Packet::downlink(teid, 9, echo(0))),
         (
-            "an ICMPv6 Echo Reply",
-            Packet::downlink(teid, 9, icmpv6(129)),
+            "the first fragment of an ICMPv6 Echo Reply",
+            Packet::downlink(teid, 9, echo_fragments[0].clone()),
         ),
+        (
+            "the last fragment of an ICMPv6 Echo Reply",
+            Packet::downlink(teid, 9, echo_fragments[1].clone()),
+        ),
+    ]
+}
+
+/// What the fast path leaves to the endpoint, with what each is, of a
+/// short-cut tunnel of local TEID `teid` and of another, `other`.
+pub fn left(teid: u32, other: u32) -> Vec<(&'static str, OwnedPacket)> {
+    let inner = ip::udp(SocketAddrV4::new(N6, 9), SocketAddrV4::new(UE, 9), b"x").unwrap();
+    // In IPv6: the Router Solicitation and the Router Advertisement; a packet
+    // with an extension header, which may hide one of them or an Echo Reply; and
+    // a fragment of a packet that begins with an extension header.
+    let n6 = *SERVER6.ip();
+    let icmpv6 = |kind: u8| ipv6(n6, UE6, 58, &[kind, 0, 0, 0, 0, 0, 0, 0]);
+    let behind = |next: u8| ipv6(n6, UE6, next, &[58, 0, 0, 0, 0, 0, 0, 0, 129, 0, 0, 0]);
+    // A Destination Options header, with a PadN option, before an Echo Reply.
+    let options = ipv6(
+        n6,
+        UE6,
+        60,
+        &[58, 0, 1, 4, 0, 0, 0, 0, 129, 0, 0, 0, 0, 0, 0, 0],
+    );
+    vec![
+        ("another tunnel", Packet::downlink(other, 9, inner.clone())),
         (
             "a Router Solicitation",
             Packet::downlink(teid, 9, icmpv6(133)),
@@ -78,14 +87,6 @@ pub fn left(teid: u32, other: u32) -> Vec<(&'static str, OwnedPacket)> {
             Packet::downlink(teid, 9, behind(0)),
         ),
         ("a Routing header", Packet::downlink(teid, 9, behind(43))),
-        (
-            "the first fragment of an Echo Reply",
-            Packet::downlink(teid, 9, fragments(&echo, 8, 1)[0].clone()),
-        ),
-        (
-            "the last fragment of an Echo Reply",
-            Packet::downlink(teid, 9, fragments(&echo, 8, 1)[1].clone()),
-        ),
         (
             "a fragment that begins with a Destination Options header",
             Packet::downlink(teid, 9, fragments(&options, 8, 2)[0].clone()),

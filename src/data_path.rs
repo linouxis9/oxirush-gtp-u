@@ -15,7 +15,8 @@
 //! In the downlink, the endpoint gets them, and the receiver of
 //! [`Endpoint::bind`] those of a tunnel. The threads leave packets such as:
 //!
-//! - ICMP Echo Replies, and fragments of ICMP messages, in IPv4 and IPv6.
+//! - ICMP Echo Replies, and fragments of ICMP messages, in IPv4 and IPv6. With
+//!   [`TunConfig::echo_replies`], the threads carry them.
 //! - Router Solicitations and Router Advertisements.
 //! - IPv6 packets with a Hop-by-Hop Options, Routing or Destination Options
 //!   header.
@@ -1241,6 +1242,8 @@ struct Queue {
     uso: bool,
     // Whether the TUN is a TAP.
     frames: bool,
+    // Whether the threads carry Echo Replies and the fragments of ICMP messages.
+    echo_replies: bool,
     versions: Versions,
     // Of `versions`, those that a tunnel may carry. The TUN's reader gets the
     // others.
@@ -1532,6 +1535,7 @@ impl Worker {
                             vnet: port.offloads().is_some(),
                             uso: port.offloads().unwrap_or(false),
                             frames: port.frames(),
+                            echo_replies: port.echo_replies(),
                             versions: port.versions(),
                             uplink,
                             port,
@@ -1659,8 +1663,9 @@ impl Worker {
                         }
                         let (_, start) = g_pdu(datagram)?;
                         let inner = &datagram[start..];
-                        (queue.versions.carry(inner) && carried_inner(inner, outer, queue.frames))
-                            .then_some((tun, start))
+                        let carried = queue.versions.carry(inner)
+                            && carried_inner(inner, outer, queue.frames, queue.echo_replies);
+                        carried.then_some((tun, start))
                     }));
                 }
             }
@@ -2308,17 +2313,27 @@ pub mod fuzzing {
 
     /// For a G-PDU that the threads carry into a TUN, or into a TAP for
     /// `frames`: its TEID, and where its packet starts.
-    pub fn carried_downlink(datagram: &[u8], outer: u8, frames: bool) -> Option<(u32, usize)> {
-        super::carried_downlink(datagram, outer, frames)
+    pub fn carried_downlink(
+        datagram: &[u8],
+        outer: u8,
+        frames: bool,
+        echo_replies: bool,
+    ) -> Option<(u32, usize)> {
+        super::carried_downlink(datagram, outer, frames, echo_replies)
     }
 }
 
 // For a G-PDU that the threads carry, as `decap` does: its TEID, and where its
 // packet starts. `frames` is for a TAP.
 #[cfg(any(test, fuzzing))]
-fn carried_downlink(datagram: &[u8], outer: u8, frames: bool) -> Option<(u32, usize)> {
+fn carried_downlink(
+    datagram: &[u8],
+    outer: u8,
+    frames: bool,
+    echo_replies: bool,
+) -> Option<(u32, usize)> {
     let (teid, start) = g_pdu(datagram)?;
-    carried_inner(&datagram[start..], outer, frames).then_some((teid, start))
+    carried_inner(&datagram[start..], outer, frames, echo_replies).then_some((teid, start))
 }
 
 // `None` for a message other than a G-PDU.
@@ -2385,14 +2400,14 @@ fn g_pdu(datagram: &[u8]) -> Option<(u32, usize)> {
 
 // Whether the threads carry a packet, or a frame for `frames`. The module text
 // lists the packets that they leave.
-fn carried_inner(inner: &[u8], outer: u8, frames: bool) -> bool {
+fn carried_inner(inner: &[u8], outer: u8, frames: bool, echo_replies: bool) -> bool {
     match frames {
         true => inner.len() >= SHORTEST_FRAME,
-        false => carried_ip(inner, outer).is_some(),
+        false => carried_ip(inner, outer, echo_replies).is_some(),
     }
 }
 
-fn carried_ip(inner: &[u8], outer: u8) -> Option<()> {
+fn carried_ip(inner: &[u8], outer: u8, echo_replies: bool) -> Option<()> {
     let congested = outer == crate::datagram::CE;
     let first = *inner.first()?;
     match first >> 4 {
@@ -2401,7 +2416,10 @@ fn carried_ip(inner: &[u8], outer: u8) -> Option<()> {
             let header = usize::from(ip[0] & 0x0f) * 4;
             let fragment = u16::from_be_bytes([ip[6], ip[7]]) & 0x3fff;
             // ICMP: an Echo Reply, or a fragment.
-            if ip[9] == 1 && (fragment != 0 || inner.get(header).is_none_or(|kind| *kind == 0)) {
+            if !echo_replies
+                && ip[9] == 1
+                && (fragment != 0 || inner.get(header).is_none_or(|kind| *kind == 0))
+            {
                 return None;
             }
             if congested && ip[1] & 0b11 == 0 {
@@ -2412,16 +2430,17 @@ fn carried_ip(inner: &[u8], outer: u8) -> Option<()> {
             let ip = inner.get(..40)?;
             let extension = |next: u8| matches!(next, 0 | 43 | 44 | 60);
             match ip[6] {
+                // Linux ignores router messages in fragments (RFC 6980 §5).
                 44 => {
                     let next = inner.get(40);
-                    if next.is_none_or(|next| *next == 58 || extension(*next)) {
+                    if next.is_none_or(|next| *next == 58 && !echo_replies || extension(*next)) {
                         return None;
                     }
                 }
                 next if extension(next) => return None,
-                58 if inner
-                    .get(40)
-                    .is_none_or(|kind| matches!(kind, 129 | 133 | 134)) =>
+                58 if inner.get(40).is_none_or(|kind| {
+                    matches!(kind, 133 | 134) || *kind == 129 && !echo_replies
+                }) =>
                 {
                     return None;
                 }
@@ -3596,7 +3615,7 @@ mod tests {
     fn the_data_path_carries_a_frame_as_decap_does() {
         let carried = |frame: Vec<u8>, outer: u8| {
             let datagram = Packet::downlink(0x1001, 9, frame).encode().unwrap();
-            carried_downlink(&datagram, outer, true)
+            carried_downlink(&datagram, outer, true, false)
         };
         // An Echo Reply in Ethernet, and a frame that looks like IPv4 without ECN,
         // in a G-PDU marked as congested.
@@ -4709,7 +4728,7 @@ mod tests {
     #[test]
     fn the_data_path_leaves_what_the_programs_leave() {
         let carried = |packet: OwnedPacket, outer: u8| {
-            carried_downlink(&packet.encode().unwrap(), outer, false)
+            carried_downlink(&packet.encode().unwrap(), outer, false, false)
         };
         let g_pdu = |inner: Vec<u8>| Packet::g_pdu(0x1001, inner);
         let n3 = |inner: Vec<u8>| Packet::downlink(0x1001, 9, inner);
@@ -4746,11 +4765,11 @@ mod tests {
         assert_eq!(carried(Packet::echo_request(1), 0), None);
         let mut long = n3(ipv4(17, 0)).encode().unwrap();
         long.push(0);
-        assert_eq!(carried_downlink(&long, 0, false), None);
+        assert_eq!(carried_downlink(&long, 0, false, false), None);
         // Only a header, whose flags announce optional fields.
         for frames in [false, true] {
             assert_eq!(
-                carried_downlink(&[0x32, 0xff, 0, 0, 0, 0, 0, 1], 0, frames),
+                carried_downlink(&[0x32, 0xff, 0, 0, 0, 0, 0, 1], 0, frames, false),
                 None
             );
         }

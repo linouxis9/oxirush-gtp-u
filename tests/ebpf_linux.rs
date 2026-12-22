@@ -1330,7 +1330,8 @@ async fn only_plain_g_pdus_of_short_cut_tunnels_leave_userspace() {
     add_tun(&fast_path, port.index());
     shortcut(&fast_path, &gnb, (1, 1), remote, Some(9), port.index()).unwrap();
 
-    for (what, packet) in downlink::left(teid, other) {
+    let echo_replies = downlink::echo_replies(teid);
+    for (what, packet) in downlink::left(teid, other).into_iter().chain(echo_replies) {
         peer.send_to(&packet.encode().unwrap(), gnb.local_addr().unwrap())
             .await
             .unwrap();
@@ -1387,6 +1388,47 @@ async fn only_plain_g_pdus_of_short_cut_tunnels_leave_userspace() {
     assert!(long.is_ok(), "the stage dropped a 4028-octet packet");
     let stats = fast_path.stats();
     assert_eq!((stats.uplink_oversized, stats.uplink_drops), (0, 0));
+}
+
+/// A TUN with `echo_replies` gets them from the programs.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn the_programs_carry_the_echo_replies_of_a_tun_that_asks_for_them() {
+    isolate();
+    let fast_path = FastPath::load().unwrap();
+    let (gnb, mut received) = Endpoint::bind("127.0.0.1:2152".parse().unwrap())
+        .await
+        .unwrap();
+    let peer = UdpSocket::bind("127.0.0.9:2152").await.unwrap();
+    let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x3001);
+    let teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
+    let other = gnb.install(2, 1, remote, Some(9), Payload::Ip).unwrap();
+    let routing = Routing::UePolicy {
+        addresses: Addresses::ipv4v6(UE, Ipv6::Address(UE6)),
+        table: 29100,
+        priority: 15100,
+    };
+    let config = TunConfig::new("oxu1", routing).with_echo_replies();
+    let port = TunPort::create(config).unwrap();
+    add_tun(&fast_path, port.index());
+    shortcut(&fast_path, &gnb, (1, 1), remote, Some(9), port.index()).unwrap();
+
+    for (count, (what, packet)) in (1..).zip(downlink::echo_replies(teid)) {
+        peer.send_to(&packet.encode().unwrap(), gnb.local_addr().unwrap())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(fast_path.stats().downlink_packets, count, "{what}");
+    }
+    assert!(received.try_recv().is_err());
+    // The rest is the endpoint's as before.
+    for (what, packet) in downlink::left(teid, other) {
+        peer.send_to(&packet.encode().unwrap(), gnb.local_addr().unwrap())
+            .await
+            .unwrap();
+        let seen = timeout(SECOND, received.recv()).await;
+        assert!(seen.is_ok(), "{what} did not reach userspace");
+    }
 }
 
 /// A packet of a TUN that is neither IPv4 nor IPv6 goes to the TUN's reader.

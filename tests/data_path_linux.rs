@@ -207,7 +207,8 @@ async fn the_data_path_leaves_and_carries_what_the_programs_do() {
         .shortcut(tun.index(), &Shortcut::one(local, teid, remote, Some(9)))
         .unwrap();
 
-    for (what, packet) in downlink::left(teid, other) {
+    let echo_replies = downlink::echo_replies(teid);
+    for (what, packet) in downlink::left(teid, other).into_iter().chain(echo_replies) {
         peer.send_to(&packet.encode().unwrap(), local)
             .await
             .unwrap();
@@ -243,6 +244,50 @@ async fn the_data_path_leaves_and_carries_what_the_programs_do() {
         );
         let expected = if carried { (1, 0) } else { (0, 1) };
         assert_eq!((after.0 - before.0, after.1 - before.1), expected, "{what}");
+    }
+}
+
+/// A TUN with `echo_replies` gets them from the threads.
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN"]
+async fn the_data_path_carries_the_echo_replies_of_a_tun_that_asks_for_them() {
+    isolate();
+    let (gnb, mut received) = Endpoint::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let local = gnb.local_addr().unwrap();
+    let data_path = DataPath::new().unwrap();
+    data_path.add_endpoint(&gnb).unwrap();
+    let peer = UdpSocket::bind("127.0.0.9:0").await.unwrap();
+    let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x3001);
+    let teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
+    let other = gnb.install(2, 1, remote, Some(9), Payload::Ip).unwrap();
+    let routing = Routing::UePolicy {
+        addresses: Addresses::ipv4v6(downlink::UE, Ipv6::Address(downlink::UE6)),
+        table: 29100,
+        priority: 15100,
+    };
+    let config = TunConfig::new("oxu1", routing).with_echo_replies();
+    let tun = data_path.create_tun(config).unwrap();
+    data_path
+        .shortcut(tun.index(), &Shortcut::one(local, teid, remote, Some(9)))
+        .unwrap();
+
+    for (count, (what, packet)) in (1..).zip(downlink::echo_replies(teid)) {
+        peer.send_to(&packet.encode().unwrap(), local)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(data_path.stats().downlink_packets, count, "{what}");
+    }
+    assert!(received.try_recv().is_err());
+    // The rest is the endpoint's as before.
+    for (what, packet) in downlink::left(teid, other) {
+        peer.send_to(&packet.encode().unwrap(), local)
+            .await
+            .unwrap();
+        let seen = timeout(Duration::from_secs(3), received.recv()).await;
+        assert!(seen.is_ok(), "{what} did not reach the endpoint");
     }
 }
 
