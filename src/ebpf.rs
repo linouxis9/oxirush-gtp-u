@@ -458,7 +458,13 @@ impl Shortcuts {
             let n3 = self.n3s.entry(tunnel.n3).or_insert((tunnel.mtu, 0));
             *n3 = (tunnel.mtu, n3.1 + 1);
         }
-        let state = resolved.state(tun);
+        let mut state = resolved.state(tun);
+        // Merged datagrams of the TUN can still be in the stage.
+        if let Some(former) = &former
+            && let Ok(former) = self.states.get(&former.number, 0)
+        {
+            state.merged = former.merged;
+        }
         let (mark, ethernet) = (resolved.mark(tun), resolved.ethernet.clone());
         self.tuns.insert(tun, Resolved { number, ..resolved });
         let result = self.publish(tun, mark, number, &state, ethernet.as_deref(), &keys);
@@ -2063,6 +2069,31 @@ mod tests {
             let stop = fast_path.threads.stop.0.clone();
             drop(fast_path);
             assert!(stop.load(Ordering::Relaxed));
+        });
+    }
+
+    // Otherwise, a datagram that arrives alone after a change of the shortcut
+    // could overtake merged ones that are still in the stage.
+    #[test]
+    #[ignore = "needs root"]
+    fn a_new_state_knows_of_the_merged_datagrams_of_its_tun() {
+        crate::bounded(|| {
+            isolate();
+            let fast_path = FastPath::load().unwrap();
+            let shortcuts = lock(&fast_path.inner.state).shortcuts.clone();
+            let write = |teid| {
+                let mut shortcuts = lock(&shortcuts);
+                (shortcuts.write(9, resolved(vec![carried(teid, 5, 1500)]))).unwrap();
+                shortcuts.tuns[&9].number
+            };
+            let first = write(1);
+            let mut state = state_of(&shortcuts, first).unwrap();
+            assert_eq!(state.merged, 0);
+            // As `decap` does.
+            state.merged = 7;
+            lock(&shortcuts).states.insert(first, state, 0).unwrap();
+            let second = write(2);
+            assert_eq!(state_of(&shortcuts, second).unwrap().merged, 7);
         });
     }
 
