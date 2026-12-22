@@ -140,6 +140,27 @@ fn an_endpoint_whose_receiver_ended_is_not_running() {
     assert!(!endpoint.is_running());
 }
 
+#[test]
+fn an_endpoint_whose_runtime_ended_says_so() {
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let first = runtime();
+    let bound = first.block_on(Endpoint::bind("127.0.0.1:0".parse().unwrap()));
+    let (endpoint, _received) = bound.unwrap();
+    drop(first);
+    assert!(!endpoint.is_running());
+    let ended = async {
+        let ended = endpoint.data_path_ended();
+        timeout(Duration::from_secs(5), ended).await
+    };
+    let error = runtime().block_on(ended).expect("it ends").unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe, "{error}");
+}
+
 #[tokio::test]
 async fn shutdown_is_shared_and_awaits_receiver_completion() {
     let (endpoint, mut received, peer, _) = setup().await;

@@ -325,6 +325,30 @@ struct Ended {
     thread: Option<String>,
 }
 
+impl Ended {
+    // The first reason stays.
+    fn end(&mut self, reason: Result<(), (io::ErrorKind, String)>) {
+        self.endpoint.get_or_insert(reason);
+    }
+}
+
+// The end of an endpoint's receive task. Tokio drops the task where it panics,
+// or where its runtime ends.
+struct End(Arc<watch::Sender<Ended>>);
+
+impl End {
+    fn set(&self, reason: Result<(), (io::ErrorKind, String)>) {
+        self.0.send_modify(|ended| ended.end(reason));
+    }
+}
+
+impl Drop for End {
+    fn drop(&mut self) {
+        let error = stopped();
+        self.set(Err((error.kind(), error.to_string())));
+    }
+}
+
 // The data path of an endpoint.
 #[cfg(all(target_os = "linux", feature = "tun"))]
 struct Joined {
@@ -490,11 +514,11 @@ impl Endpoint {
         #[cfg(all(target_os = "linux", feature = "tun"))]
         let left_worker = tokio::spawn(take_left(receiving.clone(), left_rx)).abort_handle();
         let ended = Arc::new(watch::Sender::new(Ended::default()));
-        let end = ended.clone();
+        let end = End(ended.clone());
         let completion = tokio::spawn(async move {
             let result = receive(receiving).await;
             let error = (result.as_ref()).map_err(|error| (error.kind(), error.to_string()));
-            end.send_modify(|ended| ended.endpoint = Some(error.copied()));
+            end.set(error.copied());
             result
         });
         let worker = completion.abort_handle();
@@ -1265,7 +1289,9 @@ impl Endpoint {
     ///   [`DataPath`](crate::data_path::DataPath), wait for each of its
     ///   endpoints, drop it, and add the endpoints to a new one. The next call
     ///   then waits again.
-    /// - The error of the endpoint's socket. The endpoint has stopped.
+    /// - The error of the endpoint's socket, or
+    ///   [`BrokenPipe`](io::ErrorKind::BrokenPipe) if the Tokio runtime of
+    ///   [`bind`](Self::bind) has ended. The endpoint has stopped.
     ///
     /// # Examples
     ///
@@ -1321,10 +1347,9 @@ impl Endpoint {
     /// `enable_time`.
     pub async fn shutdown(&self) -> io::Result<()> {
         self.shared.stopped.store(true, Ordering::Relaxed);
+        // Before the task ends, which gives a reason too.
+        (self.shared.ended).send_modify(|ended| ended.end(Ok(())));
         self.shared.worker.abort();
-        (self.shared.ended).send_modify(|ended| {
-            ended.endpoint.get_or_insert(Ok(()));
-        });
         #[cfg(all(target_os = "linux", feature = "tun"))]
         self.shared.left_worker.abort();
         self.shared.paths.end();
