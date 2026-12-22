@@ -1652,7 +1652,8 @@ mod tests {
                 "2001:db8:64:1::2".parse().unwrap(),
                 "2001:db8:46::10".parse().unwrap(),
             );
-            let request = super::super::echo_request(ue, server, 0x4f58, 3, b"ping!").unwrap();
+            let request =
+                super::super::echo_request(ue.into(), server.into(), 0x4f58, 3, b"ping!").unwrap();
             assert_eq!(request.len(), 40 + 8 + 5);
             let read = super::super::parse_echo(&request).unwrap();
             assert_eq!(

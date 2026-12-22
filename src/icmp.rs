@@ -145,16 +145,26 @@ fn echo(
 ///
 /// - [`Error::AddressFamilies`]: one address is IPv4 and the other is IPv6.
 /// - [`Error::OutOfRange`]: the payload is too long for one IP packet.
-pub fn echo_request<A: Into<IpAddr>>(
-    source: A,
-    destination: A,
+///
+/// # Examples
+///
+/// ```
+/// use oxirush_gtp_u::icmp;
+///
+/// let request = icmp::echo_request("10.45.0.2".parse()?, "192.0.2.1".parse()?, 1, 1, b"ping")?;
+/// assert_eq!(icmp::parse_echo(&request)?.payload, b"ping");
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn echo_request(
+    source: IpAddr,
+    destination: IpAddr,
     identifier: u16,
     sequence: u16,
     payload: &[u8],
 ) -> Result<Vec<u8>, Error> {
     echo(
-        source.into(),
-        destination.into(),
+        source,
+        destination,
         EchoKind::Request,
         identifier,
         sequence,
@@ -179,7 +189,7 @@ pub fn echo_request<A: Into<IpAddr>>(
 /// use oxirush_gtp_u::ip::Expected;
 /// use oxirush_gtp_u::{Error, Part};
 ///
-/// let localhost = std::net::Ipv4Addr::LOCALHOST;
+/// let localhost = std::net::Ipv4Addr::LOCALHOST.into();
 /// let mut request = icmp::echo_request(localhost, localhost, 1, 1, b"ping")?;
 /// assert_eq!(icmp::parse_echo(&request)?.payload, b"ping");
 ///
@@ -254,7 +264,7 @@ mod tests {
 
     fn request(payload: &[u8]) -> Vec<u8> {
         let (source, destination) = (Ipv4Addr::new(10, 60, 0, 2), Ipv4Addr::new(192, 0, 2, 1));
-        echo_request(source, destination, 0x1234, 7, payload).unwrap()
+        echo_request(source.into(), destination.into(), 0x1234, 7, payload).unwrap()
     }
 
     #[test]
@@ -326,8 +336,8 @@ mod tests {
             let mut corrupt = request.clone();
             corrupt[31] ^= 1;
             let made = echo_request(
-                Ipv4Addr::new(10, 60, 0, 2),
-                Ipv4Addr::new(192, 0, 2, 1),
+                Ipv4Addr::new(10, 60, 0, 2).into(),
+                Ipv4Addr::new(192, 0, 2, 1).into(),
                 0x1234,
                 7,
                 b"pinf",
@@ -384,7 +394,7 @@ mod tests {
     #[test]
     fn an_echo_longer_than_an_ipv4_packet_is_refused() {
         crate::bounded(|| {
-            let localhost = Ipv4Addr::LOCALHOST;
+            let localhost = Ipv4Addr::LOCALHOST.into();
             assert_eq!(
                 echo_request(localhost, localhost, 0, 0, &[0; 65_536 - 28]),
                 Err(Error::OutOfRange {

@@ -23,6 +23,7 @@
 | `fast_path.shortcut(tun, local, teid, remote, qfi)` | `fast_path.shortcut(tun, &Shortcut::one(local.into(), teid, remote, qfi))` |
 | `Routing::UePolicy { address, .. }` | `Routing::UePolicy { addresses: Addresses::ipv4(address), .. }` |
 | `Routing::UeVrf { address, table, vrf_name }` | `Routing::UeVrf { vrf: Vrf::create(vrf_name, table)?, addresses: Addresses::ipv4(address), metric }`. The session with the lowest `metric` is the default |
+| `icmp::echo_request(ue, server, ..)`, each an `Ipv4Addr` | `icmp::echo_request(ue.into(), server.into(), ..)`, each an `IpAddr` |
 | `echo.source`, `echo.destination`, each an `Ipv4Addr` | Each an `IpAddr` |
 
 `Endpoint::attach_tun` starts up to eight threads per process. Each TUN, and each endpoint with a TUN, then uses up to eight file descriptors. The address of the endpoint gets `SO_REUSEPORT`.

@@ -183,7 +183,7 @@ fn neighbor_solicitation_and_advertisement_and_echo() {
     );
     let global: Ipv6Addr = "2001:db8:64:1::2".parse().unwrap();
     let request = icmp::echo_request(
-        global,
+        global.into(),
         "2001:db8:46::10".parse().unwrap(),
         0x4f58,
         7,

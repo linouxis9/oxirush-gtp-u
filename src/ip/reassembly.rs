@@ -25,7 +25,7 @@ const IPV6_LIFETIME: Duration = Duration::from_secs(60);
 /// ```
 /// use oxirush_gtp_u::{icmp, ip};
 ///
-/// let localhost = std::net::Ipv4Addr::LOCALHOST;
+/// let localhost = std::net::Ipv4Addr::LOCALHOST.into();
 /// let request = icmp::echo_request(localhost, localhost, 1, 1, b"ping")?;
 /// assert_eq!(ip::fragment_protocol(&request), None);
 ///
@@ -72,7 +72,7 @@ pub fn fragment_protocol(packet: &[u8]) -> Option<u8> {
 ///
 /// use oxirush_gtp_u::{icmp, ip};
 ///
-/// # let (ue, server) = ("10.45.0.2".parse::<std::net::Ipv4Addr>()?, "192.0.2.1".parse()?);
+/// # let (ue, server) = ("10.45.0.2".parse()?, "192.0.2.1".parse()?);
 /// # let mut reply = icmp::reply_to(&icmp::echo_request(ue, server, 1, 1, &[7; 2952])?).unwrap();
 /// # reply[6] = 0; // clear Don't Fragment
 /// # reply[10..12].fill(0);
@@ -406,7 +406,7 @@ mod tests {
     const SERVER6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0x46, 0, 0, 0, 0, 0x10);
 
     fn reply(length: usize, identification: u16) -> Vec<u8> {
-        let request = icmp::echo_request(UE, SERVER, 1, 1, &vec![7; length]).unwrap();
+        let request = icmp::echo_request(UE.into(), SERVER.into(), 1, 1, &vec![7; length]).unwrap();
         let mut reply = icmp::reply_to(&request).unwrap();
         reply[4..6].copy_from_slice(&identification.to_be_bytes());
         reply[6] = 0;
@@ -417,7 +417,8 @@ mod tests {
     }
 
     fn reply6(length: usize) -> Vec<u8> {
-        let request = icmp::echo_request(UE6, SERVER6, 1, 1, &vec![7; length]).unwrap();
+        let request =
+            icmp::echo_request(UE6.into(), SERVER6.into(), 1, 1, &vec![7; length]).unwrap();
         icmp::reply_to(&request).unwrap()
     }
 

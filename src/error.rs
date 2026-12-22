@@ -436,8 +436,8 @@ mod tests {
             ),
             (
                 crate::icmp::echo_request(
-                    std::net::Ipv4Addr::LOCALHOST,
-                    std::net::Ipv4Addr::LOCALHOST,
+                    std::net::Ipv4Addr::LOCALHOST.into(),
+                    std::net::Ipv4Addr::LOCALHOST.into(),
                     0,
                     0,
                     &[0; 70_000],
