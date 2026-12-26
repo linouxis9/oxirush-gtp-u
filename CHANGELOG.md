@@ -69,7 +69,7 @@ TUN:
 - `tun::Vrf` is a VRF that the TUNs of a UE share.
 - `TunConfig::mtu` and `TunConfig::altname` set the MTU and an alternative name.
 - With `TunConfig::echo_replies`, a `DataPath` and a `FastPath` carry the ping replies of a TUN. Otherwise, they leave them to your program.
-- `tun::wait_removed` waits until the closed TUNs and VRFs are gone.
+- `tun::wait_removed` reports pending and in-progress removals. Check the log for failures.
 
 Fast path:
 

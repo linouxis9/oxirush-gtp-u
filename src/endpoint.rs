@@ -757,6 +757,9 @@ impl Endpoint {
     /// The endpoint then answers the G-PDUs of the tunnel with an Error
     /// Indication, also those that wait in its socket. To handle these first,
     /// call [`drain`](Self::drain) before.
+    ///
+    /// Before removing a tunnel that another TUN uses, update that TUN's
+    /// shortcut. Otherwise its uplink rules can keep sending to the old peer.
     pub fn remove(&self, ran_id: u32, session_id: u8) {
         self.shared.routes.remove((ran_id, session_id));
         self.steer_again();
@@ -1084,9 +1087,9 @@ impl Endpoint {
     /// then applies from the first packet of the TUN. Until the TUN exists, the
     /// downlink of its tunnels goes where it went before.
     ///
-    /// If a [`FastPath`](crate::ebpf::FastPath) carries a TUN of several
-    /// tunnels, give the endpoint the same shortcut. Packets that the eBPF
-    /// programs leave to userspace then use the same tunnels.
+    /// Give the endpoint and the [`FastPath`](crate::ebpf::FastPath) the same
+    /// shortcut, even for one tunnel. This keeps the same QFI and discard
+    /// rules while attachment is pending and whenever userspace takes over.
     ///
     /// The call replaces the former shortcut in one step. If the shortcut of
     /// another TUN had one of the tunnels, that TUN loses the tunnel, and
@@ -1097,8 +1100,9 @@ impl Endpoint {
     /// handover, set the shortcut again. Otherwise, the uplink still goes to the
     /// former peer. Do the same after a change of the QoS rules.
     ///
-    /// The shortcut ends when the tunnel is removed. To end it earlier, set
-    /// [`Shortcut::one`] with the TUN's own tunnel.
+    /// Removing the TUN's own tunnel ends its shortcut. To end it earlier,
+    /// set [`Shortcut::one`] with the TUN's own tunnel. Update the shortcut
+    /// before removing any other tunnel it uses.
     ///
     /// # Errors
     ///

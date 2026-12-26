@@ -46,9 +46,9 @@
 //!
 //! # Cleanup
 //!
-//! Dropping the last clone of a [`TunPort`] or a [`Vrf`] removes its device.
-//! The removal runs on a background thread. Call [`wait_removed`] at the end of
-//! `main` to wait for it. Otherwise, VRFs may stay.
+//! Dropping the last clone of a [`TunPort`] or a [`Vrf`] queues its removal.
+//! Call [`wait_removed`] before exiting. A zero count means no work remains
+//! in the queue or in progress. Check the log for failures.
 //!
 //! A process that is killed or calls `std::process::exit` leaves its VRFs and
 //! routing rules behind. Ctrl-C kills a process too: wait for
@@ -97,7 +97,10 @@
 //!     println!("a packet of {length} octets from the UE");
 //!
 //!     drop(port);
-//!     tun::wait_removed(Duration::from_secs(1));
+//!     let pending = tun::wait_removed(Duration::from_secs(1));
+//!     if pending != 0 {
+//!         eprintln!("{pending} devices still pending removal");
+//!     }
 //!     Ok(())
 //! }
 //! ```

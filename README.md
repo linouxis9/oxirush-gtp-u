@@ -4,9 +4,34 @@
 [![Documentation](https://docs.rs/oxirush-gtp-u/badge.svg)](https://docs.rs/oxirush-gtp-u)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-GTP-U for 5G and 4G networks (3GPP TS 29.281). Encode and decode messages, open the
-tunnels of a base station, and carry their packets through Linux TUN devices, on threads
-or in the kernel.
+Encode and decode GTP-U messages for 4G and 5G (3GPP TS 29.281). You can also open a
+base station's tunnels over UDP and connect them to Linux TUN or TAP devices.
+
+- The **UE** is the user's device. **Uplink** goes from the UE to the network.
+  **Downlink** goes from the network to the UE.
+- The base station is an **eNB** in 4G and a **gNB** in 5G. Its 5G peer is a **UPF**.
+- A **G-PDU** carries a user packet. Its **TEID** identifies the tunnel at the receiver.
+- A 4G connection has bearers. A 5G session has QoS flows, each with a **QFI**.
+
+```rust
+use oxirush_gtp_u::{OwnedPacket, Packet};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let datagram = Packet::uplink(0x1234_5678, 9, b"an IP packet").encode()?;
+    let mut message = Packet::decode(&datagram)?;
+    assert_eq!((message.teid, message.qfi()), (0x1234_5678, Some(9)));
+    assert_eq!(message.payload, b"an IP packet");
+
+    // The message borrows the datagram. Copy it once to queue the edited message.
+    assert_eq!(message.set_qfi(5), Some(9));
+    let queued: OwnedPacket = message.into_owned();
+    drop(datagram);
+    assert_eq!(queued.qfi(), Some(5));
+    Ok(())
+}
+```
+
+## Forwarding rates at commit 0713110
 
 | A TUN for each UE, packets of 1,400 octets | eBPF | Userspace | go-gtp |
 |---|---|---|---|
@@ -16,52 +41,28 @@ or in the kernel.
 | Downlink, 1,000 UEs | 1.00 Mpps, 11.1 Gbit/s, 5.2× | 0.48 Mpps, 5.4 Gbit/s, 2.5× | 0.19 Mpps, 2.1 Gbit/s |
 | One TCP stream, uplink and downlink | 8.6 and 8.3 Gbit/s, 10× and 8.6× | 1.5 and 5.4 Gbit/s, 1.8× and 5.7× | 0.84 and 0.96 Gbit/s |
 
-Packets per second with at most 0.1 % lost, and the factor against
-[go-gtp](https://github.com/wmnsk/go-gtp) v0.8.12. The TCP row is the data rate of the
-stream. "At least" means that the sending programs were the limit.
+The UDP rows show selected one-second trials with at most 0.1% forwarding loss.
+In 73 of 108 three-second repeats across all sizes and backends, loss exceeded 0.1%.
+The TCP row measures a single stream. “At least” marks trials limited by the sender.
 
-Medians of three rounds between two network namespaces of one KVM guest (Intel Xeon E5-2680
-v4), commit 0713110, 2026-12-22. See [all results](benches/README.md#packets-per-second),
-also for 64 and 512 octets.
+These are medians of three rounds between two network namespaces in one KVM guest
+(Intel Xeon E5-2680 v4, Rust 1.100.0). Factors compare against
+[go-gtp](https://github.com/wmnsk/go-gtp) v0.8.12.
+[All results](benches/README.md#packets-per-second) include actual offers and the counting method.
 
-The eBPF fast path carries all of these in the kernel, uplink and downlink:
+## Supported sessions
 
-- **5G QoS flows**: each uplink packet takes the QoS flow that the packet filters give it.
-- **4G dedicated bearers**, beside the default bearer, each in its own tunnel.
-- **Split PDU sessions**: the QoS flows of one session over several tunnels, to one UPF or
-  to several.
-- **NR-DC**: the tunnels of both base stations of a UE in one TUN, each from the address of
-  its base station. A flow can move from one to the other.
-- **Split bearers** of dual connectivity (EN-DC, NR-DC): toward the core, such a bearer is
-  one tunnel like any other.
-- **IPv4, IPv6 and Ethernet** sessions.
+The fast path can carry traffic in both directions for these sessions.
+
+- Packet filters select a **5G QoS flow** for each uplink packet.
+- The default and **dedicated 4G bearers** each have their own tunnel.
+- A **split PDU session** can use multiple tunnels to one or more UPFs.
+- With **NR-DC**, one TUN can carry tunnels from two base stations. A flow can
+  move between them.
+- A **split bearer** in EN-DC or NR-DC uses one tunnel toward the core.
+- Sessions can carry **IPv4, IPv6 and Ethernet**.
 
 Without eBPF, threads of your process carry the same.
-
-```rust
-use oxirush_gtp_u::Packet;
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // `Packet` is a GTP-U message. Its payload is a user's packet
-    let datagram = Packet::uplink(0x1234_5678, 9, b"an IP packet").encode()?;
-
-    // A decoded message borrows the datagram
-    let message = Packet::decode(&datagram)?;
-    assert_eq!((message.teid, message.qfi()), (0x1234_5678, Some(9)));
-    assert_eq!(message.payload, b"an IP packet");
-    Ok(())
-}
-```
-
-GTP-U carries the packets of users over UDP, between a base station and the core network:
-
-- The **UE** is the user's device. **Uplink** goes from the UE to the network,
-  **downlink** the other way.
-- The base station is a **gNB** in 5G, an **eNB** in 4G. Its peer in the 5G core is the
-  **UPF**.
-- A **G-PDU** is the message that carries a user's packet. Its **TEID** numbers the tunnel
-  at the receiver.
-- A 5G session has QoS flows, numbered by a **QFI**. A 4G connection has bearers.
 
 ## Installation
 
@@ -70,7 +71,7 @@ Version 0.4 is not released yet. Until then, take it from Git:
 ```toml
 [dependencies]
 oxirush-gtp-u = { git = "https://github.com/linouxis9/oxirush-gtp-u", features = ["tun"] }
-tokio = { version = "1", features = ["macros", "rt", "net"] }
+tokio = { version = "1", features = ["macros", "rt", "net", "sync", "time"] }
 ```
 
 | Feature | Adds | Needs |
@@ -85,8 +86,12 @@ helpers, without Tokio. The minimum Rust version is 1.88.
 
 ## Send packets through a tunnel
 
-`Endpoint` is the GTP-U socket of a gNB or an eNB. `UpfSimulator` is a UPF for tests, which
-answers pings. `observed` receives a copy of each uplink packet.
+`Endpoint` is the GTP-U socket of a gNB or an eNB. `UpfSimulator` answers pings and
+IPv4 UDP by default. Call `set_echo_service(false)` to send replies yourself.
+
+The `observed` queue holds 256 uplink packets. If it fills, the test UPF can still
+answer while dropping copies. Check `test_upf.stats().queue_full_drops` before
+drawing conclusions from a missing observation.
 
 ```rust
 use oxirush_gtp_u::icmp::{self, EchoKind};
@@ -115,15 +120,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!((downlink.ran_id, downlink.session_id, downlink.packet.qfi()), (1, 5, Some(9)));
     let echo = icmp::parse_echo(&downlink.packet.payload)?;
     assert_eq!((echo.kind, echo.source, echo.destination), (EchoKind::Reply, server, ue));
+    assert_eq!(echo.payload, b"ping");
+    assert_eq!(test_upf.stats().queue_full_drops, 0);
+
+    gnb.drain().await;
+    gnb.remove(1, 5);
+    test_upf.remove_session(upf.teid);
+    assert!(gnb.local_teid(1, 5).is_none());
+    assert!(test_upf.session(upf.teid).is_none());
     Ok(())
 }
 ```
 
-A 4G tunnel has no QoS flow: pass `None` to `install`, and use `Session::s1_u`.
+The peer's TEID belongs in `RemoteTunnel`. The local TEID returned by `install`
+identifies the tunnel for packets coming back.
+
+| Interface | Uplink QFI in `install` | Test peer session |
+|---|---|---|
+| 4G S1-U | `None` | `Session::s1_u(peer_teid, local_teid, enb_address)` |
+| 5G N3 | `Some(9)` for flow 9 | `Session::new(peer_teid, local_teid, gnb_address, 9)` |
 
 ## Connect a tunnel to a TUN device
 
-With a TUN, Linux programs send and receive through a tunnel.
+With a TUN, Linux programs send and receive through a tunnel. `Endpoint::attach_tun`
+starts up to eight worker threads. Each TUN and endpoint can use up to eight file
+descriptors. The endpoint socket uses `SO_REUSEPORT`.
 
 ```rust,no_run
 use std::net::Ipv4Addr;
@@ -169,40 +190,72 @@ unshare --user --map-root-user --net sh -c 'ip link set lo up && target/debug/ex
 
 If your distribution refuses this, use `sudo unshare --net`.
 
-There are three ways to carry the packets of a TUN:
+## Choose who handles each packet
 
-| Use | When | Needs |
-|-----|------|-------|
-| `Endpoint::attach_tun` | Start here. Threads of your process carry the packets | `tun` |
-| `ebpf::FastPath` | You need the highest rate. The kernel carries the packets | `ebpf` |
-| `data_path::DataPath` | Your program must see ping replies and IPv6 router messages | `tun` |
+| Use | When | Feature |
+|---|---|---|
+| `Endpoint::attach_tun` | Let the endpoint handle the TUN, including ping replies | `tun` |
+| `data_path::DataPath` | Your program handles router messages and can inspect ping replies | `tun` |
+| `ebpf::FastPath` | Let the kernel carry eligible packets. Keep a userspace reader for the rest | `ebpf` |
 
-A `Shortcut` tells an `Endpoint`, a `FastPath` or a `DataPath` which tunnel each packet of a
-TUN takes. To carry the TUN above in the kernel:
+With `DataPath::create_tun`, your program must pass ping replies to the TUN.
+Otherwise `ping` times out. Set `TunConfig::with_echo_replies()` to have the data
+path carry those replies.
+
+### Apply one policy during and after attachment
+
+Even a single tunnel may need two QFIs or a discard rule. Give the same
+`Shortcut` to the endpoint and the fast path. Install it on the endpoint before
+attaching the TUN so that the first packet follows the policy.
 
 ```rust,no_run
 use oxirush_gtp_u::ebpf::FastPath;
-use oxirush_gtp_u::shortcut::Shortcut;
+use oxirush_gtp_u::filter::{Direction, FilterList, PacketFilter};
+use oxirush_gtp_u::shortcut::{Shortcut, Target, Tunnel};
 use oxirush_gtp_u::tun::TunConfig;
 use oxirush_gtp_u::{Endpoint, RemoteTunnel};
 
-/// Attaches a TUN to session 5 of UE 1. Dropping the `FastPath` ends the fast path
+// The caller has installed UE 1, session 5 and loaded the fast path.
 fn attach(
     gnb: &Endpoint,
+    fast: &FastPath,
     teid: u32,
     upf: RemoteTunnel,
     config: TunConfig,
-) -> std::io::Result<FastPath> {
-    let fast_path = FastPath::load()?;
+) -> std::io::Result<u32> {
+    let sip = PacketFilter::new(Direction::Uplink).protocol(17).remote_ports(5060, 5060);
+    let flow = |qfi| Target::Tunnel { index: 0, qfi: Some(qfi) };
+    let rules = FilterList::new().with(sip, flow(5)).otherwise(flow(9));
+    let policy = Shortcut::new(gnb.local_addr()?, vec![Tunnel::new(teid, upf)], rules);
+    policy.validate()?;
+    gnb.shortcut(1, 5, &policy)?;
     let tun = gnb.attach_tun(1, 5, config)?;
-    fast_path.add_tun(tun)?;
-    // The endpoint still carries the rest, such as ping replies
-    fast_path.shortcut(tun, &Shortcut::one(gnb.local_addr()?, teid, upf, Some(9)))?;
-    Ok(fast_path)
+    if let Err(error) = fast.add_tun(tun).and_then(|()| fast.shortcut(tun, &policy)) {
+        eprintln!("TUN {tun} stays in userspace: {error}");
+    }
+    Ok(tun)
 }
 ```
 
-[`examples/fast_path.rs`](examples/fast_path.rs) is the whole program. The
+Attachment continues in the background. The endpoint handles packets while the
+programs are pending and if an attachment fails. Packets that exceed the network
+interface's MTU also use the endpoint.
+
+Use `fast.status(tun)` for a snapshot. `WouldBlock` means the state is busy.
+Try again later. `NotFound` means the TUN is absent.
+
+| State | Meaning |
+|---|---|
+| `NoShortcut` | No policy selects the downlink interfaces |
+| `Pending` | At least one program is waiting to attach |
+| `Failed(error)` | An attachment failed. Inspect the error and keep the userspace reader |
+| `Attached` | All programs for that direction attached |
+
+`status.is_ready()` requires both directions. Use `fast.stats()?` to read the
+counters and handle a failed read. Packet counters measure work before redirect.
+Check delivery separately at the receiver.
+
+[`examples/fast_path.rs`](examples/fast_path.rs) checks both directions for one QoS flow. The
 [`tun`](https://docs.rs/oxirush-gtp-u/latest/oxirush_gtp_u/tun/) module describes VRFs, IPv6
 and Ethernet sessions. [TUNING.md](TUNING.md) lists host settings for higher rates.
 
@@ -256,6 +309,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let data = Target::Tunnel { index: 0, qfi: Some(9) };
     let shortcut = Shortcut::new(gnb, tunnels, FilterList::new().with(sip, calls).otherwise(data));
 
+    shortcut.validate()?;
     let ue = "10.45.0.2:4000".parse()?;
     let call = ip::udp(ue, "192.0.2.1:5060".parse()?, b"INVITE")?;
     let query = ip::udp(ue, "192.0.2.1:53".parse()?, b"query")?;
@@ -272,14 +326,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | A split PDU session | Each of its tunnels | The QoS flow |
 | NR-DC | The tunnels of both base stations, with `Tunnel::local` for the second | The QoS flow |
 
-Give the `Shortcut` to `FastPath::shortcut`, which carries up to 11 tunnels and 32 uplink
-filters for each TUN in the kernel. Give it to `Endpoint::shortcut` too, for the packets
-that stay in userspace. A new `Shortcut` replaces the old one at once, so no packet sees
-half of a change.
+Each target's index is a position in the tunnel list. The fast path accepts up to
+11 tunnels and 32 uplink filters per TUN.
 
-In NR-DC, each base station is an `Endpoint` with its own address. Add both to a `DataPath`,
-create the TUN with `DataPath::create_tun`, and give the `Shortcut` to `DataPath::shortcut`
-in place of `Endpoint::shortcut`.
+In NR-DC, add both endpoints to one `DataPath`. Create the TUN with
+`DataPath::create_tun` and give the policy to `DataPath::shortcut` and
+`FastPath::shortcut`.
+
+### Move a flow or remove a tunnel
+
+After `install` changes the peer, replace the shortcut too. Otherwise the uplink
+can keep going to the old peer. Refresh the policy after changes to QoS rules or
+the route to the peer.
+
+1. Pause affected senders when the old and new routes cannot coexist.
+2. Call `FastPath::end_shortcut` before changing the endpoint. The userspace
+   policy stays active.
+3. Update the endpoint, then install the new shortcut in userspace.
+4. Offer that same shortcut to `FastPath::shortcut`. Resume senders once the
+   userspace policy is valid.
+
+Each path replaces its own policy separately. Check each result.
+
+| Call that fails | What remains |
+|---|---|
+| `Endpoint::shortcut` | The previous shortcut |
+| `DataPath::shortcut` | No shortcut for that TUN. Read uplink packets with `TunPort::recv` |
+| `FastPath::shortcut` | No kernel shortcut for that TUN. The userspace policy stays active |
+
+Before removing a bearer, replace any shortcut that still targets it. Use
+`Target::Discard` for traffic that must stop. To keep pending downlink packets,
+call `Endpoint::drain().await` before removing their tunnel.
+
+Before closing a TUN, call `FastPath::remove_tun` and, for a TUN created by
+`DataPath`, `DataPath::remove_tun`. Removing a TUN from the fast path and dropping
+the final fast path handle can block. In async code, use `spawn_blocking`.
+
+Call `tun::wait_removed` before exit. A zero count means the worker finished.
+Check the log for failures and inspect the links, rules and routes if cleanup matters.
 
 ## Watch the path to a peer
 
@@ -293,13 +377,21 @@ use oxirush_gtp_u::{Endpoint, PathEvent};
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (gnb, _received) = Endpoint::bind("127.0.0.1:2152".parse()?).await?;
 
+    use tokio::sync::broadcast::error::RecvError;
+
+    let peer = "127.0.0.8:2152".parse()?;
     let mut events = gnb.path_events();
-    gnb.supervise("127.0.0.8:2152".parse()?)?;
-    while let Ok(event) = events.recv().await {
-        match event {
-            PathEvent::Down { peer } => println!("{peer} does not answer"),
-            PathEvent::Up { peer } => println!("{peer} answers again"),
-            _ => {}
+    gnb.supervise(peer)?;
+    loop {
+        match events.recv().await {
+            Ok(PathEvent::Down { peer }) => println!("{peer} does not answer"),
+            Ok(PathEvent::Up { peer }) => println!("{peer} answers again"),
+            Ok(_) => {}
+            Err(RecvError::Lagged(lost)) => {
+                events = gnb.path_events();
+                eprintln!("lost {lost} events, current state: {:?}", gnb.path_state(peer));
+            }
+            Err(RecvError::Closed) => break,
         }
     }
     Ok(())
@@ -311,6 +403,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 A capture gets the received datagrams as they came, also invalid ones, instead of the
 receiver of `bind`. End Markers and Error Indications then come to the capture alone. It
 gets the G-PDUs of a tunnel only after `capture_tunnel`.
+
+The endpoint cannot capture packets that bypass it. If you need the original
+G-PDUs, keep that traffic on the endpoint and check `capture_stats()` for drops.
 
 ```rust
 use oxirush_gtp_u::capture::{Disposition, Reason};
@@ -409,10 +504,13 @@ arrives.
 - It has no control plane (NGAP, S1AP, PFCP), and no GTP′, GTPv0 or GTPv2.
 - GTP-U has no authentication. Anyone who reaches the port can send packets into a tunnel.
 - The fast path needs IPv4 and port 2152 for the endpoint and its peers. UEs can use IPv6.
+- The fast path sends a zero UDP checksum and skips incoming UDP checksum validation.
+  Use the ordinary UDP socket path for checksum tests.
+- The crate has no setting to map QoS flows or bearers to the outer DSCP.
 
 ## Performance
 
-The rates through TUNs are at the top of this page. The codec, with a G-PDU of 1,400 octets,
+See [forwarding rates](#forwarding-rates-at-commit-0713110) for TUNs. The codec, with a G-PDU of 1,400 octets,
 against [go-gtp](https://github.com/wmnsk/go-gtp) v0.8.12:
 
 | | This crate | go-gtp | Factor |

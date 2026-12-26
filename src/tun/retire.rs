@@ -128,14 +128,14 @@ pub(super) fn clear(names: &[&str], table: Option<u32>) {
     }
 }
 
-/// Waits until the devices of dropped TUNs and VRFs are removed, for at most
-/// `timeout`.
+/// Waits up to `timeout` for pending TUN and VRF removals.
 ///
-/// Returns the number of devices that are left. Call this at the end of `main`:
-/// a process that ends too early leaves its VRFs behind.
+/// Returns the number of devices still queued or being removed in this process.
+/// A zero count means the worker finished. Removal errors are logged and do
+/// not count as pending work.
 ///
-/// A VRF takes about 25 ms. It is faster if the host expedites RCU
-/// (`/sys/kernel/rcu_expedited`).
+/// Call this before exiting. If you need to verify cleanup, also check the
+/// links, rules and routes in each device's network namespace.
 pub fn wait_removed(timeout: Duration) -> usize {
     let deadline = Instant::now().checked_add(timeout);
     let mut state = lock(&STATE);

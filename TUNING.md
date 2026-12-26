@@ -16,6 +16,14 @@ that were measured with this crate link to the
 The crate logs its warnings with
 [`tracing`](README.md#if-something-does-not-work).
 
+Check `FastPath::status(tun)` for the TUN you are measuring. Both directions
+should be attached. A pending or failed attachment can leave traffic in
+userspace. See [the attachment states](README.md#apply-one-policy-during-and-after-attachment).
+
+Read `FastPath::stats()?` before and after the trial. A failed read leaves the
+measurement incomplete. Count packets again at the receiver to detect losses
+after redirect.
+
 | What you see | What to do |
 | --- | --- |
 | One CPU is busy with all the downlink | Several peers: [queues](#network-card). One peer: [its limit](#one-peer-one-cpu) |
@@ -197,8 +205,9 @@ echo 1 > /sys/kernel/rcu_expedited
 The [benchmarks](benches/README.md#device-scale) measure the setup and the
 removal. TUNs without a VRF are removed faster.
 
-Closed TUNs and VRFs are removed in the background. Call `tun::wait_removed` before
-your program ends, or its VRFs stay.
+Call `tun::wait_removed` before exiting. It counts queued and active removals.
+Check the log for failures. A VRF or its routes can survive a failed removal
+even after the count reaches zero.
 
 ### NetworkManager and udev
 

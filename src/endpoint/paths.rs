@@ -432,6 +432,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_lagging_receiver_can_read_the_current_state_and_resume() {
+        let paths = Paths::new();
+        let peer = "192.0.2.1:2152".parse().unwrap();
+        let task = tokio::spawn(std::future::pending::<()>());
+        paths.supervise(peer, || task.abort_handle()).unwrap();
+        let mut events = paths.events();
+        let notification =
+            Packet::supported_extension_headers_notification(&[ExtensionHeaderType::UDP_PORT]);
+        for _ in 0..EVENTS + 2 {
+            assert!(paths.notification(&notification, peer));
+        }
+        assert_eq!(
+            events.recv().await,
+            Err(broadcast::error::RecvError::Lagged(2))
+        );
+        assert!(paths.path_state(peer).unwrap().up);
+        assert!(matches!(
+            events.recv().await.unwrap(),
+            PathEvent::SupportedExtensionHeaders { from, .. } if from == peer
+        ));
+        paths.end();
+    }
+
+    #[tokio::test]
     async fn an_echo_response_from_another_peer_answers_nothing() {
         let paths = Paths::new();
         let peer: SocketAddr = "192.0.2.1:2152".parse().unwrap();
