@@ -80,6 +80,7 @@ Fast path:
 
 Test UPF:
 
+- `upf_sim::echo_service` and `upf_sim::echo_frame` build replies without sending them.
 - `Session::with_ipv6` gives a session an IPv6 prefix. The test UPF answers Router and Neighbor Solicitations.
 - `Session::ethernet` creates an Ethernet session, with an answer to ARP.
 - `Session::without_ipv4` and `without_ipv6` drop the packets of one IP version.

@@ -209,11 +209,6 @@ pub mod fuzzing {
     pub fn neighbors(frame: &[u8]) -> Option<Option<Vec<u8>>> {
         crate::upf_sim::neighbors(frame)
     }
-
-    // The echo service's reply to an Ethernet frame.
-    pub fn echo_frame(frame: &[u8]) -> Option<Vec<u8>> {
-        crate::upf_sim::echo_frame(frame)
-    }
 }
 
 /// The maximum number of extension headers in a message.

@@ -847,6 +847,40 @@ async fn an_ethernet_session_answers_arp_and_neighbor_solicitations_of_any_addre
     assert_eq!(upf.stats().other_family_drops, 0);
 }
 
+#[test]
+fn echo_helpers_build_replies_without_a_socket() {
+    let datagram = udp(b"hello");
+    let echo = upf_sim::echo_service(&datagram).unwrap();
+    let (source, destination, payload) = ip::parse_udp(&datagram).unwrap();
+    assert_eq!(ip::parse_udp(&echo), Ok((destination, source, payload)));
+
+    let request = frame(PEER_MAC, 0x0800, &datagram);
+    let reply = upf_sim::echo_frame(&request).unwrap();
+    assert_eq!(reply[..6], UE_MAC);
+    assert_eq!(reply[6..12], PEER_MAC);
+    assert_eq!(reply[12..18], request[12..18]);
+    assert_eq!(reply[18..], echo);
+    assert_eq!(upf_sim::echo_frame(&request[..17]), None);
+    assert_eq!(
+        upf_sim::echo_frame(&frame(PEER_MAC, 0x0806, &datagram)),
+        None
+    );
+
+    let ping = icmp::echo_request(
+        "2001:db8::1".parse().unwrap(),
+        "2001:db8::2".parse().unwrap(),
+        7,
+        42,
+        b"data",
+    )
+    .unwrap();
+    let reply = upf_sim::echo_frame(&frame(PEER_MAC, 0x86dd, &ping)).unwrap();
+    let echo = icmp::parse_echo(&reply[18..]).unwrap();
+    assert_eq!(echo.kind, icmp::EchoKind::Reply);
+    assert_eq!((echo.identifier, echo.sequence), (7, 42));
+    assert_eq!(upf_sim::echo_frame(&reply), None);
+}
+
 /// The echo service of an Ethernet session answers the IP packet of a frame
 /// in a frame back to the UE, with the MAC addresses swapped and its tags,
 /// and leaves alone a frame of another EtherType.

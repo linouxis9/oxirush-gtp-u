@@ -17,10 +17,10 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use oxirush_gtp_u::fuzzing::{echo_frame, neighbors};
+use oxirush_gtp_u::fuzzing::neighbors;
 use oxirush_gtp_u::icmp::{self, EchoKind, Icmpv6, Icmpv6Message};
 use oxirush_gtp_u::ip;
-use oxirush_gtp_u::upf_sim::ETHERNET_ADDRESS;
+use oxirush_gtp_u::upf_sim::{ETHERNET_ADDRESS, echo_frame};
 
 /// Where the payload of `frame` begins, after its addresses, its tags and its
 /// EtherType: where a frame that is answered has it.

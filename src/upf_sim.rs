@@ -771,7 +771,9 @@ impl UpfSimulator {
     /// Turns the answers to pings and UDP on or off. They are on by default.
     ///
     /// Turn them off if your program answers the UE itself with
-    /// [`send_downlink`](Self::send_downlink).
+    /// [`send_downlink`](Self::send_downlink). Use [`echo_service`] for an IP
+    /// packet or [`echo_frame`] for an Ethernet frame to build a reply.
+    /// ARP and Neighbor Discovery work independently of this setting.
     pub fn set_echo_service(&self, on: bool) {
         self.shared.sessions.no_echo.store(!on, Ordering::Relaxed);
     }
@@ -919,7 +921,24 @@ async fn send_downlink(socket: &DatagramSocket, session: Session, packet: &[u8])
     (socket.send_in_tunnel(&downlink, session.gnb_address, !session.ethernet)).await
 }
 
-fn echo_service(packet: &[u8]) -> Option<Vec<u8>> {
+/// Builds the test UPF's reply to an IP packet without sending it.
+///
+/// Returns an IPv4 UDP reply with the same payload, an ICMP or ICMPv6 Echo
+/// Reply to a ping, or `None` if the service has no reply.
+///
+/// # Examples
+///
+/// ```
+/// use oxirush_gtp_u::{ip, upf_sim};
+///
+/// let ue = "10.45.0.2:4000".parse()?;
+/// let server = "192.0.2.1:7".parse()?;
+/// let packet = ip::udp(ue, server, b"hello")?;
+/// let reply = upf_sim::echo_service(&packet).unwrap();
+/// assert_eq!(ip::parse_udp(&reply)?, (server, ue, b"hello".as_slice()));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn echo_service(packet: &[u8]) -> Option<Vec<u8>> {
     if let Ok((source, destination, payload)) = ip::parse_udp(packet) {
         return ip::udp(destination, source, payload).ok();
     }
@@ -1209,9 +1228,14 @@ pub(crate) fn neighbors(frame: &[u8]) -> Option<Option<Vec<u8>>> {
     }
 }
 
-// Swaps the MAC addresses and keeps the VLAN tags. The source is
-// `ETHERNET_ADDRESS` if the frame was sent to a group address.
-pub(crate) fn echo_frame(frame: &[u8]) -> Option<Vec<u8>> {
+/// Builds the test UPF's reply to an Ethernet frame without sending it.
+///
+/// The reply carries the packet from [`echo_service`]. It keeps the VLAN tags
+/// and swaps the MAC addresses. A reply to a group address uses
+/// [`ETHERNET_ADDRESS`] as its source.
+///
+/// Returns `None` if the frame cannot be read or the service has no reply.
+pub fn echo_frame(frame: &[u8]) -> Option<Vec<u8>> {
     let frame = Frame::parse(frame)?;
     let ethertype = frame.ethertype?;
     if ![ethernet::ETHERTYPE_IPV4, ethernet::ETHERTYPE_IPV6].contains(&ethertype) {
