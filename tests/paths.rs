@@ -108,6 +108,73 @@ async fn echo_gives_the_round_trip_and_the_response() {
     }
 }
 
+#[tokio::test]
+async fn echo_requires_the_response_to_come_from_the_request_port() {
+    use oxirush_gtp_u::capture::{Disposition, Reason};
+
+    let (gnb, _) = Endpoint::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let mut capture = gnb.capture();
+    let mut events = gnb.path_events();
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = peer.local_addr().unwrap();
+    let answer = async {
+        let mut bytes = [0; 64];
+        let (size, from) = peer.recv_from(&mut bytes).await.unwrap();
+        let sequence = Packet::decode(&bytes[..size]).unwrap().sequence.unwrap();
+        let response = Packet::echo_response(sequence).encode().unwrap();
+        other.send_to(&response, from).await.unwrap();
+        let wrong = capture.recv().await.unwrap();
+        assert_eq!(wrong.from, other.local_addr().unwrap());
+        assert_eq!(wrong.disposition, Disposition::Discarded(Reason::NoRequest));
+        assert!(events.try_recv().is_err());
+        peer.send_to(&response, from).await.unwrap();
+        let right = capture.recv().await.unwrap();
+        assert_eq!(right.from, address);
+        assert_eq!(right.disposition, Disposition::Path);
+        assert!(
+            matches!(event(&mut events).await, PathEvent::EchoResponse { from, .. } if from == address)
+        );
+    };
+    let (result, ()) = timeout(WAIT, async { tokio::join!(gnb.echo(address), answer) })
+        .await
+        .unwrap();
+    assert!(result.unwrap() < WAIT);
+}
+
+#[tokio::test]
+async fn echo_reports_missing_and_truncated_recovery_and_ignores_the_counter() {
+    let (gnb, _) = Endpoint::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = peer.local_addr().unwrap();
+    let mut capture = gnb.capture();
+    for fields in [vec![], vec![14], vec![14, 255], vec![14, 0]] {
+        let answer = async {
+            let mut bytes = [0; 64];
+            let (size, from) = peer.recv_from(&mut bytes).await.unwrap();
+            let sequence = Packet::decode(&bytes[..size]).unwrap().sequence.unwrap();
+            let mut response = Packet::echo_response(sequence);
+            response.payload = fields.clone().into();
+            let datagram = response.encode().unwrap();
+            peer.send_to(&datagram, from).await.unwrap();
+            let copy = capture.recv().await.unwrap();
+            assert_eq!(copy.octets, datagram);
+        };
+        let (result, ()) = timeout(WAIT, async { tokio::join!(gnb.echo(address), answer) })
+            .await
+            .unwrap();
+        if fields.len() < 2 {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        } else {
+            assert!(result.unwrap() < WAIT);
+        }
+    }
+}
+
 /// An Echo Request goes again each T3-RESPONSE, with its sequence number,
 /// N3-REQUESTS times in all.
 #[tokio::test]

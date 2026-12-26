@@ -1180,7 +1180,8 @@ impl Endpoint {
     ///
     /// # Errors
     ///
-    /// - [`TimedOut`](io::ErrorKind::TimedOut): no response arrived.
+    /// - [`TimedOut`](io::ErrorKind::TimedOut): no response arrived from this address and port.
+    /// - [`InvalidData`](io::ErrorKind::InvalidData): the response lacks Recovery or has malformed information elements.
     /// - [`BrokenPipe`](io::ErrorKind::BrokenPipe): the endpoint is shut down.
     /// - The errors of sending the request.
     ///
@@ -1710,8 +1711,20 @@ async fn take(receiving: &Receiving, datagram: &mut [u8], from: SocketAddr, oute
                 return;
             }
         },
-        MessageType::ECHO_RESPONSE if paths.echo_response(&packet, from) => {
-            none(Disposition::Path, None);
+        MessageType::ECHO_RESPONSE => {
+            let disposition = match paths.echo_response(&packet, from) {
+                Ok(()) => Disposition::Path,
+                Err(reason) => {
+                    let counter = if reason == Reason::NoRequest {
+                        &counters.ignored_messages
+                    } else {
+                        &counters.invalid_echo_responses
+                    };
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    Disposition::Discarded(reason)
+                }
+            };
+            none(disposition, None);
             return;
         }
         MessageType::SUPPORTED_EXTENSION_HEADERS_NOTIFICATION
@@ -1720,12 +1733,10 @@ async fn take(receiving: &Receiving, datagram: &mut [u8], from: SocketAddr, oute
             none(Disposition::Path, None);
             return;
         }
-        // A duplicate Echo Response, which TS 29.281 §11 discards.
         message_type => {
             counters.ignored_messages.fetch_add(1, Ordering::Relaxed);
             debug!("N3 ignored message type {message_type} from {from}");
             let reason = match message_type {
-                MessageType::ECHO_RESPONSE => Reason::NoRequest,
                 MessageType::SUPPORTED_EXTENSION_HEADERS_NOTIFICATION => Reason::MissingIe,
                 _ => Reason::UnknownType,
             };
