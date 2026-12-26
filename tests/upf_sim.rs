@@ -1124,6 +1124,32 @@ async fn octets_go_from_the_test_peer_as_written() {
 }
 
 #[tokio::test]
+async fn a_configured_downlink_qfi_can_differ_from_the_uplink() {
+    let (upf, mut observed) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let to = upf.local_addr().unwrap();
+    let serving = peer.local_addr().unwrap();
+    let session = Session::new(1, 2, serving, 9);
+    for (route, expected) in [
+        (session, Some(5)),
+        (session.with_fixed_qfi(), Some(9)),
+        (Session::s1_u(1, 2, serving), None),
+    ] {
+        upf.set_session(route).unwrap();
+        let uplink = Packet::uplink(1, 5, udp(b"flow"));
+        peer.send_to(&uplink.encode().unwrap(), to).await.unwrap();
+        let sent = next(&mut observed).await;
+        assert_eq!(sent.packet.qfi(), Some(5));
+        assert_eq!(reply(&peer).await.qfi(), expected);
+        upf.send_reply(&sent, &udp(b"custom")).await.unwrap();
+        assert_eq!(reply(&peer).await.qfi(), expected);
+    }
+    upf.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_delayed_reply_follows_the_session_but_not_a_reused_teid() {
     let (upf, mut observed) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap())
         .await

@@ -107,8 +107,10 @@ pub struct Session {
     pub gnb_address: SocketAddr,
     /// The QoS flow of the downlink, or `None` for 4G.
     ///
-    /// An answer to a ping or to UDP has the QoS flow of its request instead.
+    /// Replies follow the QoS flow of the request unless you call
+    /// [`with_fixed_qfi`](Self::with_fixed_qfi).
     pub qfi: Option<u8>,
+    fixed_qfi: bool,
     /// Whether the session carries IPv4.
     pub ipv4: bool,
     /// Whether the session carries IPv6.
@@ -129,6 +131,7 @@ impl Session {
             downlink_teid,
             gnb_address,
             qfi: Some(qfi),
+            fixed_qfi: false,
             ipv4: true,
             ipv6: true,
             ipv6_prefix: None,
@@ -143,11 +146,20 @@ impl Session {
             downlink_teid,
             gnb_address: enb_address,
             qfi: None,
+            fixed_qfi: false,
             ipv4: true,
             ipv6: true,
             ipv6_prefix: None,
             ethernet: false,
         }
+    }
+
+    /// Uses the configured downlink QFI for replies, even if a request
+    /// used another QoS flow. Use this when a downlink QER supplies the QFI.
+    /// A 4G session still sends plain G-PDUs.
+    pub fn with_fixed_qfi(mut self) -> Self {
+        self.fixed_qfi = true;
+        self
     }
 
     /// Adds IPv6 with a /64 prefix, which the test UPF advertises to the UE.
@@ -189,7 +201,9 @@ impl Session {
 
     // The session with the QoS flow of the uplink `packet`, if both have one.
     fn in_flow_of(mut self, packet: &Packet<'_>) -> Self {
-        self.qfi = self.qfi.map(|qfi| packet.qfi().unwrap_or(qfi));
+        if !self.fixed_qfi {
+            self.qfi = self.qfi.map(|qfi| packet.qfi().unwrap_or(qfi));
+        }
         self
     }
 
@@ -915,7 +929,8 @@ impl UpfSimulator {
     /// Replies to a received G-PDU on the session's current downlink.
     ///
     /// The reply follows [`switch_downlink`](Self::switch_downlink), using
-    /// the uplink's QFI on a 5G session. A new [`set_session`](Self::set_session)
+    /// the uplink's QFI on a 5G session unless [`Session::with_fixed_qfi`]
+    /// selects its configured flow. A new [`set_session`](Self::set_session)
     /// invalidates replies to the previous session with that TEID.
     ///
     /// # Errors
