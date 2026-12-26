@@ -1123,6 +1123,51 @@ async fn octets_go_from_the_test_peer_as_written() {
     assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
 }
 
+#[tokio::test]
+async fn a_delayed_reply_follows_the_session_but_not_a_reused_teid() {
+    let (upf, mut observed) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    upf.set_echo_service(false);
+    let initial = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let session = Session::new(10, 20, initial.local_addr().unwrap(), 5);
+    upf.set_session(session).unwrap();
+    let uplink = Packet::uplink(10, 7, udp(b"request"));
+    initial
+        .send_to(&uplink.encode().unwrap(), upf.local_addr().unwrap())
+        .await
+        .unwrap();
+    let request = next(&mut observed).await;
+    upf.switch_downlink(10, target.local_addr().unwrap(), 30)
+        .await
+        .unwrap();
+    assert_eq!(reply(&initial).await.message_type, MessageType::END_MARKER);
+    upf.send_reply(&request, &udp(b"answer")).await.unwrap();
+    let answer = reply(&target).await;
+    assert_eq!((answer.teid, answer.qfi()), (30, Some(7)));
+    assert_eq!(answer.payload.as_ref(), udp(b"answer").as_slice());
+    upf.suspend_downlink(10).unwrap();
+    assert_eq!(
+        upf.send_reply(&request, &udp(b"late"))
+            .await
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::NotConnected
+    );
+    assert_eq!(upf.suspended_downlink_drops(10), Some(1));
+    upf.remove_session(10);
+    upf.set_session(session).unwrap();
+    assert_eq!(
+        upf.send_reply(&request, &udp(b"late"))
+            .await
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::NotFound
+    );
+    upf.shutdown().await.unwrap();
+}
+
 /// A suspended session takes its uplink, and sends no downlink until it has
 /// a path again: the echo service's replies are dropped and counted, and a
 /// program's send is refused.
