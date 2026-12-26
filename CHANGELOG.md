@@ -37,6 +37,9 @@ The features `endpoint` and `tun` need tokio 1.39. The fast path also needs `CAP
 
 ### Added
 
+- `UpfSimulator::send_reply` follows a handover on the current session and refuses stale replies after a local TEID is reused.
+- `tun::removal_failures` counts failed link and VRF route removals. A failed batch gets one retry per device.
+
 Codec:
 
 - `Packet::decode` borrows the datagram, and neither copies nor allocates. `into_owned` returns an `OwnedPacket`.
@@ -115,6 +118,10 @@ Test UPF:
 - If a killed process left its routing rule, the error of the new TUN says how to remove it.
 
 ### Fixed
+
+- Echo supervision distinguishes ports on the same address. An Echo Response without a valid Recovery IE reports invalid data.
+- The address watcher keeps the previous set if a multipart update was interrupted.
+- The test UPF rejects local TEID zero.
 
 - Both forwarding paths reject a short PDU Session Container whose flags announce missing fields.
 - Removing a tunnel or replacing its local TEID retires its uplink targets in other sessions' shortcuts.
