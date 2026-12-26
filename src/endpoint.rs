@@ -1149,7 +1149,7 @@ impl Endpoint {
     /// ```
     #[cfg(all(target_os = "linux", feature = "tun"))]
     pub fn shortcut(&self, ran_id: u32, session_id: u8, shortcut: &Shortcut) -> io::Result<()> {
-        shortcut.check()?;
+        shortcut.validate()?;
         let local = self.local_addr()?;
         let of_tunnels = (shortcut.tunnels.iter()).map(|tunnel| shortcut.local_of(tunnel));
         for found in std::iter::once(shortcut.local).chain(of_tunnels) {

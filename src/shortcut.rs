@@ -31,6 +31,7 @@
 //!     .with(sip, Target::Tunnel { index: 1, qfi: None })
 //!     .otherwise(Target::Tunnel { index: 0, qfi: None });
 //! let shortcut = Shortcut::new(enb, tunnels, uplink);
+//! shortcut.validate()?;
 //!
 //! let ue = "10.45.0.2:5060".parse()?;
 //! let invite = oxirush_gtp_u::ip::udp(ue, "192.0.2.1:5060".parse()?, b"INVITE")?;
@@ -175,9 +176,16 @@ impl Shortcut {
         Self::new(self.local, self.tunnels.clone(), uplink)
     }
 
-    // Refuses a shortcut without tunnels, an index out of range, and a QFI
-    // above 63.
-    pub(crate) fn check(&self) -> io::Result<()> {
+    /// Checks the tunnel list and uplink targets without installing the shortcut.
+    ///
+    /// The endpoint or data path checks its own addresses, devices and limits
+    /// when you install the shortcut.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidInput`](io::ErrorKind::InvalidInput) for an empty tunnel
+    /// list, a target index outside that list or a QFI above 63.
+    pub fn validate(&self) -> io::Result<()> {
         let invalid = |what: String| Err(io::Error::new(io::ErrorKind::InvalidInput, what));
         if self.tunnels.is_empty() {
             return invalid("invalid shortcut: expected at least one tunnel".into());
@@ -225,7 +233,7 @@ mod tests {
             shortcut(1, FilterList::new().with(any, to(0, Some(64)))),
         ];
         for shortcut in refused {
-            let error = shortcut.check().unwrap_err();
+            let error = shortcut.validate().unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{shortcut:?}");
         }
         let accepted = shortcut(
@@ -234,7 +242,7 @@ mod tests {
                 .with(any, to(1, Some(63)))
                 .otherwise(Target::Discard),
         );
-        accepted.check().unwrap();
+        accepted.validate().unwrap();
     }
 
     #[test]

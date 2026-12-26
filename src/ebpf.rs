@@ -1319,7 +1319,7 @@ impl fmt::Debug for FastPath {
 impl State {
     // Returns the network interfaces of the tunnels.
     fn shortcut(&mut self, tun: u32, shortcut: &Shortcut) -> io::Result<Vec<u32>> {
-        shortcut.check()?;
+        shortcut.validate()?;
         let unsupported = |what: String| Err(io::Error::new(io::ErrorKind::Unsupported, what));
         let local = |tunnel| match shortcut.local_of(tunnel) {
             SocketAddr::V4(local) if local.port() == crate::PORT => Some(*local.ip()),

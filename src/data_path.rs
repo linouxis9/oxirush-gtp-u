@@ -234,7 +234,7 @@ enum Owner {
 }
 
 impl Carried {
-    // [`Shortcut::check`] has accepted `shortcut`. `frames` is for a TAP.
+    // [`Shortcut::validate`] has accepted `shortcut`. `frames` is for a TAP.
     // `endpoint_at` gives the endpoint at an address, and whether its socket is
     // one of IPv6.
     fn new(
@@ -1051,7 +1051,7 @@ fn carried(
     frames: Option<bool>,
     shortcut: &Shortcut,
 ) -> io::Result<Carried> {
-    shortcut.check()?;
+    shortcut.validate()?;
     let not_found = |what| io::Error::new(io::ErrorKind::NotFound, what);
     let Some(frames) = frames else {
         return Err(not_found(format!("the data path has no TUN {tun}")));

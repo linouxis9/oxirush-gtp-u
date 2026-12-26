@@ -676,7 +676,7 @@ impl RouteTable {
         Ok(tun.port.ipv6_addresses())
     }
 
-    // [`Shortcut::check`] has accepted `shortcut`. The TUN does not have to
+    // [`Shortcut::validate`] has accepted `shortcut`. The TUN does not have to
     // exist yet. Another shortcut that has one of the tunnels loses it, and
     // discards its packets.
     #[cfg(all(target_os = "linux", feature = "tun"))]

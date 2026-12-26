@@ -52,6 +52,7 @@ Endpoint:
 - `Payload` is what a tunnel carries: `Ip`, `Ethernet` or `Unstructured`.
 - `Endpoint::capture` and `UpfSimulator::capture` return the received datagrams as they came, for a log or a pcap file. A capture takes them from the receiver of `bind`: End Markers and Error Indications then come to the capture alone.
 - `Endpoint::send_octets` and `UpfSimulator::send_octets` send a datagram of any content.
+- `Shortcut::validate` checks the tunnel list and uplink targets before installation.
 - `Endpoint::shortcut` sends the packets of one TUN to several tunnels, by the filters of a `Shortcut`.
 - `ReceiveStats::tun_drops` counts the packets that were lost between a tunnel and its TUN.
 - `Endpoint::tun_mtu` returns the MTU for a TUN, so that a packet fits one G-PDU.
