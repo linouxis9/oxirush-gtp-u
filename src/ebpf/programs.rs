@@ -1202,8 +1202,9 @@ fn read_key(ctx: &TcContext, ip: usize, key: &mut Key) -> Option<()> {
     if at::<1>(ctx, ip)?[0] >> 4 == 4 {
         let h = at::<IP>(ctx, ip)?;
         let header = usize::from(h[0] & 0x0f) * 4;
+        let length = usize::from(u16::from_be(half(h, 2)));
         // `filter` reads no key of a header longer than its packet.
-        if header < IP || header > IP && at::<1>(ctx, ip + header - 1).is_none() {
+        if header < IP || header > length || header > IP && at::<1>(ctx, ip + header - 1).is_none() {
             return None;
         }
         key.family = matcher::IPV4;
@@ -1213,7 +1214,7 @@ fn read_key(ctx: &TcContext, ip: usize, key: &mut Key) -> Option<()> {
         key.destination[0] = u64::from(word(h, 16));
         // A fragment after the first has no transport header.
         let fragment = u16::from_be(half(h, 6)) & 0x1fff;
-        if fragment == 0 && !transport(ctx, ip + header, key) {
+        if fragment == 0 && !transport(ctx, ip + header, ip + length, key) {
             return None;
         }
         return Some(());
@@ -1231,15 +1232,22 @@ fn read_key(ctx: &TcContext, ip: usize, key: &mut Key) -> Option<()> {
     // Skips the extension headers. AH and ESP are read by `transport` (RFC 8200
     // §4).
     let (mut next, mut offset) = (h[6], ip + IPV6);
+    let end = offset + usize::from(u16::from_be(half(h, 4)));
     let mut walked = 0;
     while walked <= EXTENSIONS {
         match next {
             0 | 43 | 60 | 135 | 139 | 140 | 253 | 254 if walked < EXTENSIONS => {
+                if offset + 2 > end {
+                    return None;
+                }
                 let extension = at::<2>(ctx, offset)?;
                 next = extension[0];
                 offset += (usize::from(extension[1]) + 1) * 8;
             }
             44 if walked < EXTENSIONS => {
+                if offset + 8 > end {
+                    return None;
+                }
                 let fragment = at::<8>(ctx, offset)?;
                 next = fragment[0];
                 offset += 8;
@@ -1252,7 +1260,7 @@ fn read_key(ctx: &TcContext, ip: usize, key: &mut Key) -> Option<()> {
             0 | 43 | 44 | 60 | 135 | 139 | 140 | 253 | 254 => return None,
             _ => {
                 key.protocol = next;
-                return transport(ctx, offset, key).then_some(());
+                return transport(ctx, offset, end, key).then_some(());
             }
         }
         walked += 1;
@@ -1260,13 +1268,15 @@ fn read_key(ctx: &TcContext, ip: usize, key: &mut Key) -> Option<()> {
     None
 }
 
-// Reads the ports or the SPI into `key`. `false` if the linear part ends before
-// them.
+// Reads the ports or the SPI only inside both the IP length and the linear data.
 #[inline(always)]
-fn transport(ctx: &TcContext, offset: usize, key: &mut Key) -> bool {
+fn transport(ctx: &TcContext, offset: usize, end: usize, key: &mut Key) -> bool {
     match key.protocol {
         // TCP, DCCP, UDP, SCTP and UDP-Lite begin with the two ports.
         6 | 17 | 33 | 132 | 136 => {
+            if offset + 4 > end {
+                return false;
+            }
             let Some(ports) = at::<4>(ctx, offset) else {
                 return false;
             };
@@ -1277,6 +1287,9 @@ fn transport(ctx: &TcContext, offset: usize, key: &mut Key) -> bool {
         // §2).
         50 | 51 => {
             let at_spi = if key.protocol == 50 { offset } else { offset + 4 };
+            if at_spi + 4 > end {
+                return false;
+            }
             let Some(spi) = at::<4>(ctx, at_spi) else {
                 return false;
             };
@@ -1301,6 +1314,7 @@ fn flow_hash(ctx: &TcContext, inner: usize) -> Option<u32> {
         let mut hash = mix(mix(0, h, 12), h, 16);
         if has_ports(h[9])
             && fragment == 0
+            && header >= IP && header + 4 <= usize::from(u16::from_be(half(h, 2)))
             && let Some(ports) = at::<4>(ctx, inner + header)
         {
             hash = mix(hash, ports, 0);
@@ -1315,6 +1329,7 @@ fn flow_hash(ctx: &TcContext, inner: usize) -> Option<u32> {
             word += 4;
         }
         if has_ports(h[6])
+            && u16::from_be(half(h, 4)) >= 4
             && let Some(ports) = at::<4>(ctx, inner + IPV6)
         {
             hash = mix(hash, ports, 0);
