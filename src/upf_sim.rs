@@ -25,7 +25,7 @@ use std::fmt;
 use std::io;
 use std::net::{Ipv6Addr, SocketAddr};
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
@@ -224,6 +224,8 @@ impl fmt::Debug for Session {
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct UplinkPacket {
+    // A reply may be delayed past a handover or even TEID reuse.
+    installation: u64,
     /// The uplink TEID of the session.
     pub uplink_teid: u32,
     /// The address of the sender.
@@ -315,6 +317,7 @@ struct Sessions {
 }
 
 struct Entry {
+    installation: u64,
     session: Session,
     // Downlink packets dropped so far, if the session is suspended.
     suspended: Option<u64>,
@@ -355,12 +358,16 @@ impl Sessions {
     }
 
     fn get(&self, uplink_teid: u32) -> io::Result<Session> {
+        self.lookup(uplink_teid).map(|(session, _)| session)
+    }
+
+    fn lookup(&self, uplink_teid: u32) -> io::Result<(Session, u64)> {
         if self.stopped.load(Ordering::Relaxed) {
             return Err(stopped());
         }
         lock(&self.entries)
             .get(&uplink_teid)
-            .map(|entry| entry.session)
+            .map(|entry| (entry.session, entry.installation))
             .ok_or_else(|| unknown_session(uplink_teid))
     }
 
@@ -374,15 +381,16 @@ impl Sessions {
         socket: &DatagramSocket,
         uplink_teid: u32,
         drop: bool,
-        uplink: Option<&Packet<'_>>,
+        uplink: Option<(u64, &Packet<'_>)>,
         packet: &[u8],
     ) -> io::Result<()> {
         loop {
             {
                 let mut entries = lock(&self.entries);
-                let session = self.downlink(&mut entries, uplink_teid, drop)?;
+                let session =
+                    self.downlink(&mut entries, uplink_teid, drop, uplink.map(|(id, _)| id))?;
                 let session = match uplink {
-                    Some(uplink) => session.in_flow_of(uplink),
+                    Some((_, packet)) => session.in_flow_of(packet),
                     None => session,
                 };
                 let sending = pin!(tokio::task::unconstrained(send_downlink(
@@ -404,12 +412,14 @@ impl Sessions {
         entries: &mut HashMap<u32, Entry>,
         uplink_teid: u32,
         drop: bool,
+        installation: Option<u64>,
     ) -> io::Result<Session> {
         if self.stopped.load(Ordering::Relaxed) {
             return Err(stopped());
         }
         let entry = entries
             .get_mut(&uplink_teid)
+            .filter(|entry| installation.is_none_or(|id| id == entry.installation))
             .ok_or_else(|| unknown_session(uplink_teid))?;
         match &mut entry.suspended {
             None => Ok(entry.session),
@@ -706,7 +716,9 @@ impl UpfSimulator {
         }
         let mut entries = lock(&self.shared.sessions.entries);
         let captured = (entries.get(&session.uplink_teid)).and_then(|entry| entry.captured);
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         let entry = Entry {
+            installation: NEXT.fetch_add(1, Ordering::Relaxed),
             session,
             suspended: None,
             captured,
@@ -858,6 +870,31 @@ impl UpfSimulator {
         }
         *tun_slot(&mut entries, uplink_teid)? = Some(attachment);
         Ok(())
+    }
+
+    /// Replies to a received G-PDU on the session's current downlink.
+    ///
+    /// The reply follows [`switch_downlink`](Self::switch_downlink), using
+    /// the uplink's QFI on a 5G session. A new [`set_session`](Self::set_session)
+    /// invalidates replies to the previous session with that TEID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NotFound`](io::ErrorKind::NotFound) for a replaced or
+    /// removed session. An attempt while suspended counts as a drop and
+    /// returns [`NotConnected`](io::ErrorKind::NotConnected). Other errors
+    /// are those of [`send_downlink`](Self::send_downlink).
+    pub async fn send_reply(&self, uplink: &UplinkPacket, payload: &[u8]) -> io::Result<()> {
+        self.shared
+            .sessions
+            .send(
+                &self.shared.socket,
+                uplink.uplink_teid,
+                true,
+                Some((uplink.installation, &uplink.packet)),
+                payload,
+            )
+            .await
     }
 
     /// Sends a packet to the UE of a session.
@@ -1040,7 +1077,7 @@ async fn receive(
                 continue;
             }
         }
-        let Ok(session) = sessions.get(packet.teid) else {
+        let Ok((session, installation)) = sessions.lookup(packet.teid) else {
             debug!(
                 "UPF G-PDU for unknown TEID {:#010x} from {from}",
                 packet.teid
@@ -1108,8 +1145,14 @@ async fn receive(
                     true => echo_frame(&packet.payload),
                     false => echo_service(&packet.payload),
                 }
-                && let Err(error) =
-                    (sessions.send(&socket, packet.teid, true, Some(&packet), &reply)).await
+                && let Err(error) = (sessions.send(
+                    &socket,
+                    packet.teid,
+                    true,
+                    Some((installation, &packet)),
+                    &reply,
+                ))
+                .await
             {
                 debug!(
                     "UPF echo reply on uplink TEID {:#010x} failed: {error}",
@@ -1122,6 +1165,7 @@ async fn receive(
             continue;
         }
         socket.observe(&tx, || UplinkPacket {
+            installation,
             uplink_teid: packet.teid,
             from,
             packet: packet.into_owned(),
@@ -1309,6 +1353,7 @@ mod tests {
     fn an_uplink_packet_prints_its_teid_its_sender_and_its_packet() {
         let packet = Packet::g_pdu(0x1234, b"ip".to_vec());
         let uplink = UplinkPacket {
+            installation: 1,
             uplink_teid: 0x1234,
             from: "192.0.2.1:2152".parse().unwrap(),
             packet: packet.clone(),
