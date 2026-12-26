@@ -106,7 +106,7 @@ pub enum Reason {
     /// The information elements are not in ascending order of type (TS 29.281
     /// §9.1).
     IesOutOfOrder,
-    /// A Supported Extension Headers Notification has no list.
+    /// A notification has no extension header list or an Echo Response has no Recovery.
     MissingIe,
     /// Writing the packet to the TUN failed.
     TunWrite,

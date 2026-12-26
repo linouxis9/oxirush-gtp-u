@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,8 +11,9 @@ use tokio::sync::{broadcast, oneshot};
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
+use crate::capture::Reason;
 use crate::datagram::{DatagramSocket, Lent};
-use crate::path::lock;
+use crate::path::{canonical, lock};
 use crate::{ExtensionHeaderType, InformationElement, OwnedPacket, Packet};
 
 // Events that a receiver can fall behind by.
@@ -115,6 +116,20 @@ pub enum PathEvent {
         /// The Echo Response.
         packet: OwnedPacket,
     },
+    /// The peer responded, but its Echo Response lacks Recovery or has
+    /// malformed information elements. The response still proves reachability.
+    InvalidEchoResponse {
+        /// The address and port of the peer.
+        from: SocketAddr,
+        /// The sequence number of the request.
+        sequence: u16,
+        /// The time since the request was last sent.
+        round_trip: Duration,
+        /// Why the response is invalid.
+        reason: Reason,
+        /// The Echo Response as received.
+        packet: OwnedPacket,
+    },
     /// A peer did not understand an extension header, and lists the types that
     /// it supports.
     ///
@@ -148,19 +163,21 @@ pub(super) struct Paths {
 struct State {
     timers: PathTimers,
     next_sequence: u16,
-    // Echo Requests without a response yet, by sequence number.
+    // Requests keep their sequence until the exchange returns or is cancelled.
     outstanding: HashMap<u16, Outstanding>,
     supervised: HashMap<SocketAddr, Supervised>,
     // The endpoint is shut down.
     ended: bool,
 }
 
+type EchoResult = Result<Duration, Reason>;
+
 struct Outstanding {
     // Never an IPv4-mapped address.
-    peer: IpAddr,
+    peer: SocketAddr,
     sent: Instant,
     // `echo` or a supervised path.
-    waiter: oneshot::Sender<Duration>,
+    waiter: Option<oneshot::Sender<EchoResult>>,
 }
 
 struct Supervised {
@@ -203,7 +220,7 @@ impl Paths {
     pub(super) fn path_state(&self, peer: SocketAddr) -> Option<PathState> {
         lock(&self.state)
             .supervised
-            .get(&peer)
+            .get(&canonical(peer))
             .map(|path| path.state)
     }
 
@@ -217,19 +234,22 @@ impl Paths {
         if state.ended {
             return Err(super::stopped());
         }
-        state.supervised.entry(peer).or_insert_with(|| Supervised {
-            state: PathState {
-                up: true,
-                unanswered: 0,
-                round_trip: None,
-            },
-            task: start(),
-        });
+        state
+            .supervised
+            .entry(canonical(peer))
+            .or_insert_with(|| Supervised {
+                state: PathState {
+                    up: true,
+                    unanswered: 0,
+                    round_trip: None,
+                },
+                task: start(),
+            });
         Ok(())
     }
 
     pub(super) fn end_supervision(&self, peer: SocketAddr) {
-        if let Some(path) = lock(&self.state).supervised.remove(&peer) {
+        if let Some(path) = lock(&self.state).supervised.remove(&canonical(peer)) {
             path.task.abort();
         }
     }
@@ -245,7 +265,7 @@ impl Paths {
     }
 
     // Picks an unused sequence number.
-    fn register(&self, peer: IpAddr) -> io::Result<(u16, oneshot::Receiver<Duration>)> {
+    fn register(&self, peer: SocketAddr) -> io::Result<(u16, oneshot::Receiver<EchoResult>)> {
         let mut state = lock(&self.state);
         if state.ended {
             return Err(super::stopped());
@@ -258,9 +278,9 @@ impl Paths {
                 state.outstanding.entry(sequence)
             {
                 entry.insert(Outstanding {
-                    peer,
+                    peer: canonical(peer),
                     sent: Instant::now(),
-                    waiter: sender,
+                    waiter: Some(sender),
                 });
                 return Ok((sequence, receiver));
             }
@@ -282,58 +302,79 @@ impl Paths {
     }
 
     // T3-RESPONSE expired.
-    fn expired(&self, peer: IpAddr) {
+    fn expired(&self, peer: SocketAddr) {
+        let peer = canonical(peer);
         let mut state = lock(&self.state);
         let n3_requests = state.timers.n3_requests;
-        for (path, supervised) in &mut state.supervised {
-            if path.ip().to_canonical() != peer {
-                continue;
-            }
-            let path_state = &mut supervised.state;
+        if let Some(path) = state.supervised.get_mut(&peer) {
+            let path_state = &mut path.state;
             path_state.unanswered = path_state.unanswered.saturating_add(1);
             if path_state.up && path_state.unanswered > n3_requests {
                 path_state.up = false;
-                let _ = self.events.send(PathEvent::Down { peer: *path });
+                let _ = self.events.send(PathEvent::Down { peer });
             }
         }
     }
 
-    // Returns `false` for a duplicate, or for a response from another peer.
-    pub(super) fn echo_response(&self, packet: &Packet<'_>, from: SocketAddr) -> bool {
-        let Some(sequence) = packet.sequence else {
-            return false;
-        };
-        let peer = from.ip().to_canonical();
+    pub(super) fn echo_response(
+        &self,
+        packet: &Packet<'_>,
+        from: SocketAddr,
+    ) -> Result<(), Reason> {
+        let sequence = packet.sequence.ok_or(Reason::NoRequest)?;
+        let from = canonical(from);
         let mut state = lock(&self.state);
-        let request = match state.outstanding.entry(sequence) {
-            std::collections::hash_map::Entry::Occupied(request) if request.get().peer == peer => {
-                request.remove()
-            }
-            _ => return false,
-        };
+        let request = state
+            .outstanding
+            .get_mut(&sequence)
+            .filter(|request| request.peer == from)
+            .ok_or(Reason::NoRequest)?;
+        let waiter = request.waiter.take().ok_or(Reason::NoRequest)?;
         let round_trip = request.sent.elapsed();
-        let _ = request.waiter.send(round_trip);
-        // Every Echo Response resets the counter.
-        for (path, supervised) in &mut state.supervised {
-            if path.ip().to_canonical() != peer {
-                continue;
-            }
-            let path_state = &mut supervised.state;
+        // Reachability and the validity of the information elements are separate.
+        if let Some(path) = state.supervised.get_mut(&from) {
+            let path_state = &mut path.state;
             path_state.unanswered = 0;
             path_state.round_trip = Some(round_trip);
             if !path_state.up {
                 path_state.up = true;
-                let _ = self.events.send(PathEvent::Up { peer: *path });
+                let _ = self.events.send(PathEvent::Up { peer: from });
             }
         }
         drop(state);
-        let _ = self.events.send(PathEvent::EchoResponse {
-            from,
-            sequence,
-            round_trip,
-            packet: packet.clone().into_owned(),
-        });
-        true
+        // TS 29.281 §7.2.2 requires Recovery, but the receiver ignores its value.
+        let result = match packet.information_elements() {
+            Ok(elements)
+                if elements
+                    .iter()
+                    .any(|ie| matches!(ie, InformationElement::Recovery(_))) =>
+            {
+                Ok(round_trip)
+            }
+            Ok(_) => Err(Reason::MissingIe),
+            Err(_) => Err(Reason::Undecodable),
+        };
+        let _ = waiter.send(result);
+        if self.events.receiver_count() > 0 {
+            let packet = packet.clone().into_owned();
+            let event = match result {
+                Ok(_) => PathEvent::EchoResponse {
+                    from,
+                    sequence,
+                    round_trip,
+                    packet,
+                },
+                Err(reason) => PathEvent::InvalidEchoResponse {
+                    from,
+                    sequence,
+                    round_trip,
+                    reason,
+                    packet,
+                },
+            };
+            let _ = self.events.send(event);
+        }
+        result.map(drop)
     }
 
     // Returns `false` if the message has no Extension Header Type List.
@@ -364,8 +405,7 @@ pub(super) async fn exchange(
     stop_on_error: bool,
 ) -> io::Result<Duration> {
     let timers = paths.timers();
-    let target = peer.ip().to_canonical();
-    let (sequence, mut answer) = paths.register(target)?;
+    let (sequence, mut answer) = paths.register(peer)?;
     // Removes the request however this function ends.
     struct Registration<'a>(&'a Paths, u16);
     impl Drop for Registration<'_> {
@@ -383,10 +423,21 @@ pub(super) async fn exchange(
             return Err(error);
         }
         match tokio::time::timeout(timers.t3_response, &mut answer).await {
-            Ok(Ok(round_trip)) => return Ok(round_trip),
+            Ok(Ok(result)) => {
+                return result.map_err(|reason| {
+                    let why = match reason {
+                        Reason::MissingIe => "missing Recovery",
+                        _ => "invalid information elements",
+                    };
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid Echo Response from {peer}: {why}"),
+                    )
+                });
+            }
             // `Paths::end` removed the registration.
             Ok(Err(_)) => return Err(super::stopped()),
-            Err(_) => paths.expired(target),
+            Err(_) => paths.expired(peer),
         }
     }
     Err(io::Error::new(
@@ -415,7 +466,7 @@ mod tests {
     async fn a_round_trip_counts_from_the_last_send_of_its_request() {
         let paths = Paths::new();
         let peer: SocketAddr = "192.0.2.1:2152".parse().unwrap();
-        let (sequence, answer) = paths.register(peer.ip()).unwrap();
+        let (sequence, answer) = paths.register(peer).unwrap();
         paths.sent(sequence);
         tokio::time::advance(Duration::from_secs(3)).await;
         // Sent again once T3-RESPONSE expired
@@ -423,12 +474,74 @@ mod tests {
         tokio::time::advance(Duration::from_millis(30)).await;
         let response = Packet::echo_response(sequence).encode().unwrap();
         let response = Packet::decode(&response).unwrap();
-        assert!(paths.echo_response(&response, peer));
+        paths.echo_response(&response, peer).unwrap();
         let answer = tokio::time::timeout(Duration::from_secs(1), answer).await;
         assert_eq!(
-            answer.expect("the answer comes").unwrap(),
+            answer.expect("the answer comes").unwrap().unwrap(),
             Duration::from_millis(30)
         );
+    }
+
+    #[tokio::test]
+    async fn a_delivered_request_keeps_its_number_until_its_caller_returns() {
+        let paths = Paths::new();
+        let peer: SocketAddr = "192.0.2.1:2152".parse().unwrap();
+        let (first, answer) = paths.register(peer).unwrap();
+        let response = Packet::echo_response(first);
+        paths.echo_response(&response, peer).unwrap();
+        assert_eq!(paths.echo_response(&response, peer), Err(Reason::NoRequest));
+        lock(&paths.state).next_sequence = first;
+        let (second, other) = paths.register(peer).unwrap();
+        paths.unregister(first);
+        assert_ne!(first, second);
+        paths
+            .echo_response(&Packet::echo_response(second), peer)
+            .unwrap();
+        other.await.unwrap().unwrap();
+        answer.await.unwrap().unwrap();
+        paths.unregister(second);
+        lock(&paths.state).next_sequence = first;
+        assert_eq!(paths.register(peer).unwrap().0, first);
+    }
+
+    #[tokio::test]
+    async fn two_ports_on_one_address_have_independent_path_states() {
+        let paths = Paths::new();
+        let first: SocketAddr = "192.0.2.1:2152".parse().unwrap();
+        let second: SocketAddr = "192.0.2.1:3152".parse().unwrap();
+        let task = tokio::spawn(std::future::pending::<()>());
+        for peer in [first, second] {
+            paths.supervise(peer, || task.abort_handle()).unwrap();
+        }
+        let mut events = paths.events();
+        for (silent, other) in [(first, second), (second, first)] {
+            for _ in 0..=paths.timers().n3_requests {
+                paths.expired(silent);
+            }
+            assert_eq!(events.try_recv().unwrap(), PathEvent::Down { peer: silent });
+            assert!(!paths.path_state(silent).unwrap().up);
+            assert_eq!(paths.path_state(other).unwrap().unanswered, 0);
+            let (sequence, answer) = paths.register(silent).unwrap();
+            let response = Packet::echo_response(sequence);
+            assert_eq!(
+                paths.echo_response(&response, other),
+                Err(Reason::NoRequest)
+            );
+            assert!(!paths.path_state(silent).unwrap().up);
+            let before = paths.path_state(other);
+            paths.echo_response(&response, silent).unwrap();
+            assert_eq!(events.try_recv().unwrap(), PathEvent::Up { peer: silent });
+            assert!(
+                matches!(events.try_recv().unwrap(), PathEvent::EchoResponse { from, .. } if from == silent)
+            );
+            assert_eq!(
+                paths.path_state(silent).unwrap().round_trip,
+                Some(answer.await.unwrap().unwrap())
+            );
+            assert_eq!(paths.path_state(other), before);
+            paths.unregister(sequence);
+        }
+        paths.end();
     }
 
     #[tokio::test]
@@ -459,15 +572,18 @@ mod tests {
     async fn an_echo_response_from_another_peer_answers_nothing() {
         let paths = Paths::new();
         let peer: SocketAddr = "192.0.2.1:2152".parse().unwrap();
-        let (sequence, mut answer) = paths.register(peer.ip()).unwrap();
+        let (sequence, mut answer) = paths.register(peer).unwrap();
         paths.sent(sequence);
         let response = Packet::echo_response(sequence).encode().unwrap();
         let response = Packet::decode(&response).unwrap();
         let stranger = "192.0.2.9:2152".parse().unwrap();
-        assert!(!paths.echo_response(&response, stranger));
+        assert_eq!(
+            paths.echo_response(&response, stranger),
+            Err(Reason::NoRequest)
+        );
         assert!(answer.try_recv().is_err());
-        assert!(paths.echo_response(&response, peer));
-        assert!(answer.await.is_ok());
+        paths.echo_response(&response, peer).unwrap();
+        answer.await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -498,13 +614,13 @@ mod tests {
         let task = tokio::spawn(std::future::pending::<()>());
         paths.supervise(peer, || task.abort_handle()).unwrap();
         assert_eq!(lock(&paths.state).supervised.len(), 1);
-        let (_, answer) = paths.register(peer.ip()).unwrap();
+        let (_, answer) = paths.register(peer).unwrap();
         paths.end();
         assert!(lock(&paths.state).supervised.is_empty());
         assert!(task.await.unwrap_err().is_cancelled());
         assert!(answer.await.is_err());
         // One that starts while the endpoint shuts down
-        let error = paths.register(peer.ip()).unwrap_err();
+        let error = paths.register(peer).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
         let error = paths.supervise(peer, || panic!("no task")).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
