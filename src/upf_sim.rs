@@ -736,6 +736,55 @@ impl UpfSimulator {
         self.shared.sessions.get(uplink_teid).ok()
     }
 
+    // Change the installed route under the same lock as the final send.
+    // Only an active old route can need an End Marker.
+    fn change_downlink(
+        &self,
+        uplink_teid: u32,
+        change: impl FnOnce(&mut Session),
+    ) -> io::Result<Option<Session>> {
+        if !self.is_running() {
+            return Err(stopped());
+        }
+        let mut entries = lock(&self.shared.sessions.entries);
+        let entry = entries
+            .get_mut(&uplink_teid)
+            .ok_or_else(|| unknown_session(uplink_teid))?;
+        let old = entry.session;
+        change(&mut entry.session);
+        Ok(entry.suspended.take().is_none().then_some(old))
+    }
+
+    /// Updates the peer, downlink TEID and QoS flow of an existing session
+    /// and resumes its downlink. `None` selects plain 4G G-PDUs.
+    ///
+    /// The session keeps its TUN, payload families and pending replies.
+    /// The caller handles any End Marker. For a handover with the same
+    /// QFI and an automatic marker, use [`switch_downlink`](Self::switch_downlink).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidInput`](io::ErrorKind::InvalidInput) for a QFI above
+    /// 63, [`NotFound`](io::ErrorKind::NotFound) for an unknown session or
+    /// [`BrokenPipe`](io::ErrorKind::BrokenPipe) after shutdown.
+    pub fn update_downlink(
+        &self,
+        uplink_teid: u32,
+        gnb_address: SocketAddr,
+        downlink_teid: u32,
+        qfi: Option<u8>,
+    ) -> io::Result<()> {
+        if let Some(qfi) = qfi {
+            path::qfi(qfi)?;
+        }
+        self.change_downlink(uplink_teid, |session| {
+            session.gnb_address = gnb_address;
+            session.downlink_teid = downlink_teid;
+            session.qfi = qfi;
+        })?;
+        Ok(())
+    }
+
     /// Moves the downlink of a session to another gNB, as in a handover.
     ///
     /// It also sends an End Marker to the former gNB. It sends none if the gNB
@@ -753,21 +802,12 @@ impl UpfSimulator {
         gnb_address: SocketAddr,
         downlink_teid: u32,
     ) -> io::Result<()> {
-        if !self.is_running() {
-            return Err(stopped());
-        }
-        let old = {
-            let mut entries = lock(&self.shared.sessions.entries);
-            let entry = entries
-                .get_mut(&uplink_teid)
-                .ok_or_else(|| unknown_session(uplink_teid))?;
-            let old = entry.session;
-            entry.session.gnb_address = gnb_address;
-            entry.session.downlink_teid = downlink_teid;
-            if entry.suspended.take().is_some() {
-                return Ok(());
-            }
-            old
+        let Some(old) = self.change_downlink(uplink_teid, |session| {
+            session.gnb_address = gnb_address;
+            session.downlink_teid = downlink_teid;
+        })?
+        else {
+            return Ok(());
         };
         let new = (path::canonical(gnb_address), downlink_teid);
         if (path::canonical(old.gnb_address), old.downlink_teid) == new {
