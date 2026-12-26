@@ -344,7 +344,7 @@ fn encap_classes_each_packet_by_the_first_filter_that_it_matches() {
         assert_eq!(encap(&fast_path, tun, &sip6), sent(0x200, Some(5)));
         let esp = ipv4(ue, server, 50, 0, 0, &transport(50, [0, 0], 0x200));
         assert_eq!(encap(&fast_path, tun, &esp), Done::Discarded);
-        assert_eq!(fast_path.stats().uplink_discards, 1);
+        assert_eq!(fast_path.stats().unwrap().uplink_discards, 1);
         let ah = ipv4(ue, server, 51, 0, 0, &transport(51, [0, 0], 0x200));
         assert_eq!(encap(&fast_path, tun, &ah), Done::Discarded);
 
@@ -380,7 +380,7 @@ fn encap_classes_each_packet_by_the_first_filter_that_it_matches() {
         fast_path.shortcut(tun, &shortcut(uplink)).unwrap();
         assert_eq!(encap(&fast_path, tun, &udp(53, 0)), sent(0x200, None));
         assert_eq!(encap(&fast_path, tun, &esp), Done::Discarded);
-        assert_eq!(fast_path.stats().uplink_discards, 3);
+        assert_eq!(fast_path.stats().unwrap().uplink_discards, 3);
         // Another TUN's mark finds no state of its own.
         assert_eq!(encap(&fast_path, tun + 1, &udp(53, 0)), Done::Reader);
     });
@@ -493,7 +493,7 @@ fn a_gso_frame_goes_to_the_reader_before_its_length_is_checked() {
         let frame = [&MACS[2][..], &MACS[0], &[0x08, 0x00], &udp].concat();
         // Without GSO: oversized, and left to the reader.
         assert_eq!(encap_frame(&fast_path, tap, &frame), Done::Reader);
-        assert_eq!(fast_path.stats().uplink_oversized, 1);
+        assert_eq!(fast_path.stats().unwrap().uplink_oversized, 1);
 
         let fd = {
             let mut ebpf = lock(&fast_path.inner.programs);
@@ -503,7 +503,7 @@ fn a_gso_frame_goes_to_the_reader_before_its_length_is_checked() {
         let staged = [&[0; 12][..], &[0x08, 0x00], &frame].concat();
         let (verdict, ..) = run_on(fd, &staged, tap | FRAMES, 0, 1400).unwrap();
         assert_eq!(verdict, TC_ACT_SHOT);
-        let stats = fast_path.stats();
+        let stats = fast_path.stats().unwrap();
         assert_eq!((stats.uplink_oversized, stats.uplink_drops), (1, 1));
 
         let fd = {
@@ -601,7 +601,7 @@ fn decap_hands_a_tap_the_frame_of_its_tunnel() {
             let (verdict, out, _) = run(fd, &g_pdu, 0);
             assert_eq!((verdict, out), (u32::MAX, g_pdu));
         }
-        assert_eq!(fast_path.stats().downlink_packets, 4);
+        assert_eq!(fast_path.stats().unwrap().downlink_packets, 4);
     });
 }
 
@@ -660,7 +660,7 @@ fn decap_takes_only_the_g_pdus_of_a_short_cut_tunnel() {
             priority: 1,
         }));
         left(&g_pdu);
-        assert_eq!(fast_path.stats().downlink_packets, 1);
+        assert_eq!(fast_path.stats().unwrap().downlink_packets, 1);
     });
 }
 
@@ -748,7 +748,7 @@ fn a_tun_whose_short_cut_finds_no_state_left_goes_to_its_reader_which_classes() 
             let config = crate::tun::TunConfig::new("oxc1", routing);
             let tun = gnb.attach_tun(1, 5, config).unwrap();
             fast_path.add_tun(tun).unwrap();
-            while fast_path.stats().uplinks_waiting > 0 {
+            while fast_path.stats().unwrap().uplinks_waiting > 0 {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
             let tunnels = vec![
@@ -782,7 +782,7 @@ fn a_tun_whose_short_cut_finds_no_state_left_goes_to_its_reader_which_classes() 
                 .unwrap();
             let packet = crate::Packet::decode(&datagram[..size]).unwrap();
             assert_eq!(packet.teid, 0x5302);
-            assert_eq!(fast_path.stats().uplink_packets, 0);
+            assert_eq!(fast_path.stats().unwrap().uplink_packets, 0);
         });
     });
 }

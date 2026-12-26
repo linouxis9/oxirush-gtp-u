@@ -231,7 +231,7 @@ fn ue_tun(fast_path: &FastPath, addresses: Addresses) -> TunPort {
 fn add_tun(fast_path: &FastPath, tun: u32) {
     fast_path.add_tun(tun).unwrap();
     let until = std::time::Instant::now() + 5 * SECOND;
-    while fast_path.stats().uplinks_waiting > 0 {
+    while fast_path.stats().unwrap().uplinks_waiting > 0 {
         assert!(
             std::time::Instant::now() < until,
             "the uplink of TUN {tun} is not on"
@@ -362,7 +362,7 @@ async fn a_tap_is_carried_in_the_kernel_with_its_tags() {
 
     // ARP and the Echo Request go up, their answers come down.
     ping(&["-I", "oxt1", "192.168.77.1"]).await;
-    let stats = fast_path.stats();
+    let stats = fast_path.stats().unwrap();
     assert!(
         stats.uplink_packets >= 2 && stats.downlink_packets >= 2,
         "{stats:?}"
@@ -404,7 +404,7 @@ async fn a_tap_is_carried_in_the_kernel_with_its_tags() {
         tags.push(uplink.packet.payload[12..16].to_vec());
     }
     assert!(tags.contains(&vec![0x81, 0x00, 0x00, 100]), "{tags:02x?}");
-    let stats = fast_path.stats();
+    let stats = fast_path.stats().unwrap();
     assert!(
         stats.uplink_packets >= 4 && stats.downlink_packets >= 4,
         "{stats:?}"
@@ -435,7 +435,7 @@ async fn a_tap_is_carried_in_the_kernel_with_its_tags() {
         .await
         .unwrap();
     assert!(!vlan.status.success());
-    assert!(fast_path.stats().uplink_discards >= 1);
+    assert!(fast_path.stats().unwrap().uplink_discards >= 1);
     ping(&["-I", "oxt1", "192.168.77.1"]).await;
     assert_eq!(userspace.load(Ordering::Relaxed), 0);
     for reader in readers {
@@ -526,7 +526,7 @@ async fn tcp_over_a_tap_is_carried_in_the_kernel() {
     .unwrap();
     assert!(sent == echoed, "TCP data changed in the tunnel");
     server.await.unwrap();
-    let stats = fast_path.stats();
+    let stats = fast_path.stats().unwrap();
     assert_eq!((stats.uplink_drops, stats.uplink_oversized), (0, 0));
     assert!(
         stats.uplink_packets > 700 && stats.downlink_packets > 700,
@@ -563,7 +563,7 @@ async fn one_upf_spreads(make: impl FnOnce() -> (FastPath, TunPort)) {
     let upf = std::net::UdpSocket::bind(UPF).unwrap();
     upf.connect("127.0.0.1:2152").unwrap();
     let cpus = cpus_of_inner_flows(teid, 32, |packet| upf.send(packet).map(drop)).await;
-    assert_eq!(fast_path.stats().downlink_packets, 32 * 8);
+    assert_eq!(fast_path.stats().unwrap().downlink_packets, 32 * 8);
     assert!(cpus.len() > 1, "every inner flow on CPU {cpus:?}");
 }
 
@@ -761,7 +761,7 @@ async fn the_downlink_spreads_from_every_queue_of_n3() {
         let cpus = cpus_of_inner_flows(teid, 16, send).await;
         assert!(cpus.len() > 1, "each packet of flow {flow} on CPU {cpus:?}");
     }
-    assert_eq!(fast_path.stats().downlink_packets, 16 * 16 * 8);
+    assert_eq!(fast_path.stats().unwrap().downlink_packets, 16 * 16 * 8);
 }
 
 /// A namespace of `unshare --net` alone, whose devices the caller's `/sys`
@@ -836,7 +836,7 @@ async fn the_downlink_of_a_session_beside_the_default_passes_a_strict_reverse_pa
         .expect("the downlink of the second session reaches it")
         .unwrap();
     assert_eq!(&payload[..length], b"downlink");
-    assert_eq!(fast_path.stats().downlink_packets, 1);
+    assert_eq!(fast_path.stats().unwrap().downlink_packets, 1);
 }
 
 /// The fragments of an IPv6 datagram go to the TUN in the kernel, where
@@ -899,7 +899,7 @@ async fn the_fragments_of_an_ipv6_datagram_reach_the_tun_on_one_cpu() {
         assert_eq!(payload[..48], [id; 48]);
         fragmented.insert(incoming_cpu(&socket));
     }
-    assert_eq!(fast_path.stats().downlink_packets, 32 * 3);
+    assert_eq!(fast_path.stats().unwrap().downlink_packets, 32 * 3);
     assert!(whole.len() > 1, "every whole datagram on CPU {whole:?}");
     assert_eq!(fragmented.len(), 1, "fragments on CPUs {fragmented:?}");
 }
@@ -1034,7 +1034,7 @@ async fn a_tunnel_is_carried_in_the_kernel_once_its_tun_sent_through_userspace()
     });
     let userspace = || (up.load(Ordering::Relaxed), down.load(Ordering::Relaxed));
     let kernel = || {
-        let stats = fast_path.stats();
+        let stats = fast_path.stats().unwrap();
         assert_eq!((stats.uplink_drops, stats.uplink_oversized), (0, 0));
         (stats.uplink_packets, stats.downlink_packets)
     };
@@ -1132,7 +1132,7 @@ async fn the_short_cut_follows_handover_modification_and_release() {
     target.install(7, 1, remote, Some(5), Payload::Ip).unwrap();
     shortcut(&fast_path, &target, (7, 1), remote, Some(5), port.index()).unwrap();
     exchange("127.0.0.2:2152", 5).await;
-    let stats = fast_path.stats();
+    let stats = fast_path.stats().unwrap();
     assert_eq!((stats.uplink_packets, stats.downlink_packets), (4, 4));
 
     // Release: the TUN's packets reach its reader again.
@@ -1147,7 +1147,7 @@ async fn the_short_cut_follows_handover_modification_and_release() {
         .unwrap()
         .unwrap();
     assert_eq!(ip::parse_udp(&packet[..size]).unwrap().2, b"released");
-    assert_eq!(fast_path.stats().uplink_packets, 4);
+    assert_eq!(fast_path.stats().unwrap().uplink_packets, 4);
 }
 
 #[tokio::test]
@@ -1190,7 +1190,7 @@ async fn tunnels_keep_their_teids_and_qfis_apart_and_match_the_encoder() {
         ports.push((port, address, address6, remote.teid, teid, qfi));
     }
     let mut datagram = vec![0; 2048];
-    let counted = || format!("{:?} {:?}", fast_path.stats(), gnb.stats());
+    let counted = || format!("{:?} {:?}", fast_path.stats().unwrap(), gnb.stats());
     for (_, address, address6, uplink_teid, downlink_teid, qfi) in &ports {
         let application = UdpSocket::bind((*address, 4000)).await.unwrap();
         let before = Before::now(counted);
@@ -1263,7 +1263,7 @@ async fn tunnels_keep_their_teids_and_qfis_apart_and_match_the_encoder() {
             (&b"downlink6"[..], SERVER6.into())
         );
     }
-    let stats = fast_path.stats();
+    let stats = fast_path.stats().unwrap();
     assert_eq!((stats.uplink_packets, stats.downlink_packets), (12, 12));
     assert_eq!((stats.uplink_oversized, stats.uplink_drops), (0, 0));
     assert!(received.try_recv().is_err(), "a G-PDU reached userspace");
@@ -1289,7 +1289,7 @@ async fn tunnels_keep_their_teids_and_qfis_apart_and_match_the_encoder() {
         unlabelled(&datagram[..size]),
         udp6(source, SERVER6, &[7; 1452])
     );
-    let stats = fast_path.stats();
+    let stats = fast_path.stats().unwrap();
     assert_eq!((stats.uplink_packets, stats.uplink_oversized), (12, 2));
 
     // A TUN taken off the fast path leaves nothing of its tunnel behind: its
@@ -1306,7 +1306,7 @@ async fn tunnels_keep_their_teids_and_qfis_apart_and_match_the_encoder() {
             .unwrap();
         assert_eq!(ip::parse_udp(&datagram[..size]).unwrap().2, b"closed");
     }
-    assert_eq!(fast_path.stats().uplink_packets, 12);
+    assert_eq!(fast_path.stats().unwrap().uplink_packets, 12);
 }
 
 #[tokio::test]
@@ -1342,7 +1342,7 @@ async fn only_plain_g_pdus_of_short_cut_tunnels_leave_userspace() {
         let seen = timeout(SECOND, received.recv()).await;
         assert!(seen.is_ok(), "{what} did not reach userspace");
     }
-    assert_eq!(fast_path.stats().downlink_packets, 0);
+    assert_eq!(fast_path.stats().unwrap().downlink_packets, 0);
     let carried = downlink::carried(teid);
     let count = carried.len() as u64;
     for packet in carried {
@@ -1350,14 +1350,14 @@ async fn only_plain_g_pdus_of_short_cut_tunnels_leave_userspace() {
             .await
             .unwrap();
     }
-    until(|| fast_path.stats().downlink_packets == count).await;
+    until(|| fast_path.stats().unwrap().downlink_packets == count).await;
     assert!(received.try_recv().is_err());
-    assert_eq!(fast_path.stats().downlink_packets, count);
+    assert_eq!(fast_path.stats().unwrap().downlink_packets, count);
     // Congestion Experienced: the same as the data path's.
     downlink::mark_ce(&peer, true);
     for (what, carried, packet) in downlink::congested(teid) {
         let before = (
-            fast_path.stats().downlink_packets,
+            fast_path.stats().unwrap().downlink_packets,
             gnb.stats().ce_on_not_ect,
         );
         peer.send_to(&packet.encode().unwrap(), gnb.local_addr().unwrap())
@@ -1367,7 +1367,7 @@ async fn only_plain_g_pdus_of_short_cut_tunnels_leave_userspace() {
         let mut counted = (0, 0);
         until(|| {
             counted = (
-                fast_path.stats().downlink_packets - before.0,
+                fast_path.stats().unwrap().downlink_packets - before.0,
                 gnb.stats().ce_on_not_ect - before.1,
             );
             counted == expected
@@ -1394,7 +1394,7 @@ async fn only_plain_g_pdus_of_short_cut_tunnels_leave_userspace() {
     })
     .await;
     assert!(long.is_ok(), "the stage dropped a 4028-octet packet");
-    let stats = fast_path.stats();
+    let stats = fast_path.stats().unwrap();
     assert_eq!((stats.uplink_oversized, stats.uplink_drops), (0, 0));
 }
 
@@ -1425,8 +1425,8 @@ async fn the_programs_carry_the_echo_replies_of_a_tun_that_asks_for_them() {
         peer.send_to(&packet.encode().unwrap(), gnb.local_addr().unwrap())
             .await
             .unwrap();
-        until(|| fast_path.stats().downlink_packets == count).await;
-        assert_eq!(fast_path.stats().downlink_packets, count, "{what}");
+        until(|| fast_path.stats().unwrap().downlink_packets == count).await;
+        assert_eq!(fast_path.stats().unwrap().downlink_packets, count, "{what}");
     }
     assert!(received.try_recv().is_err());
     // The rest is the endpoint's as before.
@@ -1568,7 +1568,7 @@ async fn a_tcp_stream_crosses_a_jumbo_n3(fast: bool) {
     assert!(sent == echoed, "TCP data changed in the tunnel");
     server.await.unwrap();
     if let Some(fast_path) = &fast_path {
-        let stats = fast_path.stats();
+        let stats = fast_path.stats().unwrap();
         assert_eq!((stats.uplink_oversized, stats.uplink_drops), (0, 0));
         assert!(stats.uplink_packets > 100 && stats.downlink_packets > 100);
     }
@@ -1636,7 +1636,7 @@ async fn a_packet_that_no_longer_fits_n3_once_its_mtu_shrank_is_left_to_userspac
         .expect("the G-PDU did not reach the peer")
         .unwrap();
     assert_eq!(size, 16 + 1500);
-    assert_eq!(fast_path.stats().uplink_packets, 1);
+    assert_eq!(fast_path.stats().unwrap().uplink_packets, 1);
 
     // The same packet once the loopback interface has 1500, and the
     // thread of the fast path has heard of it.
@@ -1648,7 +1648,7 @@ async fn a_packet_that_no_longer_fits_n3_once_its_mtu_shrank_is_left_to_userspac
         .expect("the TUN's reader did not get the packet")
         .unwrap();
     assert_eq!(ip::parse_udp(&datagram[..size]).unwrap().2, [8; 1472]);
-    let stats = fast_path.stats();
+    let stats = fast_path.stats().unwrap();
     assert_eq!((stats.uplink_packets, stats.uplink_oversized), (1, 1));
     fast_path.check_mtus().unwrap();
 }
@@ -1679,7 +1679,7 @@ async fn a_packet_that_the_programs_cannot_make_longer_is_left_to_userspace() {
             .unwrap();
         assert_eq!(ip::parse_udp(&packet[..size]).unwrap().2, payload);
     }
-    let stats = fast_path.stats();
+    let stats = fast_path.stats().unwrap();
     assert_eq!((stats.uplink_packets, stats.uplink_drops), (0, 0));
 }
 
@@ -1729,7 +1729,7 @@ async fn a_packet_whose_short_cut_ends_on_its_way_is_left_to_userspace() {
     while let Ok(Ok(_)) = timeout(Duration::from_millis(100), port.recv(&mut packet)).await {
         read += 1;
     }
-    let stats = fast_path.stats();
+    let stats = fast_path.stats().unwrap();
     assert_eq!(stats.uplink_drops, 0);
     assert_eq!(stats.uplink_packets + read, sent);
 }
@@ -1805,7 +1805,7 @@ async fn a_g_pdu_whose_ipv4_header_linux_refuses_is_not_carried() {
         .expect("the injected G-PDU did not reach the UE")
         .unwrap();
     assert_eq!(&datagram[..size], b"downlink");
-    assert_eq!(fast_path.stats().downlink_packets, 1);
+    assert_eq!(fast_path.stats().unwrap().downlink_packets, 1);
 
     // A header checksum that does not add up, and a total length longer
     // than the frame, whose checksum does.
@@ -1818,7 +1818,7 @@ async fn a_g_pdu_whose_ipv4_header_linux_refuses_is_not_carried() {
         let quiet = timeout(Duration::from_millis(300), application.recv(&mut datagram)).await;
         assert!(quiet.is_err(), "the UE got what Linux refuses");
     }
-    assert_eq!(fast_path.stats().downlink_packets, 1);
+    assert_eq!(fast_path.stats().unwrap().downlink_packets, 1);
 }
 
 /// A G-PDU in a frame that is not for the N3 interface's own sockets is left
@@ -1853,7 +1853,7 @@ async fn a_g_pdu_in_a_frame_that_is_not_for_this_host_is_not_carried() {
             "the UE got a G-PDU of a frame for another host"
         );
     }
-    assert_eq!(fast_path.stats().downlink_packets, 0);
+    assert_eq!(fast_path.stats().unwrap().downlink_packets, 0);
 }
 
 /// `deliver` takes from the stage what `decap` sent through it, whose
@@ -1958,7 +1958,7 @@ async fn the_ecn_field_crosses_the_tunnel_both_ways() {
     // The loopback interface shows each frame as sent and as received.
     outer.dedup();
     assert_eq!(outer, [0, 1, 2, 3]);
-    assert_eq!(fast_path.stats().uplink_packets, 4);
+    assert_eq!(fast_path.stats().unwrap().uplink_packets, 4);
 
     // A G-PDU of each ECN field around an inner packet of each.
     let (from, to) = (
@@ -2016,7 +2016,7 @@ async fn the_ecn_field_crosses_the_tunnel_both_ways() {
         &[3, 3, 3],
     ];
     assert_eq!(inner, expected.concat());
-    assert_eq!(fast_path.stats().downlink_packets, carried);
+    assert_eq!(fast_path.stats().unwrap().downlink_packets, carried);
     assert_eq!(gnb.stats().ce_on_not_ect, 2);
 }
 
@@ -2257,7 +2257,7 @@ async fn the_tcp_segments_of_a_tunnel_reach_its_tun_merged() {
         merged.iter().all(data),
         "a packet of another protocol, or with no payload, crossed the stage"
     );
-    assert_eq!(fast_path.stats().downlink_packets, 35);
+    assert_eq!(fast_path.stats().unwrap().downlink_packets, 35);
 }
 
 /// A G-PDU whose headers are not in the linear part of its packet, as a
@@ -2300,7 +2300,7 @@ async fn a_g_pdu_whose_headers_are_in_pages_is_carried() {
         .expect("the spliced G-PDU did not reach the UE")
         .unwrap();
     assert_eq!(&datagram[..size], b"downlink");
-    assert_eq!(fast_path.stats().downlink_packets, 1);
+    assert_eq!(fast_path.stats().unwrap().downlink_packets, 1);
 }
 
 #[tokio::test]
@@ -2351,7 +2351,7 @@ async fn a_peer_on_this_host_is_reached_through_loopback_whatever_its_address() 
         .unwrap()
         .unwrap();
     assert_eq!(&datagram[..size], b"downlink");
-    let stats = fast_path.stats();
+    let stats = fast_path.stats().unwrap();
     assert_eq!((stats.uplink_packets, stats.downlink_packets), (1, 1));
     assert!(received.try_recv().is_err(), "a G-PDU reached userspace");
 }
@@ -2430,7 +2430,7 @@ async fn a_peer_on_another_host_is_reached_through_the_interface_of_its_route() 
         .expect("the downlink did not come back through the route to the peer")
         .unwrap();
     assert_eq!(&datagram[..size], b"downlink");
-    let stats = fast_path.stats();
+    let stats = fast_path.stats().unwrap();
     assert_eq!((stats.uplink_packets, stats.downlink_packets), (1, 2));
     assert!(received.try_recv().is_err(), "a G-PDU reached userspace");
 }
@@ -2480,7 +2480,7 @@ async fn two_fast_paths_share_an_n3_interface() {
         assert_eq!(&datagram[..size], b"downlink");
     }
     for fast_path in &fast_paths {
-        assert_eq!(fast_path.stats().downlink_packets, 1);
+        assert_eq!(fast_path.stats().unwrap().downlink_packets, 1);
     }
 }
 
@@ -2797,7 +2797,10 @@ async fn merged_datagrams_arrive_in_order(by_the_interface: bool) {
     }
     let left = left.into_inner();
     assert_eq!((left, replies.into_inner()), (0, 1), "in userspace");
-    assert_eq!(fast_path.stats().downlink_packets, 2 * expected as u64);
+    assert_eq!(
+        fast_path.stats().unwrap().downlink_packets,
+        2 * expected as u64
+    );
     let longest = captured(&capture).iter().map(Vec::len).max();
     assert!(longest > Some(1_000), "no datagram was merged: {longest:?}");
 }
@@ -2894,7 +2897,7 @@ async fn a_drop_of_the_fast_path_loses_no_merged_datagram() {
             if numbers.len() as u32 > SENDS * PARTS / 2
                 && let Some(fast_path) = fast_path.take()
             {
-                assert!(fast_path.stats().downlink_packets > 0);
+                assert!(fast_path.stats().unwrap().downlink_packets > 0);
                 std::thread::spawn(move || {
                     let _child = Child::start();
                     drop(fast_path);
@@ -3016,7 +3019,7 @@ async fn a_tunnel_given_to_another_tun_leaves_the_first() {
         .await
         .expect("the ended short-cut still carried the new TUN's uplink")
         .unwrap();
-    assert_eq!(fast_path.stats().uplink_packets, 0);
+    assert_eq!(fast_path.stats().unwrap().uplink_packets, 0);
 }
 
 /// The index of a TUN that the endpoint attached puts it on the fast path
@@ -3066,7 +3069,7 @@ async fn a_tun_that_the_endpoint_attached_is_short_cut_by_its_index() {
         .unwrap()
         .unwrap();
     assert_eq!(&datagram[..size], b"downlink");
-    let stats = fast_path.stats();
+    let stats = fast_path.stats().unwrap();
     assert_eq!((stats.uplink_packets, stats.downlink_packets), (1, 1));
     assert!(received.try_recv().is_err(), "a G-PDU reached the receiver");
 
@@ -3197,7 +3200,7 @@ async fn a_tun_comes_back_while_a_child_process_starts() {
     fast_path.remove_tun(tun.index());
     add_tun(&fast_path, tun.index());
     drop(child);
-    assert_eq!(fast_path.stats().uplink_attach_failures, 0);
+    assert_eq!(fast_path.stats().unwrap().uplink_attach_failures, 0);
 }
 
 /// A TUN loses no packet, either way, where the fast path takes it from the
@@ -3274,14 +3277,14 @@ async fn no_packet_is_lost_where_the_fast_path_takes_a_tun_and_gives_it_back() {
                 switch("add_tun");
                 fast_path.add_tun(tun).unwrap();
                 for _ in 0..3 {
-                    let before = fast_path.stats();
+                    let before = fast_path.stats().unwrap();
                     switch("shortcut");
                     fast_path
                         .shortcut(tun, &Shortcut::one(local, teid, remote, None))
                         .unwrap();
                     let start = std::time::Instant::now();
                     loop {
-                        let stats = fast_path.stats();
+                        let stats = fast_path.stats().unwrap();
                         if stats.uplink_packets > before.uplink_packets + 50
                             && stats.downlink_packets > before.downlink_packets + 50
                         {
@@ -3303,7 +3306,7 @@ async fn no_packet_is_lost_where_the_fast_path_takes_a_tun_and_gives_it_back() {
             fast_path
                 .shortcut(tun, &Shortcut::one(local, teid, remote, None))
                 .unwrap();
-            while fast_path.stats().uplinks_waiting > 0 {
+            while fast_path.stats().unwrap().uplinks_waiting > 0 {
                 std::thread::sleep(Duration::from_millis(1));
             }
             switch("drop");
@@ -3414,8 +3417,12 @@ async fn no_packet_of_a_large_send_is_lost_where_the_fast_path_is_dropped() {
                 .shortcut(tun, &Shortcut::one(local, teid, remote, None))
                 .unwrap();
             let start = std::time::Instant::now();
-            while fast_path.stats().uplink_packets < 2000 {
-                assert!(start.elapsed() < 10 * SECOND, "{:?}", fast_path.stats());
+            while fast_path.stats().unwrap().uplink_packets < 2000 {
+                assert!(
+                    start.elapsed() < 10 * SECOND,
+                    "{:?}",
+                    fast_path.stats().unwrap()
+                );
                 std::thread::sleep(Duration::from_millis(1));
             }
             drops.push(
@@ -3885,7 +3892,7 @@ async fn the_packets_of_a_tagged_cgroup_come_to_the_reader_with_the_tag() {
         let others = RefCell::default();
         let counted = || {
             let (first, second) = (first.stats(), second.stats());
-            let (programs, threads) = (fast_path.stats(), data_path.stats());
+            let (programs, threads) = (fast_path.stats().unwrap(), data_path.stats());
             format!("{first:?} {second:?} {programs:?} {threads:?}, others: {others:#?}")
         };
         for bound in [&first, &second] {
@@ -4239,7 +4246,7 @@ async fn add_tun_returns_before_the_uplink_of_its_tun_is_on() {
         fast_path.add_tun(port.index()).unwrap();
     }
     let added = start.elapsed();
-    let waiting = fast_path.stats().uplinks_waiting;
+    let waiting = fast_path.stats().unwrap().uplinks_waiting;
     let bound = grace * TUNS / 2;
     assert!(
         added < bound,
@@ -4248,7 +4255,7 @@ async fn add_tun_returns_before_the_uplink_of_its_tun_is_on() {
     );
     assert!(waiting > 0, "every uplink was on when add_tun returned");
     let until = std::time::Instant::now() + 4 * grace * TUNS + 5 * SECOND;
-    while fast_path.stats().uplinks_waiting > 0 {
+    while fast_path.stats().unwrap().uplinks_waiting > 0 {
         assert!(
             std::time::Instant::now() < until,
             "the uplinks did not come on"
@@ -4260,7 +4267,7 @@ async fn add_tun_returns_before_the_uplink_of_its_tun_is_on() {
         fast_path.remove_tun(port.index());
         detached(port.name(), TcAttachType::Egress);
     }
-    let stats = fast_path.stats();
+    let stats = fast_path.stats().unwrap();
     assert_eq!(stats.uplink_attach_failures, 0);
     assert_eq!(stats.uplinks_removed_waiting, 0);
 }
@@ -4321,7 +4328,7 @@ async fn a_short_cut_waits_for_no_attach_of_an_uplink() {
         shortcuts += start.elapsed();
     }
     assert!(
-        fast_path.stats().uplinks_waiting > 0,
+        fast_path.stats().unwrap().uplinks_waiting > 0,
         "the attaches ended before the short-cuts"
     );
     assert!(
@@ -4501,7 +4508,7 @@ async fn the_datagrams_of_a_udp_segment_send_leave_as_g_pdus_each() {
         .concat();
         assert_eq!(internet_checksum(&pseudo), 0, "the UDP checksum of {index}");
     }
-    assert_eq!(fast_path.stats().uplink_packets, 11);
+    assert_eq!(fast_path.stats().unwrap().uplink_packets, 11);
 }
 
 /// A change of a TUN's filters is whole: while two lists take turns, each
@@ -4577,7 +4584,7 @@ async fn a_packet_goes_by_the_former_filters_or_the_new_ones_never_by_both() {
     }
     let kinds: Vec<(u32, u8)> = seen.keys().copied().collect();
     assert_eq!(kinds, [(0x6101, 1), (0x6102, 3)], "{seen:?}");
-    assert_eq!(fast_path.stats().uplink_drops, 0);
+    assert_eq!(fast_path.stats().unwrap().uplink_drops, 0);
 }
 
 /// The programs carry the QoS flows and the dedicated bearers of a session, also
@@ -4660,7 +4667,7 @@ async fn the_flows_and_the_bearers_of_a_session_go_to_two_upfs() {
                 .unwrap();
             assert_eq!(buffer[..size], payload);
         }
-        let stats = fast_path.stats();
+        let stats = fast_path.stats().unwrap();
         assert_eq!(
             (stats.uplink_packets, stats.downlink_packets),
             (3 * (turn + 1), 2 * (turn + 1))
@@ -4691,7 +4698,7 @@ async fn a_tun_with_the_tunnels_of_two_base_stations_is_carried_in_the_kernel() 
     fast_path.downlink_attached(tun).await.unwrap();
     let few = stations.a_flow_moves(&set).await;
     let many = stations.a_flow_moves_under_traffic(set).await;
-    let stats = fast_path.stats();
+    let stats = fast_path.stats().unwrap();
     let carried = (stats.uplink_packets, stats.downlink_packets);
     assert_eq!(carried, (few.0 + many.0, few.1 + many.1), "{stats:?}");
     assert_eq!((stats.uplink_drops, stats.uplink_discards), (0, 0));
@@ -4700,7 +4707,7 @@ async fn a_tun_with_the_tunnels_of_two_base_stations_is_carried_in_the_kernel() 
     stations
         .a_flow_moves(|shortcut| data_path.shortcut(tun, shortcut).unwrap())
         .await;
-    assert_eq!(fast_path.stats().uplink_packets, carried.0);
+    assert_eq!(fast_path.stats().unwrap().uplink_packets, carried.0);
 }
 
 /// The remote TEID of the G-PDU that the test UPF observed of `payload`,
@@ -4805,11 +4812,11 @@ async fn what_the_programs_leave_to_the_endpoint_s_tun_goes_by_its_short_cut() {
         sent_in(&application, sip, b"INVITE", &mut observed).await,
         0x5002
     );
-    let stats = fast_path.stats();
+    let stats = fast_path.stats().unwrap();
     assert_eq!((stats.uplink_packets, stats.downlink_packets), (1, 1));
     ping(&["-I", &UE.to_string(), &N6.to_string()]).await;
     while observed.try_recv().is_ok() {}
-    let carried = fast_path.stats().uplink_packets;
+    let carried = fast_path.stats().unwrap().uplink_packets;
 
     // Five Destination Options headers before a UDP datagram to port 5060.
     let from = SocketAddrV6::new(UE6, 4000, 0, 0);
@@ -4838,7 +4845,7 @@ async fn what_the_programs_leave_to_the_endpoint_s_tun_goes_by_its_short_cut() {
         sent_in(&application, sip, &[8; 1472], &mut observed).await,
         0x5002
     );
-    assert_eq!(fast_path.stats().uplink_oversized, 1);
+    assert_eq!(fast_path.stats().unwrap().uplink_oversized, 1);
     ip(&["link", "set", "lo", "mtu", "65536"]);
     // A short-cut past the programs' limits: the TUN goes back to its
     // reader whole.
@@ -4853,7 +4860,7 @@ async fn what_the_programs_leave_to_the_endpoint_s_tun_goes_by_its_short_cut() {
         sent_in(&application, data, b"data", &mut observed).await,
         0x5001
     );
-    let stats = fast_path.stats();
+    let stats = fast_path.stats().unwrap();
     assert_eq!((stats.uplink_packets, stats.uplink_drops), (carried, 0));
 }
 
@@ -4946,9 +4953,9 @@ async fn a_tun_of_one_tunnel_needs_no_short_cut_of_the_endpoint() {
     // N3, so Linux also sends the G-PDUs in fragments.
     ip(&["link", "set", "lo", "mtu", "1400"]);
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let oversized = fast_path.stats().uplink_oversized;
+    let oversized = fast_path.stats().unwrap().uplink_oversized;
     ping(&["-s", "1400", "-I", &ue, &n6]).await;
-    assert_eq!(fast_path.stats().uplink_oversized, oversized + 1);
+    assert_eq!(fast_path.stats().unwrap().uplink_oversized, oversized + 1);
     expect(&mut uplinks, first, 9);
     // The packets of the UE in fragments: a `ping` that is longer than the TUN.
     ping(&["-s", "3000", "-I", &ue, &n6]).await;
@@ -4989,10 +4996,10 @@ async fn a_tun_of_one_tunnel_needs_no_short_cut_of_the_endpoint() {
     expect(&mut uplinks, second, 5);
     ip(&["link", "set", "lo", "mtu", "1400"]);
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let before = fast_path.stats().uplink_oversized;
+    let before = fast_path.stats().unwrap().uplink_oversized;
     ping(&["-s", "1400", "-I", &ue, &n6]).await;
     expect(&mut uplinks, second, 5);
-    assert_eq!(fast_path.stats().uplink_oversized, before + 1);
+    assert_eq!(fast_path.stats().unwrap().uplink_oversized, before + 1);
 }
 
 /// The local TEID of the tunnel of
@@ -5088,7 +5095,7 @@ async fn a_packet_whose_short_cut_ends_on_its_way_goes_by_the_endpoint_s_short_c
         assert_eq!(tunnels.values().sum::<u64>(), sent, "{tunnels:?}");
     }
     toggling.join().unwrap();
-    assert_eq!(fast_path.stats().uplink_drops, 0);
+    assert_eq!(fast_path.stats().unwrap().uplink_drops, 0);
     assert_eq!(
         tunnels.into_iter().collect::<Vec<_>>(),
         [((0x5102, Some(5)), sent)]
@@ -5177,7 +5184,7 @@ async fn what_the_programs_leave_to_the_endpoint_s_tap_goes_by_its_short_cut() {
         inject_as(c"oxt1", 0, &frame);
         assert_eq!(next(&|got| got == frame).await, (tunnel, frame));
     }
-    assert_eq!(fast_path.stats().uplink_packets, 0);
+    assert_eq!(fast_path.stats().unwrap().uplink_packets, 0);
 
     // UDP GSO to port 5060, whose segments the TAP's reader takes.
     ip(&["addr", "add", "192.168.77.2/24", "dev", "oxt1"]);
@@ -5213,7 +5220,7 @@ async fn what_the_programs_leave_to_the_endpoint_s_tap_goes_by_its_short_cut() {
             assert_eq!((server.port(), payload), (5060, &[7; 1000][..]));
         }
     }
-    assert_eq!(fast_path.stats().uplink_packets, 0);
+    assert_eq!(fast_path.stats().unwrap().uplink_packets, 0);
 
     // A tag beside the frame, as the VLAN 100 holds it, and one in it, of
     // the VLAN 200 over the VLAN 100.
@@ -5361,7 +5368,7 @@ async fn udp_leaves_with_its_checksums(
             }
         }
     }
-    let stats = fast_path.stats();
+    let stats = fast_path.stats().unwrap();
     assert_eq!(stats.uplink_packets, packets);
 }
 
@@ -5375,7 +5382,7 @@ async fn a_tun_on_the_fast_path_carries_the_ip_version_of_its_session_alone() {
     let mut carried = 0;
     versions::each_session_has_its_own_alone(&gnb, |tun, remote| {
         let Some(remote) = remote else {
-            let stats = fast_path.stats();
+            let stats = fast_path.stats().unwrap();
             carried += 1;
             assert_eq!(stats.downlink_packets, carried);
             assert!(stats.uplink_packets >= carried);

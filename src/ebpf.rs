@@ -36,9 +36,11 @@
 //!     table: 100,
 //!     priority: 100,
 //! };
+//! let policy = Shortcut::one(local, teid, remote, Some(9));
+//! gnb.shortcut(1, 5, &policy)?;
 //! let tun = gnb.attach_tun(1, 5, TunConfig::new("ue0", routing))?;
 //! fast_path.add_tun(tun)?;
-//! fast_path.shortcut(tun, &Shortcut::one(local, teid, remote, Some(9)))?;
+//! fast_path.shortcut(tun, &policy)?;
 //!
 //! // Remove the TUN before its tunnel
 //! fast_path.end_shortcut(tun);
@@ -84,12 +86,13 @@
 //! - Packets that are neither IPv4 nor IPv6.
 //! - Packets that do not fit the MTU of the network interface.
 //!
-//! The endpoint carries these packets. If the shortcut has several tunnels, give
-//! it to the endpoint too, with
-//! [`Endpoint::shortcut`](crate::Endpoint::shortcut), before you attach the
-//! TUN. If you created the TUN with
-//! [`TunPort::create`](crate::tun::TunPort::create), carry these packets
-//! yourself.
+//! Give [`Endpoint::shortcut`](crate::Endpoint::shortcut) the same policy
+//! before you attach the TUN. Even one tunnel needs this when its rules select
+//! different QFIs or discard packets.
+//!
+//! For a TUN of [`DataPath`](crate::data_path::DataPath), install the same
+//! shortcut there instead. For [`TunPort::create`](crate::tun::TunPort::create),
+//! handle the remaining packets yourself.
 //!
 //! # Effects on the host
 //!
@@ -203,11 +206,78 @@ unsafe impl Pod for DownlinkKey {}
 // SAFETY: as above.
 unsafe impl Pod for FrameFilters {}
 
+/// Attachment of a program for one direction of a TUN.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Attachment {
+    /// There is no shortcut to select the downlink interfaces.
+    NoShortcut,
+    /// At least one program is waiting to attach.
+    Pending,
+    /// All programs for this direction are attached.
+    Attached,
+    /// At least one program failed to attach. Userspace handles its packets.
+    Failed(io::Error),
+}
+
+impl Attachment {
+    // An empty list means no shortcut. A failure takes precedence over a wait.
+    fn downlink(interfaces: impl IntoIterator<Item = Self>) -> Self {
+        let mut status = Self::NoShortcut;
+        for interface in interfaces {
+            match interface {
+                Self::Failed(_) => return interface,
+                Self::Pending => status = Self::Pending,
+                Self::Attached if matches!(status, Self::NoShortcut) => status = Self::Attached,
+                _ => {}
+            }
+        }
+        status
+    }
+
+    fn attached(self) -> io::Result<bool> {
+        match self {
+            Self::NoShortcut | Self::Pending => Ok(false),
+            Self::Attached => Ok(true),
+            Self::Failed(error) => Err(error),
+        }
+    }
+}
+
+/// The two directions of one TUN at the time of [`FastPath::status`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct FastPathStatus {
+    /// The uplink program can attach before the TUN has a shortcut.
+    pub uplink: Attachment,
+    /// All interfaces used by the current shortcut. A failure takes precedence
+    /// over an attachment still pending on another interface.
+    pub downlink: Attachment,
+}
+
+impl FastPathStatus {
+    /// Returns whether both directions have attached programs and a shortcut.
+    ///
+    /// Some packets still go through userspace. Verify delivery at the receiver.
+    pub fn is_ready(&self) -> bool {
+        matches!(self.uplink, Attachment::Attached) && matches!(self.downlink, Attachment::Attached)
+    }
+}
+
+// A snapshot never queues behind a change to the same TUN or its shortcut.
+fn read_now<T>(state: &Mutex<T>) -> io::Result<std::sync::MutexGuard<'_, T>> {
+    match state.try_lock() {
+        Ok(guard) => Ok(guard),
+        Err(std::sync::TryLockError::Poisoned(error)) => Ok(error.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => Err(io::ErrorKind::WouldBlock.into()),
+    }
+}
+
 /// Packet counters of a [`FastPath`], returned by [`FastPath::stats`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct FastPathStats {
-    /// Uplink packets that the programs sent.
+    /// Uplink packets counted before redirect. Check delivery at the peer.
     pub uplink_packets: u64,
     /// Uplink packets that were too long for the network interface. Userspace
     /// sends them.
@@ -217,16 +287,33 @@ pub struct FastPathStats {
     /// Uplink packets that the shortcut discards
     /// ([`shortcut::Target::Discard`], or no matching filter).
     pub uplink_discards: u64,
-    /// Downlink packets that the programs gave to a TUN.
+    /// Downlink packets counted before redirect to a TUN.
     pub downlink_packets: u64,
     /// TUNs whose uplink program is not attached yet. Userspace carries their
     /// uplink.
     pub uplinks_waiting: u64,
-    /// TUNs whose uplink program could not be attached. Userspace carries their
-    /// uplink.
+    /// Failed uplink attachment attempts since the fast path started.
     pub uplink_attach_failures: u64,
     /// TUNs that were removed before their uplink program was attached.
     pub uplinks_removed_waiting: u64,
+    /// Network interfaces currently waiting for a downlink attachment.
+    pub downlinks_waiting: u64,
+    /// Network interfaces whose last downlink attachment failed.
+    /// A retry changes the count as soon as it starts.
+    pub downlinks_failed: u64,
+}
+
+impl FastPathStats {
+    fn packets(mut read: impl FnMut(u32) -> io::Result<u64>) -> io::Result<Self> {
+        Ok(Self {
+            uplink_packets: read(UPLINK_PACKETS)?,
+            uplink_oversized: read(UPLINK_OVERSIZED)?,
+            uplink_drops: read(UPLINK_DROPS)?,
+            uplink_discards: read(UPLINK_DISCARDS)?,
+            downlink_packets: read(DOWNLINK_PACKETS)?,
+            ..Self::default()
+        })
+    }
 }
 
 /// The eBPF programs that carry the packets of TUNs.
@@ -1037,25 +1124,64 @@ impl FastPath {
         }
     }
 
-    /// Returns the packet counters. Clones share them.
-    pub fn stats(&self) -> FastPathStats {
+    /// Returns the current attachment state without waiting for a program or lock.
+    ///
+    /// This reads the last attachment results. After a network route changes,
+    /// reinstall the shortcut before relying on its status.
+    ///
+    /// # Errors
+    ///
+    /// - [`NotFound`](io::ErrorKind::NotFound) if the TUN is absent.
+    /// - [`WouldBlock`](io::ErrorKind::WouldBlock) if another call holds the state.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use oxirush_gtp_u::ebpf::FastPath;
+    /// use std::io;
+    ///
+    /// fn report(fast: &FastPath, tun: u32) -> io::Result<()> {
+    ///     match fast.status(tun) {
+    ///         Ok(status) if status.is_ready() => println!("both directions attached"),
+    ///         Ok(status) => println!("up {:?}, down {:?}", status.uplink, status.downlink),
+    ///         Err(error) if error.kind() == io::ErrorKind::WouldBlock => println!("check again later"),
+    ///         Err(error) => return Err(error),
+    ///     }
+    ///     Ok(())
+    /// }
+    /// ```
+    pub fn status(&self, tun: u32) -> io::Result<FastPathStatus> {
+        let state = read_now(&self.inner.state)?;
+        let uplink = state.uplink_status(tun)?;
+        let shortcuts = read_now(&state.shortcuts)?;
+        let downlink = state.downlink_status(shortcuts.tuns.get(&tun));
+        Ok(FastPathStatus { uplink, downlink })
+    }
+
+    /// Returns the packet counters and attachment counts. Clones share them.
+    ///
+    /// The counters are read separately. Packets may arrive between reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any counter could not be read.
+    pub fn stats(&self) -> io::Result<FastPathStats> {
         let state = lock(&self.inner.state);
-        let sum = |counter| {
-            state
-                .stats
-                .get(&counter, 0)
-                .map_or(0, |values| values.iter().sum())
-        };
-        FastPathStats {
-            uplink_packets: sum(UPLINK_PACKETS),
-            uplink_oversized: sum(UPLINK_OVERSIZED),
-            uplink_drops: sum(UPLINK_DROPS),
-            uplink_discards: sum(UPLINK_DISCARDS),
-            downlink_packets: sum(DOWNLINK_PACKETS),
-            uplinks_waiting: state.waiting,
-            uplinks_removed_waiting: state.removed_waiting,
-            uplink_attach_failures: self.inner.uplink_attach_failures.load(Ordering::Relaxed),
+        let mut stats = FastPathStats::packets(|counter| {
+            let values = state.stats.get(&counter, 0).map_err(io::Error::other)?;
+            Ok(values.iter().sum())
+        })?;
+        stats.uplinks_waiting = state.waiting;
+        stats.uplinks_removed_waiting = state.removed_waiting;
+        stats.uplink_attach_failures = self.inner.uplink_attach_failures.load(Ordering::Relaxed);
+        for program in state.n3s.values() {
+            match program {
+                DownlinkProgram::Waiting => stats.downlinks_waiting += 1,
+                DownlinkProgram::Failed(..) => stats.downlinks_failed += 1,
+                DownlinkProgram::On { .. } => {}
+            }
         }
+        Ok(stats)
     }
 
     /// Puts a TUN or TAP on the fast path.
@@ -1126,17 +1252,8 @@ impl FastPath {
         loop {
             // Before the look at the TUN, so that no change is missed.
             let changed = self.inner.changed.notified();
-            match lock(&self.inner.state)
-                .tuns
-                .get(&tun)
-                .map(|tun| &tun.uplink)
-            {
-                Some(UplinkProgram::Waiting) => {}
-                Some(UplinkProgram::On { .. }) => return Ok(()),
-                Some(UplinkProgram::Failed(kind, text)) => {
-                    return Err(io::Error::new(*kind, text.clone()));
-                }
-                None => return Err(not_there(tun)),
+            if lock(&self.inner.state).uplink_status(tun)?.attached()? {
+                return Ok(());
             }
             changed.await;
         }
@@ -1198,15 +1315,14 @@ impl FastPath {
     /// userspace. The tunnels can be of
     /// [several endpoints](crate::shortcut::Tunnel::local()).
     ///
-    /// If the shortcut has several tunnels, also give it to the endpoint, with
-    /// [`Endpoint::shortcut`](crate::Endpoint::shortcut), or to
-    /// [`DataPath::shortcut`](crate::data_path::DataPath::shortcut) for its TUNs.
-    /// They then send the packets that stay in userspace into the same tunnels.
+    /// First give the same shortcut to [`Endpoint::shortcut`](crate::Endpoint::shortcut)
+    /// or [`DataPath::shortcut`](crate::data_path::DataPath::shortcut). Even with
+    /// one tunnel, userspace needs the same QFI and discard rules.
     ///
     /// Set the shortcut again after an `install` that changes a tunnel, and
-    /// after a change of the QoS rules. Otherwise, the uplink still goes to the
-    /// former peer. Call [`end_shortcut`](Self::end_shortcut) before you remove
-    /// the tunnels.
+    /// after a change of the QoS rules or the network route to the peer.
+    /// Otherwise, uplink packets may still take the old route.
+    /// Call [`end_shortcut`](Self::end_shortcut) before removing a tunnel.
     ///
     /// The first shortcut through a network interface attaches its program in
     /// the background. [`downlink_attached`](Self::downlink_attached) waits for
@@ -1447,26 +1563,35 @@ impl State {
             && lock(&self.shortcuts).tuns.contains_key(&tun)
     }
 
+    fn uplink_status(&self, tun: u32) -> io::Result<Attachment> {
+        let tun = self.tuns.get(&tun).ok_or_else(|| not_there(tun))?;
+        Ok(match &tun.uplink {
+            UplinkProgram::Waiting => Attachment::Pending,
+            UplinkProgram::On { .. } => Attachment::Attached,
+            UplinkProgram::Failed(kind, text) => {
+                Attachment::Failed(io::Error::new(*kind, text.clone()))
+            }
+        })
+    }
+
+    fn downlink_status(&self, shortcut: Option<&Resolved>) -> Attachment {
+        let tunnels = shortcut.into_iter().flat_map(|shortcut| &shortcut.tunnels);
+        Attachment::downlink(tunnels.map(|tunnel| match self.n3s.get(&tunnel.n3) {
+            Some(DownlinkProgram::On { .. }) => Attachment::Attached,
+            Some(DownlinkProgram::Failed(kind, text)) => {
+                Attachment::Failed(io::Error::new(*kind, text.clone()))
+            }
+            Some(DownlinkProgram::Waiting) | None => Attachment::Pending,
+        }))
+    }
+
     // `false` without a shortcut, or while a program is being attached.
     fn downlink_attached(&self, tun: u32) -> io::Result<bool> {
         if !self.tuns.contains_key(&tun) {
             return Err(not_there(tun));
         }
         let shortcuts = lock(&self.shortcuts);
-        let Some(resolved) = shortcuts.tuns.get(&tun) else {
-            return Ok(false);
-        };
-        let mut attached = true;
-        for tunnel in &resolved.tunnels {
-            match self.n3s.get(&tunnel.n3) {
-                Some(DownlinkProgram::On { .. }) => {}
-                Some(DownlinkProgram::Failed(kind, why)) => {
-                    return Err(io::Error::new(*kind, why.clone()));
-                }
-                Some(DownlinkProgram::Waiting) | None => attached = false,
-            }
-        }
-        Ok(attached)
+        self.downlink_status(shortcuts.tuns.get(&tun)).attached()
     }
 }
 
@@ -2311,7 +2436,7 @@ mod tests {
             let fast_path = FastPath::load().unwrap();
             fast_path.add_tun(first).unwrap();
             until("the uplink of oxf1 came on", || {
-                fast_path.stats().uplinks_waiting == 0
+                fast_path.stats().unwrap().uplinks_waiting == 0
             });
             std::thread::sleep(Duration::from_millis(300));
             assert!(all("oxf1", true), "off without a shortcut");
@@ -2356,7 +2481,7 @@ mod tests {
             let index = Netlink::new().unwrap().index_of("oxf3").unwrap();
             fast_path.add_tun(index).unwrap();
             until("the uplink of oxf3 came on", || {
-                fast_path.stats().uplinks_waiting == 0
+                fast_path.stats().unwrap().uplinks_waiting == 0
             });
             fast_path.shortcut(index, &one).unwrap();
             until("oxf2 has no shortcut", || all("oxf2", true));
@@ -2464,7 +2589,7 @@ mod tests {
             fast_path.add_tun(second.index()).unwrap();
             assert!(start.elapsed() < Duration::from_secs(1));
             ATTACHES.held("oxw1");
-            assert_eq!(fast_path.stats().uplinks_waiting, 2);
+            assert_eq!(fast_path.stats().unwrap().uplinks_waiting, 2);
             // It ends with a result, or still waits after the time.
             let attached = |tun: u32, wait: u64| {
                 runtime.block_on(async {
@@ -2512,12 +2637,15 @@ mod tests {
                 assert_eq!(error.kind(), io::ErrorKind::NotFound);
             });
             assert!(start.elapsed() < Duration::from_secs(1));
-            let stats = fast_path.stats();
+            let stats = fast_path.stats().unwrap();
             assert_eq!(stats.uplinks_waiting, 1);
             assert_eq!(stats.uplinks_removed_waiting, 1);
             ATTACHES.open("oxw1");
             assert_eq!(attached(first.index(), 2000), Some(Ok(())));
-            assert_eq!((fast_path.stats().uplinks_waiting, uplinks("oxw1")), (0, 1));
+            assert_eq!(
+                (fast_path.stats().unwrap().uplinks_waiting, uplinks("oxw1")),
+                (0, 1)
+            );
 
             application.send_to(b"carried", server).unwrap();
             let (length, _) = peer.recv_from(&mut packet).expect("no G-PDU on N3");
@@ -2527,7 +2655,7 @@ mod tests {
             });
             assert!(reader.is_err(), "the reader took a packet of the program");
             assert_eq!(uplinks("oxw2"), 0);
-            assert_eq!(fast_path.stats().uplink_attach_failures, 0);
+            assert_eq!(fast_path.stats().unwrap().uplink_attach_failures, 0);
 
             ATTACHES.fail_next("oxw2");
             fast_path.add_tun(second.index()).unwrap();
@@ -2535,7 +2663,7 @@ mod tests {
                 attached(second.index(), 2000),
                 Some(Err(io::ErrorKind::Other))
             );
-            assert_eq!(fast_path.stats().uplink_attach_failures, 1);
+            assert_eq!(fast_path.stats().unwrap().uplink_attach_failures, 1);
         });
     }
 
@@ -2638,7 +2766,7 @@ mod tests {
                     seen.is_ok_and(|packet| packet.is_some()),
                     "the downlink was lost before decap"
                 );
-                assert_eq!(fast_path.stats().downlink_packets, 0);
+                assert_eq!(fast_path.stats().unwrap().downlink_packets, 0);
                 assert_eq!(decap_on("lo"), 0);
 
                 ATTACHES.open("lo");
@@ -2651,7 +2779,7 @@ mod tests {
                     seen.is_err(),
                     "the downlink came through userspace after decap"
                 );
-                assert_eq!(fast_path.stats().downlink_packets, 1);
+                assert_eq!(fast_path.stats().unwrap().downlink_packets, 1);
             });
         });
     }
@@ -2827,6 +2955,76 @@ mod tests {
             "cannot load the eBPF programs: CAP_BPF, CAP_PERFMON and CAP_NET_ADMIN are needed \
              in the initial user namespace"
         );
+    }
+
+    #[test]
+    fn attachment_summary_checks_every_interface() {
+        use Attachment::{Attached, Failed, NoShortcut, Pending};
+        let ready = |uplink, downlink| FastPathStatus { uplink, downlink }.is_ready();
+        assert!(matches!(Attachment::downlink([]), NoShortcut));
+        assert!(!ready(Attached, NoShortcut));
+        assert!(!ready(Pending, Attached));
+        assert!(ready(Attached, Attachment::downlink([Attached, Attached])));
+        assert!(!ready(Attached, Attachment::downlink([Pending, Attached])));
+        for first in [Pending, Attached] {
+            let failure = Failed(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "interface 7",
+            ));
+            let downlink = Attachment::downlink([first, failure, Attached]);
+            let error = downlink.attached().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(error.to_string(), "interface 7");
+        }
+        assert!(!Pending.attached().unwrap());
+        assert!(!NoShortcut.attached().unwrap());
+        assert!(Attached.attached().unwrap());
+    }
+
+    #[test]
+    fn a_busy_status_returns_without_waiting() {
+        let state = Mutex::new(1);
+        let held = lock(&state);
+        assert_eq!(
+            read_now(&state).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(held);
+        assert_eq!(*read_now(&state).unwrap(), 1);
+    }
+
+    #[test]
+    fn counter_read_failure_is_distinct_from_zero() {
+        let stats = FastPathStats::packets(|_| Ok(0)).unwrap();
+        assert_eq!(stats, FastPathStats::default());
+        let counters = [
+            UPLINK_PACKETS,
+            UPLINK_OVERSIZED,
+            UPLINK_DROPS,
+            UPLINK_DISCARDS,
+            DOWNLINK_PACKETS,
+        ];
+        let stats = FastPathStats::packets(|id| Ok(u64::from(id) + 10)).unwrap();
+        assert_eq!(
+            [
+                stats.uplink_packets,
+                stats.uplink_oversized,
+                stats.uplink_drops,
+                stats.uplink_discards,
+                stats.downlink_packets
+            ],
+            counters.map(|id| u64::from(id) + 10)
+        );
+        for missing in counters {
+            let result = FastPathStats::packets(|counter| {
+                if counter == missing {
+                    Err(io::ErrorKind::PermissionDenied.into())
+                } else {
+                    Ok(1)
+                }
+            });
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        }
     }
 
     fn carried(teid: u32, n3: u32, mtu: u16) -> Carried {

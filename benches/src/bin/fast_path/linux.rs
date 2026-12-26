@@ -1466,7 +1466,12 @@ impl Gnb {
         // `add_tun` returns before the TUN's `uplink` is on: the setup of
         // the fast path ends when the last one is.
         let uplinks = fast_path.as_ref().map(|fast_path| {
-            while fast_path.stats().uplinks_waiting > 0 {
+            while fast_path
+                .stats()
+                .expect("read attachment counts")
+                .uplinks_waiting
+                > 0
+            {
                 std::thread::sleep(Duration::from_millis(10));
             }
             start.elapsed()
@@ -1587,8 +1592,10 @@ impl Gnb {
 impl Drop for Gnb {
     fn drop(&mut self) {
         if let Some(fast_path) = &self.fast_path {
-            let stats = fast_path.stats();
-            eprintln!("fast path at the end: {stats:?}");
+            match fast_path.stats() {
+                Ok(stats) => eprintln!("fast path at the end: {stats:?}"),
+                Err(error) => eprintln!("cannot read final fast path counters: {error}"),
+            }
         }
         if let Some(endpoint) = &self.endpoint {
             eprintln!("endpoint at the end: {:?}", endpoint.stats());
@@ -2212,7 +2219,7 @@ impl Meter<'_> {
     ) -> Trial {
         let fast = || {
             self.gnb.fast_path.as_ref().map_or((0, 0), |fast_path| {
-                let stats = fast_path.stats();
+                let stats = fast_path.stats().expect("read packet counters");
                 (stats.uplink_packets, stats.downlink_packets)
             })
         };
@@ -3299,7 +3306,7 @@ fn remote_stream(args: &Args, gnb: &Gnb, far: &mut FarHost) -> String {
             .load(Ordering::Relaxed)
             .saturating_sub(queued as u64);
         let fast = gnb.fast_path.as_ref().map_or(0, |fast| {
-            let stats = fast.stats();
+            let stats = fast.stats().expect("read packet counters");
             match direction {
                 Direction::Uplink => stats.uplink_packets,
                 Direction::Downlink => stats.downlink_packets,

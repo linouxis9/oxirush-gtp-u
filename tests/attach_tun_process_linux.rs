@@ -331,17 +331,17 @@ async fn the_threads_sleep_while_a_fast_path_carries_their_tun() {
     };
     // Until the programs are attached.
     for _ in 0..1000 {
-        let stats = fast_path.stats();
+        let stats = fast_path.stats().unwrap();
         if stats.uplink_packets > 0 && stats.downlink_packets > 0 {
             break;
         }
         round_trip().await;
     }
-    let (carried, before) = (fast_path.stats(), wakes());
+    let (carried, before) = (fast_path.stats().unwrap(), wakes());
     for _ in 0..PACKETS {
         round_trip().await;
     }
-    let (stats, woke) = (fast_path.stats(), wakes() - before);
+    let (stats, woke) = (fast_path.stats().unwrap(), wakes() - before);
     println!("{idle} wakes in a second of nothing, {woke} for {PACKETS} round trips");
     assert_eq!(stats.uplink_packets - carried.uplink_packets, PACKETS);
     assert_eq!(stats.downlink_packets - carried.downlink_packets, PACKETS);

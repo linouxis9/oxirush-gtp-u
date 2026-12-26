@@ -22,6 +22,7 @@
 | `endpoint.attach_tun(..)`, carried by the Tokio task of the endpoint | The same call, carried by threads. Without threads: `TunPort::create`, `Endpoint::send` and the receiver of `Endpoint::bind` |
 | `endpoint.remove_ran(ran_id)` | `endpoint.remove_ue(ran_id)` |
 | `fast_path.follows_mtus()?` | `fast_path.check_mtus()?` |
+| `fast_path.stats()` | `fast_path.stats()?` reports a failed counter read |
 | `fast_path.shortcut(tun, local, teid, remote, qfi)` | `fast_path.shortcut(tun, &Shortcut::one(local.into(), teid, remote, qfi))` |
 | `Routing::UePolicy { address, .. }` | `Routing::UePolicy { addresses: Addresses::ipv4(address), .. }` |
 | `Routing::UeVrf { address, table, vrf_name }` | `Routing::UeVrf { vrf: Vrf::create(vrf_name, table)?, addresses: Addresses::ipv4(address), metric }`. The session with the lowest `metric` is the default |
@@ -72,6 +73,7 @@ TUN:
 
 Fast path:
 
+- `FastPath::status` reports both directions without waiting for attachment. `FastPathStats` includes pending and failed downlink interface counts.
 - `data_path::DataPath` carries the packets of TUNs on threads, and leaves ping replies and router messages to your program.
 - The eBPF fast path carries IPv6 and Ethernet sessions.
 - The eBPF fast path carries several QoS flows, dedicated bearers and split PDU sessions: up to 11 tunnels and 32 uplink filters for each TUN.

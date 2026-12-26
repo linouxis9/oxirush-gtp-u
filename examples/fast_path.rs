@@ -15,24 +15,27 @@
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::net::{Ipv4Addr, SocketAddr};
+    use std::time::Duration;
 
     use oxirush_gtp_u::ebpf::FastPath;
     use oxirush_gtp_u::shortcut::Shortcut;
     use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig};
     use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
     use oxirush_gtp_u::{Endpoint, Payload, RemoteTunnel};
+    use tokio::time::timeout;
 
     let local: SocketAddr = "127.0.0.1:2152".parse()?;
     let (upf, _observed) = UpfSimulator::bind("127.0.0.8:2152".parse()?).await?;
     let (gnb, _received) = Endpoint::bind(local).await?;
-    let fast_path = FastPath::load()?;
+    let fast_path = tokio::task::spawn_blocking(FastPath::load).await??;
 
     let remote = RemoteTunnel::new(upf.local_addr()?, 0x1001);
     let teid = gnb.install(1, 5, remote, Some(9), Payload::Ip)?;
     upf.set_session(Session::new(0x1001, teid, gnb.local_addr()?, 9))?;
 
-    // As in the `tun` example. Then the fast path carries the packets of the
-    // TUN.
+    // Install the same policy for the first packet and any userspace fallback.
+    let policy = Shortcut::one(local, teid, remote, Some(9));
+    gnb.shortcut(1, 5, &policy)?;
     let ue = Ipv4Addr::new(10, 45, 0, 2);
     let routing = Routing::UePolicy {
         addresses: Addresses::ipv4(ue),
@@ -42,18 +45,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = TunConfig::new("ue0", routing);
     let tun = gnb.attach_tun(1, 5, config)?;
     fast_path.add_tun(tun)?;
-    // The endpoint still carries what the programs leave, such as ping replies.
-    fast_path.shortcut(tun, &Shortcut::one(local, teid, remote, Some(9)))?;
-    // Until its programs are attached, the endpoint carries the packets.
-    fast_path.attached(tun).await?;
-    fast_path.downlink_attached(tun).await?;
+    fast_path.shortcut(tun, &policy)?;
+    // This example requires both attachments before measuring packets.
+    let limit = Duration::from_secs(5);
+    timeout(limit, async {
+        fast_path.attached(tun).await?;
+        fast_path.downlink_attached(tun).await
+    })
+    .await??;
 
     let socket = tokio::net::UdpSocket::bind((ue, 0)).await?;
-    for _ in 0..5 {
-        socket.send_to(b"hello", "192.0.2.1:7").await?;
-        socket.recv_from(&mut [0; 16]).await?;
+    let server: SocketAddr = "192.0.2.1:7".parse()?;
+    for sequence in 0u32..5 {
+        let sent = sequence.to_be_bytes();
+        socket.send_to(&sent, server).await?;
+        let mut reply = [0; 16];
+        let (size, from) = timeout(limit, socket.recv_from(&mut reply)).await??;
+        assert_eq!(from, server);
+        assert_eq!(&reply[..size], sent);
     }
-    println!("{:?}", fast_path.stats());
+    println!("{:?}", fast_path.stats()?);
+
+    drop(socket);
+    gnb.drain().await;
+    tokio::task::spawn_blocking(move || fast_path.remove_tun(tun)).await?;
+    gnb.remove(1, 5);
+    upf.remove_session(remote.teid);
+    let pending =
+        tokio::task::spawn_blocking(move || oxirush_gtp_u::tun::wait_removed(limit)).await?;
+    if pending > 0 {
+        eprintln!("{pending} devices still pending removal");
+    }
     Ok(())
 }
 
