@@ -1101,8 +1101,9 @@ impl Endpoint {
     /// former peer. Do the same after a change of the QoS rules.
     ///
     /// Removing the TUN's own tunnel ends its shortcut. To end it earlier,
-    /// set [`Shortcut::one`] with the TUN's own tunnel. Update the shortcut
-    /// before removing any other tunnel it uses.
+    /// set [`Shortcut::one`] with the TUN's own tunnel. Removing another
+    /// tunnel or replacing its local TEID makes its rules discard matching
+    /// packets until you install a new shortcut.
     ///
     /// # Errors
     ///

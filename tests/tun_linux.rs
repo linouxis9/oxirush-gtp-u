@@ -1601,7 +1601,25 @@ async fn a_tunnel_s_downlink_goes_to_the_tun_of_its_last_short_cut() {
     // Gone with the tunnel.
     gnb.shortcut(1, 5, &of(a, remotes[0])).unwrap();
     reaches(Some("oxe1")).await;
-    gnb.remove(1, 6);
+    for ran in [1, 3] {
+        if ran == 1 {
+            gnb.remove(1, 6);
+        } else {
+            gnb.install_with_teid(ran, 6, shared, remotes[1], Some(5), Payload::Ip)
+                .unwrap();
+            gnb.shortcut(1, 5, &of(a, remotes[0])).unwrap();
+            application.send_to(b"INVITE", SIP).await.unwrap();
+            assert_eq!(uplink_at(&peer).await.0, 0x6002);
+            gnb.remove_ue(ran);
+        }
+        let before = gnb.stats().tun_uplink_discards;
+        application.send_to(b"INVITE", SIP).await.unwrap();
+        assert!(nothing_at(&peer).await);
+        assert_eq!(gnb.stats().tun_uplink_discards, before + 1);
+        application.send_to(b"data", SERVER).await.unwrap();
+        let (teid, qfi, _) = uplink_at(&peer).await;
+        assert_eq!((teid, qfi), (0x6001, Some(9)));
+    }
     reaches(None).await;
 }
 

@@ -117,6 +117,7 @@ Test UPF:
 ### Fixed
 
 - Both forwarding paths reject a short PDU Session Container whose flags announce missing fields.
+- Removing a tunnel or replacing its local TEID retires its uplink targets in other sessions' shortcuts.
 - Congestion marks (ECN) now pass through the tunnels, as RFC 6040 requires. `ReceiveStats::ce_on_not_ect` counts the packets that are dropped for this.
 - The downlink of the fast path is spread over the CPUs, also without root and from every receive queue. Before, one CPU took all packets of a peer. If Linux does not allow the spreading, `FastPath::load` logs a warning.
 - The fast path no longer drops these uplink packets: those sent while a shortcut ends, packets longer than about 16 KiB, and packets in a VXLAN or GRE tunnel of the UE.

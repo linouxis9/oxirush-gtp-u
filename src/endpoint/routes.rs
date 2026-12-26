@@ -91,7 +91,8 @@ fn remote_key(remote: &RemoteTunnel) -> RemoteKey {
 
 #[derive(Default)]
 struct Routes {
-    by_session: HashMap<SessionKey, Route>,
+    // Consecutive keys for a UE let remove_ue visit just that UE's sessions.
+    by_session: BTreeMap<SessionKey, Route>,
     by_teid: HashMap<u32, SessionKey>,
     // The non-IP tunnels, by local TEID.
     not_ip: BTreeMap<u32, Payload>,
@@ -161,19 +162,10 @@ impl Routes {
         first_free(|| self.teids.next(), |teid| by_teid.contains_key(&teid))
     }
 
-    fn remove(&mut self, key: SessionKey) -> Option<Route> {
-        let route = self.take(key)?;
-        #[cfg(all(target_os = "linux", feature = "tun"))]
-        self.tell([], [route.local_teid]);
-        Some(route)
-    }
-
-    // Removes a tunnel. The caller has to tell the threads.
+    // Removes a tunnel from the indexes. The caller updates its shortcut.
     fn take(&mut self, key: SessionKey) -> Option<Route> {
         let route = self.by_session.remove(&key)?;
         self.by_teid.remove(&route.local_teid);
-        #[cfg(all(target_os = "linux", feature = "tun"))]
-        self.carried.remove(&route.local_teid);
         self.not_ip_changed |= self.not_ip.remove(&route.local_teid).is_some();
         let remote = remote_key(&route.remote);
         if let Some(tunnels) = self.by_remote.get_mut(&remote) {
@@ -186,17 +178,7 @@ impl Routes {
     }
 
     fn insert(&mut self, key: SessionKey, route: Route) {
-        // A tunnel that is installed again stays in its shortcut, unless its local
-        // TEID changes.
-        #[cfg(all(target_os = "linux", feature = "tun"))]
-        let carried = (self.by_session.get(&key))
-            .filter(|old| old.local_teid == route.local_teid)
-            .and_then(|old| self.carried.get(&old.local_teid).copied());
         let old = self.take(key);
-        #[cfg(all(target_os = "linux", feature = "tun"))]
-        if let Some(owner) = carried {
-            self.carried.insert(route.local_teid, owner);
-        }
         self.by_session.insert(key, route);
         self.by_teid.insert(route.local_teid, key);
         // `take` removed the entry of the tunnel, so the program is always written
@@ -211,8 +193,16 @@ impl Routes {
         #[cfg(all(target_os = "linux", feature = "tun"))]
         {
             // In one step, so that no G-PDU of the tunnel misses its TUN.
-            let old = old.map(|old| old.local_teid);
-            self.tell([key], old.into_iter().chain([route.local_teid]));
+            let retired = old
+                .map(|old| old.local_teid)
+                .filter(|&teid| teid != route.local_teid);
+            let owner = retired
+                .and_then(|teid| self.withdraw(teid))
+                .filter(|&owner| owner != key);
+            self.tell(
+                owner.into_iter().chain([key]),
+                retired.into_iter().chain([route.local_teid]),
+            );
         }
         #[cfg(not(all(target_os = "linux", feature = "tun")))]
         let _ = old;
@@ -341,9 +331,23 @@ impl Routes {
 
     #[cfg(all(target_os = "linux", feature = "tun"))]
     fn end_shortcut(&mut self, key: SessionKey) {
-        if self.shortcuts.remove(&key).is_some() {
-            self.carried.retain(|_, owner| *owner != key);
+        if let Some(shortcut) = self.shortcuts.remove(&key) {
+            for tunnel in &shortcut.tunnels {
+                if self.carried.get(&tunnel.local_teid) == Some(&key) {
+                    self.carried.remove(&tunnel.local_teid);
+                }
+            }
         }
+    }
+
+    // The TUN can belong to another session or UE. Its filters must discard
+    // traffic for the retired tunnel until the caller supplies new rules.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    fn withdraw(&mut self, teid: u32) -> Option<SessionKey> {
+        let owner = self.carried.remove(&teid)?;
+        let shortcut = self.shortcuts.get_mut(&owner)?;
+        *shortcut = Arc::new(shortcut.without(|id| id == teid));
+        Some(owner)
     }
 
     // A tunnel cannot change its payload while a device or a shortcut has it.
@@ -543,12 +547,15 @@ impl RouteTable {
             let teids = routes.teids(key);
             #[cfg(all(target_os = "linux", feature = "tun"))]
             routes.end_shortcut(key);
-            let removed = (routes.remove(key), routes.take_device(key));
+            let removed = (routes.take(key)?, routes.take_device(key));
             #[cfg(all(target_os = "linux", feature = "tun"))]
-            routes.tell([], teids);
+            {
+                let owner = routes.withdraw(removed.0.local_teid);
+                routes.tell(owner, teids);
+            }
             removed
         };
-        route.map(|route| route.local_teid)
+        Some(route.local_teid)
     }
 
     // Closes the TUNs of the tunnels, and returns their local TEIDs.
@@ -556,9 +563,8 @@ impl RouteTable {
         let mut routes = lock(&self.routes);
         let keys: Vec<_> = routes
             .by_session
-            .keys()
-            .filter(|(ran, _)| *ran == ran_id)
-            .copied()
+            .range((ran_id, u8::MIN)..=(ran_id, u8::MAX))
+            .map(|(&key, _)| key)
             .collect();
         #[cfg(all(target_os = "linux", feature = "tun"))]
         let mut carried = BTreeSet::new();
@@ -577,11 +583,17 @@ impl RouteTable {
         }
         let teids: Vec<u32> = keys
             .into_iter()
-            .filter_map(|key| routes.remove(key))
+            .filter_map(|key| routes.take(key))
             .map(|route| route.local_teid)
             .collect();
         #[cfg(all(target_os = "linux", feature = "tun"))]
-        routes.tell([], carried);
+        {
+            let owners: BTreeSet<_> = teids
+                .iter()
+                .filter_map(|&teid| routes.withdraw(teid))
+                .collect();
+            routes.tell(owners, carried);
+        }
         // As above: the TUNs close after it.
         drop(routes);
         teids
@@ -1067,6 +1079,48 @@ mod tests {
             (table.install_with_teid((1, 6), 0x77, far, Some(5), Payload::Ip)).unwrap();
             assert_eq!(owner(&table, (1, 6)), (1, 6));
         });
+    }
+
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    #[test]
+    fn a_released_tunnel_leaves_no_uplink_to_its_peer() {
+        use crate::shortcut::Target;
+        for key in [(1, 6), (2, 6), (2, 5)] {
+            let (table, teids) = four_tunnels();
+            let owner = (1, 5);
+            let shared = table.route(key).unwrap().local_teid;
+            let shortcut = last_of(&[teids[0], shared]);
+            let local = shortcut.local;
+            let target = || {
+                lock(&table.routes)
+                    .uplink(owner, local)
+                    .unwrap()
+                    .target(&[])
+            };
+            table.shortcut(owner, shortcut).unwrap();
+            assert_eq!(
+                target(),
+                Target::Tunnel {
+                    index: 1,
+                    qfi: None
+                }
+            );
+            let far = remote("192.0.2.1:2152", 7);
+            match key {
+                (1, 6) => assert_eq!(table.remove(key), Some(shared)),
+                (2, 6) => assert!(table.remove_ue(2).contains(&shared)),
+                _ => table
+                    .install_with_teid(key, 0x77, far, None, Payload::Ip)
+                    .unwrap(),
+            }
+            assert_eq!(target(), Target::Discard, "{key:?}");
+            // Reusing the TEID gives the former owner no claim to the tunnel.
+            table
+                .install_with_teid((3, 5), shared, far, None, Payload::Ip)
+                .unwrap();
+            assert_eq!(target(), Target::Discard);
+            assert!(!lock(&table.routes).carried.contains_key(&shared));
+        }
     }
 
     // After that, the downlink of the tunnels goes to their own devices.
