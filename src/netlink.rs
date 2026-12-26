@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use netlink_packet_core::{
-    DefaultNla, NLA_F_NESTED, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_EXCL, NLM_F_REPLACE,
-    NLM_F_REQUEST, NetlinkHeader, NetlinkMessage, NetlinkPayload,
+    DefaultNla, NLA_F_NESTED, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_DUMP_INTR, NLM_F_EXCL,
+    NLM_F_REPLACE, NLM_F_REQUEST, NetlinkHeader, NetlinkMessage, NetlinkPayload,
 };
 use netlink_packet_route::address::{
     AddressAttribute, AddressFlags, AddressHeaderFlags, AddressMessage, AddressScope,
@@ -207,6 +207,18 @@ impl Netlink {
     }
 
     fn dump(&mut self, message: RouteNetlinkMessage) -> io::Result<Vec<RouteNetlinkMessage>> {
+        // The kernel can change the table while sending a multipart reply.
+        // Each attempt has its own sequence and starts with an empty list.
+        for _ in 0..2 {
+            match self.dump_once(message.clone()) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                result => return result,
+            }
+        }
+        self.dump_once(message)
+    }
+
+    fn dump_once(&mut self, message: RouteNetlinkMessage) -> io::Result<Vec<RouteNetlinkMessage>> {
         self.sequence = self.sequence.wrapping_add(1);
         let mut header = NetlinkHeader::default();
         header.flags = NLM_F_REQUEST | NLM_F_DUMP;
@@ -218,6 +230,7 @@ impl Netlink {
         self.socket.send(&bytes, 0)?;
         let mut buffer = Vec::with_capacity(65536);
         let mut answers = Vec::new();
+        let mut interrupted = false;
         loop {
             self.receive(&mut buffer)?;
             let mut datagram = buffer.as_slice();
@@ -225,10 +238,25 @@ impl Netlink {
                 let reply = NetlinkMessage::<RouteNetlinkMessage>::deserialize(datagram)
                     .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
                 if reply.header.sequence_number == self.sequence {
+                    // Drain through NLMSG_DONE even when an earlier message
+                    // marked the dump inconsistent.
+                    interrupted |= reply.header.flags & NLM_F_DUMP_INTR != 0;
                     match reply.payload {
+                        NetlinkPayload::Done(done) if done.code != 0 => {
+                            return Err(io::Error::from_raw_os_error(done.code.saturating_abs()));
+                        }
+                        NetlinkPayload::Done(_) if interrupted => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "incomplete rtnetlink dump",
+                            ));
+                        }
                         NetlinkPayload::Done(_) => return Ok(answers),
+                        NetlinkPayload::Overrun(_) => interrupted = true,
                         NetlinkPayload::Error(error) => return Err(error.to_io()),
-                        NetlinkPayload::InnerMessage(message) => answers.push(message),
+                        NetlinkPayload::InnerMessage(message) if !interrupted => {
+                            answers.push(message)
+                        }
                         _ => {}
                     }
                 }
@@ -997,9 +1025,97 @@ fn index_off(kept: &Chains, next: &AtomicU32) -> u32 {
 // each the next free index.
 pub(crate) const CHAIN_ATTEMPTS: usize = 8;
 
+// A pair of local sockets. Tests provide the replies without changing the links
+// or addresses of the host.
+#[cfg(test)]
+pub(crate) mod fixture {
+    use super::*;
+    use netlink_packet_core::DoneMessage;
+    use netlink_sys::protocols::NETLINK_USERSOCK;
+
+    pub(crate) struct Replies(pub(crate) Socket);
+
+    pub(crate) fn pair() -> (Netlink, Replies) {
+        let mut socket = Socket::new(NETLINK_USERSOCK).unwrap();
+        let mut peer = Socket::new(NETLINK_USERSOCK).unwrap();
+        let local = socket.bind_auto().unwrap();
+        let remote = peer.bind_auto().unwrap();
+        socket.connect(&remote).unwrap();
+        peer.connect(&local).unwrap();
+        (
+            Netlink {
+                socket,
+                sequence: 0,
+            },
+            Replies(peer),
+        )
+    }
+
+    impl Replies {
+        pub(crate) fn send(
+            &self,
+            sequence: u32,
+            flags: u16,
+            payload: NetlinkPayload<RouteNetlinkMessage>,
+        ) {
+            let mut header = NetlinkHeader::default();
+            header.sequence_number = sequence;
+            header.flags = flags;
+            let mut message = NetlinkMessage::new(header, payload);
+            message.finalize();
+            let mut bytes = vec![0; message.buffer_len()];
+            message.serialize(&mut bytes);
+            self.0.send(&bytes, 0).unwrap();
+        }
+
+        pub(crate) fn done(&self, sequence: u32, flags: u16, code: i32) {
+            let mut done = DoneMessage::default();
+            done.code = code;
+            self.send(sequence, flags, NetlinkPayload::Done(done));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_complete_address_dump_replaces_the_snapshot() {
+        let (mut requests, replies) = fixture::pair();
+        let add = |sequence, flags, index| {
+            let mut address = AddressMessage::default();
+            address.header.index = index;
+            address.header.family = AddressFamily::Inet6;
+            address
+                .attributes
+                .push(AddressAttribute::Address("2001:db8::1".parse().unwrap()));
+            replies.send(
+                sequence,
+                flags,
+                RouteNetlinkMessage::NewAddress(address).into(),
+            );
+        };
+        // An intermediate message, then the end of the next dump.
+        add(1, NLM_F_DUMP_INTR, 2);
+        replies.done(1, 0, 0);
+        add(2, 0, 3);
+        replies.done(2, NLM_F_DUMP_INTR, 0);
+        add(3, 0, 7);
+        replies.done(3, 0, 0);
+        let addresses = requests.ipv6_addresses().unwrap();
+        assert_eq!(addresses.len(), 1);
+        assert_eq!(addresses[0].index, 7);
+        assert_eq!(requests.sequence, 3);
+        add(4, 0, 9);
+        replies.done(4, 0, -libc::EIO);
+        assert_eq!(
+            requests.ipv6_addresses().unwrap_err().raw_os_error(),
+            Some(libc::EIO)
+        );
+        replies.done(5, 0, 0);
+        assert!(requests.ipv6_addresses().unwrap().is_empty());
+    }
 
     #[test]
     fn a_new_index_is_off_the_kept_chains() {

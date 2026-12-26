@@ -11,7 +11,7 @@
 use super::error::context;
 use crate::netlink::{AddressEvents, Ipv6Address, Netlink, Rule, SourceRoute};
 use crate::path::lock;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv6Addr};
 use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -431,12 +431,13 @@ fn changes(tuns: &HashMap<u32, Watched>, present: &[Ipv6Address]) -> Vec<(Ipv6Ad
         .filter(|address| tuns.contains_key(&address.index))
         .map(|&address| (address, true))
         .collect();
+    let active: HashSet<_> = changes
+        .iter()
+        .map(|(entry, _)| (entry.index, entry.address))
+        .collect();
     for (&index, watched) in tuns {
         for (&address, &prefix) in &watched.seen {
-            let gone = !present
-                .iter()
-                .any(|seen| seen.index == index && seen.address == address);
-            if gone {
+            if !active.contains(&(index, address)) {
                 changes.push((
                     Ipv6Address {
                         index,
@@ -798,6 +799,25 @@ mod tests {
                 (address(9, "2001:db8:64::9", 128), true),
             ]
         );
+    }
+
+    #[test]
+    fn interrupted_listings_leave_the_last_addresses_in_place() {
+        let (mut requests, replies) = crate::netlink::fixture::pair();
+        let (tun, mut receiver) = watched(None);
+        let watcher = Watcher::new(HashMap::from([(7, tun)]));
+        let first = address(7, "2001:db8:46::1", 64);
+        watcher.apply(&mut requests, vec![(first, true)]);
+        assert_eq!(*receiver.borrow_and_update(), [first.address]);
+        for sequence in 1..=3 {
+            replies.done(sequence, netlink_packet_core::NLM_F_DUMP_INTR, 0);
+        }
+        assert!(watcher.ask(&mut requests).is_err());
+        assert!(!receiver.has_changed().unwrap());
+        assert_eq!(*receiver.borrow(), [first.address]);
+        replies.done(4, 0, 0);
+        watcher.ask(&mut requests).unwrap();
+        assert!(receiver.borrow().is_empty());
     }
 
     #[test]
