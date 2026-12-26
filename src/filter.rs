@@ -38,6 +38,9 @@
 //! The (S)RTP multiplexed media component of TS 24.501 (type 0x91) is not
 //! supported.
 //!
+//! The IP length limits which bytes can supply a port or SPI. A zero IPv6
+//! Payload Length means an empty payload. The filters do not parse jumbograms.
+//!
 //! # Specifications
 //!
 //! TS 24.501 §6.2.5.1.3 and §9.11.4.13 for 5G, TS 23.401 §4.7.2.1 and TS 24.008
@@ -665,6 +668,8 @@ fn key(packet: &[u8]) -> Option<Key> {
 
 fn ipv4_key(packet: &[u8]) -> Option<Key> {
     let header_length = usize::from(packet.first()? & 0x0f) * 4;
+    let length = usize::from(u16::from_be_bytes(packet.get(2..4)?.try_into().ok()?));
+    let packet = &packet[..packet.len().min(length)];
     if header_length < 20 || packet.len() < header_length {
         return None;
     }
@@ -694,6 +699,8 @@ fn ipv4_key(packet: &[u8]) -> Option<Key> {
 
 fn ipv6_key(packet: &[u8]) -> Option<Key> {
     let header = packet.first_chunk::<40>()?;
+    let end = 40 + usize::from(u16::from_be_bytes([header[4], header[5]]));
+    let packet = &packet[..packet.len().min(end)];
     let (mut next, mut at) = (header[6], 40);
     // The extension headers of RFC 8200 §4. `transport` reads AH and ESP.
     let mut transport_header = true;
@@ -1062,6 +1069,32 @@ mod tests {
             .with(filter, ())
             .uplink_frame(frame)
             .is_some()
+    }
+
+    #[test]
+    fn ethernet_padding_supplies_neither_ports_nor_spi() {
+        let ports = both().local_ports(1, 65535).remote_ports(1, 65535);
+        let spi = both().security_parameter_index(0x1234);
+        let tags = [(0x8100, tci(5, 0, 7))];
+        for port in [5060, 53] {
+            let mut packet = udp(4000, port);
+            assert!(classes_frame(ports, &frame(&tags, 0x0800, &packet)));
+            packet[2..4].copy_from_slice(&20u16.to_be_bytes());
+            assert!(!classes_frame(ports, &frame(&tags, 0x0800, &packet)));
+            assert!(!classes(ports, &packet));
+            let mut packet = ipv6(0, 0, &[], 17);
+            packet[42..44].copy_from_slice(&port.to_be_bytes());
+            assert!(classes_frame(ports, &frame(&tags, 0x86dd, &packet)));
+            packet[4..6].copy_from_slice(&0u16.to_be_bytes());
+            assert!(!classes_frame(ports, &frame(&tags, 0x86dd, &packet)));
+        }
+        let mut packet = ipv6(0, 0, &[(60, vec![0; 8])], 51);
+        assert!(classes_frame(spi, &frame(&tags, 0x86dd, &packet)));
+        packet[4..6].copy_from_slice(&12u16.to_be_bytes());
+        assert!(!classes_frame(spi, &frame(&tags, 0x86dd, &packet)));
+        // Even the next protocol is in padding.
+        packet[4..6].copy_from_slice(&0u16.to_be_bytes());
+        assert!(!classes(both().protocol(51), &packet));
     }
 
     #[test]

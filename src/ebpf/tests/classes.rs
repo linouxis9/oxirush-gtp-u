@@ -369,6 +369,21 @@ fn encap_classes_each_packet_by_the_first_filter_that_it_matches() {
         let truncated = ipv4(ue, server, 17, 0, 0, &[0x9c, 0x40]);
         assert_eq!(encap(&fast_path, tun, &truncated), Done::Reader);
 
+        // The ports and SPI are in padding outside the IP length.
+        for port in [5060, 53] {
+            let mut padded = udp(port, 0);
+            padded[2..4].copy_from_slice(&20u16.to_be_bytes());
+            assert_eq!(encap(&fast_path, tun, &padded), Done::Reader);
+        }
+        let mut padded = sip6;
+        for length in [0u16, 8, 16, 19] {
+            padded[4..6].copy_from_slice(&length.to_be_bytes());
+            assert_eq!(encap(&fast_path, tun, &padded), Done::Reader);
+        }
+        let mut padded = ah;
+        padded[2..4].copy_from_slice(&24u16.to_be_bytes());
+        assert_eq!(encap(&fast_path, tun, &padded), Done::Reader);
+
         // No default target: a packet without a match is discarded.
         let uplink = FilterList::new().with(
             PacketFilter::new(Direction::Uplink).protocol(17),
