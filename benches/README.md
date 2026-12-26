@@ -88,12 +88,18 @@ PERF="sudo -n perf" ./compare.sh 3
 This benchmark connects a gNB and its peer with a veth pair, on one machine. Each
 UE has a TUN in its own VRF. Programs of the UEs send and receive UDP datagrams.
 
-A rate is the highest at which at most 0.1 % of the packets is lost, in millions
-of packets per second. With a *, the sending programs were the limit: the path
-carries at least this rate.
+Each UDP rate is the median of three selected one-second trials at commit 0713110,
+in millions of packets per second. Parentheses give the range. An asterisk marks
+a sender limit. The search kept the highest requested rate with at most 0.1%
+forwarding loss. Actual offers can differ at the same target.
 
-Each figure is the median of three rounds of commit 0713110 on 2026-12-22, with
-the lowest and the highest.
+Uplink counts packets sent by the gNB interface. The far end discards them.
+Downlink counts datagrams that reached the UE sockets, including those dropped
+there. To measure application delivery, count what the receiving program reads.
+
+Each round also repeated the selected target for three seconds to measure CPU time.
+Loss exceeded 0.1% in 73 of 108 repeats across all sizes. That includes 13 of 36
+with eBPF, 26 with userspace and 34 with go-gtp.
 
 Userspace is `Endpoint::attach_tun`. With a TUN for each UE:
 
@@ -122,6 +128,29 @@ Userspace is `Endpoint::attach_tun`. With a TUN for each UE:
 | Round trip of 512 octets, median (µs) | 52 (48 to 61) | 86 (76 to 112) | 113 (112 to 122) |
 | Round trip of 1,400 octets, median (µs) | 59 (54 to 60) | 81 (81 to 84) | 117 (108 to 118) |
 | Setup of the tunnels (s) | 9.3 (8.3 to 9.5) | 1.6 (1.6 to 1.7) | 1.3 (1.2 to 1.3) |
+
+### UDP trials with 1,400-octet packets
+
+Rates are medians in packets per second. The last column shows each repeat's
+loss in percent. The three-second measurements recorded the forwarded rate and
+loss but omitted the actual offer.
+
+| Backend | TUNs | Direction | Offered, 1 s | Forwarded, 1 s | Forwarded, 3 s | Loss, 3 s (%) |
+|---|---:|---|---:|---:|---:|---|
+| eBPF | 1 | Up | 1,699,118 | 1,699,118 | 1,689,397 | 0, 0.2387, 0.0026 |
+| eBPF | 1 | Down | 1,859,364 | 1,858,372 | 1,827,781 | 0.8852, 1.6734, 0.5817 |
+| eBPF | 1,000 | Up | 1,982,418 | 1,982,418 | 1,969,551 | 0, 0.0549, 0 |
+| eBPF | 1,000 | Down | 995,122 | 995,122 | 976,562 | 2.1709, 0.0001, 0.3743 |
+| Userspace | 1 | Up | 708,000 | 708,000 | 707,010 | 0.1783, 0.3538, 0.1677 |
+| Userspace | 1 | Down | 695,734 | 695,660 | 678,168 | 2.5880, 0.3392, 0 |
+| Userspace | 1,000 | Up | 1,306,036 | 1,306,036 | 1,269,727 | 5.4855, 1.8662, 2.8082 |
+| Userspace | 1,000 | Down | 479,898 | 479,898 | 481,085 | 0, 0.2023, 1.1165 |
+| go-gtp | 1 | Up | 63,278 | 63,278 | 62,902 | 0.1298, 0.6338, 0.2859 |
+| go-gtp | 1 | Down | 139,534 | 139,534 | 115,451 | 18.2729, 13.6043, 15.7546 |
+| go-gtp | 1,000 | Up | 83,063 | 83,063 | 76,230 | 7.8874, 7.5999, 10.5064 |
+| go-gtp | 1,000 | Down | 189,595 | 189,595 | 161,845 | 0.6610, 3.8214, 15.7457 |
+
+### TCP throughput
 
 One TCP stream through one TUN with an MTU of 1,400, in Gbit/s:
 
