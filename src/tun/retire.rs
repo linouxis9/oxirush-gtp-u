@@ -10,11 +10,13 @@
 //! lock, so `TUNS` and `VRFS` limit its size. The thread ends when no device is
 //! left, and the next one starts another thread.
 
+use super::routing::remove_link;
 use super::vrf::{Owner, remove_routes};
 use crate::netlink::Netlink;
 use crate::path::lock;
 use std::collections::HashSet;
 use std::fs::File;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -128,11 +130,26 @@ pub(super) fn clear(names: &[&str], table: Option<u32>) {
     }
 }
 
+static FAILURES: AtomicU64 = AtomicU64::new(0);
+
+/// Number of failed link and VRF route removals in this process.
+///
+/// A failed batch counts only if individual removal also fails. Each
+/// failed default route counts separately. See the warning log for the
+/// affected device and table. Other threads can add to this count.
+pub fn removal_failures() -> u64 {
+    FAILURES.load(Ordering::Relaxed)
+}
+
+pub(super) fn record_failure() {
+    FAILURES.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Waits up to `timeout` for pending TUN and VRF removals.
 ///
 /// Returns the number of devices still queued or being removed in this process.
 /// A zero count means the worker finished. Removal errors are logged and do
-/// not count as pending work.
+/// not count as pending work. See [`removal_failures`].
 ///
 /// Call this before exiting. If you need to verify cleanup, also check the
 /// links, rules and routes in each device's network namespace.
@@ -245,36 +262,49 @@ fn remove(mut chunk: Vec<Item>, group: u32) {
         .collect();
     let netlink = &mut chunk[0].netlink;
     let mut marked = Vec::with_capacity(devices.len());
-    for (index, name, table) in &devices {
-        // Another device can have the index by now.
+    let mut retry = Vec::new();
+    for device @ (index, name, _) in &devices {
         let marking = match netlink.name_of(*index) {
             Ok(Some(found)) if found == *name => netlink.set_group(*index, group),
             Ok(_) => continue,
             Err(error) => Err(error),
         };
         match marking {
-            Ok(()) => marked.push((name, table)),
-            // Gone already.
+            Ok(()) => marked.push(device),
             Err(error) if error.raw_os_error() == Some(libc::ENODEV) => {}
-            Err(error) => tracing::warn!("cannot remove device {name}: {error}"),
+            Err(_) => retry.push(device),
         }
     }
     if !marked.is_empty() {
         match netlink.delete_group(group) {
-            Err(error) if error.raw_os_error() != Some(libc::ENODEV) => {
-                tracing::warn!("cannot remove {} devices: {error}", marked.len());
-            }
-            _ => {
-                for (name, table) in marked {
+            Ok(()) => {
+                for (_, name, table) in marked {
                     if let Some(table) = table {
                         remove_routes(netlink, *table, name);
                     }
                 }
             }
+            Err(_) => retry.extend(marked),
+        }
+    }
+    // A group operation can fail after removing only some links.
+    // Recheck the index and name before deleting each remaining link.
+    for (index, name, table) in retry {
+        match remove_link(netlink, *index, name) {
+            Ok(true) => {
+                if let Some(table) = table {
+                    remove_routes(netlink, *table, name);
+                }
+            }
+            Ok(false) => {}
+            Err(error) => {
+                record_failure();
+                tracing::warn!("cannot remove device {name} (table {table:?}): {error}");
+            }
         }
     }
     tracing::debug!(
-        "removed {} devices in {:?}",
+        "processed {} device removals in {:?}",
         devices.len(),
         started.elapsed()
     );
@@ -297,4 +327,119 @@ fn group() -> u32 {
         _ => std::process::id().wrapping_mul(0x9e37_79b9),
     };
     random | 0x8000_0000
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::netlink::fixture::{self, Replies};
+    use netlink_packet_core::{ErrorMessage, NetlinkMessage, NetlinkPayload};
+    use netlink_packet_route::{
+        RouteNetlinkMessage,
+        link::{LinkAttribute, LinkMessage},
+    };
+    use std::{io, num::NonZeroI32};
+
+    fn ack(replies: &Replies, sequence: u32, errno: i32) {
+        let mut ack = ErrorMessage::default();
+        ack.code = NonZeroI32::new(-errno);
+        replies.send(sequence, 0, NetlinkPayload::Error(ack));
+    }
+
+    fn link(replies: &Replies, sequence: u32, name: &str) {
+        let mut link = LinkMessage::default();
+        link.header.index = 7;
+        link.attributes.push(LinkAttribute::IfName(name.to_owned()));
+        replies.send(sequence, 0, RouteNetlinkMessage::NewLink(link).into());
+        ack(replies, sequence, 0);
+    }
+
+    fn requests(replies: &Replies) -> Vec<RouteNetlinkMessage> {
+        let mut requests = Vec::new();
+        loop {
+            let mut bytes = Vec::with_capacity(4096);
+            match replies.0.recv(&mut bytes, libc::MSG_DONTWAIT) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return requests,
+                result => result.unwrap(),
+            };
+            let request = NetlinkMessage::deserialize(&bytes).unwrap();
+            let NetlinkPayload::InnerMessage(request) = request.payload else {
+                panic!("no request")
+            };
+            requests.push(request);
+        }
+    }
+
+    #[test]
+    fn a_failed_route_removal_is_recorded_and_the_other_family_is_tried() {
+        let (mut netlink, replies) = fixture::pair();
+        ack(&replies, 1, libc::EPERM);
+        ack(&replies, 2, libc::ESRCH);
+        let before = removal_failures();
+        remove_routes(&mut netlink, 3344, "vrf7");
+        assert!(removal_failures() > before);
+        assert!(matches!(
+            requests(&replies).as_slice(),
+            [
+                RouteNetlinkMessage::DelRoute(_),
+                RouteNetlinkMessage::DelRoute(_)
+            ]
+        ));
+    }
+
+    #[test]
+    fn a_link_that_has_gone_needs_no_delete() {
+        let (mut netlink, replies) = fixture::pair();
+        ack(&replies, 1, libc::ENODEV);
+        assert!(remove_link(&mut netlink, 7, "tun7").unwrap());
+        assert!(matches!(
+            requests(&replies).as_slice(),
+            [RouteNetlinkMessage::GetLink(_)]
+        ));
+    }
+
+    #[test]
+    fn retry_failed_groups_and_marks_only_for_devices_we_still_own() {
+        for (mark, name) in [(0, "tun7"), (libc::EPERM, "tun7"), (0, "other")] {
+            let (netlink, replies) = fixture::pair();
+            link(&replies, 1, "tun7");
+            ack(&replies, 2, mark);
+            let retry = if mark == 0 {
+                ack(&replies, 3, libc::EIO);
+                4
+            } else {
+                3
+            };
+            link(&replies, retry, name);
+            ack(&replies, retry + 1, 0);
+            let device = Device {
+                index: 7,
+                name: "tun7".into(),
+                altname: None,
+                table: None,
+                kind: Kind::Tun {
+                    _kept: File::open("/dev/null").unwrap(),
+                },
+            };
+            let item = Item {
+                id: u64::MAX,
+                namespace: 1,
+                netlink,
+                device,
+            };
+            remove(vec![item], 99);
+            let requests = requests(&replies);
+            assert!(matches!(
+                requests.get(retry as usize - 1),
+                Some(RouteNetlinkMessage::GetLink(_))
+            ));
+            if name == "tun7" {
+                assert!(
+                    matches!(requests.last(), Some(RouteNetlinkMessage::DelLink(link)) if link.header.index == 7)
+                );
+            } else {
+                assert_eq!(requests.len(), retry as usize);
+            }
+        }
+    }
 }

@@ -466,9 +466,12 @@ pub(super) fn remove_routes(netlink: &mut Netlink, table: u32, name: &str) {
             Err(error) if without_ipv6(&error) => {}
             // Gone already.
             Err(error) if matches!(error.raw_os_error(), Some(libc::ESRCH | libc::ENOENT)) => {}
-            Err(error) => tracing::warn!(
-                "cannot remove the unreachable default route of table {table} of VRF {name}: {error}"
-            ),
+            Err(error) => {
+                retire::record_failure();
+                tracing::warn!(
+                    "cannot remove the unreachable default route of table {table} of VRF {name}: {error}"
+                );
+            }
             Ok(()) => {}
         }
     }
@@ -493,8 +496,16 @@ impl Drop for Inner {
             return;
         }
         match remove_link(netlink, self.index, &self.name) {
-            Ok(()) => remove_routes(netlink, self.table, &self.name),
-            Err(error) => tracing::warn!("cannot remove VRF {}: {error}", self.name),
+            Ok(true) => remove_routes(netlink, self.table, &self.name),
+            Ok(false) => {}
+            Err(error) => {
+                retire::record_failure();
+                tracing::warn!(
+                    "cannot remove VRF {} (table {}): {error}",
+                    self.name,
+                    self.table
+                );
+            }
         }
     }
 }

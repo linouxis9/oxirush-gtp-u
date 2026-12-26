@@ -253,14 +253,16 @@ struct Cleanup {
     vrf: Option<Vrf>,
 }
 
-pub(super) fn remove_link(netlink: &mut Netlink, index: u32, name: &str) -> io::Result<()> {
-    // An externally removed interface can leave its index to another one.
-    if netlink.name_of(index)?.as_deref() != Some(name) {
-        return Ok(());
+// False when the index now belongs to a different device.
+pub(super) fn remove_link(netlink: &mut Netlink, index: u32, name: &str) -> io::Result<bool> {
+    match netlink.name_of(index)? {
+        None => return Ok(true),
+        Some(found) if found != name => return Ok(false),
+        Some(_) => {}
     }
     match netlink.delete_link(index) {
-        Err(error) if error.raw_os_error() == Some(libc::ENODEV) => Ok(()),
-        result => result,
+        Err(error) if error.raw_os_error() == Some(libc::ENODEV) => Ok(true),
+        result => result.map(|()| true),
     }
 }
 
@@ -618,6 +620,7 @@ impl RoutingLease {
             if !matches!(retired, Some(Ok(())))
                 && let Err(error) = remove_link(netlink, index, &self.name)
             {
+                retire::record_failure();
                 failure.get_or_insert_with(|| {
                     context(error, format_args!("remove TUN {}", self.name))
                 });
