@@ -14,6 +14,41 @@ pub const N6: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
 pub const UE: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
 pub const UE6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0x18, 0, 0, 0, 0, 2);
 
+/// A one-word container cannot hold any of the announced fields.
+pub async fn reject_short_containers(
+    gnb: &oxirush_gtp_u::Endpoint,
+    peer: &tokio::net::UdpSocket,
+    teid: u32,
+) {
+    use oxirush_gtp_u::capture::{Disposition, Reason};
+    use std::time::Duration;
+
+    let mut capture = gnb.capture();
+    let before = gnb.stats().malformed_datagrams;
+    let inner = ip::udp(SocketAddrV4::new(N6, 9), SocketAddrV4::new(UE, 9), b"x").unwrap();
+    let mut datagram = Packet::downlink(teid, 9, inner).encode().unwrap();
+    // DL time stamp, DL paging policy, UL sequence number and UL New IE Flags.
+    let cases = [[0x08, 9], [0, 0x89], [0x11, 9], [0x10, 0x49]];
+    for fields in cases {
+        datagram[13..15].copy_from_slice(&fields);
+        assert!(Packet::decode(&datagram).is_err());
+        peer.send_to(&datagram, gnb.local_addr().unwrap())
+            .await
+            .unwrap();
+        let copy = tokio::time::timeout(Duration::from_secs(3), capture.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(copy.octets, datagram);
+        assert_eq!(
+            copy.disposition,
+            Disposition::Discarded(Reason::Undecodable)
+        );
+        assert!(copy.packet().is_err());
+    }
+    assert_eq!(gnb.stats().malformed_datagrams - before, cases.len() as u64);
+}
+
 /// The Echo Replies and the fragments of ICMP messages of the tunnel of local
 /// TEID `teid`, with what each is: left to the endpoint, but for a TUN with
 /// `echo_replies`.

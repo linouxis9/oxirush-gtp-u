@@ -30,6 +30,8 @@ mod layout;
 use layout::*;
 #[path = "../filter/matcher.rs"]
 mod matcher;
+#[path = "../psc.rs"]
+mod psc;
 use matcher::{
     C_TAG, EthernetFilter, EthernetKey, Filter, HAS_ETHERTYPE, HAS_SPI, Key, PORTS, S_TAG, TAGS,
 };
@@ -985,7 +987,11 @@ fn g_pdu(h: &[u8; HEADERS]) -> Option<(usize, DownlinkKey)> {
         8
     } else if flags & GTP_E == 0 {
         12
-    } else if h[g + GTP_NEXT_TYPE] == PSC && h[container] == 1 && h[container + 3] == 0 {
+    } else if h[g + GTP_NEXT_TYPE] == PSC
+        && h[container] == 1
+        && h[container + 3] == 0
+        && psc::short(h[container + 1], h[container + 2])
+    {
         16
     } else {
         return None;

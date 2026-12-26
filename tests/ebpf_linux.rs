@@ -1333,6 +1333,7 @@ async fn only_plain_g_pdus_of_short_cut_tunnels_leave_userspace() {
     add_tun(&fast_path, port.index());
     shortcut(&fast_path, &gnb, (1, 1), remote, Some(9), port.index()).unwrap();
 
+    downlink::reject_short_containers(&gnb, &peer, teid).await;
     let echo_replies = downlink::echo_replies(teid);
     for (what, packet) in downlink::left(teid, other).into_iter().chain(echo_replies) {
         peer.send_to(&packet.encode().unwrap(), gnb.local_addr().unwrap())

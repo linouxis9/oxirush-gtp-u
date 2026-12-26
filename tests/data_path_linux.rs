@@ -209,6 +209,7 @@ async fn the_data_path_leaves_and_carries_what_the_programs_do() {
         .shortcut(tun.index(), &Shortcut::one(local, teid, remote, Some(9)))
         .unwrap();
 
+    downlink::reject_short_containers(&gnb, &peer, teid).await;
     let echo_replies = downlink::echo_replies(teid);
     for (what, packet) in downlink::left(teid, other).into_iter().chain(echo_replies) {
         peer.send_to(&packet.encode().unwrap(), local)

@@ -4,8 +4,9 @@ use std::fmt;
 use std::net::IpAddr;
 
 use crate::error::truncated;
-use crate::extension::{DOWNLINK, EncodeBuffer, PDU_SESSION_CONTAINER, UPLINK};
+use crate::extension::{EncodeBuffer, PDU_SESSION_CONTAINER};
 use crate::octets::Octets;
+use crate::psc::{DOWNLINK, UPLINK};
 use crate::types::Teid;
 use crate::{
     Error, ExtensionHeader, ExtensionHeaderType, ExtensionHeaders, InformationElement, MessageType,

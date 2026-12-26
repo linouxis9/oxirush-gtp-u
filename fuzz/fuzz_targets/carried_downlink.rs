@@ -5,6 +5,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
+use oxirush_gtp_u::Packet;
 use oxirush_gtp_u::data_path::fuzzing::carried_downlink;
 
 fuzz_target!(|bytes: &[u8]| {
@@ -24,6 +25,9 @@ fuzz_target!(|bytes: &[u8]| {
     );
     assert_eq!(teid.to_be_bytes(), datagram[4..8]);
     assert!([8, 12, 16].contains(&start));
+    let packet = Packet::decode(datagram).unwrap();
+    assert_eq!(packet.teid, teid);
+    assert_eq!(packet.payload, &datagram[start..]);
     if frames {
         assert!(datagram.len() >= start + 34);
     } else {

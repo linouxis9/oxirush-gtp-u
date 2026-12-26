@@ -379,8 +379,10 @@ async fn a_capture_has_a_copy_of_each_g_pdu_of_the_tun() {
     isolate();
     let (gnb, mut received, peer, teid) = attached().await;
     let tun = capture("oxu1");
-    let mut capture = gnb.capture();
     gnb.capture_tunnel(1, 1, true).unwrap();
+    downlink::reject_short_containers(&gnb, &peer, teid).await;
+    assert!(captured(&tun).is_empty());
+    let mut capture = gnb.capture();
     let next = async |capture: &mut Receiver<_>| -> oxirush_gtp_u::capture::CapturedDatagram<_> {
         timeout(3 * SECOND, capture.recv()).await.unwrap().unwrap()
     };

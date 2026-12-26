@@ -5,6 +5,7 @@ use std::fmt;
 
 use crate::error::{header_length, truncated};
 use crate::octets::Octets;
+use crate::psc::{DOWNLINK, UPLINK};
 use crate::{Error, ExtensionHeaderType, MAX_EXTENSION_HEADERS, Part};
 
 // Implemented by a buffer and by a counter, so one encoder writes a message and
@@ -469,9 +470,8 @@ impl<'a> ExtensionHeaders<'a> {
     fn read(first: u8, octets: &'a [u8]) -> Result<(Self, &'a [u8]), Error> {
         // The most common chain: one container without optional fields.
         if first == PDU_SESSION_CONTAINER
-            && let Some((header @ &[1, ref flags @ .., 0], payload)) =
-                octets.split_first_chunk::<4>()
-            && PduSessionContainer::has_no_optional_field(flags)
+            && let Some((header @ &[1, flags, octet, 0], payload)) = octets.split_first_chunk::<4>()
+            && crate::psc::short(flags, octet)
         {
             let chain = Chain::Read {
                 first,
@@ -682,10 +682,6 @@ fn encode_listed(
     }
     Ok(())
 }
-
-// PDU types of TS 38.415 §5.5.2.
-pub(crate) const DOWNLINK: u8 = 0;
-pub(crate) const UPLINK: u8 = 1;
 
 // The short container of each PDU type and QFI: length, PDU type, QFI, no next
 // header.
@@ -1007,20 +1003,6 @@ impl PduSessionContainer<'_> {
 }
 
 impl<'a> PduSessionContainer<'a> {
-    // Such information has only two octets to read, and any value of them is
-    // valid.
-    #[inline]
-    fn has_no_optional_field(content: &[u8]) -> bool {
-        match *content {
-            [flags, octet, ..] => match flags >> 4 {
-                DOWNLINK => flags & 0x0e == 0 && octet & 0x80 == 0,
-                UPLINK => flags & 0x0f == 0 && octet & 0xc0 == 0,
-                _ => false,
-            },
-            _ => false,
-        }
-    }
-
     pub(crate) fn decode(content: &'a [u8]) -> Result<Self, Error> {
         let Some(first) = content.first() else {
             return Err(truncated(Part::PduSessionContainer, 2, content));

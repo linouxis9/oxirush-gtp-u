@@ -2399,7 +2399,11 @@ fn g_pdu(datagram: &[u8]) -> Option<(u32, usize)> {
         12
     } else {
         let container = datagram.get(8..16)?;
-        if container[3] != 0x85 || container[4] != 1 || container[7] != 0 {
+        if container[3] != crate::extension::PDU_SESSION_CONTAINER
+            || container[4] != 1
+            || container[7] != 0
+            || !crate::psc::short(container[5], container[6])
+        {
             return None;
         }
         16
@@ -4781,6 +4785,28 @@ mod tests {
             assert_eq!(datagram[16 + 1], crate::datagram::CE);
         }
         assert!(!mark(&mut inner(0), crate::datagram::CE));
+    }
+
+    #[test]
+    fn a_short_container_must_fit_the_fields_it_announces() {
+        let mut bytes = Packet::downlink(1, 9, ipv4(17, 0)).encode().unwrap();
+        for flags in 0..=u8::MAX {
+            for octet in 0..=u8::MAX {
+                bytes[13] = flags;
+                bytes[14] = octet;
+                let parsed = Packet::decode(&bytes);
+                let where_payload = parsed.as_ref().ok().map(|p| bytes.len() - p.payload.len());
+                assert_eq!(payload(&bytes), where_payload, "{flags:02x} {octet:02x}");
+                let carried = carried_downlink(&bytes, 0, false, false);
+                if flags >> 4 > 1 {
+                    // A future type stays with the endpoint, byte for byte.
+                    assert_eq!(carried, None);
+                    assert_eq!(parsed.unwrap().encode().unwrap(), bytes);
+                } else {
+                    assert_eq!(carried, where_payload.map(|start| (1, start)));
+                }
+            }
+        }
     }
 
     #[test]

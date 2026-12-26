@@ -115,6 +115,7 @@ mod ie;
 pub mod ip;
 mod octets;
 mod packet;
+mod psc;
 mod types;
 
 #[cfg(feature = "endpoint")]
