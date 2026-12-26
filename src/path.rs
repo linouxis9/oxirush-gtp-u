@@ -251,6 +251,17 @@ pub(crate) fn transient(error: &std::io::Error) -> bool {
     )
 }
 
+// TS 29.281 §5.1 allows zero only for the peer's TEID.
+pub(crate) fn local_teid(teid: u32) -> std::io::Result<()> {
+    if teid == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid local TEID: 0 is not allowed (TS 29.281 §5.1)",
+        ));
+    }
+    Ok(())
+}
+
 // Fails with the error that encoding would give.
 pub(crate) fn qfi(qfi: u8) -> std::io::Result<()> {
     crate::extension::check_qfi(qfi)

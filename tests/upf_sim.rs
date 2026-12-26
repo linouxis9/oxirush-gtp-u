@@ -710,6 +710,44 @@ async fn reply_payload(gnb: &UdpSocket) -> Vec<u8> {
     reply(gnb).await.payload.into_vec()
 }
 
+#[tokio::test]
+async fn zero_is_only_valid_for_the_peers_teid() {
+    use oxirush_gtp_u::capture::{Disposition, Reason};
+
+    let (upf, _) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let ran = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = ran.local_addr().unwrap();
+    upf.set_indication_and_notification_port(address.port());
+    for session in [Session::s1_u(0, 7, address), Session::new(0, 7, address, 9)] {
+        let error = upf.set_session(session).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(upf.session(0).is_none());
+    }
+    let mut capture = upf.capture();
+    let unknown = Packet::uplink(0, 9, udp(b"unknown")).encode().unwrap();
+    ran.send_to(&unknown, upf.local_addr().unwrap())
+        .await
+        .unwrap();
+    let copy = next(&mut capture).await;
+    assert_eq!(copy.octets, unknown);
+    assert_eq!(copy.disposition, Disposition::Discarded(Reason::NoTunnel));
+    assert_eq!(copy.reply, None);
+    assert_eq!(upf.stats().unknown_teid_g_pdus, 1);
+    for session in [Session::s1_u(1, 0, address), Session::new(2, 0, address, 9)] {
+        upf.set_session(session).unwrap();
+        upf.send_downlink(session.uplink_teid, udp(b"data"))
+            .await
+            .unwrap();
+        let packet = reply(&ran).await;
+        assert_eq!(
+            (packet.message_type, packet.teid, packet.qfi()),
+            (MessageType::G_PDU, 0, session.qfi)
+        );
+    }
+}
+
 /// A prefix that is no /64, and a session of no family, are refused.
 #[tokio::test]
 async fn a_session_has_a_family_and_a_prefix_of_64_bits() {

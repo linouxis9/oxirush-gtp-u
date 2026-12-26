@@ -673,12 +673,14 @@ impl UpfSimulator {
     /// Returns [`InvalidInput`](io::ErrorKind::InvalidInput) and changes
     /// nothing in these cases:
     ///
+    /// - The local (uplink) TEID is zero. The peer's downlink TEID may be zero.
     /// - The QFI is above 63.
     /// - The last 64 bits of the IPv6 prefix are not 0, or there is a prefix
     ///   without IPv6.
     /// - The session carries neither IPv4, IPv6 nor Ethernet, or both IP and
     ///   Ethernet.
     pub fn set_session(&self, session: Session) -> io::Result<()> {
+        path::local_teid(session.uplink_teid)?;
         if let Some(qfi) = session.qfi {
             path::qfi(qfi)?;
         }

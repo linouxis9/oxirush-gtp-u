@@ -418,12 +418,7 @@ impl RouteTable {
         qfi: Option<u8>,
         payload: Payload,
     ) -> io::Result<()> {
-        if local_teid == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid local TEID: 0 is not allowed (TS 29.281 §5.1)",
-            ));
-        }
+        crate::path::local_teid(local_teid)?;
         if let Some(qfi) = qfi {
             crate::path::qfi(qfi)?;
         }
