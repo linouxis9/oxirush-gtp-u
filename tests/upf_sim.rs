@@ -1156,6 +1156,30 @@ async fn a_delayed_reply_follows_the_session_but_not_a_reused_teid() {
         io::ErrorKind::NotConnected
     );
     assert_eq!(upf.suspended_downlink_drops(10), Some(1));
+    let old = upf.session(10);
+    assert_eq!(
+        upf.update_downlink(10, session.gnb_address, 40, Some(64))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(upf.session(10), old);
+    assert_eq!(upf.suspended_downlink_drops(10), Some(1));
+    upf.update_downlink(10, session.gnb_address, 40, None)
+        .unwrap();
+    upf.send_reply(&request, &udp(b"resumed")).await.unwrap();
+    let answer = reply(&initial).await;
+    assert_eq!((answer.teid, answer.qfi()), (40, None));
+    upf.update_downlink(10, target.local_addr().unwrap(), 50, Some(3))
+        .unwrap();
+    upf.send_downlink(10, udp(b"new flow")).await.unwrap();
+    let answer = reply(&target).await;
+    assert_eq!((answer.teid, answer.qfi()), (50, Some(3)));
+    let mut buffer = [0; 128];
+    assert_eq!(
+        initial.try_recv(&mut buffer).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
     upf.remove_session(10);
     upf.set_session(session).unwrap();
     assert_eq!(
