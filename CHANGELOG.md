@@ -125,6 +125,7 @@ Test UPF:
 - Echo supervision distinguishes ports on the same address. An Echo Response without a valid Recovery IE reports invalid data.
 - The address watcher keeps the previous set if a multipart update was interrupted.
 - The test UPF rejects local TEID zero.
+- After shutdown, `UpfSimulator::set_session` returns `BrokenPipe` and leaves the session table empty.
 
 - Both forwarding paths reject a short PDU Session Container whose flags announce missing fields.
 - Removing a tunnel or replacing its local TEID retires its uplink targets in other sessions' shortcuts.

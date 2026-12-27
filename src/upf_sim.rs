@@ -694,6 +694,8 @@ impl UpfSimulator {
     ///
     /// # Errors
     ///
+    /// Returns [`BrokenPipe`](io::ErrorKind::BrokenPipe) after shutdown.
+    ///
     /// Returns [`InvalidInput`](io::ErrorKind::InvalidInput) and changes
     /// nothing in these cases:
     ///
@@ -729,6 +731,9 @@ impl UpfSimulator {
             _ => {}
         }
         let mut entries = lock(&self.shared.sessions.entries);
+        if !self.is_running() {
+            return Err(stopped());
+        }
         let captured = (entries.get(&session.uplink_teid)).and_then(|entry| entry.captured);
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let entry = Entry {
@@ -1419,6 +1424,21 @@ mod tests {
                 "UplinkPacket {{ uplink_teid: 0x00001234, from: 192.0.2.1:2152, packet: {packet:?} }}"
             )
         );
+    }
+
+    #[tokio::test]
+    async fn a_stopped_upf_rejects_sessions_on_every_clone() {
+        let (upf, _) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let other = upf.clone();
+        let session = Session::s1_u(1, 2, "127.0.0.1:2152".parse().unwrap());
+        upf.set_session(session).unwrap();
+        upf.shutdown().await.unwrap();
+
+        let error = other.set_session(session).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert!(lock(&upf.shared.sessions.entries).is_empty());
     }
 
     #[tokio::test]
