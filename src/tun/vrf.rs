@@ -79,10 +79,11 @@ pub(crate) fn is_random_name(name: &str) -> bool {
 /// program that you run in it, for example with `ip vrf exec NAME ping ...`,
 /// uses the UE's sessions and no other network of the host.
 ///
-/// If the UE has several sessions, a packet takes the one with the lowest
-/// metric. In IPv6, a packet from the address of another session takes that
-/// session. In IPv4 it does not. To use another IPv4 session, bind the socket to
-/// its TUN, for example with `ping -I NAME`.
+/// If the UE has several sessions, Linux uses the route with the lowest
+/// metric. IPv6 also has routes by source. For IPv4, bind the socket to
+/// the desired TUN, for example with `ping -I NAME`, or register each address
+/// with [`DataPath::set_ipv4_source`](crate::data_path::DataPath::set_ipv4_source)
+/// to select the session in the uplink shortcut.
 ///
 /// A second IPv6 session needs a kernel with `CONFIG_IPV6_SUBTREES`. Without
 /// it, adding the session fails with

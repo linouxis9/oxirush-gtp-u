@@ -120,6 +120,7 @@ mod retire;
 mod routing;
 #[cfg_attr(not(fast_path), allow(dead_code))]
 pub(crate) mod rps;
+pub(crate) mod sources;
 mod vrf;
 mod watcher;
 use device::TunDevice;

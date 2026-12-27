@@ -98,7 +98,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::mem::size_of;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak, mpsc};
@@ -117,6 +117,7 @@ use crate::datagram::{Batch, Held, reuse};
 use crate::endpoint::{Delivery, Drained, Left};
 use crate::path::lock;
 use crate::shortcut::{Shortcut, Target};
+use crate::tun::sources::{Source, Sources};
 use crate::tun::{TunConfig, TunPort, Versions};
 use crate::{Endpoint, Packet};
 
@@ -307,9 +308,46 @@ struct Tables {
     downlinks: Numbers<(usize, u32), u32>,
     // From a TUN.
     uplinks: Numbers<u32, Arc<Carried>>,
+    sources: Sources,
     // A pause between the lookups of a read and its writes.
     #[cfg(test)]
     after_lookup: std::time::Duration,
+}
+
+// Only a packet for another session needs an entry. None leaves the
+// packet to the ingress reader, with its original tag.
+type Alternate = (usize, Option<Arc<Carried>>);
+
+impl Tables {
+    // One snapshot of the routes for the whole burst. Most TUNs have no
+    // other sources and only look up their own shortcut.
+    fn routes<'a>(
+        &self,
+        tun: u32,
+        packets: impl Iterator<Item = &'a [u8]>,
+        ready: impl Fn(&usize) -> bool,
+        other: &mut Vec<Alternate>,
+    ) -> Option<Arc<Carried>> {
+        other.clear();
+        let route = |id| {
+            self.uplinks
+                .get(&id)
+                .filter(|route| route.endpoints.iter().all(&ready))
+                .cloned()
+        };
+        let ingress = route(tun)?;
+        if let Some(source) = self.sources.get(tun) {
+            for (index, packet) in packets.enumerate() {
+                if let Some(ip) = packet.first_chunk()
+                    && let Some(key) = source.other(ip, packet.len() as u32)
+                    && let Some(owner) = self.sources.owner(key)
+                {
+                    other.push((index, route(owner)));
+                }
+            }
+        }
+        Some(ingress)
+    }
 }
 
 type Taken = mpsc::Sender<io::Result<()>>;
@@ -685,7 +723,11 @@ impl Core {
     }
 
     fn take_back(&self, id: u32) {
-        forget(&mut self.tables(), id);
+        {
+            let mut tables = self.tables();
+            tables.sources.remove(id);
+            forget(&mut tables, id);
+        }
         for thread in &self.threads {
             thread.send(Command::RemoveTun(id));
         }
@@ -874,6 +916,41 @@ impl DataPath {
             .inspect_err(|_| self.core.take_back(id))?;
         lock(&self.core.tuns).insert(port.index(), (id, port.clone()));
         Ok(port)
+    }
+
+    /// Assigns an IPv4 source address to a TUN in a shared VRF.
+    ///
+    /// Call this for each IPv4 TUN before enabling its shortcut. Use the
+    /// interface index and the table of its [`Vrf`](crate::tun::Vrf). Only
+    /// registered TUNs in that table participate. A packet from another
+    /// TUN's address uses that TUN's uplink filters and tunnel. Downlink
+    /// ownership stays with each TUN.
+    ///
+    /// An unknown source keeps the ingress shortcut. If the address has
+    /// several owners or the owner has no shortcut, the ingress reader
+    /// takes the packet. A new assignment replaces the old one.
+    /// [`end_shortcut`](Self::end_shortcut) keeps the assignment.
+    /// [`remove_tun`](Self::remove_tun) removes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NotFound`](io::ErrorKind::NotFound) for an unknown TUN,
+    /// [`InvalidInput`](io::ErrorKind::InvalidInput) for a reserved table
+    /// or a non-unicast source and [`Unsupported`](io::ErrorKind::Unsupported)
+    /// for a TAP or a TUN without IPv4. An error ends this TUN's shortcut.
+    pub fn set_ipv4_source(&self, tun: u32, vrf_table: u32, address: Ipv4Addr) -> io::Result<()> {
+        let tuns = lock(&self.core.tuns);
+        let (id, port) = tuns.get(&tun).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("the data path has no TUN {tun}"),
+            )
+        })?;
+        let source = Source::new(tun, vrf_table, address, port.frames(), port.versions());
+        let mut tables = self.core.tables();
+        let source = source.inspect_err(|_| forget(&mut tables, *id))?;
+        tables.sources.set(*id, source);
+        Ok(())
     }
 
     /// Sets the tunnels that a TUN carries.
@@ -1176,6 +1253,8 @@ struct Worker {
     batch: Batch,
     // A burst of a TUN's packets, each with room for its GTP-U header.
     packets: Vec<Vec<u8>>,
+    // The packets that use another session of the VRF, in read order.
+    other: Vec<Alternate>,
     // The G-PDUs of joined packets, cut.
     cut: Vec<u8>,
     lengths: Vec<usize>,
@@ -1296,6 +1375,7 @@ impl Worker {
             sockets: Vec::new(),
             tuns: Numbers::default(),
             batch: Batch::new(),
+            other: Vec::new(),
             packets: (0..BURST)
                 .map(|_| vec![0; HEADER + offload::VNET + ROOM])
                 .collect(),
@@ -1880,24 +1960,53 @@ impl Worker {
         if count == 0 {
             return;
         }
-        // The same shortcut for the whole burst.
-        let carried = (self.tables.read().unwrap_or_else(|e| e.into_inner()))
-            .uplinks
-            .get(&tun)
-            .cloned();
-        let carried = carried.filter(|carried| {
-            let has = |endpoint: &usize| matches!(self.sockets.get(*endpoint), Some(Some(_)));
-            carried.endpoints.iter().all(has)
-        });
         let at = HEADER + offload::VNET;
+        let packets = self
+            .packets
+            .iter()
+            .zip(&lengths[..count])
+            .map(|(room, length)| &room[at..at + length]);
+        let carried = self
+            .tables
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .routes(
+                tun,
+                packets,
+                |endpoint| matches!(self.sockets.get(*endpoint), Some(Some(_))),
+                &mut self.other,
+            );
         let Some(carried) = carried else {
             self.leave(tun, &lengths[..count]);
             return;
         };
+        // Leave packets before using the same scratch buffer for segmentation.
+        if !self.other.is_empty()
+            && let Some(Owner::Program(left)) = self.tuns.get(&tun).map(|queue| &queue.owner)
+        {
+            for (index, route) in &self.other {
+                if route.is_none() {
+                    leave(
+                        left,
+                        &self.packets[*index],
+                        lengths[*index],
+                        &mut self.cut,
+                        &mut self.lengths,
+                        &self.counters,
+                    );
+                }
+            }
+        }
         self.cut.clear();
         self.messages.clear();
         let mut discards = 0;
+        let mut other = self.other.iter().peekable();
         for (index, length) in lengths[..count].iter().enumerate() {
+            let carried = match other.next_if(|(at, _)| *at == index) {
+                Some((_, Some(owner))) => owner,
+                Some((_, None)) => continue,
+                None => &carried,
+            };
             let room = &mut self.packets[index];
             let vnet = offload::Vnet::read(&room[HEADER..at]);
             let Some(uplink) = carried.uplink(&room[at..at + length]) else {
@@ -2482,6 +2591,60 @@ mod tests {
     use crate::{OwnedPacket, RemoteTunnel, ip};
     use std::net::{Ipv6Addr, SocketAddrV4};
     use std::time::Duration;
+
+    #[test]
+    fn a_shared_vrf_uses_the_source_owners_uplink_and_keeps_each_downlink() {
+        let local = "192.0.2.1:2152".parse().unwrap();
+        let peer = "192.0.2.2:2152".parse().unwrap();
+        let mut tables = Tables::default();
+        for (tun, teid, qfi) in [(1, 21, None), (2, 22, Some(9))] {
+            let rule = Shortcut::one(local, tun + 10, RemoteTunnel::new(peer, teid), qfi);
+            let carried = Carried::new(&rule, false, |_| Ok((0, false))).unwrap();
+            tables.uplinks.insert(tun, Arc::new(carried));
+            tables.downlinks.insert((0, tun + 10), tun);
+            let address = Ipv4Addr::new(198, 51, 100, tun as u8);
+            tables.sources.set(
+                tun,
+                Source::new(tun, 100, address, false, Versions::ALL).unwrap(),
+            );
+        }
+        let packet = |last| {
+            ip::udp(
+                SocketAddrV4::new(std::net::Ipv4Addr::new(198, 51, 100, last), 1234),
+                "203.0.113.1:7".parse().unwrap(),
+                b"data",
+            )
+            .unwrap()
+        };
+        let selected = |tun: u32, packet: &[u8]| {
+            let mut other = Vec::new();
+            let ingress = tables.routes(tun, std::iter::once(packet), |_| true, &mut other)?;
+            let carried = other.pop().map_or(Some(ingress), |(_, route)| route)?;
+            let target = carried.uplink(packet)?;
+            let header = Packet::decode(&target.header[..target.length]).unwrap();
+            Some((header.teid, header.qfi()))
+        };
+        assert_eq!(selected(1, &packet(1)), Some((21, None)));
+        assert_eq!(selected(1, &packet(2)), Some((22, Some(9))));
+        assert_eq!(selected(2, &packet(1)), Some((21, None)));
+        assert_eq!(selected(1, &packet(3)), Some((21, None)));
+        assert_eq!(tables.downlinks.get(&(0, 11)), Some(&1));
+        assert_eq!(tables.downlinks.get(&(0, 12)), Some(&2));
+
+        // The second session keeps ownership while its shortcut is absent.
+        forget(&mut tables, 2);
+        let burst = [packet(1), packet(2), packet(3), packet(2)];
+        let mut other = Vec::new();
+        let routes = |tables: &Tables, other: &mut Vec<Alternate>| {
+            tables.routes(1, burst.iter().map(Vec::as_slice), |_| true, other)
+        };
+        assert!(routes(&tables, &mut other).is_some());
+        assert_eq!(other.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [1, 3]);
+        assert!(other.iter().all(|(_, route)| route.is_none()));
+        tables.sources.remove(2);
+        assert!(routes(&tables, &mut other).is_some());
+        assert!(other.is_empty());
+    }
 
     // `TUNSETIFF` refuses several queues, with the TUN's name in the error, and
     // `TUNSETOFFLOAD` refuses the offloads. An EINVAL of the routing does not
