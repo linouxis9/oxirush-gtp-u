@@ -285,23 +285,18 @@ impl DatagramSocket {
         self.counters.snapshot()
     }
 
-    // Receives one datagram. Answers malformed messages and path management
-    // here, and returns `None` for them. The payload borrows `buffer`.
+    // Read first, then sample the capture state before calling `take`.
     pub(crate) async fn receive<'a>(
         &self,
         buffer: &'a mut [u8],
-        capturing: bool,
-        ip: impl Fn(u32) -> bool,
-        relay: impl FnOnce(u32) -> bool,
-    ) -> io::Result<Taken<'a>> {
-        let (size, from, outer) = loop {
+    ) -> io::Result<(&'a mut [u8], SocketAddr, u8)> {
+        loop {
             match self.receive_ecn(buffer).await {
-                Ok(received) => break received,
+                Ok((size, from, outer)) => return Ok((&mut buffer[..size], from, outer)),
                 Err(error) if path::transient(&error) => continue,
                 Err(error) => return Err(error),
             }
-        };
-        Ok((self.take(&mut buffer[..size], from, outer, capturing, ip, relay)).await)
+        }
     }
 
     // Reads the waiting datagrams, at least one. Pass each to
@@ -559,10 +554,10 @@ mod tests {
             .unwrap();
         let mut buffer = [0; 64];
         let payload_start = buffer.as_ptr().wrapping_add(8);
+        let (datagram, from, outer) = socket.receive(&mut buffer).await.unwrap();
         let taken = socket
-            .receive(&mut buffer, false, |_| true, |_| false)
-            .await
-            .unwrap();
+            .take(datagram, from, outer, false, |_| true, |_| false)
+            .await;
         let Outcome::Role { packet, .. } = taken.outcome else {
             panic!("a G-PDU for the role");
         };
@@ -623,8 +618,7 @@ mod tests {
         let (ended, end) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut buffer = [0; 64];
-            let received =
-                runtime().block_on(socket.receive(&mut buffer, false, |_| true, |_| false));
+            let received = runtime().block_on(socket.receive(&mut buffer));
             let _ = ended.send(received.map(|_| ()));
         });
         let received = end.recv_timeout(std::time::Duration::from_secs(10));

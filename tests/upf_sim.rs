@@ -1658,3 +1658,32 @@ async fn a_relay_distinguishes_a_family_drop_from_a_failed_send() {
     assert_eq!(next(&mut capture).await.disposition, Disposition::Tunnel);
     assert_eq!(reply(&peer).await, Packet::g_pdu(3, udp(b"payload")));
 }
+
+// The preceding packet has reached its receiver, so the simulator is
+// waiting for the next one when the capture opens or closes.
+#[tokio::test]
+async fn a_capture_change_takes_effect_on_the_next_datagram() {
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (upf, mut observed) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    upf.set_echo_service(false);
+    upf.set_session(Session::s1_u(1, 2, peer.local_addr().unwrap()))
+        .unwrap();
+    upf.capture_session(1, true).unwrap();
+    let to = upf.local_addr().unwrap();
+    for (number, capture) in [(1, false), (2, true), (3, false)] {
+        let mut captured = capture.then(|| upf.capture());
+        let packet = Packet::g_pdu(1, udp(&[number]));
+        peer.send_to(&packet.encode().unwrap(), to).await.unwrap();
+        if let Some(receiver) = &mut captured {
+            tokio::select! {
+                datagram = next(receiver) => assert_eq!(datagram.packet().unwrap(), packet),
+                _ = observed.recv() => panic!("a packet bypassed the newly opened capture"),
+            }
+        } else {
+            assert_eq!(next(&mut observed).await.packet, packet);
+        }
+    }
+    assert_eq!(upf.capture_session_drops(1), Some(0));
+}

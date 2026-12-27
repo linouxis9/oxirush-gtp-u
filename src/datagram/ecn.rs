@@ -422,10 +422,10 @@ mod tests {
                 for capturing in [false, true] {
                     let sent = g_pdu(ipv4(inner));
                     send(&peer, &sent, at, CE).await.unwrap();
+                    let (datagram, from, outer) = socket.receive(&mut buffer).await.unwrap();
                     let Taken { whole, outcome } = socket
-                        .receive(&mut buffer, capturing, |_| true, |_| false)
-                        .await
-                        .unwrap();
+                        .take(datagram, from, outer, capturing, |_| true, |_| false)
+                        .await;
                     let Outcome::Role {
                         packet,
                         congested_not_ect,

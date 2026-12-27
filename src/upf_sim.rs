@@ -1141,6 +1141,14 @@ async fn receive(
 ) -> io::Result<()> {
     let mut buffer = vec![0; 65536];
     loop {
+        let (datagram, from, outer) = match socket.receive(&mut buffer).await {
+            Ok(received) => received,
+            Err(error) => {
+                sessions.stop();
+                warn!("UPF simulator stopped receiving: {error}");
+                return Err(error);
+            }
+        };
         let capturing = capture.is_open();
         let ip = |teid| sessions.carries_ip(teid);
         // Keep the installation that accepted an endpoint-only extension.
@@ -1151,15 +1159,9 @@ async fn receive(
             route = Some(found);
             relay
         };
-        let Taken { whole, outcome } = match socket.receive(&mut buffer, capturing, ip, relay).await
-        {
-            Ok(taken) => taken,
-            Err(error) => {
-                sessions.stop();
-                warn!("UPF simulator stopped receiving: {error}");
-                return Err(error);
-            }
-        };
+        let Taken { whole, outcome } = socket
+            .take(datagram, from, outer, capturing, ip, relay)
+            .await;
         let (packet, congested_not_ect) = match outcome {
             Outcome::Role {
                 packet,

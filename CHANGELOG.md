@@ -128,6 +128,7 @@ Test UPF:
 - The address watcher keeps the previous set if a multipart update was interrupted.
 - The test UPF rejects local TEID zero.
 - After shutdown, `UpfSimulator::set_session` returns `BrokenPipe` and leaves the session table empty.
+- Opening or closing a test UPF capture takes effect on the next datagram even when the receive task was already waiting.
 
 - Both forwarding paths reject a short PDU Session Container whose flags announce missing fields.
 - Removing a tunnel or replacing its local TEID retires its uplink targets in other sessions' shortcuts.
