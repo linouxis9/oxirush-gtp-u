@@ -32,6 +32,9 @@ use layout::*;
 mod matcher;
 #[path = "../psc.rs"]
 mod psc;
+#[path = "../tun/sources/key.rs"]
+mod key;
+use key::Source;
 use matcher::{
     C_TAG, EthernetFilter, EthernetKey, Filter, HAS_ETHERTYPE, HAS_SPI, Key, PORTS, S_TAG, TAGS,
 };
@@ -110,6 +113,12 @@ const NEXT: i32 = TC_ACT_UNSPEC;
 // state is the TUN's.
 #[map]
 static UPLINKS: HashMap<u32, u32> = HashMap::with_max_entries(SHORTCUTS, 0);
+
+// A unique IPv4 owner in a VRF, or zero for an ambiguous address.
+// A missing shortcut leaves the packet to its original TUN's reader.
+#[map]
+static IPV4_SOURCES: HashMap<Source, u32> =
+    HashMap::with_max_entries(SHORTCUTS, BPF_F_NO_PREALLOC);
 
 // Tunnel to the state number of its TUN. As with `UPLINKS`, the program must
 // check that the state lists the tunnel.
@@ -410,7 +419,12 @@ pub fn encap(ctx: TcContext) -> i32 {
         return to_reader(&ctx, mark, false);
     };
     // SAFETY: a map value, valid for this run of the program.
-    let Some(state) = state(unsafe { *number }).filter(|state| state.tun == mark) else {
+    let Some(ingress) = state(unsafe { *number }).filter(|state| state.tun == mark) else {
+        return to_reader(&ctx, mark, false);
+    };
+    // Keep the original mark for every return to the reader. Classification
+    // and encapsulation both use the selected session's current state.
+    let Some(state) = by_source(&ctx, ingress) else {
         return to_reader(&ctx, mark, false);
     };
     // Without all headers, userspace classifies the packet with the same
@@ -424,6 +438,31 @@ pub fn encap(ctx: TcContext) -> i32 {
         }
     };
     send(&ctx, state, target, mark, false)
+}
+
+// Resolve another owner only for an assigned TUN. Check its source as
+// well as its index in case it moved or was replaced during the lookup.
+#[inline(always)]
+fn by_source(ctx: &TcContext, ingress: &'static TunState) -> Option<&'static TunState> {
+    if ingress.source.table == 0 {
+        return Some(ingress);
+    }
+    let ip = at::<IP>(ctx, ETH)?;
+    let Some(source) = ingress.source.other(ip, ctx.len() - ETH as u32) else {
+        return Some(ingress);
+    };
+    let Some(owner) = IPV4_SOURCES.get_ptr(&source) else {
+        return Some(ingress);
+    };
+    // SAFETY: the source map has immutable values for the duration of a read.
+    let tun = unsafe { *owner };
+    if tun == 0 {
+        return None;
+    }
+    let number = UPLINKS.get_ptr(&tun)?;
+    // SAFETY: a map value valid for this run of the program. Check the
+    // selected TUN before using it, as for the ingress.
+    state(unsafe { *number }).filter(|state| state.tun == tun && state.source == source)
 }
 
 // As `encap`, for a TAP's frame. A program of its own, because it needs its own

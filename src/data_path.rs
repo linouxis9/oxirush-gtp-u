@@ -926,8 +926,8 @@ impl DataPath {
     /// TUN's address uses that TUN's uplink filters and tunnel. Downlink
     /// ownership stays with each TUN.
     ///
-    /// An unknown source keeps the ingress shortcut. If the address has
-    /// several owners or the owner has no shortcut, the ingress reader
+    /// The TUN's own and unknown sources keep its shortcut. If another
+    /// source has several owners or no active shortcut, the ingress reader
     /// takes the packet. A new assignment replaces the old one.
     /// [`end_shortcut`](Self::end_shortcut) keeps the assignment.
     /// [`remove_tun`](Self::remove_tun) removes it.
@@ -2090,6 +2090,7 @@ impl Worker {
                 start += length;
             }
         }
+        self.other.clear();
         // One endpoint after the other. The packets of a flow keep their order,
         // because they all take the same tunnel.
         if !self.messages.is_sorted_by_key(|message| message.endpoint) {

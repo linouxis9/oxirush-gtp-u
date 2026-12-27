@@ -289,6 +289,35 @@ Check delivery separately at the receiver.
 [`tun`](https://docs.rs/oxirush-gtp-u/latest/oxirush_gtp_u/tun/) module describes VRFs, IPv6
 and Ethernet sessions. [TUNING.md](TUNING.md) lists host settings for higher rates.
 
+## Select an IPv4 session in a shared VRF
+
+Linux can send a packet through the TUN with the lowest metric even when
+another session in the same VRF owns the packet's IPv4 source address.
+Register the addresses before enabling the shortcuts. Both `DataPath` and
+`FastPath` have the same call.
+
+```rust,no_run
+use oxirush_gtp_u::data_path::DataPath;
+use oxirush_gtp_u::tun::{TunPort, Vrf};
+
+fn register(path: &DataPath, vrf: &Vrf, first: &TunPort, second: &TunPort)
+    -> std::io::Result<()>
+{
+    path.set_ipv4_source(first.index(), vrf.table(), [10, 45, 0, 2].into())?;
+    path.set_ipv4_source(second.index(), vrf.table(), [10, 45, 0, 3].into())
+}
+```
+
+A packet from `10.45.0.3` on the first TUN now uses the second TUN's
+uplink filters and tunnel. The downlink still goes to the second TUN.
+An unknown source stays on the first TUN. If a third TUN in this VRF
+also claims `10.45.0.3`, or the second has no shortcut yet, the first
+TUN's reader gets the packet. Keep reading `TunPort::recv` for these cases.
+
+Calling `set_ipv4_source` again replaces the assignment. `end_shortcut`
+keeps it, and `remove_tun` retires it. These calls do not change Linux
+routes. IPv6 still uses the VRF's routes by source.
+
 ## Run a program through a tunnel
 
 Give the program the address of the UE:

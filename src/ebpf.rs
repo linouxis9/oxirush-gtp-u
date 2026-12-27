@@ -171,6 +171,7 @@ use crate::filter::matcher::{EthernetFilter, Filter};
 use crate::netlink::{Link, LinkEvents, Netlink};
 use crate::path::lock;
 use crate::shortcut::{self, Shortcut};
+use crate::tun::sources::{Source, Sources};
 use crate::tun::{Versions, made, rps};
 
 mod bound;
@@ -205,6 +206,8 @@ unsafe impl Pod for TunState {}
 unsafe impl Pod for DownlinkKey {}
 // SAFETY: as above.
 unsafe impl Pod for FrameFilters {}
+// SAFETY: a table number followed by four octets, with no padding.
+unsafe impl Pod for Source {}
 
 /// Attachment of a program for one direction of a TUN.
 #[derive(Debug)]
@@ -424,6 +427,9 @@ const _: () = assert!(STATE_NUMBERS <= NUMBER);
 struct Shortcuts {
     // `UPLINKS`: the state number of each TUN.
     uplinks: Map<MapData, u32, u32>,
+    // Assignments stay while the TUN has no shortcut.
+    sources: Sources,
+    ipv4_sources: Map<MapData, Source, u32>,
     // `DOWNLINKS`: the state number of each tunnel's TUN.
     downlinks: Map<MapData, DownlinkKey, u32>,
     // `STATES`: the states by number.
@@ -504,7 +510,71 @@ impl Resolved {
     }
 }
 
+// Publish the new key before retiring the old one. Until the destination
+// state agrees with the key the program returns the packet to its reader.
+fn assign_source(
+    sources: &mut Sources,
+    tun: u32,
+    source: Option<Source>,
+    mut publish: impl FnMut(Source, Option<u32>) -> io::Result<()>,
+) -> io::Result<()> {
+    let old = match source {
+        Some(next) => {
+            let old = sources.set(tun, next);
+            if let Err(error) = publish(next, sources.owner(next)) {
+                sources.remove(tun);
+                if let Some(old) = old {
+                    sources.set(tun, old);
+                }
+                return Err(error);
+            }
+            old
+        }
+        None => sources.remove(tun),
+    };
+    if let Some(old) = old.filter(|old| Some(*old) != source)
+        && let Err(error) = publish(old, sources.owner(old))
+    {
+        if let Some(next) = source {
+            sources.set(tun, old);
+            if let Err(undo) = publish(next, sources.owner(next)) {
+                return Err(io::Error::other(format!(
+                    "{error}, restoring the previous assignment failed: {undo}"
+                )));
+            }
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 impl Shortcuts {
+    fn source(&mut self, tun: u32, source: Option<Source>) -> io::Result<()> {
+        if self.sources.get(tun) == source {
+            return Ok(());
+        }
+        let map = &mut self.ipv4_sources;
+        assign_source(&mut self.sources, tun, source, |key, owner| {
+            let written = match owner {
+                Some(owner) => map.insert(key, owner, 0),
+                None => map.remove(&key),
+            };
+            written.map_err(|error| {
+                io::Error::other(format!(
+                    "update IPv4 source {} in table {} for TUN {tun}: {error}",
+                    Ipv4Addr::from(key.address),
+                    key.table,
+                ))
+            })
+        })?;
+        if source.is_some()
+            && let Some(current) = self.tuns.get(&tun).cloned()
+        {
+            self.write(tun, current)?;
+        }
+        Ok(())
+    }
+
     // Writes a new state, then the entries that name it. Another TUN that had
     // one of these tunnels goes back to userspace. So does `tun` on an error.
     fn write(&mut self, tun: u32, resolved: Resolved) -> io::Result<()> {
@@ -549,6 +619,7 @@ impl Shortcuts {
             *n3 = (tunnel.mtu, n3.1 + 1);
         }
         let mut state = resolved.state(tun);
+        state.source = self.sources.get(tun).unwrap_or_default();
         // Merged datagrams of the TUN can still be in the stage.
         if let Some(former) = &former
             && let Ok(former) = self.states.get(&former.number, 0)
@@ -1034,10 +1105,13 @@ impl FastPath {
         let (uplinks, downlinks) = (map("UPLINKS")?, map("DOWNLINKS")?);
         let (states, stats) = (map("STATES")?, map("STATS")?);
         let frame_filters = map("FRAME_FILTERS")?;
+        let ipv4_sources = map("IPV4_SOURCES")?;
         let retiring = Arc::new(std::sync::Condvar::new());
         let (tasks, to_do) = std::sync::mpsc::channel();
         let shortcuts = Arc::new(Mutex::new(Shortcuts {
             uplinks: Map::try_from(uplinks).map_err(io::Error::other)?,
+            sources: Sources::default(),
+            ipv4_sources: Map::try_from(ipv4_sources).map_err(io::Error::other)?,
             downlinks: Map::try_from(downlinks).map_err(io::Error::other)?,
             states: Map::try_from(states).map_err(io::Error::other)?,
             frame_filters: Map::try_from(frame_filters).map_err(io::Error::other)?,
@@ -1240,6 +1314,39 @@ impl FastPath {
         Ok(())
     }
 
+    /// Assigns an IPv4 source address to a TUN in a shared VRF.
+    ///
+    /// Call it for each IPv4 TUN after [`add_tun`](Self::add_tun) and
+    /// before setting its shortcut. Use the interface index and the table
+    /// of its [`Vrf`](crate::tun::Vrf). A packet from another registered
+    /// TUN's address uses that TUN's filters and tunnel for the uplink.
+    /// The downlinks stay on their original TUNs.
+    ///
+    /// The TUN's own and unknown sources keep its shortcut. If another
+    /// source has several owners or no active shortcut, the original reader
+    /// takes the packet. A new assignment replaces the old one.
+    /// [`end_shortcut`](Self::end_shortcut) keeps the assignment.
+    /// [`remove_tun`](Self::remove_tun) removes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NotFound`](io::ErrorKind::NotFound) for an unknown TUN,
+    /// [`InvalidInput`](io::ErrorKind::InvalidInput) for a reserved table
+    /// or a non-unicast address, [`Unsupported`](io::ErrorKind::Unsupported)
+    /// for a TAP or a TUN without IPv4, or an error updating the maps.
+    /// An error ends this TUN's shortcut.
+    pub fn set_ipv4_source(&self, tun: u32, vrf_table: u32, address: Ipv4Addr) -> io::Result<()> {
+        let state = lock(&self.inner.state);
+        let device = state.tuns.get(&tun).ok_or_else(|| not_there(tun))?;
+        let source = Source::new(tun, vrf_table, address, device.frames, device.versions);
+        let mut shortcuts = lock(&state.shortcuts);
+        let result = source.and_then(|source| shortcuts.source(tun, Some(source)));
+        if result.is_err() {
+            shortcuts.remove(tun);
+        }
+        result
+    }
+
     /// Waits until the uplink program of a TUN is attached.
     ///
     /// # Errors
@@ -1268,16 +1375,15 @@ impl FastPath {
     /// fast path is attaching the program of another TUN, it waits for that
     /// first.
     pub fn remove_tun(&self, tun: u32) {
-        {
+        let added = {
             let mut state = lock(&self.inner.state);
-            if !matches!(
-                state.tuns.get(&tun),
-                Some(Tun {
-                    uplink: UplinkProgram::On { .. },
-                    ..
-                })
-            ) {
-                state.end_shortcut(tun);
+            let Some(Tun {
+                uplink: UplinkProgram::On { .. },
+                added,
+                ..
+            }) = state.tuns.get(&tun)
+            else {
+                state.retire_tun(tun);
                 if let Some(Tun {
                     uplink: UplinkProgram::Waiting,
                     ..
@@ -1288,13 +1394,22 @@ impl FastPath {
                 }
                 self.inner.changed.notify_waiters();
                 return;
-            }
-        }
-        // Its program is on, and only a remove takes it off.
+            };
+            *added
+        };
+        // Its program is on. A concurrent removal may have freed the
+        // interface index for a new TUN before we got the program lock.
         let _programs = lock(&self.inner.programs);
         let removed = {
             let mut state = lock(&self.inner.state);
-            state.end_shortcut(tun);
+            if state
+                .tuns
+                .get(&tun)
+                .is_none_or(|current| current.added != added)
+            {
+                return;
+            }
+            state.retire_tun(tun);
             state.tuns.remove(&tun)
         };
         // Detach the program without `state`, and before the next attach.
@@ -1553,6 +1668,14 @@ impl State {
 
     fn end_shortcut(&mut self, tun: u32) {
         lock(&self.shortcuts).remove(tun);
+    }
+
+    fn retire_tun(&mut self, tun: u32) {
+        let mut shortcuts = lock(&self.shortcuts);
+        shortcuts.remove(tun);
+        if let Err(error) = shortcuts.source(tun, None) {
+            tracing::warn!("{error}");
+        }
     }
 
     // Whether the programs carry the uplink of this TUN, and it goes with this
@@ -3129,13 +3252,73 @@ mod tests {
     }
 
     #[test]
+    fn a_source_can_move_and_a_refused_assignment_leaves_the_previous_owner() {
+        let mut sources = Sources::default();
+        let a = Source {
+            table: 100,
+            address: [192, 0, 2, 1],
+        };
+        let b = Source { table: 200, ..a };
+        let mut map = HashMap::new();
+        let mut set = |tun, source| {
+            assign_source(&mut sources, tun, source, |key, owner| {
+                match owner {
+                    Some(tun) => {
+                        map.insert(key, tun);
+                    }
+                    None => {
+                        map.remove(&key);
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+            (map.get(&a).copied(), map.get(&b).copied())
+        };
+        assert_eq!(set(1, Some(a)), (Some(1), None));
+        assert_eq!(set(2, Some(b)), (Some(1), Some(2)));
+        assert_eq!(set(2, Some(a)), (Some(0), None));
+        assert_eq!(set(1, None), (Some(2), None));
+        assert_eq!(set(1, None), (Some(2), None));
+
+        let failed = assign_source(&mut sources, 2, Some(b), |_, _| {
+            Err(io::Error::other("full"))
+        });
+        assert!(failed.is_err());
+        assert_eq!(sources.get(2), Some(a));
+        assert_eq!(sources.owner(a), Some(2));
+        assert_eq!(sources.owner(b), None);
+
+        // A failure removing the old key must also undo the new claim.
+        let mut writes = Vec::new();
+        let failed = assign_source(&mut sources, 2, Some(b), |key, owner| {
+            writes.push((key, owner));
+            if key == a {
+                return Err(io::Error::other("cannot remove"));
+            }
+            Ok(())
+        });
+        assert!(failed.is_err());
+        assert_eq!(sources.get(2), Some(a), "old key must keep its owner");
+        assert_eq!(writes, [(b, Some(2)), (a, None), (b, None)]);
+    }
+
+    #[test]
     fn map_layouts_have_no_implicit_padding() {
         assert_eq!(size_of::<Carried>(), 4 * 4 + 4 + 2 + 2);
         assert_eq!(size_of::<Target>(), 2);
+        assert_eq!(size_of::<Source>(), 8);
         assert_eq!(size_of::<Entry>(), size_of::<Filter>() + 2 + 6);
         assert_eq!(
             size_of::<TunState>(),
-            4 + 1 + 1 + 2 + 4 + 4 + size_of::<Carried>() * TUNNELS + size_of::<Entry>() * FILTERS
+            4 + 1
+                + 1
+                + 2
+                + 4
+                + 4
+                + size_of::<Source>()
+                + size_of::<Carried>() * TUNNELS
+                + size_of::<Entry>() * FILTERS
         );
         assert_eq!(std::mem::offset_of!(TunState, entry) % 8, 0);
         assert_eq!(size_of::<DownlinkKey>(), 8);

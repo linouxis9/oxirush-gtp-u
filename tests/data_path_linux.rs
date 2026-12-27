@@ -24,6 +24,7 @@ mod downlink;
 mod outer_ecn;
 mod packet_socket;
 mod versions;
+mod vrf_sources;
 
 use packet_socket::until;
 
@@ -36,6 +37,26 @@ fn isolate() {
         .output()
         .unwrap();
     assert!(output.status.success());
+}
+
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN, CAP_NET_RAW and the vrf module"]
+async fn a_vrf_uses_the_unique_ipv4_source_owners_shortcut() {
+    isolate();
+    let (gnb, _rx) = Endpoint::bind("127.0.0.1:2152".parse().unwrap())
+        .await
+        .unwrap();
+    let path = DataPath::new().unwrap();
+    path.add_endpoint(&gnb).unwrap();
+    vrf_sources::check(
+        &gnb,
+        |config| path.create_tun(config).unwrap(),
+        |tun, table, address| path.set_ipv4_source(tun, table, address),
+        |tun, shortcut| path.shortcut(tun, shortcut).unwrap(),
+        |tun| path.remove_tun(tun),
+    )
+    .await;
+    assert!(path.stats().uplink_packets >= 7);
 }
 
 fn ue_tun(name: &str, host: u8) -> TunConfig {

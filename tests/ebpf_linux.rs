@@ -37,6 +37,7 @@ mod packet_socket;
 #[path = "../src/ebpf/tests/rights.rs"]
 mod rights;
 mod versions;
+mod vrf_sources;
 use arrival::Before;
 use downlink::{
     N6, SERVER6, UE, UE6, checksummed, enter, fragments, fragments4, ipv6, n3_veth, udp6,
@@ -207,6 +208,30 @@ async fn bind(address: &str) -> Endpoint {
     // Nobody reads the receiver here: what the programs leave is dropped.
     tokio::spawn(async move { while received.recv().await.is_some() {} });
     endpoint
+}
+
+#[tokio::test]
+#[ignore = "needs root, Linux 6.6 and the vrf module"]
+async fn a_vrf_uses_the_unique_ipv4_source_owners_shortcut() {
+    isolate();
+    let path = FastPath::load().unwrap();
+    let gnb = bind("127.0.0.1:2152").await;
+    vrf_sources::check(
+        &gnb,
+        |config| {
+            let port = TunPort::create(config).unwrap();
+            add_tun(&path, port.index());
+            port
+        },
+        |tun, table, address| path.set_ipv4_source(tun, table, address),
+        |tun, shortcut| {
+            path.shortcut(tun, shortcut).unwrap();
+            decap_on("lo", 1);
+        },
+        |tun| path.remove_tun(tun),
+    )
+    .await;
+    assert!(path.stats().unwrap().uplink_packets >= 7);
 }
 
 /// A UE TUN on the fast path, in its VRF: its addresses are local in the

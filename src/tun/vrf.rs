@@ -83,7 +83,7 @@ pub(crate) fn is_random_name(name: &str) -> bool {
 /// metric. IPv6 also has routes by source. For IPv4, bind the socket to
 /// the desired TUN, for example with `ping -I NAME`, or register each address
 /// with [`DataPath::set_ipv4_source`](crate::data_path::DataPath::set_ipv4_source)
-/// to select the session in the uplink shortcut.
+/// or `FastPath::set_ipv4_source` to select the session in the uplink shortcut.
 ///
 /// A second IPv6 session needs a kernel with `CONFIG_IPV6_SUBTREES`. Without
 /// it, adding the session fails with

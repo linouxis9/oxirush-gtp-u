@@ -2,7 +2,7 @@
 // loader. Both provide the filters of `filter/matcher.rs` as `super::Filter`
 // and `super::EthernetFilter`.
 
-use super::{EthernetFilter, Filter};
+use super::{EthernetFilter, Filter, Source};
 
 // The largest number of TUNs with a shortcut, and of tunnels.
 pub const SHORTCUTS: u32 = 65536;
@@ -81,6 +81,8 @@ pub struct TunState {
     // When `decap` last saw a merged datagram of this TUN, or 0. For a while
     // after it, all datagrams of the TUN go through the stage, to stay in order.
     pub merged: u32,
+    // Source ownership is confined to this VRF. Table zero opts out.
+    pub source: Source,
     pub tunnel: [Carried; TUNNELS],
     // In order of evaluation.
     pub entry: [Entry; FILTERS],

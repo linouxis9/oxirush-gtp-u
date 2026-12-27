@@ -60,6 +60,9 @@ impl Sources {
     }
 
     pub(crate) fn set(&mut self, tun: u32, source: Source) -> Option<Source> {
+        if self.get(tun) == Some(source) {
+            return Some(source);
+        }
         let old = self.remove(tun);
         self.owners.entry(source).or_default().push(tun);
         self.assigned.insert(tun, source);

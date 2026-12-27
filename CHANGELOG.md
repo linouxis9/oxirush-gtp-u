@@ -37,7 +37,7 @@ The features `endpoint` and `tun` need tokio 1.39. The fast path also needs `CAP
 
 ### Added
 
-- `DataPath::set_ipv4_source` selects the uplink session by source address within a shared VRF.
+- `DataPath::set_ipv4_source` and `FastPath::set_ipv4_source` select the uplink session by source address within a shared VRF.
 - `Session::relay` forwards G-PDUs between tunnels, preserving the sequence number and the extension headers intended for the next peer.
 - `ReceiveStats::relay_drops` counts failed sends by a relay. `extension_header_drops` counts messages discarded for an unknown required extension header.
 - `Session::with_fixed_qfi` selects the configured downlink flow for automatic and explicit replies.
