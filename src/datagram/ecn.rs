@@ -423,7 +423,7 @@ mod tests {
                     let sent = g_pdu(ipv4(inner));
                     send(&peer, &sent, at, CE).await.unwrap();
                     let Taken { whole, outcome } = socket
-                        .receive(&mut buffer, capturing, |_| true)
+                        .receive(&mut buffer, capturing, |_| true, |_| false)
                         .await
                         .unwrap();
                     let Outcome::Role {

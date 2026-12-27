@@ -108,6 +108,8 @@ pub enum Reason {
     IesOutOfOrder,
     /// A notification has no extension header list or an Echo Response has no Recovery.
     MissingIe,
+    /// A relay could not send the packet, for example while suspended.
+    RelaySend,
     /// Writing the packet to the TUN failed.
     TunWrite,
     /// The network marked the G-PDU Congestion Experienced, but its packet does
@@ -128,6 +130,7 @@ impl fmt::Display for Reason {
             Self::ExtensionHeader => "unsupported extension header",
             Self::IesOutOfOrder => "information elements out of order",
             Self::MissingIe => "missing information element",
+            Self::RelaySend => "cannot relay the G-PDU",
             Self::TunWrite => "cannot write the packet to the TUN",
             Self::NotEcnCapable => "Congestion Experienced on a packet that does not support ECN",
             Self::OtherFamily => "IP version that the session does not carry",

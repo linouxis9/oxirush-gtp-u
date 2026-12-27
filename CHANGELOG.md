@@ -37,6 +37,8 @@ The features `endpoint` and `tun` need tokio 1.39. The fast path also needs `CAP
 
 ### Added
 
+- `Session::relay` forwards G-PDUs between tunnels, preserving the sequence number and the extension headers intended for the next peer.
+- `ReceiveStats::relay_drops` counts failed sends by a relay. `extension_header_drops` counts messages discarded for an unknown required extension header.
 - `Session::with_fixed_qfi` selects the configured downlink flow for automatic and explicit replies.
 - `UpfSimulator::update_downlink` preserves the installed session when the caller handles the End Marker.
 

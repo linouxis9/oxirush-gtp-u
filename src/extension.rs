@@ -504,6 +504,45 @@ impl<'a> ExtensionHeaders<'a> {
         Ok((Self(chain), rest))
     }
 
+    // TS 29.281 §5.2.1, Figure 5.2.1-2. A relay removes 01 headers.
+    // Edit the checked chain directly to keep even spare bits and padding
+    // in the other headers. Only a removal needs a copy.
+    #[cfg(feature = "endpoint")]
+    pub(crate) fn retain_for_relay(&mut self) {
+        let local = |kind: u8| kind >> 6 == 0b01;
+        let Chain::Read {
+            first,
+            count,
+            octets,
+        } = &mut self.0
+        else {
+            self.to_mut().retain(|header| !local(header.kind().0));
+            return;
+        };
+        let mut kind = *first;
+        let mut start = 0;
+        while kind != 0 {
+            let end = start + usize::from(octets[start]) * 4;
+            let next = octets[end - 1];
+            if local(kind) {
+                let bytes = octets.to_mut();
+                if start == 0 {
+                    *first = next;
+                } else {
+                    bytes[start - 1] = next;
+                }
+                bytes.drain(start..end);
+                *count -= 1;
+            } else {
+                start = end;
+            }
+            kind = next;
+        }
+        if *count == 0 {
+            *self = Self::new();
+        }
+    }
+
     /// Returns the number of headers.
     #[inline]
     pub fn len(&self) -> usize {

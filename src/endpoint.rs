@@ -1640,7 +1640,9 @@ async fn take(receiving: &Receiving, datagram: &mut [u8], from: SocketAddr, oute
     } = receiving;
     let capturing = capture.is_open();
     let ip = |teid| routes.carries_ip(teid);
-    let Taken { whole, outcome } = socket.take(datagram, from, outer, capturing, ip).await;
+    let Taken { whole, outcome } = socket
+        .take(datagram, from, outer, capturing, ip, |_| false)
+        .await;
     let (packet, congested_not_ect) = match outcome {
         Outcome::Role {
             packet,

@@ -292,6 +292,7 @@ impl DatagramSocket {
         buffer: &'a mut [u8],
         capturing: bool,
         ip: impl Fn(u32) -> bool,
+        relay: impl FnOnce(u32) -> bool,
     ) -> io::Result<Taken<'a>> {
         let (size, from, outer) = loop {
             match self.receive_ecn(buffer).await {
@@ -300,7 +301,7 @@ impl DatagramSocket {
                 Err(error) => return Err(error),
             }
         };
-        Ok((self.take(&mut buffer[..size], from, outer, capturing, ip)).await)
+        Ok((self.take(&mut buffer[..size], from, outer, capturing, ip, relay)).await)
     }
 
     // Reads the waiting datagrams, at least one. Pass each to
@@ -335,7 +336,7 @@ impl DatagramSocket {
     // Handles a datagram that was read. `capturing` keeps the datagram as
     // received for the capture. `ip` says whether a local TEID carries IP
     // packets, and is only asked if the ECN field of the inner packet might
-    // change.
+    // change. An unknown extension can also need the TEID's relay role.
     pub(crate) async fn take<'a>(
         &self,
         datagram: &'a mut [u8],
@@ -343,6 +344,7 @@ impl DatagramSocket {
         outer: u8,
         capturing: bool,
         ip: impl Fn(u32) -> bool,
+        relay: impl FnOnce(u32) -> bool,
     ) -> Taken<'a> {
         self.counters
             .received_datagrams
@@ -375,7 +377,12 @@ impl DatagramSocket {
                 });
             }
         };
-        if let Some((disposition, reply)) = path::answer(self, &packet, from).await {
+        if let Some((disposition, reply)) = path::answer(self, &packet, from, relay).await {
+            if disposition == Disposition::Discarded(Reason::ExtensionHeader) {
+                self.counters
+                    .extension_header_drops
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             self.counters.path_messages.fetch_add(1, Ordering::Relaxed);
             return taken(Outcome::Socket {
                 packet: Some(packet),
@@ -552,7 +559,10 @@ mod tests {
             .unwrap();
         let mut buffer = [0; 64];
         let payload_start = buffer.as_ptr().wrapping_add(8);
-        let taken = socket.receive(&mut buffer, false, |_| true).await.unwrap();
+        let taken = socket
+            .receive(&mut buffer, false, |_| true, |_| false)
+            .await
+            .unwrap();
         let Outcome::Role { packet, .. } = taken.outcome else {
             panic!("a G-PDU for the role");
         };
@@ -613,7 +623,8 @@ mod tests {
         let (ended, end) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut buffer = [0; 64];
-            let received = runtime().block_on(socket.receive(&mut buffer, false, |_| true));
+            let received =
+                runtime().block_on(socket.receive(&mut buffer, false, |_| true, |_| false));
             let _ = ended.send(received.map(|_| ()));
         });
         let received = end.recv_timeout(std::time::Duration::from_secs(10));

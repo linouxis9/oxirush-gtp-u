@@ -2,7 +2,8 @@
 //!
 //! [`UpfSimulator`] is the other end of your tunnels. You give it each session
 //! with [`set_session`](UpfSimulator::set_session). It answers these uplink
-//! packets itself:
+//! packets itself. A [`Session::relay`] forwards G-PDUs to another tunnel
+//! instead.
 //!
 //! | Uplink packet | Answer |
 //! |---------------|--------|
@@ -56,7 +57,7 @@ pub const ETHERNET_ADDRESS: [u8; 6] = [0x02, 0, 0, 0, 0, 0xfe];
 /// MaxRtrAdvInterval of 21,600 s.
 const ROUTER_LIFETIME: u16 = 64_800;
 
-/// A session of the test UPF: a PDU session (5G) or an E-RAB (4G).
+/// A PDU session (5G), an E-RAB (4G) or one direction of a G-PDU relay.
 ///
 /// # Examples
 ///
@@ -97,13 +98,13 @@ const ROUTER_LIFETIME: u16 = 64_800;
 #[derive(Clone, Copy, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct Session {
-    /// The TEID that the test UPF receives the uplink on.
+    /// The local TEID for uplink packets or packets to relay.
     ///
     /// It alone identifies the session, whatever address a G-PDU comes from.
     pub uplink_teid: u32,
-    /// The TEID that the gNB or eNB receives the downlink on.
+    /// The receiving peer's TEID for downlink or relayed packets.
     pub downlink_teid: u32,
-    /// The address of the gNB or eNB.
+    /// The address of the gNB, eNB or next peer of a relay.
     pub gnb_address: SocketAddr,
     /// The QoS flow of the downlink, or `None` for 4G.
     ///
@@ -111,6 +112,7 @@ pub struct Session {
     /// [`with_fixed_qfi`](Self::with_fixed_qfi).
     pub qfi: Option<u8>,
     fixed_qfi: bool,
+    relay: bool,
     /// Whether the session carries IPv4.
     pub ipv4: bool,
     /// Whether the session carries IPv6.
@@ -132,6 +134,7 @@ impl Session {
             gnb_address,
             qfi: Some(qfi),
             fixed_qfi: false,
+            relay: false,
             ipv4: true,
             ipv6: true,
             ipv6_prefix: None,
@@ -147,11 +150,65 @@ impl Session {
             gnb_address: enb_address,
             qfi: None,
             fixed_qfi: false,
+            relay: false,
             ipv4: true,
             ipv6: true,
             ipv6_prefix: None,
             ethernet: false,
         }
+    }
+
+    /// Relays G-PDUs received on `local_teid` to `peer_teid` at `peer`.
+    ///
+    /// Install one session for each direction. The test UPF forwards the
+    /// payload, sequence number and N-PDU number. It preserves extension
+    /// headers for the next peer and removes those marked for this hop
+    /// (TS 29.281 §§4.3.1 and 5.2.1). It neither adds a QoS flow nor answers
+    /// the inner packet. By default the payload can be opaque. Restricting
+    /// the relay to one IP family also restricts what it forwards.
+    ///
+    /// The relay only forwards G-PDUs. A received End Marker appears in an
+    /// open capture, and the caller handles any onward signalling.
+    ///
+    /// A relay cannot have a configured QFI, a router prefix, Ethernet or
+    /// a TUN. To move one direction, use
+    /// [`UpfSimulator::update_downlink`] with `None` for the QFI.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
+    ///
+    /// let (relay, _received) = UpfSimulator::bind("127.0.0.1:0".parse()?).await?;
+    /// let left = "127.0.0.1:3001".parse()?;
+    /// let right = "127.0.0.1:3002".parse()?;
+    /// relay.set_session(Session::relay(10, 20, right))?;
+    /// relay.set_session(Session::relay(30, 40, left))?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn relay(local_teid: u32, peer_teid: u32, peer: SocketAddr) -> Self {
+        Self {
+            relay: true,
+            ..Self::s1_u(local_teid, peer_teid, peer)
+        }
+    }
+
+    /// Whether this session forwards G-PDUs to another peer.
+    pub fn is_relay(&self) -> bool {
+        self.relay
+    }
+
+    fn check_relay(&self) -> io::Result<()> {
+        if self.relay && (self.qfi.is_some() || self.ethernet || self.ipv6_prefix.is_some()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a relay cannot have a configured QFI, Ethernet or a router prefix",
+            ));
+        }
+        Ok(())
     }
 
     /// Uses the configured downlink QFI for replies, even if a request
@@ -208,7 +265,9 @@ impl Session {
     }
 
     fn carries(&self, packet: &[u8]) -> bool {
-        if self.ethernet {
+        // A relay can carry opaque T-PDUs. An explicit family restriction
+        // still filters packets as it does on a terminating session.
+        if self.ethernet || (self.relay && self.ipv4 && self.ipv6) {
             return true;
         }
         match packet.first().map(|first| first >> 4) {
@@ -221,7 +280,11 @@ impl Session {
 
 impl fmt::Debug for Session {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Session")
+        let mut session = f.debug_struct("Session");
+        if self.relay {
+            session.field("relay", &true);
+        }
+        session
             .field("uplink_teid", &Teid(self.uplink_teid))
             .field("downlink_teid", &Teid(self.downlink_teid))
             .field("gnb_address", &self.gnb_address)
@@ -385,11 +448,7 @@ impl Sessions {
             .ok_or_else(|| unknown_session(uplink_teid))
     }
 
-    // Sends a packet to the UE of a session, in the QoS flow of `uplink` if there
-    // is one.
-    //
-    // The lock is held until the socket has the packet. So the packets of the
-    // former path go before the End Marker of a switch.
+    // Sends a packet to the UE in the QoS flow of its uplink, if any.
     async fn send(
         &self,
         socket: &DatagramSocket,
@@ -398,17 +457,44 @@ impl Sessions {
         uplink: Option<(u64, &Packet<'_>)>,
         packet: &[u8],
     ) -> io::Result<()> {
-        loop {
-            {
-                let mut entries = lock(&self.entries);
-                let session =
-                    self.downlink(&mut entries, uplink_teid, drop, uplink.map(|(id, _)| id))?;
+        self.send_gpdu(
+            socket,
+            uplink_teid,
+            drop,
+            uplink.map(|(id, _)| id),
+            |session| {
                 let session = match uplink {
                     Some((_, packet)) => session.in_flow_of(packet),
                     None => session,
                 };
-                let sending = pin!(tokio::task::unconstrained(send_downlink(
-                    socket, session, packet
+                match session.qfi {
+                    Some(qfi) => Packet::downlink(session.downlink_teid, qfi, packet),
+                    None => Packet::g_pdu(session.downlink_teid, packet),
+                }
+            },
+        )
+        .await
+    }
+
+    // Recheck the installation and the peer whenever the socket becomes
+    // writable. The last send on the old path precedes its End Marker.
+    async fn send_gpdu<'a>(
+        &self,
+        socket: &DatagramSocket,
+        uplink_teid: u32,
+        drop: bool,
+        installation: Option<u64>,
+        packet: impl Fn(Session) -> Packet<'a>,
+    ) -> io::Result<()> {
+        loop {
+            {
+                let mut entries = lock(&self.entries);
+                let session = self.downlink(&mut entries, uplink_teid, drop, installation)?;
+                let packet = packet(session);
+                let sending = pin!(tokio::task::unconstrained(socket.send_in_tunnel(
+                    &packet,
+                    session.gnb_address,
+                    !session.ethernet,
                 )));
                 // Not ready if the socket has no room.
                 if let Poll::Ready(sent) = sending.poll(&mut Context::from_waker(Waker::noop())) {
@@ -705,8 +791,10 @@ impl UpfSimulator {
     ///   without IPv6.
     /// - The session carries neither IPv4, IPv6 nor Ethernet, or both IP and
     ///   Ethernet.
+    /// - A relay has a configured QFI, a router prefix or Ethernet.
     pub fn set_session(&self, session: Session) -> io::Result<()> {
         path::local_teid(session.uplink_teid)?;
+        session.check_relay()?;
         if let Some(qfi) = session.qfi {
             path::qfi(qfi)?;
         }
@@ -770,7 +858,10 @@ impl UpfSimulator {
             .get_mut(&uplink_teid)
             .ok_or_else(|| unknown_session(uplink_teid))?;
         let old = entry.session;
-        change(&mut entry.session);
+        let mut next = old;
+        change(&mut next);
+        next.check_relay()?;
+        entry.session = next;
         Ok(entry.suspended.take().is_none().then_some(old))
     }
 
@@ -784,8 +875,9 @@ impl UpfSimulator {
     /// # Errors
     ///
     /// Returns [`InvalidInput`](io::ErrorKind::InvalidInput) for a QFI above
-    /// 63, [`NotFound`](io::ErrorKind::NotFound) for an unknown session or
-    /// [`BrokenPipe`](io::ErrorKind::BrokenPipe) after shutdown.
+    /// 63 or any QFI on a relay, [`NotFound`](io::ErrorKind::NotFound) for
+    /// an unknown session or [`BrokenPipe`](io::ErrorKind::BrokenPipe)
+    /// after shutdown.
     pub fn update_downlink(
         &self,
         uplink_teid: u32,
@@ -901,7 +993,7 @@ impl UpfSimulator {
     /// - [`AlreadyExists`](io::ErrorKind::AlreadyExists): the session has a
     ///   TUN.
     /// - [`Unsupported`](io::ErrorKind::Unsupported): this is an Ethernet
-    ///   session.
+    ///   session or a relay.
     /// - [`BrokenPipe`](io::ErrorKind::BrokenPipe): the test UPF is shut down.
     /// - The errors of [`TunPort::create`].
     #[cfg(all(target_os = "linux", feature = "tun"))]
@@ -987,6 +1079,12 @@ fn tun_slot(
     let entry = entries
         .get_mut(&uplink_teid)
         .ok_or_else(|| unknown_session(uplink_teid))?;
+    if entry.session.relay {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("no TUN for the relay with local TEID {uplink_teid:#010x}"),
+        ));
+    }
     if entry.session.ethernet {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -1009,15 +1107,6 @@ impl fmt::Debug for UpfSimulator {
             .field("sessions", &lock(&self.shared.sessions.entries).len())
             .finish()
     }
-}
-
-// A frame has no ECN field.
-async fn send_downlink(socket: &DatagramSocket, session: Session, packet: &[u8]) -> io::Result<()> {
-    let downlink = match session.qfi {
-        Some(qfi) => Packet::downlink(session.downlink_teid, qfi, packet),
-        None => Packet::g_pdu(session.downlink_teid, packet),
-    };
-    (socket.send_in_tunnel(&downlink, session.gnb_address, !session.ethernet)).await
 }
 
 /// Builds the test UPF's reply to an IP packet without sending it.
@@ -1054,7 +1143,16 @@ async fn receive(
     loop {
         let capturing = capture.is_open();
         let ip = |teid| sessions.carries_ip(teid);
-        let Taken { whole, outcome } = match socket.receive(&mut buffer, capturing, ip).await {
+        // Keep the installation that accepted an endpoint-only extension.
+        let mut route = None;
+        let relay = |teid| {
+            let found = sessions.lookup(teid);
+            let relay = found.as_ref().is_ok_and(|(session, _)| session.relay);
+            route = Some(found);
+            relay
+        };
+        let Taken { whole, outcome } = match socket.receive(&mut buffer, capturing, ip, relay).await
+        {
             Ok(taken) => taken,
             Err(error) => {
                 sessions.stop();
@@ -1137,7 +1235,8 @@ async fn receive(
                 continue;
             }
         }
-        let Ok((session, installation)) = sessions.lookup(packet.teid) else {
+        let Ok((session, installation)) = route.unwrap_or_else(|| sessions.lookup(packet.teid))
+        else {
             debug!(
                 "UPF G-PDU for unknown TEID {:#010x} from {from}",
                 packet.teid
@@ -1194,6 +1293,23 @@ async fn receive(
                     "UPF answer on uplink TEID {:#010x} failed: {error}",
                     packet.teid
                 );
+            }
+        } else if session.relay {
+            let sent = sessions
+                .send_gpdu(&socket, packet.teid, true, Some(installation), |peer| {
+                    let mut forwarded = packet.clone();
+                    forwarded.teid = peer.downlink_teid;
+                    forwarded.extension_headers.retain_for_relay();
+                    forwarded
+                })
+                .await;
+            if let Err(error) = sent {
+                counters.relay_drops.fetch_add(1, Ordering::Relaxed);
+                debug!(
+                    "UPF relay on local TEID {:#010x} failed: {error}",
+                    packet.teid
+                );
+                disposition = discarded(Reason::RelaySend);
             }
         } else {
             let written = write_to_tun(&sessions, packet.teid, &packet.payload).await;
@@ -1424,6 +1540,19 @@ mod tests {
                 "UplinkPacket {{ uplink_teid: 0x00001234, from: 192.0.2.1:2152, packet: {packet:?} }}"
             )
         );
+    }
+
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    #[tokio::test]
+    async fn a_relay_has_no_tun_slot() {
+        let (upf, _) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let relay = Session::relay(1, 2, "127.0.0.1:2152".parse().unwrap());
+        upf.set_session(relay).unwrap();
+        let mut entries = lock(&upf.shared.sessions.entries);
+        let error = tun_slot(&mut entries, 1).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
     }
 
     #[tokio::test]

@@ -140,6 +140,36 @@ identifies the tunnel for packets coming back.
 | 4G S1-U | `None` | `Session::s1_u(peer_teid, local_teid, enb_address)` |
 | 5G N3 | `Some(9)` for flow 9 | `Session::new(peer_teid, local_teid, gnb_address, 9)` |
 
+## Relay G-PDUs between two peers
+
+Install one direction per local TEID. For example, on a test UPF called
+`relay`, send packets arriving on TEID 10 to the right peer's TEID 20.
+Send packets arriving on TEID 30 to the left peer's TEID 40.
+
+```rust
+use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
+use tokio::net::UdpSocket;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let (relay, _received) = UpfSimulator::bind("127.0.0.1:0".parse()?).await?;
+    let left = UdpSocket::bind("127.0.0.1:0").await?;
+    let right = UdpSocket::bind("127.0.0.1:0").await?;
+    relay.set_session(Session::relay(10, 20, right.local_addr()?))?;
+    relay.set_session(Session::relay(30, 40, left.local_addr()?))?;
+    relay.shutdown().await?;
+    Ok(())
+}
+```
+
+A relay preserves the payload, sequence number and extension headers meant
+for the next peer. It does not answer the inner packet or add a QoS flow.
+Use `capture_session` to see the original datagrams and any failed sends.
+To move or suspend a direction, use its local TEID with `update_downlink`
+or `suspend_downlink`. Pass `None` for the QFI when updating a relay.
+Only G-PDUs are forwarded. The caller handles received End Markers through
+the capture.
+
 ## Connect a tunnel to a TUN device
 
 With a TUN, Linux programs send and receive through a tunnel. `Endpoint::attach_tun`

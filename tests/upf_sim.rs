@@ -1394,3 +1394,267 @@ async fn a_dropped_simulator_lets_its_address_go() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     UpfSimulator::bind(address).await.unwrap();
 }
+
+/// Each direction has its own local TEID and the receiving peer's TEID.
+#[tokio::test]
+async fn a_relay_forwards_both_directions_without_echoing() {
+    let (upf, mut observed) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let to = upf.local_addr().unwrap();
+    let left = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let right = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let up = Session::relay(10, 20, right.local_addr().unwrap());
+    let down = Session::relay(30, 40, left.local_addr().unwrap());
+    upf.set_session(up).unwrap();
+    upf.set_session(down).unwrap();
+    for (from, destination, route, sequence) in [
+        (&left, &right, up, Some(0x1234)),
+        (&right, &left, down, None),
+    ] {
+        let mut packet = Packet::g_pdu(route.uplink_teid, udp(b"unchanged"));
+        packet.sequence = sequence;
+        from.send_to(&packet.encode().unwrap(), to).await.unwrap();
+        let seen = next(&mut observed).await;
+        assert_eq!(seen.packet, packet);
+        assert_eq!(seen.from, from.local_addr().unwrap());
+        packet.teid = route.downlink_teid;
+        assert_eq!(reply(destination).await, packet);
+    }
+    upf.shutdown().await.unwrap();
+}
+
+/// Include spare octets in known headers. Decoding the values and encoding
+/// them again would lose those octets.
+#[tokio::test]
+async fn a_relay_keeps_the_extension_bytes_for_the_next_peer() {
+    use oxirush_gtp_u::capture::Disposition;
+
+    let (upf, mut observed) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let mut capture = upf.capture();
+    let left = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let right = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let route = Session::relay(1, 2, right.local_addr().unwrap());
+    upf.set_session(route).unwrap();
+    upf.capture_session(1, true).unwrap();
+
+    // S=1 with sequence 0, N-PDU number 7 and an opaque payload.
+    let wire = |teid, headers: &[u8]| {
+        let payload = [0x01, 0x02, 0x03];
+        let length = (3 + headers.len() + payload.len()) as u8;
+        let head = [0x37, 0xff, 0, length, 0, 0, 0, teid, 0, 0, 7];
+        [head.as_slice(), headers, &payload].concat()
+    };
+    // 0x40 and 0x74 end here. 0x21 and 0x91 are unknown but forwarded.
+    // 0xc0 is the PDCP PDU Number. The existing 0x85 stays as received.
+    let incoming = wire(
+        1,
+        &[
+            0x85, 1, 0x10, 9, 0x40, 1, 0x08, 0x68, 0x20, 1, 4, 0xfe, 0x21, 1, 1, 2, 0x91, 1, 3, 4,
+            0xc0, 1, 5, 6, 0x82, 2, 0xff, 8, 9, 10, 11, 12, 0x74, 1, 13, 14, 0,
+        ],
+    );
+    let outgoing = wire(
+        2,
+        &[
+            0x85, 1, 0x10, 9, 0x20, 1, 4, 0xfe, 0x21, 1, 1, 2, 0x91, 1, 3, 4, 0xc0, 1, 5, 6, 0x82,
+            2, 0xff, 8, 9, 10, 11, 12, 0,
+        ],
+    );
+    let to = upf.local_addr().unwrap();
+    left.send_to(&incoming, to).await.unwrap();
+    let seen = next(&mut capture).await;
+    assert_eq!(seen.tunnel, Some(route));
+    assert_eq!(seen.disposition, Disposition::Tunnel);
+    assert_eq!(seen.octets, incoming);
+    let mut buffer = [0; 128];
+    let size = timeout(WAIT, right.recv(&mut buffer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buffer[..size], outgoing);
+    assert!(observed.try_recv().is_err());
+
+    // The test UPF captures a received End Marker. It does not forward
+    // signalling. The next G-PDU must be the next packet at the peer.
+    let marker = Packet::end_marker(1).encode().unwrap();
+    left.send_to(&marker, to).await.unwrap();
+    let seen = next(&mut capture).await;
+    assert_eq!(seen.tunnel, Some(route));
+    assert_eq!(seen.octets, marker);
+
+    // Once the last extension goes away, there is no optional header left.
+    let mut packet = Packet::g_pdu(1, udp(b"plain"));
+    packet
+        .extension_headers
+        .push(ExtensionHeader::UdpPort(2152));
+    left.send_to(&packet.encode().unwrap(), to).await.unwrap();
+    assert_eq!(reply(&right).await, Packet::g_pdu(2, udp(b"plain")));
+    assert_eq!(next(&mut capture).await.packet().unwrap(), packet);
+}
+
+#[tokio::test]
+async fn a_relay_refuses_unknown_required_headers_and_reports_the_drop() {
+    use oxirush_gtp_u::capture::{Disposition, Reason, Reply};
+
+    let (upf, _) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let mut capture = upf.capture();
+    let left = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let right = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer = right.local_addr().unwrap();
+    upf.set_indication_and_notification_port(left.local_addr().unwrap().port());
+    upf.set_session(Session::relay(1, 2, peer)).unwrap();
+    upf.set_session(Session::s1_u(3, 4, peer)).unwrap();
+    let to = upf.local_addr().unwrap();
+
+    // An endpoint needs to understand 10. A relay needs to understand 11
+    // even if another header on the same packet is only for the endpoint.
+    for (teid, types) in [(3, &[0x91][..]), (1, &[0x91, 0xc5][..])] {
+        let mut packet = Packet::g_pdu(teid, udp(b"refused"));
+        for &kind in types {
+            packet.extension_headers.push(ExtensionHeader::Other {
+                kind: ExtensionHeaderType(kind),
+                content: vec![1, 2].into(),
+            });
+        }
+        left.send_to(&packet.encode().unwrap(), to).await.unwrap();
+        let seen = next(&mut capture).await;
+        assert_eq!(seen.tunnel, upf.session(teid));
+        assert_eq!(
+            seen.disposition,
+            Disposition::Discarded(Reason::ExtensionHeader)
+        );
+        assert!(matches!(seen.reply, Some(Reply::Sent { .. })));
+        assert_eq!(
+            reply(&left).await,
+            Packet::supported_extension_headers_notification(ExtensionHeader::TYPES)
+        );
+    }
+    assert_eq!(upf.stats().extension_header_drops, 2);
+    assert_eq!(upf.stats().relay_drops, 0);
+
+    let valid = Packet::g_pdu(1, udp(b"first"));
+    left.send_to(&valid.encode().unwrap(), to).await.unwrap();
+    assert_eq!(reply(&right).await, Packet::g_pdu(2, udp(b"first")));
+}
+
+#[tokio::test]
+async fn a_relay_moves_suspends_and_retires_one_direction() {
+    use oxirush_gtp_u::capture::{Disposition, Reason};
+
+    let (upf, mut observed) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let mut capture = upf.capture();
+    let left = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let right = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer = right.local_addr().unwrap();
+    let route = Session::relay(10, 20, peer);
+    assert!(route.is_relay());
+    assert_eq!(
+        upf.set_session(Session::relay(0, 20, peer))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    upf.set_session(route).unwrap();
+    upf.suspend_downlink(10).unwrap();
+    let mut marked = route;
+    marked.qfi = Some(9);
+    for invalid in [
+        marked,
+        route.ethernet(),
+        route.with_ipv6("2001:db8::".parse().unwrap()),
+    ] {
+        assert_eq!(
+            upf.set_session(invalid).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+    assert_eq!(
+        upf.update_downlink(10, peer, 30, Some(9))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(upf.session(10), Some(route));
+
+    let to = upf.local_addr().unwrap();
+    upf.capture_session(10, true).unwrap();
+    let dropped = Packet::g_pdu(10, udp(b"suspended"));
+    left.send_to(&dropped.encode().unwrap(), to).await.unwrap();
+    assert_eq!(
+        next(&mut capture).await.disposition,
+        Disposition::Discarded(Reason::RelaySend)
+    );
+    assert_eq!(upf.suspended_downlink_drops(10), Some(1));
+    assert_eq!(upf.stats().relay_drops, 1);
+
+    // Updating to a peer TEID of zero is valid. Switching an active
+    // direction sends the End Marker on its old path.
+    upf.update_downlink(10, peer, 0, None).unwrap();
+    upf.capture_session(10, false).unwrap();
+    let packet = Packet::g_pdu(10, udp(b"active"));
+    left.send_to(&packet.encode().unwrap(), to).await.unwrap();
+    let earlier = next(&mut observed).await;
+    upf.switch_downlink(10, left.local_addr().unwrap(), 40)
+        .await
+        .unwrap();
+    assert_eq!(reply(&right).await, Packet::g_pdu(0, udp(b"active")));
+    assert_eq!(reply(&right).await, Packet::end_marker(0));
+    left.send_to(&packet.encode().unwrap(), to).await.unwrap();
+    assert_eq!(reply(&left).await, Packet::g_pdu(40, udp(b"active")));
+    upf.remove_session(10);
+    assert!(upf.session(10).is_none());
+    upf.set_session(Session::s1_u(10, 50, peer)).unwrap();
+    assert_eq!(
+        upf.send_reply(&earlier, b"late").await.unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    left.send_to(&packet.encode().unwrap(), to).await.unwrap();
+    let echo = upf_sim::echo_service(&packet.payload).unwrap();
+    assert_eq!(reply(&right).await, Packet::g_pdu(50, echo));
+}
+
+// An IPv4 socket cannot send to an IPv6 peer. Correcting the peer
+// restores delivery without replacing the session.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_relay_distinguishes_a_family_drop_from_a_failed_send() {
+    use oxirush_gtp_u::capture::{Disposition, Reason};
+
+    let (upf, _) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let mut capture = upf.capture();
+    let to = upf.local_addr().unwrap();
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let route = Session::relay(1, 2, "[::1]:2152".parse().unwrap());
+    upf.set_session(route.without_ipv4()).unwrap();
+    upf.capture_session(1, true).unwrap();
+    let wire = Packet::g_pdu(1, udp(b"payload")).encode().unwrap();
+    peer.send_to(&wire, to).await.unwrap();
+    assert_eq!(
+        next(&mut capture).await.disposition,
+        Disposition::Discarded(Reason::OtherFamily)
+    );
+    assert_eq!(upf.stats().other_family_drops, 1);
+    assert_eq!(upf.stats().relay_drops, 0);
+
+    upf.set_session(route).unwrap();
+    peer.send_to(&wire, to).await.unwrap();
+    assert_eq!(
+        next(&mut capture).await.disposition,
+        Disposition::Discarded(Reason::RelaySend)
+    );
+    assert_eq!(upf.stats().relay_drops, 1);
+    upf.update_downlink(1, peer.local_addr().unwrap(), 3, None)
+        .unwrap();
+    peer.send_to(&wire, to).await.unwrap();
+    assert_eq!(next(&mut capture).await.disposition, Disposition::Tunnel);
+    assert_eq!(reply(&peer).await, Packet::g_pdu(3, udp(b"payload")));
+}

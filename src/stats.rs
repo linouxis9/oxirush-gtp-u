@@ -14,6 +14,12 @@ pub struct ReceiveStats {
     pub received_datagrams: u64,
     /// Datagrams that did not decode.
     pub malformed_datagrams: u64,
+    /// Messages dropped for an unknown extension header that this node
+    /// must understand (TS 29.281 §5.2.1).
+    pub extension_header_drops: u64,
+    /// G-PDUs that the test UPF tried to relay but could not send, including
+    /// packets that arrived during suspension.
+    pub relay_drops: u64,
     /// Matching Echo Responses with missing Recovery or malformed information elements.
     pub invalid_echo_responses: u64,
     /// Messages that the socket handled itself, such as Echo Requests.
@@ -50,6 +56,8 @@ pub struct ReceiveStats {
 pub(crate) struct Counters {
     pub(crate) received_datagrams: AtomicU64,
     pub(crate) malformed_datagrams: AtomicU64,
+    pub(crate) extension_header_drops: AtomicU64,
+    pub(crate) relay_drops: AtomicU64,
     pub(crate) invalid_echo_responses: AtomicU64,
     pub(crate) path_messages: AtomicU64,
     pub(crate) queue_full_drops: AtomicU64,
@@ -69,6 +77,8 @@ impl Counters {
         ReceiveStats {
             received_datagrams: self.received_datagrams.load(Ordering::Relaxed),
             malformed_datagrams: self.malformed_datagrams.load(Ordering::Relaxed),
+            extension_header_drops: self.extension_header_drops.load(Ordering::Relaxed),
+            relay_drops: self.relay_drops.load(Ordering::Relaxed),
             invalid_echo_responses: self.invalid_echo_responses.load(Ordering::Relaxed),
             path_messages: self.path_messages.load(Ordering::Relaxed),
             queue_full_drops: self.queue_full_drops.load(Ordering::Relaxed),

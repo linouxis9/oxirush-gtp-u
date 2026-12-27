@@ -34,12 +34,14 @@ pub(crate) async fn answer(
     socket: &DatagramSocket,
     packet: &Packet<'_>,
     from: SocketAddr,
+    relay: impl FnOnce(u32) -> bool,
 ) -> Option<(Disposition, Option<Reply>)> {
     let discarded = |reason| {
         debug!("GTP-U: dropped a message from {from}: {reason}");
         Disposition::Discarded(reason)
     };
-    Some(match classify(packet, from, socket.indication_port()) {
+    let action = classify(packet, from, socket.indication_port(), relay);
+    Some(match action {
         PathAction::Forward => return None,
         PathAction::Discard(reason) => (discarded(reason), None),
         PathAction::Reply {
@@ -68,7 +70,7 @@ pub(crate) fn reply(
     packet: &Packet<'_>,
     from: SocketAddr,
 ) -> (Option<(OwnedPacket, SocketAddr)>, bool) {
-    match classify(packet, from, crate::PORT) {
+    match classify(packet, from, crate::PORT, |_| false) {
         PathAction::Forward => (None, false),
         PathAction::Discard(_) => (None, true),
         PathAction::Reply { packet, to, .. } | PathAction::Notify { packet, to, .. } => {
@@ -79,14 +81,29 @@ pub(crate) fn reply(
 
 // Whether the receiver must understand an extension header that it does not.
 pub(crate) fn not_understood(packet: &Packet<'_>) -> bool {
-    packet.extension_headers.iter().any(|header| {
-        matches!(header, ExtensionHeader::Other { .. }) && header.comprehension_required()
-    })
+    unknown_required(packet, 0x80)
+}
+
+fn unknown_required(packet: &Packet<'_>, mask: u8) -> bool {
+    packet.extension_headers.iter().any(
+        |header| matches!(header, ExtensionHeader::Other { kind, .. } if kind.0 & mask == mask),
+    )
 }
 
 // `port` is the destination port of a Notification.
-fn classify(packet: &Packet<'_>, from: SocketAddr, port: u16) -> PathAction {
-    if not_understood(packet) {
+fn classify(
+    packet: &Packet<'_>,
+    from: SocketAddr,
+    port: u16,
+    relay: impl FnOnce(u32) -> bool,
+) -> PathAction {
+    // TS 29.281 §5.2.1. Only the endpoint needs to understand 10 headers.
+    // Ask for the relay role only when an unknown header could require it.
+    if not_understood(packet)
+        && (packet.message_type != MessageType::G_PDU
+            || unknown_required(packet, 0xc0)
+            || !relay(packet.teid))
+    {
         let reason = Reason::ExtensionHeader;
         if matches!(
             packet.message_type,
@@ -315,7 +332,7 @@ mod tests {
     #[test]
     fn path_decisions_preserve_reply_ports_and_discard_policy() {
         let from: SocketAddr = "[fe80::1%7]:49152".parse().unwrap();
-        match classify(&Packet::echo_request(42), from, PORT) {
+        match classify(&Packet::echo_request(42), from, PORT, |_| false) {
             PathAction::Reply {
                 packet,
                 to,
@@ -332,7 +349,7 @@ mod tests {
             kind: ExtensionHeaderType(0xc5),
             content: vec![0, 0].into(),
         });
-        match classify(&packet, from, 2153) {
+        match classify(&packet, from, 2153, |_| false) {
             PathAction::Notify { packet, to, .. } => {
                 assert_eq!(to, at_port(from, 2153));
                 assert_eq!(
@@ -344,11 +361,11 @@ mod tests {
         }
         packet.message_type = MessageType::END_MARKER;
         assert!(matches!(
-            classify(&packet, from, PORT),
+            classify(&packet, from, PORT, |_| false),
             PathAction::Discard(_)
         ));
         assert!(matches!(
-            classify(&Packet::g_pdu(1, vec![1]), from, PORT),
+            classify(&Packet::g_pdu(1, vec![1]), from, PORT, |_| false),
             PathAction::Forward
         ));
     }
@@ -364,7 +381,7 @@ mod tests {
         request.payload = InformationElement::encode_all(&[extension(1), extension(2)])
             .unwrap()
             .into();
-        match classify(&request, from, PORT) {
+        match classify(&request, from, PORT, |_| false) {
             PathAction::Reply {
                 packet,
                 discard_reason,
