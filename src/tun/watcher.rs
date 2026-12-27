@@ -801,6 +801,64 @@ mod tests {
         );
     }
 
+    // The same addresses recur on different interfaces. Only some of
+    // them move, so looking up an address without its index is wrong.
+    #[test]
+    fn recovery_keeps_dump_order_and_removes_only_the_missing_address_pairs() {
+        let mut tuns = HashMap::new();
+        let mut present = Vec::new();
+        for index in 1..=100 {
+            let (mut tun, _) = watched(None);
+            tun.index = index;
+            for host in 1..=100 {
+                let address = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, host);
+                let prefix = if host % 2 == 0 { 64 } else { 128 };
+                tun.seen.insert(address, prefix);
+                present.push(Ipv6Address {
+                    index,
+                    address,
+                    prefix,
+                });
+            }
+            tuns.insert(index, tun);
+        }
+        present.reverse();
+        assert!(
+            changes(&tuns, &present)
+                .into_iter()
+                .eq(present.iter().map(|&entry| (entry, true)))
+        );
+
+        let mut missing = BTreeMap::new();
+        for entry in &mut present {
+            let host = entry.address.segments()[7];
+            if (entry.index + u32::from(host)).is_multiple_of(4) {
+                missing.insert((entry.index, entry.address), entry.prefix);
+                entry.address = Ipv6Addr::from(u128::from(entry.address) + 256);
+                entry.prefix = 96;
+            }
+        }
+        assert_eq!(missing.len(), 2_500);
+        let known = present.len();
+        present.push(address(101, "2001:db8::1", 64));
+        let found = changes(&tuns, &present);
+        let (added, removed) = found.split_at(known);
+        assert!(
+            added
+                .iter()
+                .copied()
+                .eq(present[..known].iter().map(|&entry| (entry, true)))
+        );
+        for &(entry, added) in removed {
+            assert!(!added);
+            assert_eq!(
+                missing.remove(&(entry.index, entry.address)),
+                Some(entry.prefix)
+            );
+        }
+        assert!(missing.is_empty());
+    }
+
     #[test]
     fn interrupted_listings_leave_the_last_addresses_in_place() {
         let (mut requests, replies) = crate::netlink::fixture::pair();
