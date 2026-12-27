@@ -5,6 +5,10 @@
 //! packets itself. A [`Session::relay`] forwards G-PDUs to another tunnel
 //! instead.
 //!
+//! The optional uplink QFI and source filters on [`Session`] run before
+//! delivery. A rejected packet counts in [`ReceiveStats::uplink_filter_drops`]
+//! and appears in an enabled session capture with [`Reason::UplinkFilter`].
+//!
 //! | Uplink packet | Answer |
 //! |---------------|--------|
 //! | ICMP or ICMPv6 Echo Request | An Echo Reply |
@@ -24,7 +28,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
-use std::net::{Ipv6Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -113,6 +117,9 @@ pub struct Session {
     pub qfi: Option<u8>,
     fixed_qfi: bool,
     relay: bool,
+    uplink_qfis: Option<u64>,
+    uplink_ipv4: Option<Ipv4Addr>,
+    uplink_ipv6: Option<(Ipv6Addr, u8)>,
     /// Whether the session carries IPv4.
     pub ipv4: bool,
     /// Whether the session carries IPv6.
@@ -129,16 +136,8 @@ impl Session {
     /// [`set_session`](UpfSimulator::set_session) fails if `qfi` is above 63.
     pub fn new(uplink_teid: u32, downlink_teid: u32, gnb_address: SocketAddr, qfi: u8) -> Self {
         Self {
-            uplink_teid,
-            downlink_teid,
-            gnb_address,
             qfi: Some(qfi),
-            fixed_qfi: false,
-            relay: false,
-            ipv4: true,
-            ipv6: true,
-            ipv6_prefix: None,
-            ethernet: false,
+            ..Self::s1_u(uplink_teid, downlink_teid, gnb_address)
         }
     }
 
@@ -151,6 +150,9 @@ impl Session {
             qfi: None,
             fixed_qfi: false,
             relay: false,
+            uplink_qfis: None,
+            uplink_ipv4: None,
+            uplink_ipv6: None,
             ipv4: true,
             ipv6: true,
             ipv6_prefix: None,
@@ -221,6 +223,70 @@ impl Session {
         self
     }
 
+    /// Accepts only G-PDUs with one of these uplink QFIs.
+    ///
+    /// By default, the session accepts any QFI and packets without one.
+    /// A configured set requires a QFI, even if it includes zero. An empty
+    /// set accepts no packet. Another call replaces the set.
+    ///
+    /// This does not select the downlink QFI. To use the session's QFI
+    /// for every reply, call [`with_fixed_qfi`](Self::with_fixed_qfi).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidInput`](io::ErrorKind::InvalidInput) for a QFI above 63.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use oxirush_gtp_u::upf_sim::Session;
+    ///
+    /// let peer = "192.0.2.1:2152".parse()?;
+    /// let session = Session::new(1, 2, peer, 9)
+    ///     .with_fixed_qfi()
+    ///     .with_uplink_qfis([5, 7])?
+    ///     .with_uplink_ipv4("10.45.0.2".parse()?)
+    ///     .with_uplink_ipv6("2001:db8:1::".parse()?, 64)?;
+    /// assert_eq!(session.qfi, Some(9));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_uplink_qfis(mut self, values: impl IntoIterator<Item = u8>) -> io::Result<Self> {
+        let mut allowed = 0u64;
+        for qfi in values {
+            path::qfi(qfi)?;
+            allowed |= 1u64 << qfi;
+        }
+        self.uplink_qfis = Some(allowed);
+        Ok(self)
+    }
+
+    /// Requires this exact source on IPv4 uplink packets. Use
+    /// [`without_ipv6`](Self::without_ipv6) to exclude IPv6 as well.
+    pub fn with_uplink_ipv4(mut self, source: Ipv4Addr) -> Self {
+        self.uplink_ipv4 = Some(source);
+        self
+    }
+
+    /// Requires the first `length` bits of `prefix` on IPv6 uplink sources.
+    /// This does not advertise a prefix. Use [`without_ipv4`](Self::without_ipv4)
+    /// to exclude IPv4 as well.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidInput`](io::ErrorKind::InvalidInput) if `length` exceeds 128.
+    pub fn with_uplink_ipv6(mut self, prefix: Ipv6Addr, length: u8) -> io::Result<Self> {
+        if length > 128 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("expected an IPv6 prefix length up to 128, found {length}"),
+            ));
+        }
+        self.uplink_ipv6 = Some((prefix, length));
+        Ok(self)
+    }
+
     /// Adds IPv6 with a /64 prefix, which the test UPF advertises to the UE.
     ///
     /// [`set_session`](UpfSimulator::set_session) fails if the last 64 bits of
@@ -266,6 +332,42 @@ impl Session {
         self
     }
 
+    fn admits_uplink(&self, packet: &Packet<'_>) -> bool {
+        if let Some(allowed) = self.uplink_qfis
+            && !packet.qfi().is_some_and(|qfi| allowed & (1u64 << qfi) != 0)
+        {
+            return false;
+        }
+        if self.uplink_ipv4.is_none() && self.uplink_ipv6.is_none() {
+            return true;
+        }
+        // Only the base IP header is needed, including on later fragments.
+        let ip = packet.payload.as_slice();
+        match ip.first().map(|first| first >> 4) {
+            Some(4) => self.uplink_ipv4.is_none_or(|address| {
+                let Some(header) = ip.first_chunk::<20>() else {
+                    return false;
+                };
+                let ihl = usize::from(header[0] & 15) * 4;
+                let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
+                ihl >= 20
+                    && length >= ihl
+                    && length <= ip.len()
+                    && header[12..16] == address.octets()
+            }),
+            Some(6) => self.uplink_ipv6.is_none_or(|(prefix, bits)| {
+                let Some(header) = ip.first_chunk::<40>() else {
+                    return false;
+                };
+                let length = usize::from(u16::from_be_bytes([header[4], header[5]]));
+                let source = u128::from_be_bytes(header[8..24].try_into().unwrap());
+                40 + length <= ip.len()
+                    && (source ^ u128::from(prefix)).leading_zeros() >= u32::from(bits)
+            }),
+            _ => false,
+        }
+    }
+
     fn carries(&self, packet: &[u8]) -> bool {
         // A relay can carry opaque T-PDUs. An explicit family restriction
         // still filters packets as it does on a terminating session.
@@ -285,6 +387,15 @@ impl fmt::Debug for Session {
         let mut session = f.debug_struct("Session");
         if self.relay {
             session.field("relay", &true);
+        }
+        if let Some(mask) = self.uplink_qfis {
+            session.field("uplink_qfi_mask", &format_args!("{mask:#018x}"));
+        }
+        if let Some(address) = self.uplink_ipv4 {
+            session.field("uplink_ipv4", &address);
+        }
+        if let Some((prefix, length)) = self.uplink_ipv6 {
+            session.field("uplink_ipv6", &format_args!("{prefix}/{length}"));
         }
         session
             .field("uplink_teid", &Teid(self.uplink_teid))
@@ -794,6 +905,7 @@ impl UpfSimulator {
     /// - The session carries neither IPv4, IPv6 nor Ethernet, or both IP and
     ///   Ethernet.
     /// - A relay has a configured QFI, a router prefix or Ethernet.
+    /// - An uplink source filter names a family the session does not carry.
     pub fn set_session(&self, session: Session) -> io::Result<()> {
         path::local_teid(session.uplink_teid)?;
         session.check_relay()?;
@@ -802,6 +914,12 @@ impl UpfSimulator {
         }
         let invalid = |why: String| Err(io::Error::new(io::ErrorKind::InvalidInput, why));
         match session.ipv6_prefix {
+            _ if session.uplink_ipv4.is_some() && !session.ipv4 => {
+                return invalid("an IPv4 source filter requires an IPv4 session".into());
+            }
+            _ if session.uplink_ipv6.is_some() && !session.ipv6 => {
+                return invalid("an IPv6 source filter requires an IPv6 session".into());
+            }
             Some(prefix) if u128::from(prefix) as u64 != 0 => {
                 return invalid(format!(
                     "invalid IPv6 prefix: expected a /64, found {prefix}"
@@ -1270,6 +1388,13 @@ async fn receive(
             }
             continue;
         }
+        if !session.admits_uplink(&packet) {
+            counters.uplink_filter_drops.fetch_add(1, Ordering::Relaxed);
+            if captured {
+                give(discarded(Reason::UplinkFilter));
+            }
+            continue;
+        }
         let gateway = match &*packet.payload {
             // Such a G-PDU only carries extension headers.
             [] => None,
@@ -1528,6 +1653,54 @@ async fn forward_tun_downlink(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_uplink_rule_distinguishes_empty_absent_and_zero_qfis() {
+        let session = Session::new(1, 2, "192.0.2.1:2152".parse().unwrap(), 9);
+        let plain = Packet::g_pdu(1, b"");
+        let zero = Packet::uplink(1, 0, b"");
+        let high = Packet::uplink(1, 63, b"");
+        assert!(session.admits_uplink(&plain));
+        assert!(session.admits_uplink(&zero));
+        let none = session.with_uplink_qfis([]).unwrap();
+        assert!(!none.admits_uplink(&plain));
+        assert!(!none.admits_uplink(&zero));
+        let set = none.with_uplink_qfis([0, 0, 63]).unwrap();
+        assert!(!set.admits_uplink(&plain));
+        assert!(set.admits_uplink(&zero));
+        assert!(set.admits_uplink(&high));
+        assert!(!set.with_uplink_qfis([5]).unwrap().admits_uplink(&high));
+        assert_eq!(
+            set.with_uplink_qfis([5, 64]).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn an_uplink_prefix_uses_only_the_chosen_bits_and_needs_a_complete_packet() {
+        let session = Session::s1_u(1, 0, "192.0.2.1:2152".parse().unwrap());
+        let addr = "2001:db8:1::1".parse::<Ipv6Addr>().unwrap();
+        let mut bytes = [0; 40];
+        bytes[0] = 0x60;
+        bytes[6] = 59;
+        bytes[8..24].copy_from_slice(&addr.octets());
+        let exact = session.with_uplink_ipv6(addr, 128).unwrap();
+        assert!(exact.admits_uplink(&Packet::g_pdu(1, &bytes[..])));
+        bytes[23] ^= 1;
+        assert!(!exact.admits_uplink(&Packet::g_pdu(1, &bytes[..])));
+        let any = session.with_uplink_ipv6(Ipv6Addr::UNSPECIFIED, 0).unwrap();
+        assert!(any.admits_uplink(&Packet::g_pdu(1, &bytes[..])));
+        assert!(!any.admits_uplink(&Packet::g_pdu(1, &bytes[..39])));
+        bytes[5] = 1;
+        assert!(!any.admits_uplink(&Packet::g_pdu(1, &bytes[..])));
+        assert_eq!(
+            session.with_uplink_ipv6(addr, 129).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let ipv4 = exact.with_uplink_ipv4(Ipv4Addr::LOCALHOST);
+        assert!(!ipv4.admits_uplink(&Packet::g_pdu(1, &[0x45][..])));
+        assert!(!ipv4.admits_uplink(&Packet::g_pdu(1, b"")));
+    }
 
     #[test]
     fn an_uplink_packet_prints_its_teid_its_sender_and_its_packet() {

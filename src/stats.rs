@@ -20,6 +20,8 @@ pub struct ReceiveStats {
     /// G-PDUs that the test UPF tried to relay but could not send, including
     /// packets that arrived during suspension.
     pub relay_drops: u64,
+    /// G-PDUs that failed the test UPF session's uplink QFI or IP source filter.
+    pub uplink_filter_drops: u64,
     /// Matching Echo Responses with missing Recovery or malformed information elements.
     pub invalid_echo_responses: u64,
     /// Messages that the socket handled itself, such as Echo Requests.
@@ -58,6 +60,7 @@ pub(crate) struct Counters {
     pub(crate) malformed_datagrams: AtomicU64,
     pub(crate) extension_header_drops: AtomicU64,
     pub(crate) relay_drops: AtomicU64,
+    pub(crate) uplink_filter_drops: AtomicU64,
     pub(crate) invalid_echo_responses: AtomicU64,
     pub(crate) path_messages: AtomicU64,
     pub(crate) queue_full_drops: AtomicU64,
@@ -79,6 +82,7 @@ impl Counters {
             malformed_datagrams: self.malformed_datagrams.load(Ordering::Relaxed),
             extension_header_drops: self.extension_header_drops.load(Ordering::Relaxed),
             relay_drops: self.relay_drops.load(Ordering::Relaxed),
+            uplink_filter_drops: self.uplink_filter_drops.load(Ordering::Relaxed),
             invalid_echo_responses: self.invalid_echo_responses.load(Ordering::Relaxed),
             path_messages: self.path_messages.load(Ordering::Relaxed),
             queue_full_drops: self.queue_full_drops.load(Ordering::Relaxed),

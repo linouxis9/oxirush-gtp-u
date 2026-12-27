@@ -1687,3 +1687,146 @@ async fn a_capture_change_takes_effect_on_the_next_datagram() {
     }
     assert_eq!(upf.capture_session_drops(1), Some(0));
 }
+
+#[tokio::test]
+async fn an_uplink_qfi_rule_is_independent_of_downlink_marking() {
+    use oxirush_gtp_u::capture::Disposition;
+
+    let ran = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (upf, _observed) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let mut capture = upf.capture();
+    let to = upf.local_addr().unwrap();
+    let session = Session::new(1, 0, ran.local_addr().unwrap(), 9)
+        .with_fixed_qfi()
+        .with_uplink_qfis([5, 0])
+        .unwrap();
+    let mut invalid = session;
+    invalid.uplink_teid = 0;
+    assert_eq!(
+        upf.set_session(invalid).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert!(upf.session(0).is_none());
+    upf.set_session(session).unwrap();
+    upf.capture_session(1, true).unwrap();
+    for (qfi, accepted) in [
+        (Some(5), true),
+        (Some(7), false),
+        (Some(9), false),
+        (None, false),
+        (Some(0), true),
+    ] {
+        let data = udp(&[qfi.unwrap_or(255)]);
+        let packet = match qfi {
+            Some(flow) => Packet::uplink(1, flow, &data[..]),
+            None => Packet::g_pdu(1, &data[..]),
+        };
+        ran.send_to(&packet.encode().unwrap(), to).await.unwrap();
+        let seen = next(&mut capture).await;
+        assert_eq!(
+            seen.disposition == Disposition::Tunnel,
+            accepted,
+            "incoming QFI {qfi:?}"
+        );
+        if accepted {
+            let expected = upf_sim::echo_service(&data).unwrap();
+            assert_eq!(reply(&ran).await, Packet::downlink(0, 9, expected));
+        } else {
+            assert_eq!(
+                seen.disposition,
+                Disposition::Discarded(oxirush_gtp_u::capture::Reason::UplinkFilter)
+            );
+        }
+    }
+    assert_eq!(upf.stats().uplink_filter_drops, 3);
+}
+
+#[tokio::test]
+async fn uplink_sources_and_qfi_are_both_checked_after_a_path_update() {
+    use oxirush_gtp_u::capture::{Disposition, Reason};
+
+    let ran = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer = ran.local_addr().unwrap();
+    let (upf, mut observed) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let mut capture = upf.capture();
+    let to = upf.local_addr().unwrap();
+    let v4 = Ipv4Addr::new(10, 60, 0, 2);
+    let prefix = "2001:db8:1::".parse().unwrap();
+    let session = Session::new(1, 2, peer, 9)
+        .with_fixed_qfi()
+        .with_uplink_qfis([5])
+        .unwrap()
+        .with_uplink_ipv4(v4)
+        .with_uplink_ipv6(prefix, 65)
+        .unwrap();
+    assert_eq!(session.ipv6_prefix, None);
+    upf.set_session(session).unwrap();
+    upf.capture_session(1, true).unwrap();
+    upf.update_downlink(1, peer, 3, Some(7)).unwrap();
+
+    let ping = |source| {
+        let request = Icmpv6Message::EchoRequest(EchoMessage::new(7, 1, b"ping"));
+        Icmpv6::new(source, "2001:db8:2::1".parse().unwrap(), request)
+            .encode()
+            .unwrap()
+    };
+    let other = ip::udp(
+        "10.60.0.3:1234".parse().unwrap(),
+        "192.0.2.1:40900".parse().unwrap(),
+        b"other",
+    )
+    .unwrap();
+    for (qfi, data, accepted) in [
+        (5, other, false),
+        (7, udp(b"other flow"), false),
+        (5, udp(b"correct"), true),
+        (5, ping("2001:db8:1:0:8000::1".parse().unwrap()), false),
+        (5, ping("2001:db8:1:0:7fff::1".parse().unwrap()), true),
+    ] {
+        let packet = Packet::uplink(1, qfi, &data[..]);
+        ran.send_to(&packet.encode().unwrap(), to).await.unwrap();
+        let seen = next(&mut capture).await;
+        assert_eq!(seen.packet().unwrap(), packet);
+        if accepted {
+            assert_eq!(seen.disposition, Disposition::Tunnel);
+            assert_eq!(
+                reply(&ran).await,
+                Packet::downlink(3, 7, upf_sim::echo_service(&data).unwrap())
+            );
+        } else {
+            assert_eq!(
+                seen.disposition,
+                Disposition::Discarded(Reason::UplinkFilter)
+            );
+        }
+    }
+    assert_eq!(upf.stats().uplink_filter_drops, 3);
+    assert_eq!(upf.stats().other_family_drops, 0);
+
+    // Refused packets cannot become delayed replies from the observer.
+    upf.capture_session(1, false).unwrap();
+    let plain = Packet::g_pdu(1, udp(b"missing QFI"));
+    let admitted = Packet::uplink(1, 5, udp(b"observed"));
+    for packet in [&plain, &admitted] {
+        ran.send_to(&packet.encode().unwrap(), to).await.unwrap();
+    }
+    assert_eq!(next(&mut observed).await.packet, admitted);
+    assert_eq!(upf.stats().uplink_filter_drops, 4);
+    assert_eq!(reply(&ran).await.qfi(), Some(7));
+
+    // Replacing the session without filters clears both restrictions.
+    upf.set_session(Session::new(1, 4, peer, 9)).unwrap();
+    ran.send_to(&plain.encode().unwrap(), to).await.unwrap();
+    assert_eq!(next(&mut observed).await.packet, plain);
+    assert_eq!(reply(&ran).await.qfi(), Some(9));
+    assert_eq!(upf.stats().uplink_filter_drops, 4);
+    assert_eq!(
+        upf.set_session(session.ethernet()).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(upf.session(1).unwrap().downlink_teid, 4);
+}

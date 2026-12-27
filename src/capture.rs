@@ -108,6 +108,8 @@ pub enum Reason {
     IesOutOfOrder,
     /// A notification has no extension header list or an Echo Response has no Recovery.
     MissingIe,
+    /// The G-PDU did not match the test UPF session's uplink QFI or IP source.
+    UplinkFilter,
     /// A relay could not send the packet, for example while suspended.
     RelaySend,
     /// Writing the packet to the TUN failed.
@@ -130,6 +132,7 @@ impl fmt::Display for Reason {
             Self::ExtensionHeader => "unsupported extension header",
             Self::IesOutOfOrder => "information elements out of order",
             Self::MissingIe => "missing information element",
+            Self::UplinkFilter => "uplink QFI or IP source outside the session filter",
             Self::RelaySend => "cannot relay the G-PDU",
             Self::TunWrite => "cannot write the packet to the TUN",
             Self::NotEcnCapable => "Congestion Experienced on a packet that does not support ECN",
