@@ -66,13 +66,17 @@ Without eBPF, threads of your process carry the same.
 
 ## Installation
 
-Version 0.4 is not released yet. Until then, take it from Git:
+The examples use the 0.4 sources in this checkout. For a project beside
+`oxirush-gtp-u`, add these dependencies to `Cargo.toml`.
 
 ```toml
 [dependencies]
-oxirush-gtp-u = { git = "https://github.com/linouxis9/oxirush-gtp-u", features = ["tun"] }
+oxirush-gtp-u = { path = "../oxirush-gtp-u", features = ["tun"] }
 tokio = { version = "1", features = ["macros", "rt", "net", "sync", "time"] }
 ```
+
+For a Git dependency, use `git = "https://github.com/linouxis9/oxirush-gtp-u"`
+in place of `path`. Use the examples from the same revision.
 
 | Feature | Adds | Needs |
 |---------|------|-------|
@@ -162,13 +166,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-A relay preserves the payload, sequence number and extension headers meant
-for the next peer. It does not answer the inner packet or add a QoS flow.
-Use `capture_session` to see the original datagrams and any failed sends.
+A relay forwards only G-PDUs. It keeps the payload, sequence number and
+extension headers meant for the next peer. It does not answer the inner
+packet or add a QoS flow.
+
+Call `capture_session` to see the original datagrams and any failed sends.
+The caller handles received End Markers through the capture.
+
 To move or suspend a direction, use its local TEID with `update_downlink`
 or `suspend_downlink`. Pass `None` for the QFI when updating a relay.
-Only G-PDUs are forwarded. The caller handles received End Markers through
-the capture.
 
 ## Connect a tunnel to a TUN device
 
@@ -310,6 +316,7 @@ fn register(path: &DataPath, vrf: &Vrf, first: &TunPort, second: &TunPort)
 
 A packet from `10.45.0.3` on the first TUN now uses the second TUN's
 uplink filters and tunnel. The downlink still goes to the second TUN.
+
 An unknown source stays on the first TUN. If a third TUN in this VRF
 also claims `10.45.0.3`, or the second has no shortcut yet, the first
 TUN's reader gets the packet. Keep reading `TunPort::recv` for these cases.
@@ -519,7 +526,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Convert a message to JSON
 
-With the `tree` feature, messages convert to JSON and back.
+Enable `tree` to convert messages to JSON and back. For this example
+alone, the following dependency brings in the codec and the tree API.
+
+```toml
+[dependencies]
+oxirush-gtp-u = { path = "../oxirush-gtp-u", default-features = false, features = ["tree"] }
+```
 
 ```rust
 use oxirush_gtp_u::Packet;
@@ -537,7 +550,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-It prints:
+The example prints this tree.
 
 ```json
 {"message":"Error Indication","header":{"TEID":0,"Sequence Number":0},"ies":{"Tunnel Endpoint Identifier Data I":4097,"GTP-U Peer Address":"10.0.0.1"}}

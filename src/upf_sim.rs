@@ -163,9 +163,11 @@ impl Session {
     /// Install one session for each direction. The test UPF forwards the
     /// payload, sequence number and N-PDU number. It preserves extension
     /// headers for the next peer and removes those marked for this hop
-    /// (TS 29.281 §§4.3.1 and 5.2.1). It neither adds a QoS flow nor answers
-    /// the inner packet. By default the payload can be opaque. Restricting
-    /// the relay to one IP family also restricts what it forwards.
+    /// (TS 29.281 §§4.3.1 and 5.2.1).
+    ///
+    /// The relay neither adds a QoS flow nor answers the inner packet. By
+    /// default the payload can be opaque. If you select one IP family, the
+    /// relay forwards only packets of that family.
     ///
     /// The relay only forwards G-PDUs. A received End Marker appears in an
     /// open capture, and the caller handles any onward signalling.
