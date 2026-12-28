@@ -317,7 +317,8 @@ impl Core {
         };
         let (before, after) = (tunnels(before), tunnels(after));
         let mut changes: HashMap<usize, Vec<(u32, bool)>> = HashMap::new();
-        for tunnel in before.symmetric_difference(&after) {
+        // Also those that stay: an endpoint that started again knows none.
+        for tunnel in before.union(&after) {
             let (endpoint, teid) = *tunnel;
             let change = (teid, after.contains(tunnel));
             changes.entry(endpoint).or_default().push(change);

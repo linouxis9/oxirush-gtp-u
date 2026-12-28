@@ -413,62 +413,65 @@ async fn each_flow_of_an_anchor_has_its_bearer() {
 
 // Linux spreads the flows of an Ethernet session over the threads, and those
 // of another tunnel that carries frames by its TEID.
-#[test]
-#[ignore = "needs CAP_NET_ADMIN"]
-fn the_flows_of_an_ethernet_session_use_all_threads() {
-    crate::bounded(|| {
-        namespace("link set lo up");
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let local = "127.0.0.1:0".parse().unwrap();
-            let (upf, _received) = Endpoint::bind(local).await.unwrap();
-            let local = upf.local_addr().unwrap();
-            let data_path = DataPath::new().unwrap();
-            data_path.add_endpoint(&upf).unwrap();
-            let routing = crate::tun::Routing::UeEthernet { vrf: None };
-            let tap = (data_path.create_tun(TunConfig::new("oxg9", routing))).unwrap();
-            let gnb = peer("127.0.0.9:0");
-            let way = Action::tunnel(local, tunnel_of(&gnb, 0x21));
-            let sockets_in_use = || {
-                for thread in &data_path.core.threads {
-                    thread.send(Command::Pause(Duration::from_millis(100)));
-                }
-                std::thread::sleep(Duration::from_millis(20));
-                for port in 0..64 {
-                    let from = SocketAddrV4::new([192, 0, 2, 1].into(), 4000 + port);
-                    let packet = ip::udp(from, from, b"x").unwrap();
-                    let frame = [&[2; 12][..], &[8, 0], &packet].concat();
-                    let g_pdu = Packet::g_pdu(0x11, frame).encode().unwrap();
-                    gnb.send_to(&g_pdu, local).unwrap();
-                }
-                let addresses = lock(&data_path.core.addresses);
-                let members = &addresses[0].as_ref().unwrap().members;
-                (members.iter().filter_map(Weak::upgrade))
-                    .filter(|member| crate::datagram::waiting(&**member) > 0)
-                    .count()
-            };
-            let all = lock(&data_path.core.addresses)[0]
-                .as_ref()
-                .unwrap()
-                .members
-                .len();
-            let relay = Forwarding::new().from_tunnel(local, 0x11, way);
-            let session = Forwarding::new()
-                .from_tunnel(local, 0x11, Action::network(&tap))
-                .from_network(&tap, &[], way);
-            data_path.forward(1, &relay).unwrap();
-            assert_eq!(sockets_in_use(), 1);
-            data_path.settled().await;
-            data_path.forward(1, &session).unwrap();
-            assert_eq!(sockets_in_use(), all);
-            data_path.settled().await;
-            data_path.end_forward(1).await.unwrap();
-            assert_eq!(sockets_in_use(), 1);
-        });
-    });
+#[tokio::test]
+async fn the_flows_of_an_ethernet_session_use_all_threads() {
+    let bind = async |local| Endpoint::bind(local).await.map(|(endpoint, _)| endpoint);
+    let upf = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let local = upf.local_addr().unwrap();
+    let data_path = DataPath::new().unwrap();
+    data_path.add_endpoint(&upf).unwrap();
+    let gnb = peer("127.0.0.1:0");
+    let sockets_in_use = || {
+        for thread in &data_path.core.threads {
+            thread.send(Command::Pause(Duration::from_millis(100)));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        for port in 0..64 {
+            let from = SocketAddrV4::new([192, 0, 2, 1].into(), 4000 + port);
+            let packet = ip::udp(from, from, b"x").unwrap();
+            let frame = [&[2; 12][..], &[8, 0], &packet].concat();
+            let g_pdu = Packet::g_pdu(0x11, frame).encode().unwrap();
+            gnb.send_to(&g_pdu, local).unwrap();
+        }
+        let addresses = lock(&data_path.core.addresses);
+        let members = &addresses[0].as_ref().unwrap().members;
+        (members.iter().filter_map(Weak::upgrade))
+            .filter(|member| crate::datagram::waiting(&**member) > 0)
+            .count()
+    };
+    let all = lock(&data_path.core.addresses)[0]
+        .as_ref()
+        .unwrap()
+        .members
+        .len();
+    let session = Forwarding::new().from_tunnel(local, 0x11, Action::discard());
+    let ethernet = session.clone().ethernet();
+    data_path.forward(1, &session).unwrap();
+    assert_eq!(sockets_in_use(), 1);
+    data_path.settled().await;
+    data_path.forward(1, &ethernet).unwrap();
+    assert_eq!(sockets_in_use(), all);
+    data_path.settled().await;
+
+    // The endpoint starts again at its address, as after an error.
+    upf.shutdown().await.unwrap();
+    drop(upf);
+    let mut again = bind(local).await;
+    for _ in 0..500 {
+        // A thread can still have the address.
+        if again.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        again = bind(local).await;
+    }
+    let upf = again.unwrap();
+    data_path.add_endpoint(&upf).unwrap();
+    data_path.forward(1, &ethernet).unwrap();
+    assert_eq!(sockets_in_use(), all);
+    data_path.settled().await;
+    data_path.end_forward(1).await.unwrap();
+    assert_eq!(sockets_in_use(), 1);
 }
 
 // The first packet of an idle UE reaches the program, whatever another UE sends. A
