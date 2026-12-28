@@ -706,7 +706,7 @@ async fn skips_known_unexpected_tv_ie_in_error_indication() {
     let mut indication = Packet::error_indication(44, peer.local_addr().unwrap().ip());
     // Cause (type 1, one value octet) is known in TS 29.060 section 7.7.1
     // but unexpected here. Section 11.1.11 requires skipping it.
-    indication.payload.to_mut().splice(0..0, [1, 128]);
+    indication.payload = [&[1, 128], indication.payload.as_slice()].concat().into();
     send(&peer, &endpoint, &indication).await;
     let received = delivered(&mut received).await;
     assert_eq!((received.ran_id, received.session_id), (7, 1));

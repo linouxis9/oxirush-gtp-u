@@ -11,7 +11,7 @@
 | `Packet` or `Packet<Vec<u8>>` in a struct, a channel or a task | `OwnedPacket` |
 | `Packet<&[u8]>`, `&Packet<P>` | `Packet<'_>`, `&Packet<'_>` |
 | `ExtensionHeader`, `PduSessionContainer`, `UplinkPduSessionInformation` or `UnknownNewIes` in a struct or a function | `OwnedExtensionHeader`, `OwnedPduSessionContainer`, `OwnedUplinkPduSessionInformation`, `OwnedUnknownNewIes`, or the same name with `<'_>` |
-| `packet.payload` as a `Vec<u8>` | `packet.payload`, an `Octets`: a slice, `into_vec()`, `to_mut()` |
+| `packet.payload` as a `Vec<u8>` | `packet.payload`, an `Octets`: a slice, `into_vec()`, `as_mut_slice()`, `push(octet)`, `extend_from_slice(octets)` |
 | `content: vec![..]`, `PduSessionContainer::Other(vec![..])`, `UnknownNewIes { flags: vec![..], .. }` | `vec![..].into()` |
 | `packet.extension_headers` as a `Vec<ExtensionHeader>` | `packet.extension_headers`, an `ExtensionHeaders`: `iter()`, `get(i)`, `to_mut()`, and `vec![..].into()` to set it. `OwnedExtensionHeaders` in a struct |
 | `for header in &packet.extension_headers`, each a `&ExtensionHeader` | The same loop, each an `ExtensionHeader`. To keep one: `header.into_owned()`, not `header.clone()` |

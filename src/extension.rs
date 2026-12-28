@@ -525,13 +525,13 @@ impl<'a> ExtensionHeaders<'a> {
             let end = start + usize::from(octets[start]) * 4;
             let next = octets[end - 1];
             if local(kind) {
-                let bytes = octets.to_mut();
                 if start == 0 {
                     *first = next;
                 } else {
-                    bytes[start - 1] = next;
+                    octets[start - 1] = next;
                 }
-                bytes.drain(start..end);
+                octets.copy_within(end.., start);
+                octets.truncate(octets.len() - (end - start));
                 *count -= 1;
             } else {
                 start = end;

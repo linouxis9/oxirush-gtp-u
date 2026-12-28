@@ -1,8 +1,8 @@
 //! Octets that are borrowed from what was decoded, or owned.
 
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::fmt;
-use std::ops::Deref;
+use std::ops::{Deref, DerefMut};
 
 /// Octets that are either borrowed or owned.
 ///
@@ -86,9 +86,44 @@ impl<'a> Octets<'a> {
         self.0.into_owned()
     }
 
-    /// Returns the octets to change them. Borrowed octets are copied first.
-    pub fn to_mut(&mut self) -> &mut Vec<u8> {
+    /// Returns the octets as a mutable slice. Borrowed octets are copied first.
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
         self.0.to_mut()
+    }
+
+    /// Appends an octet. Borrowed octets are copied first.
+    pub fn push(&mut self, octet: u8) {
+        self.0.to_mut().push(octet);
+    }
+
+    /// Appends a slice. An empty slice leaves borrowed octets borrowed.
+    pub fn extend_from_slice(&mut self, more: &[u8]) {
+        if !more.is_empty() {
+            self.0.to_mut().extend_from_slice(more);
+        }
+    }
+
+    /// Changes the length. New octets are set to `octet`.
+    /// Borrowed octets stay borrowed unless the length increases.
+    pub fn resize(&mut self, length: usize, octet: u8) {
+        if length > self.len() {
+            self.0.to_mut().resize(length, octet);
+        }
+        self.truncate(length);
+    }
+
+    /// Shortens the octets to `length`. Does nothing if they are shorter
+    /// already. Borrowed octets stay borrowed.
+    pub fn truncate(&mut self, length: usize) {
+        match &mut self.0 {
+            Cow::Borrowed(octets) => *octets = &octets[..length.min(octets.len())],
+            Cow::Owned(octets) => octets.truncate(length),
+        }
+    }
+
+    /// Removes all octets.
+    pub fn clear(&mut self) {
+        self.truncate(0);
     }
 
     pub(crate) fn reborrow(&self) -> Octets<'_> {
@@ -102,6 +137,36 @@ impl Deref for Octets<'_> {
     #[inline]
     fn deref(&self) -> &[u8] {
         &self.0
+    }
+}
+
+/// Borrowed octets are copied first.
+impl DerefMut for Octets<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        self.as_mut_slice()
+    }
+}
+
+impl Borrow<[u8]> for Octets<'_> {
+    fn borrow(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl<'s> IntoIterator for &'s Octets<'_> {
+    type Item = &'s u8;
+    type IntoIter = std::slice::Iter<'s, u8>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// Collects owned octets.
+impl FromIterator<u8> for Octets<'_> {
+    fn from_iter<I: IntoIterator<Item = u8>>(octets: I) -> Self {
+        Octets::owned(octets.into_iter().collect())
     }
 }
 
@@ -137,6 +202,12 @@ impl From<Vec<u8>> for Octets<'_> {
     #[inline]
     fn from(octets: Vec<u8>) -> Self {
         Self(Cow::Owned(octets))
+    }
+}
+
+impl From<Box<[u8]>> for Octets<'_> {
+    fn from(octets: Box<[u8]>) -> Self {
+        Octets::owned(octets.into_vec())
     }
 }
 
@@ -217,6 +288,18 @@ impl<const N: usize> PartialEq<&[u8; N]> for Octets<'_> {
     }
 }
 
+impl PartialEq<Octets<'_>> for &[u8] {
+    fn eq(&self, other: &Octets<'_>) -> bool {
+        *self == other.as_slice()
+    }
+}
+
+impl<const N: usize> PartialEq<Octets<'_>> for [u8; N] {
+    fn eq(&self, other: &Octets<'_>) -> bool {
+        self == other.as_slice()
+    }
+}
+
 impl PartialEq<Octets<'_>> for [u8] {
     fn eq(&self, other: &Octets<'_>) -> bool {
         self == other.as_slice()
@@ -273,8 +356,20 @@ mod tests {
         assert_eq!(Vec::from(kept), [1, 2, 3]);
 
         let mut changed = borrowed;
-        changed.to_mut().push(4);
-        assert_eq!(changed, [1, 2, 3, 4]);
+        changed.extend_from_slice(&[]);
+        changed.resize(2, 0);
+        assert!(changed.is_borrowed());
+        assert_eq!(changed, [1, 2]);
+        changed.push(4);
+        changed.as_mut_slice()[0] = 7;
+        assert_eq!(received, [1, 2, 3]);
+        changed.extend_from_slice(&[5]);
+        changed.resize(6, 9);
+        changed.resize(5, 0);
+        assert_eq!(changed, [7, 2, 4, 5, 9]);
+        assert_eq!(changed.iter().copied().collect::<Octets>(), changed);
+        changed.clear();
+        assert!(changed.is_empty());
     }
 
     #[test]
