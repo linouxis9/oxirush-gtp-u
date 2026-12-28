@@ -387,7 +387,10 @@ async fn one_device_serves_all_sessions(by: By) {
     let answer = receive(&gnb);
     assert_eq!(answer.teid, 0x2001);
     assert_eq!(ip::parse_udp(&answer.payload).unwrap().1, behind);
-    let before = anchor.data_path.stats().forwarding;
+    let stats = || anchor.data_path.stats().forwarding;
+    // A thread counts its packets after they are sent.
+    until(|| stats().forwarded == 402).await;
+    let before = stats();
     assert_eq!(before.forwarded, 402);
     by.check(&anchor.data_path, 0);
 
@@ -396,7 +399,6 @@ async fn one_device_serves_all_sessions(by: By) {
     // An address of the pool that no session has.
     let nobody = UdpSocket::bind((SERVER, 0)).unwrap();
     nobody.send_to(b"x", (address(5000), 1)).unwrap();
-    let stats = || anchor.data_path.stats().forwarding;
     until(|| stats().wrong_address == 1 && stats().unknown_address == 1).await;
     assert_eq!((stats().wrong_address, stats().unknown_address), (1, 1));
     assert_eq!(stats().forwarded, before.forwarded);
