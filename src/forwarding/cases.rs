@@ -691,8 +691,8 @@ pub(crate) fn cases() -> Vec<Case> {
     let ethernet = Forwarding::new()
         .from_tunnel(n3(), TEID, to_tap())
         .with_device(TAP, &[], gnb_way.qfi(9).into());
-    // Such an address could be the start of an IPv4 packet with a congestion mark.
-    // Of ARP.
+    // Of ARP. Such an address could be the start of an IPv4 packet with a congestion
+    // mark.
     let frame = |to: u8, from: u8| {
         let mut frame = vec![0x46, 3, 0, 0, 0, to, 0x46, 3, 0, 0, 0, from, 0x08, 0x06];
         frame.resize(60, 0);
@@ -703,6 +703,13 @@ pub(crate) fn cases() -> Vec<Case> {
         ethernet.clone(),
         uplink(&frame(1, 2)),
         vec![Leaves::Network(TAP, frame(1, 2))],
+    );
+    let short = frame(1, 2)[..42].to_vec();
+    case(
+        "a frame of ARP without padding",
+        ethernet.clone(),
+        uplink(&short),
+        vec![Leaves::Network(TAP, short.clone())],
     );
     case(
         "a congested G-PDU of a frame",

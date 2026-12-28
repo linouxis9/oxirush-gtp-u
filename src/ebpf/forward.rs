@@ -266,6 +266,17 @@ impl Received {
             },
         })
     }
+
+    // The flags with which `adjust_room` removes the outer headers, whatever is behind
+    // them: see `SHORTEST_FRAME`.
+    #[inline(always)]
+    fn removal(&self) -> u32 {
+        if self.ipv6 {
+            BPF_F_ADJ_ROOM_DECAP_L3_IPV4
+        } else {
+            0
+        }
+    }
 }
 
 // Ingress of a network interface that peers are behind.
@@ -503,7 +514,8 @@ fn act(ctx: &TcContext, received: &Received, source: &SourceState, action: &Acti
         FRAMES => {
             let total = received.size as u32 + received.inner;
             let passes = || passes(action, received.inner);
-            frame_to_tap(ctx, received.size, total, action.to, passes, || {
+            let flags = received.removal();
+            frame_to_tap(ctx, received.size, total, action.to, flags, passes, || {
                 count(FORWARDED);
                 used(action, received.inner);
             })
@@ -691,15 +703,10 @@ fn relay(ctx: &TcContext, received: &Received, action: &Action) -> i32 {
     if !passes(action, inner) {
         return SHOT;
     }
-    // Without the outer headers, Linux forgets a checksum that is not complete. For
-    // the helpers, the rest is IPv4, of which fewer octets have to stay.
-    let flags = if received.ipv6 {
-        BPF_F_ADJ_ROOM_DECAP_L3_IPV4
-    } else {
-        0
-    };
+    // Without the outer headers, Linux forgets a checksum that is not complete.
+    let flags = u64::from(received.removal());
     if ctx
-        .adjust_room(-(received.size as i32), BPF_ADJ_ROOM_MAC, flags.into())
+        .adjust_room(-(received.size as i32), BPF_ADJ_ROOM_MAC, flags)
         .is_err()
     {
         return NEXT;

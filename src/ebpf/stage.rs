@@ -32,9 +32,10 @@ pub const NEXT: i32 = TC_ACT_UNSPEC;
 
 // The most that `frame_to_tap` reads: up to the ports of an IPv6 packet.
 const LINEAR_FRAME: usize = ETH + IP + UDP + 16 + ETH + IPV6 + 4;
-// The shortest frame that the programs carry. `bpf_skb_adjust_room`, which
-// gives a frame back to userspace, keeps an IPv4 header's length after the
-// Ethernet header.
+// The shortest frame that the programs carry. `bpf_skb_adjust_room`, which gives a
+// frame to its TAP or back to userspace, keeps an IPv4 header's length after the
+// Ethernet header. Of an IPv6 packet it keeps an IPv6 header's length, unless it gets
+// `BPF_F_ADJ_ROOM_DECAP_L3_IPV4`.
 const SHORTEST_FRAME: usize = ETH + IP;
 
 // The first octets of the source address of a packet that goes through the stage to
@@ -271,13 +272,15 @@ fn tcp_frame(ctx: &TcContext, protocol: u32) -> bool {
 // the outer headers, `total` that of the G-PDU. No ECN field changes, and
 // nothing is merged, because GRO could merge the frames of two TAPs. Frames
 // shorter than [`SHORTEST_FRAME`], and G-PDUs with octets after them, go to
-// userspace. `passes` can refuse the frame.
+// userspace. `flags` are for the removal of the outer headers: see
+// [`SHORTEST_FRAME`]. `passes` can refuse the frame.
 #[inline(always)]
 pub fn frame_to_tap(
     ctx: &TcContext,
     size: usize,
     total: u32,
     tap: u32,
+    flags: u32,
     passes: impl FnOnce() -> bool,
     forwarded: impl FnOnce(),
 ) -> i32 {
@@ -303,7 +306,7 @@ pub fn frame_to_tap(
     // its Ethernet header any more.
     if ctx.store(0, &header, 0).is_err()
         || ctx
-            .adjust_room(-((size + ETH) as i32), BPF_ADJ_ROOM_MAC, 0)
+            .adjust_room(-((size + ETH) as i32), BPF_ADJ_ROOM_MAC, flags.into())
             .is_err()
     {
         return NEXT;
