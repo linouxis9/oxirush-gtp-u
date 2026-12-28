@@ -114,6 +114,8 @@ impl Direction {
 pub struct PacketFilter {
     ip: Filter,
     ethernet: EthernetFilter,
+    // A bit for each QoS flow. `None` without this component.
+    qfis: Option<u64>,
 }
 
 impl PacketFilter {
@@ -139,6 +141,7 @@ impl PacketFilter {
         Self {
             ip,
             ethernet: EthernetFilter::default(),
+            qfis: None,
         }
     }
 
@@ -150,7 +153,7 @@ impl PacketFilter {
     /// Returns `true` if the filter has no components, so it matches every
     /// packet.
     pub fn matches_all(&self) -> bool {
-        self.ip.components == 0 && self.ethernet.components == 0
+        self.ip.components == 0 && self.ethernet.components == 0 && self.qfis.is_none()
     }
 
     // For the eBPF programs. A filter with an Ethernet component gives one that
@@ -250,7 +253,8 @@ impl PacketFilter {
         self.with_family(FLOW_LABEL, IPV6)
     }
 
-    /// Matches the destination MAC address.
+    /// Matches the destination MAC address. In a bidirectional filter, this is the
+    /// address of the remote end (TS 24.501 §9.11.4.13).
     pub fn destination_mac(self, address: [u8; 6]) -> Self {
         self.destination_macs(address, address)
     }
@@ -261,7 +265,8 @@ impl PacketFilter {
         self.with_ethernet(DESTINATION_MAC)
     }
 
-    /// Matches the source MAC address.
+    /// Matches the source MAC address. In a bidirectional filter, this is the
+    /// address of the local end.
     pub fn source_mac(self, address: [u8; 6]) -> Self {
         self.source_macs(address, address)
     }
@@ -316,6 +321,17 @@ impl PacketFilter {
         self.with_ethernet(ETHERTYPE)
     }
 
+    /// Matches a G-PDU of one of these QoS flows. Only the low 6 bits of each
+    /// QFI count.
+    ///
+    /// The packets of a TUN have no QFI. So a [`FilterList`] finds no packet with
+    /// this component, and a shortcut refuses it.
+    pub fn qfis(mut self, qfis: impl IntoIterator<Item = u8>) -> Self {
+        let bits = qfis.into_iter().map(|qfi| 1 << (qfi & 0x3f));
+        self.qfis = Some(bits.fold(0, |all, bit: u64| all | bit));
+        self
+    }
+
     // Adds an IP component, which a frame without an IP packet cannot match.
     fn with(mut self, component: u16) -> Self {
         self.ip.components |= component;
@@ -339,6 +355,11 @@ impl PacketFilter {
 
     fn has_ethernet(&self, component: u8) -> bool {
         self.ethernet.components & component != 0
+    }
+
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    pub(crate) fn has_qfis(&self) -> bool {
+        self.qfis.is_some()
     }
 
     // Ignores the direction. Without a key, only a filter without components
@@ -455,6 +476,10 @@ impl fmt::Debug for PacketFilter {
         if self.has_ethernet(ETHERTYPE) {
             debug.field("ethertype", &format_args!("{:#06x}", ethernet.ethertype));
         }
+        if let Some(qfis) = self.qfis {
+            let qfis: Vec<u8> = (0..64).filter(|qfi| qfis >> qfi & 1 != 0).collect();
+            debug.field("qfis", &qfis);
+        }
         debug.finish()
     }
 }
@@ -510,6 +535,13 @@ impl<T> Default for FilterList<T> {
             entries: Vec::new(),
             otherwise: None,
         }
+    }
+}
+
+/// A list without filters, whose target gets every packet.
+impl<T> From<T> for FilterList<T> {
+    fn from(target: T) -> Self {
+        Self::new().otherwise(target)
     }
 }
 
@@ -597,7 +629,11 @@ impl<T> FilterList<T> {
     fn first(&self, key: Option<&Key>, frame: Option<&EthernetKey>) -> Option<&T> {
         self.entries
             .iter()
-            .find(|(filter, _)| filter.direction().is_uplink() && filter.matches(key, frame))
+            .find(|(filter, _)| {
+                filter.direction().is_uplink()
+                    && filter.matches(key, frame)
+                    && filter.qfis.is_none()
+            })
             .map(|(_, target)| target)
             .or(self.otherwise.as_ref())
     }

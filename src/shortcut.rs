@@ -190,6 +190,14 @@ impl Shortcut {
         if self.tunnels.is_empty() {
             return invalid("invalid shortcut: expected at least one tunnel".into());
         }
+        if self
+            .uplink
+            .entries()
+            .iter()
+            .any(|(filter, _)| filter.has_qfis())
+        {
+            return invalid("invalid shortcut filter: the packets of a TUN have no QFI".into());
+        }
         let targets = (self.uplink.entries().iter())
             .map(|(_, target)| target)
             .chain(self.uplink.unmatched());
