@@ -259,6 +259,10 @@ struct Read {
 // - TCP segments with data, and no flag but ACK and PSH.
 // - UDP datagrams, if `udp` is set.
 // - Only IPv4 without options or fragments, and IPv6 without extension headers.
+//
+// As a call, this and `Open::join` cost each packet 70 instructions more. The
+// compiler makes them calls because several closures use the coalescer.
+#[inline(always)]
 fn read(queue: RawFd, packet: &[u8], udp: bool) -> Option<Read> {
     let (start, protocol) = match packet.first()? >> 4 {
         4 => {
@@ -370,6 +374,12 @@ pub(super) struct Coalescer {
     pub(super) joined: u64,
 }
 
+impl Default for Coalescer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Coalescer {
     pub(super) fn new() -> Self {
         Self {
@@ -467,6 +477,7 @@ impl Coalescer {
 
 impl Open {
     // Returns whether the packet was joined.
+    #[inline(always)]
     fn join(&mut self, read: &Read, packet: &[u8]) -> bool {
         let payload = &packet[read.headers..];
         let first = &self.buffer[VNET..];

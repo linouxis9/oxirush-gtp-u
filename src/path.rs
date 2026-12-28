@@ -84,6 +84,12 @@ pub(crate) fn not_understood(packet: &Packet<'_>) -> bool {
     unknown_required(packet, 0x80)
 }
 
+// As above, for a node that relays the message: neither of the ends of the tunnel.
+#[cfg(all(target_os = "linux", feature = "tun"))]
+pub(crate) fn not_understood_by_a_relay(packet: &Packet<'_>) -> bool {
+    unknown_required(packet, 0xc0)
+}
+
 fn unknown_required(packet: &Packet<'_>, mask: u8) -> bool {
     packet.extension_headers.iter().any(
         |header| matches!(header, ExtensionHeader::Other { kind, .. } if kind.0 & mask == mask),

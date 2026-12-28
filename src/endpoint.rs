@@ -515,12 +515,16 @@ impl Endpoint {
         let paths = Arc::new(Paths::new());
         let capture = Arc::new(Capture::new());
         let (tx, rx) = mpsc::channel(QUEUE);
+        #[cfg(all(target_os = "linux", feature = "tun"))]
+        let joined = Arc::<Mutex<Option<Joined>>>::default();
         let receiving = Receiving {
             socket: socket.lend(),
             routes: routes.clone(),
             paths: paths.clone(),
             capture: capture.clone(),
             tx,
+            #[cfg(all(target_os = "linux", feature = "tun"))]
+            joined: joined.clone(),
         };
         #[cfg(all(target_os = "linux", feature = "tun"))]
         let (left, left_rx) = mpsc::channel(LEFT);
@@ -546,7 +550,7 @@ impl Endpoint {
             #[cfg(all(target_os = "linux", feature = "tun"))]
             steering: Default::default(),
             #[cfg(all(target_os = "linux", feature = "tun"))]
-            joined: Default::default(),
+            joined,
             ended,
             runtime: tokio::runtime::Handle::current(),
             routes,
@@ -1606,6 +1610,25 @@ struct Receiving {
     paths: Arc<Paths>,
     capture: Arc<Capture<LocalTunnel>>,
     tx: mpsc::Sender<ReceivedPacket>,
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    joined: Arc<Mutex<Option<Joined>>>,
+}
+
+impl Receiving {
+    // Whether a session of the data path sends in the tunnel that an Error
+    // Indication names. The session's events have it then.
+    fn indicated(&self, packet: &Packet<'_>) -> bool {
+        #[cfg(all(target_os = "linux", feature = "tun"))]
+        {
+            let core = (lock(&self.joined).as_ref()).and_then(|joined| joined.core.upgrade());
+            core.is_some_and(|core| core.indicated(packet))
+        }
+        #[cfg(not(all(target_os = "linux", feature = "tun")))]
+        {
+            let _ = packet;
+            false
+        }
+    }
 }
 
 // Waits until every clone of a [`Drained`] is gone.
@@ -1672,6 +1695,7 @@ async fn take(receiving: &Receiving, datagram: &mut [u8], from: SocketAddr, oute
         paths,
         capture,
         tx,
+        ..
     } = receiving;
     let capturing = capture.is_open();
     let ip = |teid| routes.carries_ip(teid);
@@ -1739,6 +1763,10 @@ async fn take(receiving: &Receiving, datagram: &mut [u8], from: SocketAddr, oute
         }
         MessageType::ERROR_INDICATION => match routes.error_indication_session(&packet) {
             Some(key) => key,
+            None if receiving.indicated(&packet) => {
+                none(Disposition::Tunnel, None);
+                return;
+            }
             None => {
                 counters
                     .unmatched_error_indications

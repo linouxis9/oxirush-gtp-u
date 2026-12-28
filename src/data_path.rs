@@ -26,7 +26,8 @@
 //!   [`TunPort::send`] drops them.
 //! - G-PDUs with a wrong length, or with an extension header other than one PDU
 //!   Session Container.
-//! - G-PDUs of a tunnel that is in no shortcut, and all other messages.
+//! - G-PDUs of a tunnel that is in no shortcut and no session, and all other
+//!   messages.
 //!
 //! The endpoint also gets packets that do not support ECN, if the network
 //! marked their G-PDU as congested. It drops them, and counts them in
@@ -107,14 +108,19 @@ use std::thread::JoinHandle;
 use tokio::sync::mpsc as channel;
 use tracing::{debug, error, warn};
 
+mod forwarder;
 mod numbers;
 mod offload;
+mod sessions;
 
+use forwarder::{Device, Forwarder, Ways};
 use numbers::Numbers;
+use sessions::{From, Names, Session, Sessions, Source as SessionSource};
 
 use crate::capture::{Disposition, Reason};
-use crate::datagram::{Batch, Held, reuse};
+use crate::datagram::{Batch, reuse};
 use crate::endpoint::{Delivery, Drained, Left};
+use crate::forwarding::{Action, Event, Forwarding, HeldPacket, Usage};
 use crate::path::lock;
 use crate::shortcut::{Shortcut, Target};
 use crate::tun::sources::{Source, Sources};
@@ -133,6 +139,8 @@ const TAKEN: std::time::Duration = std::time::Duration::from_secs(1);
 // The longest wait of a round of End Markers for the other threads. A marker
 // that arrives during a round waits for the next one too.
 const DRAIN: std::time::Duration = std::time::Duration::from_millis(100);
+// The events that wait for the receiver of `DataPath::events`.
+const EVENTS: usize = 4096;
 // The most End Markers of an endpoint that a thread keeps for its next round.
 const NEXT: usize = 1024;
 // The room for a packet of a TUN, and for the GTP-U header in front of it. The
@@ -174,6 +182,48 @@ pub struct DataPathStats {
     /// of a failed thread. To go on, drop this `DataPath`, and add the endpoints
     /// to a new one.
     pub threads_ended: u64,
+    /// The packets of [`forward`](DataPath::forward). The other counters do not
+    /// have them.
+    pub forwarding: ForwardingStats,
+}
+
+/// What happened to the packets of the sessions of [`DataPath::forward`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ForwardingStats {
+    /// Packets that went into a tunnel or to a network device.
+    pub forwarded: u64,
+    /// Packets that the program got as an [`Event::Packet`].
+    pub held: u64,
+    /// Packets that the rules discard.
+    pub discarded: u64,
+    /// Packets that exceeded a limit.
+    pub limited: u64,
+    /// Packets that a UE sent from an address that is not its own.
+    pub wrong_source: u64,
+    /// Packets from a network device for an address that no session has.
+    pub unknown_address: u64,
+    /// Packets that do not support ECN, dropped because the network marked their
+    /// G-PDU as congested (RFC 6040 §4.2).
+    pub congested: u64,
+    /// Invalid G-PDUs, and empty ones for a network device.
+    pub invalid: u64,
+    /// Packets that Linux did not take, and packets for the program when too many
+    /// events waited or nobody received them.
+    pub lost: u64,
+}
+
+#[derive(Default)]
+struct ForwardingCounters {
+    forwarded: AtomicU64,
+    held: AtomicU64,
+    discarded: AtomicU64,
+    limited: AtomicU64,
+    wrong_source: AtomicU64,
+    unknown_address: AtomicU64,
+    congested: AtomicU64,
+    invalid: AtomicU64,
+    lost: AtomicU64,
 }
 
 #[derive(Default)]
@@ -188,6 +238,7 @@ struct Counters {
     uplink_discards: AtomicU64,
     downlink_drops: AtomicU64,
     threads_ended: AtomicU64,
+    forwarding: ForwardingCounters,
     // The number of rounds of End Markers.
     #[cfg(test)]
     rounds: AtomicU64,
@@ -309,6 +360,7 @@ struct Tables {
     // From a TUN.
     uplinks: Numbers<u32, Arc<Carried>>,
     sources: Sources,
+    sessions: Sessions,
     // A pause between the lookups of a read and its writes.
     #[cfg(test)]
     after_lookup: std::time::Duration,
@@ -323,6 +375,7 @@ impl Tables {
     // keeps the original queue, whose number the next device cannot reuse.
     fn take_back(&mut self, id: u32) {
         self.sources.remove(id);
+        self.sessions.remove_tun(id);
         forget(self, id);
     }
 
@@ -389,6 +442,9 @@ enum Command {
     // As `Drain`, for `Endpoint::drain`. The End Markers that the thread holds go
     // to the endpoint before it drops `Drained`.
     Empty(usize, Drained),
+    // The packets of the thread now follow the tables of the caller, which waits
+    // until each thread has dropped its clone.
+    Settle(Drained),
     Stop,
     // Makes the thread fail.
     #[cfg(test)]
@@ -481,6 +537,9 @@ pub(crate) fn process(endpoint: &Endpoint) -> io::Result<Arc<Core>> {
 pub(crate) struct Core {
     threads: Vec<Thread>,
     tables: Arc<RwLock<Tables>>,
+    // The sessions of `DataPath::forward`, by the caller's number.
+    sessions: Mutex<HashMap<u64, Session>>,
+    events: Arc<Events>,
     // Whether the log has the warning about a TUN without offloads.
     plain: std::sync::atomic::AtomicBool,
     counters: Arc<Counters>,
@@ -504,10 +563,13 @@ impl Core {
             .min(THREADS);
         let tables = Arc::new(RwLock::new(Tables::default()));
         let counters = Arc::new(Counters::default());
-        let threads = spawn(count, &tables, &counters)?;
+        let events = Arc::default();
+        let threads = spawn(count, &tables, &counters, &events)?;
         Ok(Self {
             threads,
             tables,
+            sessions: Mutex::default(),
+            events,
             plain: std::sync::atomic::AtomicBool::default(),
             counters,
             addresses: Mutex::default(),
@@ -528,6 +590,28 @@ impl Core {
             true => Err(io::Error::other("a thread of the data path ended")),
             false => Ok(()),
         }
+    }
+
+    fn names(&self) -> Members<'_> {
+        Members {
+            addresses: lock(&self.addresses),
+            tuns: lock(&self.tuns),
+            events: &self.events,
+        }
+    }
+
+    // Tells the program of an Error Indication for a tunnel of a session. Returns
+    // `false` if no session sends there.
+    pub(crate) fn indicated(&self, packet: &Packet<'_>) -> bool {
+        let remote = crate::path::indicated_tunnel(packet);
+        let known =
+            remote.and_then(|(teid, peer)| view(&self.tables).sessions.sending_to(peer, teid));
+        let Some((session, remote)) = known else {
+            return false;
+        };
+        // If it is lost, the next G-PDU brings another one.
+        tell(&self.events, Event::ErrorIndication { session, remote });
+        true
     }
 
     fn tables(&self) -> std::sync::RwLockWriteGuard<'_, Tables> {
@@ -648,6 +732,7 @@ impl Core {
             forget(&mut tables, tun);
         }
         tables.downlinks.retain(|(of, _), _| *of != endpoint);
+        tables.sessions.leave(endpoint);
         drop(tables);
         address.stop();
         address.close();
@@ -1003,6 +1088,8 @@ impl DataPath {
     ///   tunnel, a target without a tunnel, or a QFI above 63.
     /// - [`NotFound`](io::ErrorKind::NotFound): `tun` is not a TUN of this data
     ///   path, or no endpoint of this data path has the address of a tunnel.
+    /// - [`AlreadyExists`](io::ErrorKind::AlreadyExists): a session of
+    ///   [`forward`](Self::forward) has the TUN or a tunnel.
     pub fn shortcut(&self, tun: u32, shortcut: &Shortcut) -> io::Result<()> {
         let made = (lock(&self.core.tuns).get(&tun)).map(|(id, port)| (*id, port.frames()));
         // Until the tables have the shortcut, so that none of its endpoints leaves.
@@ -1014,6 +1101,13 @@ impl DataPath {
         };
         forget(&mut tables, id);
         let carried = carried?;
+        let forwarded = |(endpoint, teid)| tables.sessions.tunnel(endpoint, teid).is_some();
+        if tables.sessions.network(id).is_some() || carried.downlinks().any(forwarded) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "cannot set the shortcut: a session of `forward` has its TUN or a tunnel",
+            ));
+        }
         for at in carried.downlinks() {
             // A TUN of `attach_tun` keeps its uplink.
             if let Some(&other) = tables.downlinks.get(&at)
@@ -1065,7 +1159,229 @@ impl DataPath {
             uplink_discards: c.uplink_discards.load(Ordering::Relaxed),
             downlink_drops: c.downlink_drops.load(Ordering::Relaxed),
             threads_ended: c.threads_ended.load(Ordering::Relaxed),
+            forwarding: ForwardingStats {
+                forwarded: c.forwarding.forwarded.load(Ordering::Relaxed),
+                held: c.forwarding.held.load(Ordering::Relaxed),
+                discarded: c.forwarding.discarded.load(Ordering::Relaxed),
+                limited: c.forwarding.limited.load(Ordering::Relaxed),
+                wrong_source: c.forwarding.wrong_source.load(Ordering::Relaxed),
+                unknown_address: c.forwarding.unknown_address.load(Ordering::Relaxed),
+                congested: c.forwarding.congested.load(Ordering::Relaxed),
+                invalid: c.forwarding.invalid.load(Ordering::Relaxed),
+                lost: c.forwarding.lost.load(Ordering::Relaxed),
+            },
         }
+    }
+
+    /// Forwards the packets of a session by these rules.
+    ///
+    /// `session` is a number that you choose. The call replaces the former rules
+    /// of the session in one step, and keeps its counters. To wait until no packet
+    /// takes the former rules, call [`settled`](Self::settled).
+    ///
+    /// Create the network devices with [`create_tun`](Self::create_tun), and add
+    /// the endpoints of the tunnels with [`add_endpoint`](Self::add_endpoint). When
+    /// one of them goes, so do the rules that need it.
+    ///
+    /// # Errors
+    ///
+    /// After an error, the session keeps its former rules.
+    ///
+    /// - [`InvalidInput`](io::ErrorKind::InvalidInput): the rules contradict
+    ///   themselves, for example with a QFI above 63.
+    /// - [`NotFound`](io::ErrorKind::NotFound): the data path has no such endpoint
+    ///   or device.
+    /// - [`AlreadyExists`](io::ErrorKind::AlreadyExists): another session has one of
+    ///   the tunnels or addresses, or a [`shortcut`](Self::shortcut) has it.
+    pub fn forward(&self, session: u64, forwarding: &Forwarding) -> io::Result<()> {
+        forwarding.validate()?;
+        let mut sessions = lock(&self.core.sessions);
+        // Until the tables have the session, so that no endpoint and no TUN leaves.
+        let names = self.core.names();
+        let former = sessions.get(&session);
+        let (new, sources) = Session::new(session, forwarding, former, &names)?;
+        let mut tables = self.core.tables();
+        for (from, _) in &sources {
+            let taken = |by| {
+                let what = format!("cannot forward session {session}: {from} belongs to {by}");
+                io::Error::new(io::ErrorKind::AlreadyExists, what)
+            };
+            if let Some(other) = (tables.sessions.owner(from)).filter(|other| *other != session) {
+                return Err(taken(format!("session {other}")));
+            }
+            let shortcut = match *from {
+                From::Tunnel(endpoint, teid) => tables.downlinks.contains_key(&(endpoint, teid)),
+                From::Network(tun, _) => tables.uplinks.contains_key(&tun),
+            };
+            if shortcut {
+                return Err(taken("a shortcut".into()));
+            }
+        }
+        if let Some(former) = former {
+            tables.sessions.remove(former);
+        }
+        new.set_limits(forwarding);
+        tables.sessions.insert(&new, sources);
+        drop(tables);
+        drop(names);
+        sessions.insert(session, new);
+        Ok(())
+    }
+
+    /// Ends a session, and returns its traffic.
+    ///
+    /// It waits until the threads have carried the packets that they had.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NotFound`](io::ErrorKind::NotFound) for an unknown session.
+    pub async fn end_forward(&self, session: u64) -> io::Result<Usage> {
+        let ended =
+            (lock(&self.core.sessions).remove(&session)).ok_or_else(|| unknown_session(session))?;
+        self.core.tables().sessions.remove(&ended);
+        self.settled().await;
+        Ok(ended.usage())
+    }
+
+    /// Returns the traffic of a session since its first
+    /// [`forward`](Self::forward).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NotFound`](io::ErrorKind::NotFound) for an unknown session.
+    pub fn usage(&self, session: u64) -> io::Result<Usage> {
+        let sessions = lock(&self.core.sessions);
+        let session = sessions
+            .get(&session)
+            .ok_or_else(|| unknown_session(session))?;
+        Ok(session.usage())
+    }
+
+    /// Waits until no packet takes the rules from before the last
+    /// [`forward`](Self::forward).
+    ///
+    /// Call it before you send an End Marker, which has to follow the last G-PDU
+    /// of a tunnel (TS 29.281 §7.3.2).
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use oxirush_gtp_u::data_path::DataPath;
+    /// use oxirush_gtp_u::forwarding::Forwarding;
+    /// use oxirush_gtp_u::{Endpoint, Packet, RemoteTunnel};
+    ///
+    /// // The UE moved from the base station at `old` to another one
+    /// async fn switch_path(
+    ///     data_path: &DataPath, n3: &Endpoint, session: u64, moved: &Forwarding, old: RemoteTunnel,
+    /// ) -> std::io::Result<()> {
+    ///     data_path.forward(session, moved)?;
+    ///     data_path.settled().await;
+    ///     n3.send_to(&Packet::end_marker(old.teid), old.address).await
+    /// }
+    /// ```
+    pub async fn settled(&self) {
+        let (settled, mut wait) = channel::channel(1);
+        for thread in &self.core.threads {
+            thread.send(Command::Settle(settled.clone()));
+        }
+        drop(settled);
+        // Each thread drops its clone, also one that failed.
+        while wait.recv().await.is_some() {}
+    }
+
+    /// Returns what the sessions tell the program: packets of
+    /// [`Action::program`], and Error Indications.
+    ///
+    /// Up to 4,096 events wait. After that, and before the first call, new ones
+    /// are lost and counted in [`ForwardingStats::lost`]. Another call ends the
+    /// former receiver.
+    pub fn events(&self) -> channel::Receiver<Event> {
+        let (events, receiver) = channel::channel(EVENTS);
+        *lock(&self.core.events) = Some(events);
+        receiver
+    }
+
+    /// Sends a packet that the program held, with an action of its session.
+    ///
+    /// The action can name the limits and the counters of the session. A packet
+    /// that a limit refuses is dropped and counted.
+    ///
+    /// To keep the order of the packets for a UE that was idle, first send those
+    /// that you hold, then change the rules with [`forward`](Self::forward), and
+    /// send those that arrived in between.
+    ///
+    /// # Errors
+    ///
+    /// - [`InvalidInput`](io::ErrorKind::InvalidInput) and
+    ///   [`NotFound`](io::ErrorKind::NotFound): as for `forward`.
+    /// - Linux did not take the packet.
+    pub fn send(&self, packet: &HeldPacket, action: &Action) -> io::Result<()> {
+        let number = packet.session();
+        let mut sessions = lock(&self.core.sessions);
+        let names = self.core.names();
+        let session = sessions
+            .get_mut(&number)
+            .ok_or_else(|| unknown_session(number))?;
+        let rule = session.rule_of_a_send(action, &names)?;
+        let mut forwarder = Forwarder::default();
+        forwarder.held(&rule, packet, &names);
+        // Without a wait for room in the socket.
+        let mut waits = Waits {
+            until: Some(std::time::Instant::now()),
+            ..Waits::default()
+        };
+        let counters = &self.core.counters;
+        match forwarder.finish(&names, &mut SendBuffers::default(), &mut waits, counters) {
+            0 => Ok(()),
+            _ => Err(io::Error::other("Linux did not take the packet")),
+        }
+    }
+}
+
+fn unknown_session(session: u64) -> io::Error {
+    let what = format!("the data path has no session {session}");
+    io::Error::new(io::ErrorKind::NotFound, what)
+}
+
+// The endpoints and the TUNs of a data path, which stay while this is held.
+struct Members<'a> {
+    addresses: std::sync::MutexGuard<'a, Vec<Option<Address>>>,
+    tuns: std::sync::MutexGuard<'a, HashMap<u32, (u32, TunPort)>>,
+    events: &'a Events,
+}
+
+impl Names for Members<'_> {
+    fn endpoint(&self, local: SocketAddr) -> io::Result<(usize, bool)> {
+        endpoint_at(&self.addresses, local)
+    }
+
+    fn device(&self, index: u32) -> io::Result<(u32, bool)> {
+        let (tun, port) = self.tuns.get(&index).ok_or_else(|| {
+            let what = format!("the data path has no TUN {index}");
+            io::Error::new(io::ErrorKind::NotFound, what)
+        })?;
+        Ok((*tun, port.frames()))
+    }
+}
+
+impl Ways for Members<'_> {
+    // The threads keep the socket while the endpoint is among the addresses.
+    fn socket(&self, endpoint: usize) -> Option<RawFd> {
+        let address = self.addresses.get(endpoint)?.as_ref()?;
+        Some(address.members.first()?.upgrade()?.as_raw_fd())
+    }
+
+    fn device(&self, tun: u32) -> Option<Device> {
+        let (_, port) = self.tuns.values().find(|(known, _)| *known == tun)?;
+        Some(Device {
+            queue: *port.queues().first()?,
+            vnet: port.offloads().is_some(),
+            uso: port.offloads().unwrap_or(false),
+        })
+    }
+
+    fn tell(&self, event: Event) -> bool {
+        tell(self.events, event)
     }
 }
 
@@ -1154,14 +1470,20 @@ fn carried(
     let Some(frames) = frames else {
         return Err(not_found(format!("the data path has no TUN {tun}")));
     };
-    Carried::new(shortcut, frames, |local| {
-        (addresses.iter().enumerate())
-            .find_map(|(index, address)| {
-                let address = address.as_ref()?;
-                (address.local == local).then_some((index, address.ipv6))
-            })
-            .ok_or_else(|| not_found(format!("the data path has no endpoint {local}")))
-    })
+    Carried::new(shortcut, frames, |local| endpoint_at(addresses, local))
+}
+
+// The number of the endpoint at an address, and whether its socket is of IPv6.
+fn endpoint_at(addresses: &[Option<Address>], local: SocketAddr) -> io::Result<(usize, bool)> {
+    (addresses.iter().enumerate())
+        .find_map(|(index, address)| {
+            let address = address.as_ref()?;
+            (address.local == local).then_some((index, address.ipv6))
+        })
+        .ok_or_else(|| {
+            let what = format!("the data path has no endpoint {local}");
+            io::Error::new(io::ErrorKind::NotFound, what)
+        })
 }
 
 // Ends the shortcut of a TUN.
@@ -1192,10 +1514,19 @@ fn spawn(
     count: usize,
     tables: &Arc<RwLock<Tables>>,
     counters: &Arc<Counters>,
+    events: &Arc<Events>,
 ) -> io::Result<Vec<Thread>> {
     let peers = Arc::new(std::sync::OnceLock::new());
     let threads = (0..count)
-        .map(|index| Worker::spawn(index, tables.clone(), counters.clone(), peers.clone()))
+        .map(|index| {
+            Worker::spawn(
+                index,
+                tables.clone(),
+                counters.clone(),
+                events.clone(),
+                peers.clone(),
+            )
+        })
         .collect::<io::Result<Vec<_>>>()?;
     let _ = peers.set(
         (threads.iter())
@@ -1203,6 +1534,14 @@ fn spawn(
             .collect(),
     );
     Ok(threads)
+}
+
+// The sender for the receiver of `DataPath::events`.
+type Events = Mutex<Option<channel::Sender<Event>>>;
+
+// Whether the program takes the event.
+fn tell(events: &Events, event: Event) -> bool {
+    (lock(events).as_ref()).is_some_and(|events| events.try_send(event).is_ok())
 }
 
 // For the messages of a thread to the others.
@@ -1259,7 +1598,7 @@ struct Member {
     // Takes the reason when the thread fails.
     fault: channel::Sender<String>,
     // Dropped after `socket`: a shutdown waits for it.
-    _held: Held,
+    _held: crate::datagram::Held,
 }
 
 // The state of a thread. `sockets` is indexed by endpoint.
@@ -1281,8 +1620,12 @@ struct Worker {
     lengths: Vec<usize>,
     messages: Vec<Message>,
     coalescer: offload::Coalescer,
-    // For each datagram of a read: its TUN, and where its packet starts.
-    found: Vec<Option<(u32, usize)>>,
+    // For each datagram of a read.
+    found: Vec<Found>,
+    // The sources that `found` names.
+    from: Vec<Arc<SessionSource>>,
+    forwarder: Forwarder,
+    events: Arc<Events>,
     waits: Waits,
     // True before the thread runs and after a normal stop. Any other end is a
     // failure: it is counted, and the endpoints get all datagrams.
@@ -1293,6 +1636,17 @@ struct Worker {
     peers: Arc<Peers>,
     // In order of arrival.
     rounds: Vec<Round>,
+}
+
+// Who carries a datagram.
+#[derive(Clone, Copy)]
+enum Found {
+    // The task of the endpoint.
+    Endpoint,
+    // A TUN, and where the packet of the G-PDU starts.
+    Tun(u32, usize),
+    // A session of `DataPath::forward`, by its index in `Worker::from`.
+    Session(u32),
 }
 
 impl Drop for Worker {
@@ -1329,7 +1683,8 @@ struct Message {
     // The length of each G-PDU, or 0 for a single one.
     segment: u16,
     count: usize,
-    ecn: u8,
+    // The outer Traffic Class: DSCP and ECN.
+    class: u8,
     // Whose socket sends it.
     endpoint: usize,
     to: SocketAddr,
@@ -1372,6 +1727,7 @@ impl Worker {
         index: usize,
         tables: Arc<RwLock<Tables>>,
         counters: Arc<Counters>,
+        events: Arc<Events>,
         peers: Arc<Peers>,
     ) -> io::Result<Thread> {
         let owned = |fd: libc::c_int| {
@@ -1405,6 +1761,9 @@ impl Worker {
             messages: Vec::new(),
             coalescer: offload::Coalescer::new(),
             found: Vec::with_capacity(crate::datagram::DATAGRAMS),
+            from: Vec::new(),
+            forwarder: Forwarder::default(),
+            events,
             waits: Waits::default(),
             // A worker whose thread does not start is no failure.
             stopped: true,
@@ -1490,7 +1849,7 @@ impl Worker {
                     unsafe { libc::read(self.wake.as_raw_fd(), (&raw mut count).cast(), 8) };
                 }
                 // Between two events too: a new TUN waits for the thread.
-                if !self.commands() {
+                if !self.commands(&mut buffers) {
                     return;
                 }
                 if token == WAKE {
@@ -1499,10 +1858,10 @@ impl Worker {
                 if token & TUN != 0 {
                     self.uplink(token as u32, &mut buffers);
                 } else {
-                    self.downlink(token as usize);
+                    self.downlink(token as usize, &mut buffers);
                 }
             }
-            self.release();
+            self.release(&mut buffers);
         }
     }
 
@@ -1517,8 +1876,9 @@ impl Worker {
 
     // Sends the endpoints the End Markers of each round that all threads
     // answered, or that waited for `DRAIN`.
-    fn release(&mut self) {
+    fn release(&mut self, buffers: &mut SendBuffers) {
         let (mut leaving, mut drops) = (0, 0);
+        let mut relayed = Vec::new();
         let ended = |round: &mut Round| {
             round.waits.load(Ordering::Acquire) == 0 || round.since.elapsed() >= DRAIN
         };
@@ -1535,6 +1895,14 @@ impl Worker {
                     if let Left::Drained(_) = marker {
                         continue;
                     }
+                    if let Left::Datagram(datagram, _, outer) = &marker
+                        && let Some(teid) = end_marker(datagram)
+                        && let Some(source) =
+                            view(&self.tables).sessions.tunnel(round.endpoint, teid)
+                    {
+                        relayed.push((source.clone(), datagram.clone(), *outer));
+                        continue;
+                    }
                     match member.left.try_send(marker) {
                         Ok(()) => leaving += 1,
                         Err(channel::error::TrySendError::Full(_)) => drops += 1,
@@ -1548,6 +1916,19 @@ impl Worker {
         }
         add(&self.counters.downlink_left, leaving);
         add(&self.counters.downlink_drops, drops);
+        if relayed.is_empty() {
+            return;
+        }
+        let ways = Threads {
+            sockets: &self.sockets,
+            tuns: &self.tuns,
+            events: &self.events,
+        };
+        for (source, mut datagram, outer) in relayed {
+            self.forwarder.g_pdu(&source, &mut datagram, outer, &ways);
+        }
+        self.forwarder
+            .finish(&ways, buffers, &mut self.waits, &self.counters);
     }
 
     // Holds End Markers until the other threads have carried what their sockets
@@ -1594,7 +1975,7 @@ impl Worker {
     }
 
     // Handles the waiting commands. Returns `false` to stop.
-    fn commands(&mut self) -> bool {
+    fn commands(&mut self, buffers: &mut SendBuffers) -> bool {
         while let Ok(command) = self.commands.try_recv() {
             match command {
                 Command::Socket {
@@ -1664,17 +2045,18 @@ impl Worker {
                 } => {
                     // What the socket held when the End Marker arrived, and what
                     // the thread had already read.
-                    self.empty(endpoint);
+                    self.empty(endpoint, buffers);
                     waits.fetch_sub(1, Ordering::AcqRel);
                     wake(&home);
                 }
                 Command::Empty(endpoint, drained) => {
-                    self.empty(endpoint);
+                    self.empty(endpoint, buffers);
                     let round = (self.rounds.iter_mut()).find(|round| round.endpoint == endpoint);
                     if let Some(round) = round {
                         round.next.push(Left::Drained(drained));
                     }
                 }
+                Command::Settle(settled) => drop(settled),
                 Command::Stop => {
                     self.stopped = true;
                     return false;
@@ -1697,11 +2079,11 @@ impl Worker {
     }
 
     // Carries what the socket of the endpoint holds now.
-    fn empty(&mut self, endpoint: usize) {
+    fn empty(&mut self, endpoint: usize, buffers: &mut SendBuffers) {
         let member = self.sockets.get(endpoint).and_then(Option::as_ref);
         let mut most = member.map_or(0, |member| crate::datagram::waiting(&member.socket));
         while most > 0 {
-            let read = self.downlink(endpoint);
+            let read = self.downlink(endpoint, buffers);
             if read < 4 * crate::datagram::DATAGRAMS {
                 break;
             }
@@ -1710,7 +2092,7 @@ impl Worker {
     }
 
     // Returns the number of datagrams that it read.
-    fn downlink(&mut self, endpoint: usize) -> usize {
+    fn downlink(&mut self, endpoint: usize, buffers: &mut SendBuffers) -> usize {
         let member = self.sockets.get(endpoint).and_then(Option::as_ref);
         let Some(member) = member.filter(|member| member.read) else {
             return 0;
@@ -1763,31 +2145,57 @@ impl Worker {
             // Holds the lock only for the lookups: a write to a TUN runs the
             // receive path of Linux.
             self.found.clear();
+            self.from.clear();
             {
-                let tables = self.tables.read().unwrap_or_else(|e| e.into_inner());
+                let tables = view(&self.tables);
                 for (datagram, _, outer) in self.batch.datagrams() {
-                    self.found.push(teid(datagram).and_then(|teid| {
+                    let tun = teid(datagram).and_then(|teid| {
                         let tun = *tables.downlinks.get(&(endpoint, teid))?;
                         let queue = self.tuns.get(&tun)?;
                         if let Owner::Endpoint(_) = queue.owner {
-                            return Some((tun, payload(datagram)?));
+                            return Some(Found::Tun(tun, payload(datagram)?));
                         }
                         let (_, start) = g_pdu(datagram)?;
                         let inner = &datagram[start..];
                         let carried = queue.versions.carry(inner)
                             && carried_inner(inner, outer, queue.frames, queue.echo_replies);
-                        carried.then_some((tun, start))
+                        carried.then_some(Found::Tun(tun, start))
+                    });
+                    self.found.push(tun.unwrap_or_else(|| {
+                        let source = (tables.sessions.has_tunnels())
+                            .then(|| teid(datagram).or_else(|| end_marker(datagram)))
+                            .flatten()
+                            .and_then(|teid| tables.sessions.tunnel(endpoint, teid));
+                        let Some(source) = source else {
+                            return Found::Endpoint;
+                        };
+                        // Datagrams of one tunnel often follow each other.
+                        if !self
+                            .from
+                            .last()
+                            .is_some_and(|last| Arc::ptr_eq(last, source))
+                        {
+                            self.from.push(source.clone());
+                        }
+                        Found::Session(self.from.len() as u32 - 1)
                     }));
                 }
             }
             #[cfg(test)]
             {
                 // The guard goes before the wait, which a write waits for.
-                let pause = self.tables.read().unwrap().after_lookup;
+                let pause = view(&self.tables).after_lookup;
                 std::thread::sleep(pause);
             }
             for ((datagram, from, outer), found) in self.batch.datagrams().zip(&self.found) {
-                let found = found.and_then(|(tun, start)| Some((tun, self.tuns.get(&tun)?, start)));
+                let session = match found {
+                    Found::Session(index) => Some(&self.from[*index as usize]),
+                    _ => None,
+                };
+                let found = match *found {
+                    Found::Tun(tun, start) => self.tuns.get(&tun).map(|queue| (tun, queue, start)),
+                    _ => None,
+                };
                 let queue = found.map(|(_, queue, start)| {
                     (queue.fd, queue.vnet, queue.uso, queue.frames, start)
                 });
@@ -1838,16 +2246,30 @@ impl Worker {
                         write(queue, &datagram[start..], 1);
                     }
                     _ => {
+                        let ways = Threads {
+                            sockets: &self.sockets,
+                            tuns: &self.tuns,
+                            events: &self.events,
+                        };
+                        let marker = end_marker(datagram);
+                        // An End Marker waits for the other threads.
+                        if let Some(source) = session
+                            && !(drain && marker.is_some())
+                            && self.forwarder.g_pdu(source, datagram, outer, &ways)
+                        {
+                            continue;
+                        }
                         // Writes the joined packets first, so that an End Marker
                         // comes after the G-PDUs of its tunnel.
                         self.coalescer.flush(&mut write);
-                        // An End Marker waits for the other threads. One
-                        // without a tunnel does not: the endpoint discards it.
+                        // One without a tunnel does not wait: the endpoint discards
+                        // it.
                         if drain
-                            && end_marker(datagram).is_some_and(|teid| {
-                                self.sockets[endpoint]
-                                    .as_ref()
-                                    .is_some_and(|member| member.delivery.has_tunnel(teid))
+                            && marker.is_some_and(|teid| {
+                                session.is_some()
+                                    || self.sockets[endpoint]
+                                        .as_ref()
+                                        .is_some_and(|member| member.delivery.has_tunnel(teid))
                             })
                         {
                             markers.push(Left::Datagram(datagram.to_vec(), from, outer));
@@ -1863,6 +2285,14 @@ impl Worker {
                         }
                     }
                 }
+            }
+            if !self.from.is_empty() {
+                let ways = Threads {
+                    sockets: &self.sockets,
+                    tuns: &self.tuns,
+                    events: &self.events,
+                };
+                (self.forwarder).finish(&ways, buffers, &mut self.waits, &self.counters);
             }
             if count < crate::datagram::DATAGRAMS {
                 break;
@@ -1998,7 +2428,9 @@ impl Worker {
                 &mut self.other,
             );
         let Some(carried) = carried else {
-            self.leave(tun, &lengths[..count]);
+            if !self.forward(tun, &lengths[..count], buffers) {
+                self.leave(tun, &lengths[..count]);
+            }
             return;
         };
         // Leave packets before using the same scratch buffer for segmentation.
@@ -2068,7 +2500,7 @@ impl Worker {
                     length: gtp + length,
                     segment: 0,
                     count: 1,
-                    ecn,
+                    class: ecn,
                     endpoint: uplink.endpoint,
                     to: uplink.to,
                 });
@@ -2104,7 +2536,7 @@ impl Worker {
                     length,
                     segment,
                     count: group.len(),
-                    ecn,
+                    class: ecn,
                     endpoint: uplink.endpoint,
                     to: uplink.to,
                 });
@@ -2142,6 +2574,43 @@ impl Worker {
         }
     }
 
+    // Carries packets that Linux sent into a network device of the sessions.
+    // Returns `false` for another TUN.
+    fn forward(&mut self, tun: u32, lengths: &[usize], buffers: &mut SendBuffers) -> bool {
+        let Some(queue) = self.tuns.get(&tun) else {
+            return false;
+        };
+        let at = HEADER + offload::VNET;
+        let packets = self.packets.iter().zip(lengths);
+        let sources: Vec<Option<Arc<SessionSource>>> = {
+            let tables = view(&self.tables);
+            let network = tables.sessions.network(tun);
+            if !queue.port.network() && network.is_none() {
+                return false;
+            }
+            packets
+                .map(|(room, length)| {
+                    let packet = &room[at..at + length];
+                    network?.source_of(packet, queue.frames).cloned()
+                })
+                .collect()
+        };
+        let ways = Threads {
+            sockets: &self.sockets,
+            tuns: &self.tuns,
+            events: &self.events,
+        };
+        for ((room, length), source) in self.packets.iter().zip(lengths).zip(&sources) {
+            let vnet = offload::Vnet::read(&room[HEADER..at]);
+            let packet = &room[at..at + length];
+            self.forwarder
+                .packet(source.as_deref(), vnet, packet, &ways);
+        }
+        self.forwarder
+            .finish(&ways, buffers, &mut self.waits, &self.counters);
+        true
+    }
+
     // `None` for a TUN of `create_tun`.
     fn delivery(&self, tun: u32) -> Option<&Delivery> {
         match &self.tuns.get(&tun)?.owner {
@@ -2167,6 +2636,36 @@ impl Worker {
                 &self.counters,
             );
         }
+    }
+}
+
+fn view(tables: &RwLock<Tables>) -> std::sync::RwLockReadGuard<'_, Tables> {
+    tables.read().unwrap_or_else(|e| e.into_inner())
+}
+
+// The ways out of a thread.
+struct Threads<'a> {
+    sockets: &'a [Option<Member>],
+    tuns: &'a Numbers<u32, Queue>,
+    events: &'a Events,
+}
+
+impl Ways for Threads<'_> {
+    fn socket(&self, endpoint: usize) -> Option<RawFd> {
+        let member = self.sockets.get(endpoint)?.as_ref()?;
+        Some(member.socket.as_raw_fd())
+    }
+
+    fn device(&self, tun: u32) -> Option<Device> {
+        self.tuns.get(&tun).map(|queue| Device {
+            queue: queue.fd,
+            vnet: queue.vnet,
+            uso: queue.uso,
+        })
+    }
+
+    fn tell(&self, event: Event) -> bool {
+        tell(self.events, event)
     }
 }
 
@@ -2224,7 +2723,7 @@ struct SendBuffers {
     headers: Vec<libc::mmsghdr>,
 }
 
-// Sends `messages`, each to its peer with its ECN field. Returns the number of
+// Sends `messages`, each to its peer with its Traffic Class. Returns the number of
 // G-PDUs that were sent and that were not. For a full socket, see [`Waits`].
 #[allow(unsafe_code)]
 fn send(
@@ -2279,7 +2778,7 @@ fn send(
         header.msg_iovlen = 1;
         header.msg_control = std::ptr::null_mut();
         header.msg_controllen = 0;
-        if message.ecn == 0 && message.segment == 0 {
+        if message.class == 0 && message.segment == 0 {
             continue;
         }
         // The macros read the length of the next message, which must be 0.
@@ -2292,13 +2791,13 @@ fn send(
         unsafe {
             let mut used = 0;
             let mut control = libc::CMSG_FIRSTHDR(header);
-            if message.ecn != 0 {
+            if message.class != 0 {
                 (*control).cmsg_level = level;
                 (*control).cmsg_type = kind;
                 (*control).cmsg_len = libc::CMSG_LEN(size_of::<libc::c_int>() as u32) as usize;
                 libc::CMSG_DATA(control)
                     .cast::<libc::c_int>()
-                    .write_unaligned(libc::c_int::from(message.ecn));
+                    .write_unaligned(libc::c_int::from(message.class));
                 used += libc::CMSG_SPACE(size_of::<libc::c_int>() as u32) as usize;
                 control = libc::CMSG_NXTHDR(header, control);
             }
@@ -2376,7 +2875,7 @@ fn send(
             Some(libc::EINVAL | libc::EMSGSIZE | libc::EIO) if message.segment != 0 => {
                 let header = &mut headers[next].msg_hdr;
                 let segment = usize::from(message.segment);
-                let (one, none) = apart(socket, header, segment, message.ecn != 0);
+                let (one, none) = apart(socket, header, segment, message.class != 0);
                 went += one;
                 lost += none;
             }
@@ -2390,18 +2889,18 @@ fn send(
 }
 
 // Sends the G-PDUs of `header` one by one. Each has `segment` octets, except
-// the last. `ecn` says that the first control message is an ECN field. Returns
+// the last. `class` says that the first control message is a Traffic Class. Returns
 // the number of G-PDUs that were sent and that were not.
 #[allow(unsafe_code)]
-fn apart(socket: RawFd, header: &mut libc::msghdr, segment: usize, ecn: bool) -> (usize, usize) {
+fn apart(socket: RawFd, header: &mut libc::msghdr, segment: usize, class: bool) -> (usize, usize) {
     // SAFETY: the message's one part, filled by `send`, whose bytes
     // outlive the call.
     let bytes = unsafe {
         let part = *header.msg_iov;
         std::slice::from_raw_parts(part.iov_base.cast::<u8>(), part.iov_len)
     };
-    // The ECN field alone, without UDP_SEGMENT, which comes after it.
-    if ecn {
+    // The Traffic Class alone, without UDP_SEGMENT, which comes after it.
+    if class {
         // SAFETY: a size computation.
         header.msg_controllen =
             unsafe { libc::CMSG_SPACE(size_of::<libc::c_int>() as u32) } as usize;
@@ -2613,6 +3112,8 @@ mod tests {
     use crate::{OwnedPacket, RemoteTunnel, ip};
     use std::net::{Ipv6Addr, SocketAddrV4};
     use std::time::Duration;
+
+    mod forwarding;
 
     #[test]
     fn a_shared_vrf_uses_the_source_owners_uplink_and_keeps_each_downlink() {
@@ -3462,7 +3963,7 @@ mod tests {
                     length: 1000,
                     segment: 0,
                     count: 1,
-                    ecn: 0,
+                    class: 0,
                     endpoint: 0,
                     to,
                 })
@@ -3513,7 +4014,7 @@ mod tests {
                     length: 1000,
                     segment: 0,
                     count: 1,
-                    ecn: 0,
+                    class: 0,
                     endpoint: 0,
                     to,
                 })
@@ -3603,7 +4104,7 @@ mod tests {
                         length: 1000,
                         segment: 0,
                         count: 1,
-                        ecn: 0,
+                        class: 0,
                         endpoint: 0,
                         to: "10.98.0.2:2152".parse().unwrap(),
                     })
@@ -3692,7 +4193,7 @@ mod tests {
                         length,
                         segment: if count > 1 { segment as u16 } else { 0 },
                         count,
-                        ecn,
+                        class: ecn,
                         endpoint: 0,
                         to: to[peer],
                     });
@@ -3747,7 +4248,7 @@ mod tests {
                 length: cut.len(),
                 segment: 100,
                 count: 3,
-                ecn: 0,
+                class: 0,
                 endpoint: 0,
                 to: "10.99.0.2:2152".parse().unwrap(),
             };
@@ -3963,7 +4464,7 @@ mod tests {
         let tables = Arc::new(RwLock::new(Tables::default()));
         let counters = Arc::new(Counters::default());
         REFUSE_THREAD.set(Some(2));
-        let started = spawn(3, &tables, &counters);
+        let started = spawn(3, &tables, &counters, &Arc::default());
         REFUSE_THREAD.set(None);
         assert!(started.is_err());
         // No thread holds them.

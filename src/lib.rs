@@ -125,6 +125,8 @@ pub mod capture;
 pub mod data_path;
 #[cfg(feature = "endpoint")]
 mod datagram;
+#[cfg(all(target_os = "linux", feature = "tun"))]
+pub mod forwarding;
 pub mod icmp;
 #[cfg(all(target_os = "linux", feature = "tun"))]
 pub mod shortcut;

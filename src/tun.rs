@@ -536,6 +536,8 @@ struct Inner {
     index: u32,
     versions: Versions,
     echo_replies: bool,
+    // Whether the routing is `Routing::Network`.
+    network: bool,
     // The packets of a `DataPath`'s TUN that the threads do not carry.
     left: Option<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Vec<u8>>>>,
 }
@@ -617,6 +619,7 @@ impl TunPort {
         }
         let versions = Versions::of(&config.routing);
         let echo_replies = config.echo_replies;
+        let network = matches!(config.routing, Routing::Network { .. });
         #[cfg(fast_path)]
         let made = Made::new(&netlink, index, versions, echo_replies);
         let routing = RoutingLease::create(config, netlink, index, device.fd())?;
@@ -629,6 +632,7 @@ impl TunPort {
                 index,
                 versions,
                 echo_replies,
+                network,
                 left: left.map(tokio::sync::Mutex::new),
             }),
         })
@@ -656,6 +660,11 @@ impl TunPort {
 
     pub(crate) fn echo_replies(&self) -> bool {
         self.inner.echo_replies
+    }
+
+    // Whether it is the network side of a UPF.
+    pub(crate) fn network(&self) -> bool {
+        self.inner.network
     }
 
     // Whether the device is a TAP, whose packets are Ethernet frames.

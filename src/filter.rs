@@ -324,8 +324,8 @@ impl PacketFilter {
     /// Matches a G-PDU of one of these QoS flows. Only the low 6 bits of each
     /// QFI count.
     ///
-    /// The packets of a TUN have no QFI. So a [`FilterList`] finds no packet with
-    /// this component, and a shortcut refuses it.
+    /// This component is for the packets of a tunnel in a
+    /// [`Forwarding`](crate::forwarding::Forwarding). No other packet matches it.
     pub fn qfis(mut self, qfis: impl IntoIterator<Item = u8>) -> Self {
         let bits = qfis.into_iter().map(|qfi| 1 << (qfi & 0x3f));
         self.qfis = Some(bits.fold(0, |all, bit: u64| all | bit));
@@ -360,6 +360,32 @@ impl PacketFilter {
     #[cfg(all(target_os = "linux", feature = "tun"))]
     pub(crate) fn has_qfis(&self) -> bool {
         self.qfis.is_some()
+    }
+
+    // The filter for packets towards the UE, of which the other methods read the
+    // source as the local end.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    pub(crate) fn exchanged(&self) -> Self {
+        // Exchanges two bits of a set.
+        let swap = |set: u16, one: u16, other: u16| match (set & one != 0, set & other != 0) {
+            (has, has_other) if has != has_other => set ^ (one | other),
+            _ => set,
+        };
+        let mut filter = *self;
+        let (ip, ethernet) = (&mut filter.ip, &mut filter.ethernet);
+        std::mem::swap(&mut ip.local_address, &mut ip.remote_address);
+        std::mem::swap(&mut ip.local_mask, &mut ip.remote_mask);
+        std::mem::swap(&mut ip.local_ports, &mut ip.remote_ports);
+        ip.components = swap(ip.components, LOCAL_ADDRESS, REMOTE_ADDRESS);
+        ip.components = swap(ip.components, LOCAL_PORTS, REMOTE_PORTS);
+        // The MAC addresses are those of the frame, except in a bidirectional
+        // filter (TS 24.501 §9.11.4.13).
+        if self.direction() == Direction::Bidirectional {
+            std::mem::swap(&mut ethernet.source, &mut ethernet.destination);
+            let macs = (SOURCE_MAC.into(), DESTINATION_MAC.into());
+            ethernet.components = swap(ethernet.components.into(), macs.0, macs.1) as u8;
+        }
+        filter
     }
 
     // Ignores the direction. Without a key, only a filter without components
@@ -636,6 +662,34 @@ impl<T> FilterList<T> {
             })
             .map(|(_, target)| target)
             .or(self.otherwise.as_ref())
+    }
+}
+
+// What the filters read of a packet of a session: the IP packet or the Ethernet
+// frame, and the QFI of its G-PDU.
+#[cfg(all(target_os = "linux", feature = "tun"))]
+pub(crate) struct Read {
+    ip: Option<Key>,
+    ethernet: Option<EthernetKey>,
+    qfi: Option<u8>,
+}
+
+#[cfg(all(target_os = "linux", feature = "tun"))]
+impl Read {
+    pub(crate) fn new(packet: &[u8], frames: bool, qfi: Option<u8>) -> Self {
+        let (ip, ethernet) = match frames {
+            true => frame_keys(packet).map_or((None, None), |(ip, frame)| (Some(ip), Some(frame))),
+            false => (key(packet), None),
+        };
+        Self { ip, ethernet, qfi }
+    }
+
+    // Ignores the direction of the filter.
+    pub(crate) fn matches(&self, filter: &PacketFilter) -> bool {
+        let qfi = self.qfi.map_or(0, |qfi| 1 << (qfi & 0x3f));
+        filter.qfis.is_none_or(|qfis| qfis & qfi != 0)
+            && (filter.ip.components == 0 && filter.ethernet.components == 0
+                || self.ip.is_some() && filter.matches(self.ip.as_ref(), self.ethernet.as_ref()))
     }
 }
 
