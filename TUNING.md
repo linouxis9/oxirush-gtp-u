@@ -16,9 +16,11 @@ that were measured with this crate link to the
 The crate logs its warnings with
 [`tracing`](README.md#if-something-does-not-work).
 
-Check `FastPath::status(tun)` for the TUN you are measuring. Both directions
-should be attached. A pending or failed attachment can leave traffic in
-userspace. See [the attachment states](README.md#apply-one-policy-during-and-after-attachment).
+Before you measure a TUN, wait for `FastPath::attached(tun)`, and after its
+shortcut is installed for `FastPath::downlink_attached(tun)`. Both must succeed.
+While a program is pending, or after Linux refused it, that direction stays in
+userspace. See [how to install a shortcut and wait for its
+programs](README.md#apply-one-policy-during-and-after-attachment).
 
 Read `FastPath::stats()?` before and after the trial. A failed read leaves the
 measurement incomplete. Count packets again at the receiver to detect losses
