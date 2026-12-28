@@ -111,13 +111,15 @@ pub(crate) mod cases;
 /// | A tunnel | The UE sent the packet | As `Uplink` | The packet is for the UE |
 /// | A network device | Never matches | As `Downlink` | The packet is for the UE |
 ///
-/// The filters read Ethernet frames if the session has a TAP, and IP packets if
-/// not.
+/// The filters read Ethernet frames if the session has a TAP or is
+/// [`ethernet`](Self::ethernet), and IP packets if not.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Forwarding {
     pub(crate) sources: Vec<(Origin, FilterList<Action>)>,
     // In bits a second.
     pub(crate) limits: Vec<(u16, u64)>,
+    // A session with a TAP is one of Ethernet without this.
+    pub(crate) ethernet: bool,
 }
 
 // Where the packets of a rule come from.
@@ -170,7 +172,9 @@ impl Forwarding {
     /// what the UE sends from another address.
     ///
     /// For an Ethernet session, give it a TAP of its own and no address. Put the
-    /// TAPs into a Linux bridge.
+    /// TAPs into a Linux bridge. The MTU of each TAP has to leave room for the
+    /// Ethernet header and the headers of the tunnel: 1,422 fits an N3 of 1,500
+    /// octets.
     pub fn from_network(
         self,
         device: &TunPort,
@@ -203,6 +207,16 @@ impl Forwarding {
     /// least 15,000 octets.
     pub fn limit(mut self, number: u16, bits_per_second: u64) -> Self {
         self.limits.push((number, bits_per_second));
+        self
+    }
+
+    /// Makes this an Ethernet session, whose tunnels carry frames.
+    ///
+    /// A session with a TAP is one already. Set it where all packets go from tunnel
+    /// to tunnel, so that the filters read the frames: for an uplink classifier or
+    /// an intermediate UPF.
+    pub fn ethernet(mut self) -> Self {
+        self.ethernet = true;
         self
     }
 

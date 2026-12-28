@@ -358,6 +358,11 @@ impl PacketFilter {
     }
 
     #[cfg(all(target_os = "linux", feature = "tun"))]
+    pub(crate) fn reads_frames(&self) -> bool {
+        self.ethernet.components != 0
+    }
+
+    #[cfg(all(target_os = "linux", feature = "tun"))]
     pub(crate) fn has_qfis(&self) -> bool {
         self.qfis.is_some()
     }

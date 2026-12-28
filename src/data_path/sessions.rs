@@ -258,6 +258,8 @@ pub(super) struct Session {
     // All that the session has had.
     counters: BTreeMap<u16, Arc<Counter>>,
     limits: BTreeMap<u16, Arc<Limit>>,
+    // Whether its tunnels carry Ethernet frames.
+    frames: bool,
     // The devices of the session, with the UE's addresses behind each.
     addresses: Vec<(u32, Option<Arc<[Prefix]>>)>,
 }
@@ -606,6 +608,7 @@ impl Session {
                 .map(|former| former.counters.clone())
                 .unwrap_or_default(),
             limits: BTreeMap::new(),
+            frames: forwarding.ethernet,
             addresses: Vec::new(),
         };
         for (limit, _) in &forwarding.limits {
@@ -638,9 +641,20 @@ impl Session {
                 None => (session.addresses).push((tun, (!frames).then(|| addresses.into()))),
             }
         }
-        let frames = kinds.contains(&true);
+        session.frames |= kinds.contains(&true);
+        let frames = session.frames;
         if frames && kinds.contains(&false) {
-            return Err(invalid("invalid session: it has a TUN and a TAP"));
+            return Err(invalid("invalid session: a TUN carries no Ethernet frames"));
+        }
+        let filters = (forwarding.sources.iter()).flat_map(|(_, rules)| rules.entries());
+        if !frames
+            && filters
+                .map(|(filter, _)| filter)
+                .any(PacketFilter::reads_frames)
+        {
+            return Err(invalid(
+                "invalid session: a filter for Ethernet frames needs a TAP or `ethernet`",
+            ));
         }
         let mut sources = Vec::new();
         for (origin, rules) in &forwarding.sources {
@@ -756,12 +770,8 @@ impl Session {
 
     // The endpoint and the TEID of each tunnel that carries Ethernet frames.
     pub(super) fn frame_tunnels(&self) -> impl Iterator<Item = (usize, u32)> + '_ {
-        let frames = self
-            .addresses
-            .iter()
-            .any(|(_, addresses)| addresses.is_none());
-        (self.sources.iter()).filter_map(move |from| match from {
-            From::Tunnel(endpoint, teid) if frames => Some((*endpoint, *teid)),
+        (self.sources.iter()).filter_map(|from| match from {
+            From::Tunnel(endpoint, teid) if self.frames => Some((*endpoint, *teid)),
             _ => None,
         })
     }
@@ -795,7 +805,7 @@ impl std::fmt::Debug for Limit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::filter::FilterList;
+    use crate::filter::{Direction, FilterList};
     use crate::forwarding::cases::{N6, TAP, n3, n9};
 
     struct Known;
@@ -943,8 +953,9 @@ mod tests {
         let one = |action: Action| Forwarding::new().from_tunnel(n3(), 1, action);
         let of = |sources: Vec<_>| Forwarding {
             sources,
-            limits: Vec::new(),
+            ..Forwarding::new()
         };
+        let mac = PacketFilter::new(Direction::Uplink).source_mac([2; 6]);
         let v4 = &[("10.0.0.1", 32)][..];
         let anywhere = "0.0.0.0:2152".parse().unwrap();
         let of_ipv6 = RemoteTunnel::new("[2001:db8::9]:2152".parse().unwrap(), 1);
@@ -979,7 +990,12 @@ mod tests {
             (of(vec![network(TAP, v4)]), "a TAP takes no addresses"),
             (
                 of(vec![network(N6, v4), network(TAP, &[])]),
-                "a TUN and a TAP",
+                "a TUN carries no Ethernet",
+            ),
+            (of(vec![network(N6, v4)]).ethernet(), "a TUN carries no"),
+            (
+                Forwarding::new().from_tunnel(n3(), 1, FilterList::new().with(mac, way)),
+                "needs a TAP or `ethernet`",
             ),
         ];
         for (forwarding, what) in invalid {

@@ -658,6 +658,22 @@ pub(crate) fn cases() -> Vec<Case> {
     );
     let printer =
         PacketFilter::new(Direction::Bidirectional).destination_mac([0x46, 3, 0, 0, 0, 1]);
+    // Without a TAP.
+    let to_printer = FilterList::from(way.qfi(9)).with(printer, way.qfi(5));
+    let between = Forwarding::new()
+        .ethernet()
+        .from_tunnel(n3(), TEID, to_printer);
+    for (name, frame, qfi) in [
+        (
+            "a classifier reads the addresses of a frame",
+            frame(1, 2),
+            5,
+        ),
+        ("a classifier of frames sends the others on", frame(2, 1), 9),
+    ] {
+        let leaves = relayed(with_container(teid, 1, qfi, &frame));
+        case(name, between.clone(), uplink(&frame), leaves);
+    }
     let by_address = Forwarding::new().with_device(
         TAP,
         &[],
