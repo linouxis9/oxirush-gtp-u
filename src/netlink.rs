@@ -804,7 +804,7 @@ impl LinkEvents {
 
     // The links of the next datagram. `TimedOut` after a second. `ENOBUFS`:
     // announcements were lost.
-    pub fn next(&mut self) -> io::Result<Vec<Link>> {
+    pub fn next(&mut self) -> io::Result<Vec<LinkChange>> {
         receive(&self.socket, &mut self.buffer)?;
         Ok(announced(&self.buffer))
     }
@@ -815,6 +815,13 @@ impl LinkEvents {
 pub(crate) struct Link {
     pub index: u32,
     pub mtu: u32,
+}
+
+#[cfg(fast_path)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinkChange {
+    Mtu(Link),
+    Removed(u32),
 }
 
 // `None` without an MTU.
@@ -833,9 +840,9 @@ fn link_of(message: &LinkMessage) -> Option<Link> {
     })
 }
 
-// The links with an MTU in the `RTM_NEWLINK` messages.
+// Keep deletions in order. A later link may have the same index and MTU.
 #[cfg(fast_path)]
-fn announced(mut datagram: &[u8]) -> Vec<Link> {
+fn announced(mut datagram: &[u8]) -> Vec<LinkChange> {
     let mut links = Vec::new();
     // The length comes first, so a message that does not parse can be skipped.
     while let Some(length) = datagram
@@ -844,12 +851,19 @@ fn announced(mut datagram: &[u8]) -> Vec<Link> {
     {
         let message = NetlinkMessage::<RouteNetlinkMessage>::deserialize(datagram);
         if let Ok(NetlinkMessage {
-            payload: NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLink(link)),
+            payload: NetlinkPayload::InnerMessage(change),
             ..
         }) = message
-            && let Some(link) = link_of(&link)
         {
-            links.push(link);
+            match change {
+                RouteNetlinkMessage::NewLink(link) => {
+                    links.extend(link_of(&link).map(LinkChange::Mtu));
+                }
+                RouteNetlinkMessage::DelLink(link) => {
+                    links.push(LinkChange::Removed(link.header.index));
+                }
+                _ => {}
+            }
         }
         // Messages are aligned to 4 octets.
         let length = (length as usize + 3) & !3;
@@ -1148,7 +1162,22 @@ mod tests {
         assert_eq!(announced(AddressHeaderFlags::empty()), 1);
     }
 
-    // One of the three links has no MTU.
+    #[cfg(fast_path)]
+    #[test]
+    fn a_removed_link_is_announced_without_an_mtu() {
+        let mut link = LinkMessage::default();
+        link.header.index = 47;
+        let mut message = NetlinkMessage::<RouteNetlinkMessage>::new(
+            NetlinkHeader::default(),
+            RouteNetlinkMessage::DelLink(link).into(),
+        );
+        message.finalize();
+        let mut bytes = vec![0; message.buffer_len()];
+        message.serialize(&mut bytes);
+        assert_eq!(announced(&bytes), [LinkChange::Removed(47)]);
+    }
+
+    // A link without an MTU is ignored. Removing and replacing one stays visible.
     #[cfg(fast_path)]
     #[test]
     fn the_mtu_of_announced_links_is_read() {
@@ -1169,15 +1198,27 @@ mod tests {
         };
         let mut address = AddressMessage::default();
         address.header.index = 7;
+        let mut removed = LinkMessage::default();
+        removed.header.index = 7;
         let datagram = [
             message(link(7, Some(1400))),
             message(RouteNetlinkMessage::NewAddress(address)),
             message(link(9, None)),
+            message(RouteNetlinkMessage::DelLink(removed)),
+            message(link(7, Some(1400))),
             message(link(1, Some(65536))),
         ]
         .concat();
-        let link = |index, mtu| Link { index, mtu };
-        assert_eq!(announced(&datagram), [link(7, 1400), link(1, 65536)]);
+        let link = |index, mtu| LinkChange::Mtu(Link { index, mtu });
+        assert_eq!(
+            announced(&datagram),
+            [
+                link(7, 1400),
+                LinkChange::Removed(7),
+                link(7, 1400),
+                link(1, 65536)
+            ]
+        );
         assert_eq!(announced(&datagram[..3]), []);
     }
 
@@ -1207,8 +1248,11 @@ mod tests {
             assert!(status.success());
             let announced = loop {
                 let changed = events.next().unwrap();
-                if let Some(link) = changed.iter().find(|link| link.index == lo) {
-                    break link.mtu;
+                if let Some(mtu) = changed.iter().find_map(|change| match change {
+                    LinkChange::Mtu(link) if link.index == lo => Some(link.mtu),
+                    _ => None,
+                }) {
+                    break mtu;
                 }
             };
             assert_eq!(announced, 1400);

@@ -168,7 +168,7 @@ use aya::{Ebpf, EbpfLoader, Pod};
 
 use crate::RemoteTunnel;
 use crate::filter::matcher::{EthernetFilter, Filter};
-use crate::netlink::{Link, LinkEvents, Netlink};
+use crate::netlink::{Link, LinkChange, LinkEvents, Netlink};
 use crate::path::lock;
 use crate::shortcut::{self, Shortcut};
 use crate::tun::sources::{Source, Sources};
@@ -403,7 +403,7 @@ impl Drop for Inner {
         for tun in tuns {
             state.end_shortcut(tun);
         }
-        state.n3s.clear();
+        lock(&state.shortcuts).decaps.programs.clear();
     }
 }
 
@@ -439,6 +439,8 @@ struct Shortcuts {
     tuns: HashMap<u32, Resolved>,
     // The TUN of each tunnel.
     owners: HashMap<DownlinkKey, u32>,
+    // The downlink attachments stay cached until their interface disappears.
+    decaps: DownlinkPrograms,
     // The MTU of each network interface, and the number of tunnels through it.
     // Asking Linux again would wait for the RTNL lock, which each attach of
     // `uplink` holds for a grace period.
@@ -711,8 +713,27 @@ impl Shortcuts {
         self.n3s.get(&n3).map(|(mtu, _)| *mtu)
     }
 
+    fn remove_interface(&mut self, n3: u32) -> Option<DownlinkProgram> {
+        let former = self.decaps.programs.remove(&n3);
+        if !self.n3s.contains_key(&n3) {
+            return former;
+        }
+        let affected = using_interface(&self.tuns, n3);
+        tracing::warn!(
+            "network interface {n3} was removed, userspace now carries {} shortcuts",
+            affected.len()
+        );
+        for tun in affected {
+            self.remove(tun);
+        }
+        former
+    }
+
     // Writes a new state for each TUN with a tunnel through `n3`.
     fn apply_mtu(&mut self, n3: u32, mtu: u32) {
+        if !self.n3s.contains_key(&n3) {
+            return;
+        }
         for (tun, resolved) in with_mtu(&self.tuns, n3, mtu) {
             if let Err(error) = self.write(tun, resolved) {
                 tracing::warn!(
@@ -725,6 +746,14 @@ impl Shortcuts {
             *former = u16::try_from(mtu).unwrap_or(u16::MAX);
         }
     }
+}
+
+// A split shortcut needs all its interfaces. Retire the entire shortcut.
+fn using_interface(tuns: &HashMap<u32, Resolved>, n3: u32) -> Vec<u32> {
+    tuns.iter()
+        .filter(|(_, resolved)| resolved.tunnels.iter().any(|tunnel| tunnel.n3 == n3))
+        .map(|(&tun, _)| tun)
+        .collect()
 }
 
 // The states that need the new MTU, with it.
@@ -851,8 +880,6 @@ struct State {
     // locks this. Whoever locks both locks `state` first.
     shortcuts: Arc<Mutex<Shortcuts>>,
     stats: PerCpuArray<MapData, u64>,
-    // The `decap` of each network interface of a shortcut.
-    n3s: HashMap<u32, DownlinkProgram>,
     tuns: HashMap<u32, Tun>,
     // The number of `add_tun` calls so far.
     added: u64,
@@ -891,10 +918,59 @@ impl Tun {
 }
 
 enum DownlinkProgram {
-    Waiting,
+    // The attempt distinguishes interfaces that reused the same index.
+    Waiting(u64),
     On { _link: TcxLink },
     // The next shortcut through the interface tries again.
     Failed(io::ErrorKind, String),
+}
+
+#[derive(Default)]
+struct DownlinkPrograms {
+    programs: HashMap<u32, DownlinkProgram>,
+    next: u64,
+}
+
+impl DownlinkPrograms {
+    fn schedule(
+        &mut self,
+        interfaces: Vec<u32>,
+        mut start: impl FnMut(u32, u64) -> io::Result<()>,
+    ) -> io::Result<()> {
+        for index in interfaces {
+            if !matches!(
+                self.programs.get(&index),
+                None | Some(DownlinkProgram::Failed(..))
+            ) {
+                continue;
+            }
+            self.next += 1;
+            self.programs
+                .insert(index, DownlinkProgram::Waiting(self.next));
+            if let Err(error) = start(index, self.next) {
+                self.programs.remove(&index);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn waiting(&mut self, index: u32, attempt: u64) -> Option<&mut DownlinkProgram> {
+        self.programs
+            .get_mut(&index)
+            .filter(|program| matches!(program, DownlinkProgram::Waiting(n) if *n == attempt))
+    }
+
+    fn status(&self, shortcut: Option<&Resolved>) -> Attachment {
+        let tunnels = shortcut.into_iter().flat_map(|shortcut| &shortcut.tunnels);
+        Attachment::downlink(tunnels.map(|tunnel| match self.programs.get(&tunnel.n3) {
+            Some(DownlinkProgram::On { .. }) => Attachment::Attached,
+            Some(DownlinkProgram::Failed(kind, text)) => {
+                Attachment::Failed(io::Error::new(*kind, text.clone()))
+            }
+            Some(DownlinkProgram::Waiting(_)) | None => Attachment::Pending,
+        }))
+    }
 }
 
 enum UplinkProgram {
@@ -1117,6 +1193,7 @@ impl FastPath {
             frame_filters: Map::try_from(frame_filters).map_err(io::Error::other)?,
             tuns: HashMap::new(),
             owners: HashMap::new(),
+            decaps: DownlinkPrograms::default(),
             n3s: HashMap::new(),
             free: Vec::new(),
             next: 0,
@@ -1152,7 +1229,6 @@ impl FastPath {
         let state = State {
             shortcuts,
             stats: PerCpuArray::try_from(stats).map_err(io::Error::other)?,
-            n3s: HashMap::new(),
             tuns: HashMap::new(),
             added: 0,
             waiting: 0,
@@ -1200,8 +1276,12 @@ impl FastPath {
 
     /// Returns the current attachment state without waiting for a program or lock.
     ///
-    /// This reads the last attachment results. After a network route changes,
-    /// reinstall the shortcut before relying on its status.
+    /// This reads the last attachment results. When the watcher sees a network
+    /// interface disappear, it ends each affected shortcut. Its downlink then
+    /// reports [`Attachment::NoShortcut`]. Userspace handles the packets.
+    ///
+    /// Reinstall the shortcut after replacing the interface or changing the
+    /// route. A route change alone does not generate an interface removal.
     ///
     /// # Errors
     ///
@@ -1228,7 +1308,7 @@ impl FastPath {
         let state = read_now(&self.inner.state)?;
         let uplink = state.uplink_status(tun)?;
         let shortcuts = read_now(&state.shortcuts)?;
-        let downlink = state.downlink_status(shortcuts.tuns.get(&tun));
+        let downlink = shortcuts.decaps.status(shortcuts.tuns.get(&tun));
         Ok(FastPathStatus { uplink, downlink })
     }
 
@@ -1248,9 +1328,9 @@ impl FastPath {
         stats.uplinks_waiting = state.waiting;
         stats.uplinks_removed_waiting = state.removed_waiting;
         stats.uplink_attach_failures = self.inner.uplink_attach_failures.load(Ordering::Relaxed);
-        for program in state.n3s.values() {
+        for program in lock(&state.shortcuts).decaps.programs.values() {
             match program {
-                DownlinkProgram::Waiting => stats.downlinks_waiting += 1,
+                DownlinkProgram::Waiting(_) => stats.downlinks_waiting += 1,
                 DownlinkProgram::Failed(..) => stats.downlinks_failed += 1,
                 DownlinkProgram::On { .. } => {}
             }
@@ -1462,21 +1542,11 @@ impl FastPath {
     ///   peer, or if the fast path already has 65,536 TUNs or tunnels.
     pub fn shortcut(&self, tun: u32, shortcut: &Shortcut) -> io::Result<()> {
         let mut state = lock(&self.inner.state);
-        let result = state.shortcut(tun, shortcut).and_then(|n3s| {
-            for n3 in n3s {
-                if !matches!(state.n3s.get(&n3), None | Some(DownlinkProgram::Failed(..))) {
-                    continue;
-                }
-                state.n3s.insert(n3, DownlinkProgram::Waiting);
-                // `encap` redirects every packet to this interface by its index,
-                // and Linux looks it up twice more for the route.
-                crate::netlink::keep_chain(n3);
-                if let Err(error) = self.attach_decap(n3) {
-                    state.n3s.remove(&n3);
-                    return Err(error);
-                }
-            }
-            Ok(())
+        let result = state.shortcut(tun, shortcut, |n3, attempt| {
+            // `encap` redirects every packet to this interface by its index,
+            // and Linux looks it up twice more for the route.
+            crate::netlink::keep_chain(n3);
+            self.attach_decap(n3, attempt)
         });
         if result.is_err() {
             state.end_shortcut(tun);
@@ -1487,11 +1557,21 @@ impl FastPath {
     }
 
     // Attaches `decap` on a thread of its own.
-    fn attach_decap(&self, n3: u32) -> io::Result<()> {
+    fn attach_decap(&self, n3: u32, attempt: u64) -> io::Result<()> {
         let inner = self.inner.clone();
         let attach_it = move || {
-            let attached = attach_link(&mut lock(&inner.programs), "decap", n3, BPF_TCX_INGRESS);
-            let attached = match attached {
+            let shortcuts = lock(&inner.state).shortcuts.clone();
+            let mut programs = lock(&inner.programs);
+            if lock(&shortcuts).decaps.waiting(n3, attempt).is_none() {
+                return;
+            }
+            let attached = attach_link(&mut programs, "decap", n3, BPF_TCX_INGRESS);
+            // The link may have disappeared while the attach was in progress.
+            let mut shortcuts = lock(&shortcuts);
+            let Some(slot) = shortcuts.decaps.waiting(n3, attempt) else {
+                return;
+            };
+            *slot = match attached {
                 Ok(link) => DownlinkProgram::On { _link: link },
                 Err(error) => {
                     let why =
@@ -1500,7 +1580,7 @@ impl FastPath {
                     DownlinkProgram::Failed(error.kind(), why)
                 }
             };
-            lock(&inner.state).n3s.insert(n3, attached);
+            drop(shortcuts);
             inner.changed.notify_waiters();
         };
         self.threads.spawn("gtp-u fast path attach", attach_it)
@@ -1548,8 +1628,12 @@ impl fmt::Debug for FastPath {
 }
 
 impl State {
-    // Returns the network interfaces of the tunnels.
-    fn shortcut(&mut self, tun: u32, shortcut: &Shortcut) -> io::Result<Vec<u32>> {
+    fn shortcut(
+        &mut self,
+        tun: u32,
+        shortcut: &Shortcut,
+        start: impl FnMut(u32, u64) -> io::Result<()>,
+    ) -> io::Result<()> {
         shortcut.validate()?;
         let unsupported = |what: String| Err(io::Error::new(io::ErrorKind::Unsupported, what));
         let local = |tunnel| match shortcut.local_of(tunnel) {
@@ -1600,7 +1684,7 @@ impl State {
                 entries.len()
             ));
         }
-        // Read the MTUs under the lock, so that `follow_mtus` applies a change
+        // Read the MTUs under the lock, so that `follow_links` applies a change
         // after it. Only the first shortcut through an interface asks Linux.
         let shortcuts = self.shortcuts.clone();
         let mut shortcuts = lock(&shortcuts);
@@ -1645,7 +1729,8 @@ impl State {
                 }),
         };
         shortcuts.write(tun, resolved)?;
-        Ok(n3s)
+        // Publish the attachment attempts under the same lock as the shortcut.
+        shortcuts.decaps.schedule(n3s, start)
     }
 
     // The peer, and the interface that Linux routes the tunnel through. This is
@@ -1697,24 +1782,13 @@ impl State {
         })
     }
 
-    fn downlink_status(&self, shortcut: Option<&Resolved>) -> Attachment {
-        let tunnels = shortcut.into_iter().flat_map(|shortcut| &shortcut.tunnels);
-        Attachment::downlink(tunnels.map(|tunnel| match self.n3s.get(&tunnel.n3) {
-            Some(DownlinkProgram::On { .. }) => Attachment::Attached,
-            Some(DownlinkProgram::Failed(kind, text)) => {
-                Attachment::Failed(io::Error::new(*kind, text.clone()))
-            }
-            Some(DownlinkProgram::Waiting) | None => Attachment::Pending,
-        }))
-    }
-
     // `false` without a shortcut, or while a program is being attached.
     fn downlink_attached(&self, tun: u32) -> io::Result<bool> {
         if !self.tuns.contains_key(&tun) {
             return Err(not_there(tun));
         }
         let shortcuts = lock(&self.shortcuts);
-        self.downlink_status(shortcuts.tuns.get(&tun)).attached()
+        shortcuts.decaps.status(shortcuts.tuns.get(&tun)).attached()
     }
 }
 
@@ -1739,7 +1813,7 @@ fn target_of(target: shortcut::Target) -> Target {
 // What `follow_links` reads. A trait for the tests.
 trait Links {
     // The links of the next announcement.
-    fn next(&mut self) -> io::Result<Vec<Link>>;
+    fn next(&mut self) -> io::Result<Vec<LinkChange>>;
     // Opens a new socket.
     fn listen_again(&mut self) -> io::Result<()>;
     fn link(&mut self, index: u32) -> io::Result<Link>;
@@ -1749,7 +1823,7 @@ trait Links {
 trait N3Links {
     // The network interfaces of the shortcuts.
     fn n3s(&self) -> BTreeSet<u32>;
-    fn apply(&self, changed: Vec<Link>);
+    fn apply(&self, changed: Vec<LinkChange>);
 }
 
 struct Rtnetlink {
@@ -1758,7 +1832,7 @@ struct Rtnetlink {
 }
 
 impl Links for Rtnetlink {
-    fn next(&mut self) -> io::Result<Vec<Link>> {
+    fn next(&mut self) -> io::Result<Vec<LinkChange>> {
         self.events.next()
     }
 
@@ -1774,13 +1848,24 @@ impl Links for Rtnetlink {
 
 impl N3Links for Mutex<Shortcuts> {
     fn n3s(&self) -> BTreeSet<u32> {
-        lock(self).n3s.keys().copied().collect()
+        let shortcuts = lock(self);
+        shortcuts
+            .n3s
+            .keys()
+            .chain(shortcuts.decaps.programs.keys())
+            .copied()
+            .collect()
     }
 
-    fn apply(&self, changed: Vec<Link>) {
+    fn apply(&self, changed: Vec<LinkChange>) {
+        // Detach the programs after releasing the shortcut lock.
+        let mut retired = Vec::new();
         let mut shortcuts = lock(self);
-        for link in changed {
-            shortcuts.apply_mtu(link.index, link.mtu);
+        for change in changed {
+            match change {
+                LinkChange::Mtu(link) => shortcuts.apply_mtu(link.index, link.mtu),
+                LinkChange::Removed(index) => retired.extend(shortcuts.remove_interface(index)),
+            }
         }
     }
 }
@@ -1820,11 +1905,23 @@ fn follow_links(
 }
 
 // Asks again for each network interface.
-fn ask(uplinks: &impl N3Links, links: &mut impl Links) -> Vec<Link> {
+fn ask(uplinks: &impl N3Links, links: &mut impl Links) -> Vec<LinkChange> {
     uplinks
         .n3s()
         .into_iter()
-        .filter_map(|n3| links.link(n3).ok())
+        .filter_map(|n3| match links.link(n3) {
+            Ok(link) => Some(LinkChange::Mtu(link)),
+            Err(error)
+                if error.raw_os_error() == Some(libc::ENODEV)
+                    || error.kind() == io::ErrorKind::NotFound =>
+            {
+                Some(LinkChange::Removed(n3))
+            }
+            Err(error) => {
+                tracing::warn!("cannot refresh network interface {n3}: {error}");
+                None
+            }
+        })
         .collect()
 }
 
@@ -2909,15 +3006,16 @@ mod tests {
 
     // Scripted announcements. The thread stops after the last one.
     struct Scripted {
-        next: std::collections::VecDeque<io::Result<Vec<Link>>>,
+        next: std::collections::VecDeque<io::Result<Vec<LinkChange>>>,
         listen_again: std::collections::VecDeque<io::Result<()>>,
         mtus: HashMap<u32, u32>,
+        link_error: Option<(u32, i32)>,
         stop: Arc<AtomicBool>,
         listened_again: usize,
     }
 
     impl Links for Scripted {
-        fn next(&mut self) -> io::Result<Vec<Link>> {
+        fn next(&mut self) -> io::Result<Vec<LinkChange>> {
             self.next.pop_front().unwrap_or_else(|| {
                 self.stop.store(true, Ordering::Relaxed);
                 Err(io::ErrorKind::TimedOut.into())
@@ -2930,40 +3028,69 @@ mod tests {
         }
 
         fn link(&mut self, index: u32) -> io::Result<Link> {
+            if let Some((failed, code)) = self.link_error
+                && failed == index
+            {
+                return Err(io::Error::from_raw_os_error(code));
+            }
             let mtu = (self.mtus.get(&index)).ok_or(io::ErrorKind::NotFound)?;
-            Ok(link(index, *mtu))
+            Ok(Link { index, mtu: *mtu })
         }
     }
 
-    fn link(index: u32, mtu: u32) -> Link {
-        Link { index, mtu }
+    fn link(index: u32, mtu: u32) -> LinkChange {
+        LinkChange::Mtu(Link { index, mtu })
     }
 
     // The changes applied to interfaces 3 and 7.
-    struct Applied(Mutex<Vec<(u32, u32)>>);
+    struct Applied(Mutex<Vec<LinkChange>>);
 
     impl N3Links for Applied {
         fn n3s(&self) -> BTreeSet<u32> {
             BTreeSet::from([3, 7])
         }
 
-        fn apply(&self, changed: Vec<Link>) {
-            lock(&self.0).extend(changed.iter().map(|link| (link.index, link.mtu)));
+        fn apply(&self, changed: Vec<LinkChange>) {
+            lock(&self.0).extend(changed);
         }
     }
 
-    fn scripted(next: Vec<io::Result<Vec<Link>>>, listen_again: Vec<io::Result<()>>) -> Scripted {
+    fn scripted(
+        next: Vec<io::Result<Vec<LinkChange>>>,
+        listen_again: Vec<io::Result<()>>,
+    ) -> Scripted {
         Scripted {
             next: next.into(),
             listen_again: listen_again.into(),
             mtus: HashMap::from([(3, 1500), (7, 9000)]),
+            link_error: None,
             stop: Arc::new(AtomicBool::new(false)),
             listened_again: 0,
         }
     }
 
-    fn os(code: i32) -> io::Result<Vec<Link>> {
+    fn os(code: i32) -> io::Result<Vec<LinkChange>> {
         Err(io::Error::from_raw_os_error(code))
+    }
+
+    #[test]
+    fn a_refresh_reports_a_missing_network_interface() {
+        let applied = Applied(Mutex::new(Vec::new()));
+        let mut links = scripted(vec![], vec![]);
+        // A missing interface is distinct from a failed read.
+        links.link_error = Some((7, libc::EIO));
+        assert_eq!(ask(&applied, &mut links), [link(3, 1500)]);
+        links.link_error = Some((7, libc::ENODEV));
+        assert_eq!(
+            ask(&applied, &mut links),
+            [link(3, 1500), LinkChange::Removed(7)]
+        );
+        links.link_error = None;
+        links.mtus.remove(&7);
+        assert_eq!(
+            ask(&applied, &mut links),
+            [link(3, 1500), LinkChange::Removed(7)]
+        );
     }
 
     #[test]
@@ -2984,12 +3111,12 @@ mod tests {
         assert_eq!(
             *lock(&applied.0),
             [
-                (3, 1400),
-                (3, 1500),
-                (7, 9000),
-                (3, 1500),
-                (7, 9000),
-                (7, 1280)
+                link(3, 1400),
+                link(3, 1500),
+                link(7, 9000),
+                link(3, 1500),
+                link(7, 9000),
+                link(7, 1280)
             ]
         );
     }
@@ -3223,6 +3350,59 @@ mod tests {
             });
             assert_eq!(lost, 0);
         });
+    }
+
+    #[test]
+    fn a_removed_interface_affects_only_its_shortcuts() {
+        let tuns = HashMap::from([
+            (10, resolved(vec![carried(1, 1, 1500)])),
+            (11, resolved(vec![carried(2, 1, 1500), carried(3, 2, 1500)])),
+            (12, resolved(vec![carried(4, 2, 1500)])),
+        ]);
+        let mut affected = using_interface(&tuns, 1);
+        affected.sort_unstable();
+        assert_eq!(affected, [10, 11]);
+        assert!(using_interface(&tuns, 3).is_empty());
+    }
+
+    #[test]
+    fn a_late_attachment_cannot_replace_the_result_for_a_reused_index() {
+        let shortcut = resolved(vec![carried(1, 3, 1500)]);
+        let mut decaps = DownlinkPrograms::default();
+        let mut attempts = Vec::new();
+        let mut start = |index, attempt| {
+            attempts.push((index, attempt));
+            Ok(())
+        };
+        decaps.schedule(vec![3, 7], &mut start).unwrap();
+        decaps.programs.remove(&3);
+        decaps.schedule(vec![3, 7], &mut start).unwrap();
+        assert_eq!(attempts, [(3, 1), (7, 2), (3, 3)]);
+        assert!(decaps.waiting(3, 1).is_none());
+        assert!(decaps.waiting(7, 2).is_some());
+        assert!(matches!(
+            decaps.status(Some(&shortcut)),
+            Attachment::Pending
+        ));
+        *decaps.waiting(3, 3).unwrap() =
+            DownlinkProgram::Failed(io::ErrorKind::PermissionDenied, "interface 3".into());
+        assert!(decaps.waiting(3, 1).is_none());
+        assert!(matches!(
+            decaps.status(Some(&shortcut)),
+            Attachment::Failed(error) if error.kind() == io::ErrorKind::PermissionDenied
+        ));
+        assert!(matches!(decaps.status(None), Attachment::NoShortcut));
+        assert!(decaps.waiting(7, 2).is_some());
+    }
+
+    #[test]
+    fn a_shortcut_can_retry_an_attachment_that_did_not_start() {
+        let mut decaps = DownlinkPrograms::default();
+        let error = decaps.schedule(vec![8], |_, _| Err(io::ErrorKind::OutOfMemory.into()));
+        assert_eq!(error.unwrap_err().kind(), io::ErrorKind::OutOfMemory);
+        assert!(decaps.programs.is_empty());
+        decaps.schedule(vec![8], |_, _| Ok(())).unwrap();
+        assert!(decaps.waiting(8, 2).is_some());
     }
 
     #[test]

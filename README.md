@@ -291,6 +291,11 @@ Try again later. `NotFound` means the TUN is absent.
 counters and handle a failed read. Packet counters measure work before redirect.
 Check delivery separately at the receiver.
 
+If the network interface to the peer disappears, the watcher ends each
+shortcut that used it. The endpoint policy stays active. Reinstall the
+shortcut after replacing the interface or changing the route, even if the
+new interface uses the same MTU.
+
 [`examples/fast_path.rs`](examples/fast_path.rs) checks both directions for one QoS flow. The
 [`tun`](https://docs.rs/oxirush-gtp-u/latest/oxirush_gtp_u/tun/) module describes VRFs, IPv6
 and Ethernet sessions. [TUNING.md](TUNING.md) lists host settings for higher rates.

@@ -132,6 +132,7 @@ Test UPF:
 - After shutdown, `UpfSimulator::set_session` returns `BrokenPipe` and leaves the session table empty.
 - Opening or closing a test UPF capture takes effect on the next datagram even when the receive task was already waiting.
 
+- Removing a peer interface ends its shortcuts. A delayed attachment cannot replace one on a new interface with the same index.
 - Both forwarding paths reject a short PDU Session Container whose flags announce missing fields.
 - Removing a tunnel or replacing its local TEID retires its uplink targets in other sessions' shortcuts.
 - Congestion marks (ECN) now pass through the tunnels, as RFC 6040 requires. `ReceiveStats::ce_on_not_ect` counts the packets that are dropped for this.
