@@ -6,9 +6,7 @@
 // back from the far end (GRO).
 
 use aya_ebpf::bindings::bpf_adj_room_mode::BPF_ADJ_ROOM_MAC;
-use aya_ebpf::bindings::{
-    __sk_buff, BPF_F_ADJ_ROOM_FIXED_GSO, BPF_F_INGRESS, TC_ACT_UNSPEC,
-};
+use aya_ebpf::bindings::{__sk_buff, BPF_F_ADJ_ROOM_FIXED_GSO, BPF_F_INGRESS, TC_ACT_UNSPEC};
 use aya_ebpf::helpers::{bpf_redirect, bpf_set_hash};
 use aya_ebpf::programs::TcContext;
 
@@ -161,7 +159,8 @@ pub fn receive(ctx: &TcContext, tun: u32) -> i32 {
 pub fn unstage(ctx: &TcContext) -> bool {
     at::<ETH>(ctx, ETH).copied().is_some_and(|header| {
         let fixed = u64::from(BPF_F_ADJ_ROOM_FIXED_GSO);
-        ctx.adjust_room(-(ETH as i32), BPF_ADJ_ROOM_MAC, fixed).is_ok()
+        ctx.adjust_room(-(ETH as i32), BPF_ADJ_ROOM_MAC, fixed)
+            .is_ok()
             && ctx.store(0, &header, 0).is_ok()
     })
 }

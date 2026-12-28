@@ -994,24 +994,43 @@ impl Drop for Stage {
     }
 }
 
-impl FastPath {
-    /// Loads the programs.
-    ///
-    /// This call blocks. On a busy host, it can take a second or two, so call it
-    /// on a blocking thread in async code, such as with
-    /// `tokio::task::spawn_blocking`.
-    ///
-    /// # Errors
-    ///
-    /// Nothing stays on the host after an error.
-    ///
-    /// - [`PermissionDenied`](io::ErrorKind::PermissionDenied): `CAP_BPF`,
-    ///   `CAP_NET_ADMIN` or `CAP_PERFMON` is missing.
-    /// - Any other error of Linux, for example before Linux 6.6.
-    pub fn load() -> io::Result<Self> {
-        RIGHTS.check("load the eBPF programs")?;
-        // Listen before the first read, so that no change of an MTU is missed.
-        let events = LinkEvents::new()?;
+const LOAD: &str = "load the eBPF programs";
+
+// An object of eBPF programs with a stage of its own.
+struct Object {
+    octets: &'static [u8],
+    // The programs at the ingress of the two ends of the stage.
+    far: &'static str,
+    near: &'static str,
+    others: &'static [&'static str],
+    // The programs that others call, and the map that has them in this order.
+    called: (&'static str, &'static [&'static str]),
+}
+
+// The programs of `ebpf/programs.rs`. `encap` calls `encap_frame` for a TAP.
+const PROGRAMS: Object = Object {
+    octets: OBJECT,
+    far: "encap",
+    near: "deliver",
+    others: &["uplink", "uplink_frame", "decap"],
+    called: ("FRAME_PROGRAMS", &["encap_frame"]),
+};
+
+struct Loaded {
+    ebpf: Ebpf,
+    stage: Stage,
+    // Whether an application can use `UDP_SEGMENT` on a device without the
+    // checksum offload.
+    offloads: bool,
+    // Whether the stage spreads the packets over the CPUs, or does so from the
+    // start.
+    spreads: bool,
+    from_the_start: Option<rps::FromTheStart>,
+}
+
+impl Object {
+    // Creates the stage, loads the programs, and attaches those of the stage.
+    fn load(&self) -> io::Result<Loaded> {
         remove_stale_stages(&mut Netlink::new()?);
         let id = RandomState::new().build_hasher().finish() as u32;
         let (near, far) = (format!("{STAGE}{id:08x}a"), format!("{STAGE}{id:08x}b"));
@@ -1034,7 +1053,7 @@ impl FastPath {
             }
         }
         let index = stage.index;
-        // `uplink` redirects every packet to the near end by its index. New TUNs
+        // The programs redirect every packet to the near end by its index. New TUNs
         // and VRFs keep off its chain.
         crate::netlink::keep_chain(index);
         stage.netlink.set_alias(far_index, STAGE_ALIAS)?;
@@ -1051,7 +1070,7 @@ impl FastPath {
             "turn the checksum offload off at the near end of the veth pair",
         )?;
         // The default for a veth. If the far end merged packets, it would join the
-        // segments that the near end split, and `encap` would find them too long.
+        // segments that the near end split, which the program would find too long.
         ethtool(
             &far,
             &mut [ETHTOOL_SGRO, 0],
@@ -1067,38 +1086,73 @@ impl FastPath {
         let mut ebpf = EbpfLoader::new()
             .override_global("STAGE", &index, true)
             .override_global("FAR", &merging, true)
-            .load(OBJECT)
-            .map_err(|error| other("load the eBPF programs", error))?;
-        for name in [
-            "uplink",
-            "uplink_frame",
-            "encap",
-            "encap_frame",
-            "decap",
-            "deliver",
-        ] {
+            .load(self.octets)
+            .map_err(|error| other(LOAD, error))?;
+        for name in [self.far, self.near]
+            .iter()
+            .chain(self.others)
+            .chain(self.called.1)
+        {
             program(&mut ebpf, name)?
                 .load()
-                .map_err(|error| other("load the eBPF programs", error))?;
+                .map_err(|error| other(LOAD, error))?;
         }
-        // `encap` calls `encap_frame` for a TAP. `ebpf` keeps the map: Linux
-        // empties a map of programs when its last descriptor closes.
-        let encap_frame = program(&mut ebpf, "encap_frame")?
-            .fd()
-            .map_err(|error| other("load the eBPF programs", error))?
-            .try_clone()?;
-        let frame_programs = (ebpf.map_mut("FRAME_PROGRAMS"))
-            .ok_or_else(|| io::Error::other("no eBPF map FRAME_PROGRAMS"))?;
-        ProgramArray::try_from(frame_programs)
-            .and_then(|mut programs| programs.set(0, &encap_frame, 0))
-            .map_err(|error| other("load the eBPF programs", error))?;
-        attach(&mut ebpf, "encap", &far)?;
-        attach(&mut ebpf, "deliver", &near)?;
+        // `ebpf` keeps the map: Linux empties a map of programs when its last
+        // descriptor closes.
+        let (map, called) = self.called;
+        for (at, name) in called.iter().enumerate() {
+            let called = program(&mut ebpf, name)?
+                .fd()
+                .map_err(|error| other(LOAD, error))?
+                .try_clone()?;
+            let programs = (ebpf.map_mut(map))
+                .ok_or_else(|| io::Error::other(format!("no eBPF map {map}")))?;
+            ProgramArray::try_from(programs)
+                .and_then(|mut programs| programs.set(at as u32, &called, 0))
+                .map_err(|error| other(LOAD, error))?;
+        }
+        attach(&mut ebpf, self.far, &far)?;
+        attach(&mut ebpf, self.near, &near)?;
         // Last, because the next `load` removes a stage that is up without its
         // program.
         stage.netlink.set_up(index)?;
         let offloads = offloads::segments_without_offload(&near);
         stage.set_up(far_index)?;
+        Ok(Loaded {
+            ebpf,
+            stage,
+            offloads,
+            spreads: refused.is_none(),
+            from_the_start,
+        })
+    }
+}
+
+impl FastPath {
+    /// Loads the programs.
+    ///
+    /// This call blocks. On a busy host, it can take a second or two, so call it
+    /// on a blocking thread in async code, such as with
+    /// `tokio::task::spawn_blocking`.
+    ///
+    /// # Errors
+    ///
+    /// Nothing stays on the host after an error.
+    ///
+    /// - [`PermissionDenied`](io::ErrorKind::PermissionDenied): `CAP_BPF`,
+    ///   `CAP_NET_ADMIN` or `CAP_PERFMON` is missing.
+    /// - Any other error of Linux, for example before Linux 6.6.
+    pub fn load() -> io::Result<Self> {
+        RIGHTS.check(LOAD)?;
+        // Listen before the first read, so that no change of an MTU is missed.
+        let events = LinkEvents::new()?;
+        let Loaded {
+            mut ebpf,
+            stage,
+            offloads,
+            spreads,
+            from_the_start,
+        } = PROGRAMS.load()?;
         let mut map = |name| {
             ebpf.take_map(name)
                 .ok_or_else(|| io::Error::other(format!("no eBPF map {name}")))
@@ -1158,7 +1212,7 @@ impl FastPath {
             added: 0,
             waiting: 0,
             removed_waiting: 0,
-            spreads: refused.is_none(),
+            spreads,
             _from_the_start: from_the_start,
             stage,
         };
