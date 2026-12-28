@@ -125,6 +125,10 @@ impl DataPath {
     /// When Linux routes a peer through another interface, call `forward` again for the
     /// sessions with that peer. The programs follow changes of the MTU themselves.
     ///
+    /// If a [`FastPath`](crate::ebpf::FastPath) uses the same network interface, packets
+    /// can change their order there: a G-PDU that arrives alone can overtake those that
+    /// Linux merged before it (GRO).
+    ///
     /// # Memory
     ///
     /// The kernel allocates about 120 MB in this call. All sessions together can have

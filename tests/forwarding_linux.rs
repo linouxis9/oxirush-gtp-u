@@ -11,6 +11,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV
 use std::time::Duration;
 
 use oxirush_gtp_u::data_path::DataPath;
+use oxirush_gtp_u::ebpf::FastPath;
 use oxirush_gtp_u::forwarding::{Action, Forwarding};
 use oxirush_gtp_u::shortcut::Shortcut;
 use oxirush_gtp_u::tun::{Addresses, Ipv6, Routing, TunConfig, TunPort};
@@ -152,10 +153,40 @@ enum Inner {
     Ethernet,
 }
 
+/// Whether a base station uses the N3 interface of the anchor too, and when it attached
+/// its programs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BaseStation {
+    None,
+    First,
+    Last,
+}
+
+/// Attaches the programs of a base station to `oxn3a`.
+fn base_station() -> (FastPath, TunPort) {
+    run("ip addr add 10.98.0.3/24 dev oxn3a");
+    let fast_path = FastPath::load().unwrap();
+    let routing = Routing::UePolicy {
+        addresses: Addresses::ipv4([10, 46, 0, 2].into()),
+        table: 29102,
+        priority: 15102,
+    };
+    let tun = TunPort::create(TunConfig::new("oxbs", routing)).unwrap();
+    fast_path.add_tun(tun.index()).unwrap();
+    let up = RemoteTunnel::new("10.98.0.2:2152".parse().unwrap(), 0x41);
+    let shortcut = Shortcut::one("10.98.0.3:2152".parse().unwrap(), 0x31, up, Some(9));
+    fast_path.shortcut(tun.index(), &shortcut).unwrap();
+    (fast_path, tun)
+}
+
+async fn tcp_stream(by: By, outer6: bool, inner: Inner) {
+    tcp_stream_beside(by, outer6, inner, BaseStation::None).await;
+}
+
 /// A stream of a UE behind a base station of this crate, through the anchor to a
 /// server on N6 and back. Linux joins the segments of both directions, and the
 /// two data paths cut them into G-PDUs.
-async fn tcp_stream(by: By, outer6: bool, inner: Inner) {
+async fn tcp_stream_beside(by: By, outer6: bool, inner: Inner, other: BaseStation) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     isolate();
     let ran = downlink::n3_veth("1500");
@@ -212,6 +243,7 @@ async fn tcp_stream(by: By, outer6: bool, inner: Inner) {
         }
         _ => (n6(&data_path), &addresses[..]),
     };
+    let mut _other = (other == BaseStation::First).then(base_station);
     let gnb_end = RemoteTunnel::new(gnb.local_addr().unwrap(), teid);
     let anchor = Forwarding::new()
         .from_tunnel(n3, 0x11, Action::network(&device).counter(1))
@@ -221,6 +253,9 @@ async fn tcp_stream(by: By, outer6: bool, inner: Inner) {
             Action::tunnel(n3, gnb_end).qfi(9).counter(2),
         );
     data_path.forward(7, &anchor).unwrap();
+    if other == BaseStation::Last {
+        _other = Some(base_station());
+    }
 
     let (server, from): (SocketAddr, SocketAddr) = match inner {
         Inner::Ipv4 => ((SERVER, 5001).into(), (UE, 0).into()),
@@ -294,6 +329,18 @@ async fn a_tcp_stream_crosses_an_n3_of_ipv6(by: By) {
 
 async fn an_ipv6_stream_crosses_an_n3_of_ipv6(by: By) {
     tcp_stream(by, true, Inner::Ipv6).await;
+}
+
+#[tokio::test]
+#[ignore = "needs CAP_BPF, CAP_NET_ADMIN and CAP_PERFMON"]
+async fn the_programs_of_a_base_station_share_n3() {
+    tcp_stream_beside(By::Programs, false, Inner::Ipv4, BaseStation::First).await;
+}
+
+#[tokio::test]
+#[ignore = "needs CAP_BPF, CAP_NET_ADMIN and CAP_PERFMON"]
+async fn the_programs_of_a_later_base_station_share_n3() {
+    tcp_stream_beside(By::Programs, false, Inner::Ipv4, BaseStation::Last).await;
 }
 
 struct Anchor {
