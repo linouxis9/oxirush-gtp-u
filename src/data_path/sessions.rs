@@ -679,6 +679,18 @@ impl Session {
         rule
     }
 
+    // The endpoint and the TEID of each tunnel that carries Ethernet frames.
+    pub(super) fn frame_tunnels(&self) -> impl Iterator<Item = (usize, u32)> + '_ {
+        let frames = self
+            .addresses
+            .iter()
+            .any(|(_, addresses)| addresses.is_none());
+        (self.sources.iter()).filter_map(move |from| match from {
+            From::Tunnel(endpoint, teid) if frames => Some((*endpoint, *teid)),
+            _ => None,
+        })
+    }
+
     pub(super) fn usage(&self) -> Usage {
         let volume = |counter: &Counter| Volume {
             packets: counter.packets.load(Ordering::Relaxed),

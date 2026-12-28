@@ -96,7 +96,7 @@
 //! # }
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::mem::size_of;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -487,7 +487,7 @@ struct Address {
     ipv6: bool,
     // The sockets of the threads: one each, or one for all.
     members: Vec<Weak<OwnedFd>>,
-    steering: Arc<reuse::Steering>,
+    delivery: Arc<Delivery>,
 }
 
 /// Threads that carry packets between TUNs and the network, in userspace.
@@ -614,6 +614,36 @@ impl Core {
         true
     }
 
+    // Tells the endpoints which tunnels of a session carry frames after a change.
+    fn steer(&self, before: Option<&Session>, after: Option<&Session>) {
+        let tunnels = |session: Option<&Session>| -> BTreeSet<(usize, u32)> {
+            session
+                .into_iter()
+                .flat_map(Session::frame_tunnels)
+                .collect()
+        };
+        let (before, after) = (tunnels(before), tunnels(after));
+        let mut changes: HashMap<usize, Vec<(u32, bool)>> = HashMap::new();
+        for tunnel in before.symmetric_difference(&after) {
+            let (endpoint, teid) = *tunnel;
+            let change = (teid, after.contains(tunnel));
+            changes.entry(endpoint).or_default().push(change);
+        }
+        for (endpoint, tunnels) in changes {
+            let found = {
+                let addresses = lock(&self.addresses);
+                let address = addresses.get(endpoint).and_then(Option::as_ref);
+                address.and_then(|address| {
+                    let socket = address.members.first()?.upgrade()?;
+                    Some((address.delivery.clone(), socket))
+                })
+            };
+            if let Some((delivery, socket)) = found {
+                delivery.set_frames(tunnels, &*socket);
+            }
+        }
+    }
+
     fn tables(&self) -> std::sync::RwLockWriteGuard<'_, Tables> {
         self.tables.write().unwrap_or_else(|e| e.into_inner())
     }
@@ -664,7 +694,6 @@ impl Core {
                     alone: count == 1,
                     left: endpoint.left(),
                     delivery: delivery.clone(),
-                    steering: endpoint.steering(),
                     fault: fault.clone(),
                     _held: endpoint.socket().held(),
                 },
@@ -676,7 +705,7 @@ impl Core {
             local,
             ipv6: local.is_ipv6(),
             members: sockets.iter().map(Arc::downgrade).collect(),
-            steering: endpoint.steering(),
+            delivery: delivery.clone(),
         });
         drop(addresses);
         // Nobody reads the socket of a thread that has an error, or that failed.
@@ -1224,6 +1253,7 @@ impl DataPath {
         tables.sessions.insert(&new, sources);
         drop(tables);
         drop(names);
+        self.core.steer(former, Some(&new));
         sessions.insert(session, new);
         Ok(())
     }
@@ -1239,6 +1269,7 @@ impl DataPath {
         let ended =
             (lock(&self.core.sessions).remove(&session)).ok_or_else(|| unknown_session(session))?;
         self.core.tables().sessions.remove(&ended);
+        self.core.steer(Some(&ended), None);
         self.settled().await;
         Ok(ended.usage())
     }
@@ -1392,7 +1423,7 @@ impl Address {
         let members: Vec<_> = self.members.iter().filter_map(Weak::upgrade).collect();
         let stop = || {
             if let Some(member) = members.first() {
-                self.steering.stop(&**member)?;
+                self.delivery.steering().stop(&**member)?;
             }
             members
                 .iter()
@@ -1593,8 +1624,6 @@ struct Member {
     // The way to the endpoint's task, for what the thread does not carry.
     left: channel::Sender<Left>,
     delivery: Arc<Delivery>,
-    // The program that spreads the datagrams.
-    steering: Arc<reuse::Steering>,
     // Takes the reason when the thread fails.
     fault: channel::Sender<String>,
     // Dropped after `socket`: a shutdown waits for it.
@@ -1661,7 +1690,7 @@ impl Drop for Worker {
         };
         // Any socket of the group can set its program.
         for member in self.sockets.iter().flatten() {
-            if let Err(error) = member.steering.stop(&*member.socket) {
+            if let Err(error) = member.delivery.steering().stop(&*member.socket) {
                 warn!("cannot give all datagrams back to an endpoint: {error}");
             }
             // It has room for the first reason.
@@ -4862,11 +4891,17 @@ mod tests {
                 )
             } > 0
             {}
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let other = "10.98.0.1:0".parse().unwrap();
+            let (endpoint, _received) = runtime.block_on(Endpoint::bind(other)).unwrap();
             let address = Address {
                 local,
                 ipv6: false,
                 members: vec![Arc::downgrade(&member)],
-                steering: Arc::default(),
+                delivery: endpoint.delivery(),
             };
             let waits = member.clone();
             let waiting = std::thread::spawn(move || {

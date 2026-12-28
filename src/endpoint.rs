@@ -396,16 +396,51 @@ fn leave(joined: Option<Joined>, socket: &DatagramSocket) {
     }
 }
 
+// Updates the program that spreads the datagrams, if the non-IP tunnels changed.
+// `socket` is one of the address.
+#[cfg(all(target_os = "linux", feature = "tun"))]
+fn steer_again(
+    routes: &RouteTable,
+    steering: &crate::datagram::reuse::Steering,
+    socket: &impl std::os::fd::AsRawFd,
+) {
+    if !routes.not_ip_changed() {
+        return;
+    }
+    if let Err(error) = steering.update(socket, || routes.not_ip()) {
+        tracing::warn!("cannot update how the threads share the datagrams: {error}");
+    }
+}
+
 // What the threads need of an endpoint.
 #[cfg(all(target_os = "linux", feature = "tun"))]
 pub(crate) struct Delivery {
     routes: Arc<RouteTable>,
     capture: Arc<Capture<LocalTunnel>>,
     counters: Arc<Counters>,
+    steering: Arc<crate::datagram::reuse::Steering>,
 }
 
 #[cfg(all(target_os = "linux", feature = "tun"))]
 impl Delivery {
+    // Spreads the frames of a session's tunnels over the threads by their flows.
+    // Each tunnel comes with whether it carries frames now.
+    pub(crate) fn set_frames(
+        &self,
+        tunnels: impl IntoIterator<Item = (u32, bool)>,
+        socket: &impl std::os::fd::AsRawFd,
+    ) {
+        for (teid, frames) in tunnels {
+            self.routes.set_frames(teid, frames);
+        }
+        steer_again(&self.routes, &self.steering, socket);
+    }
+
+    // The program that spreads the datagrams over the threads.
+    pub(crate) fn steering(&self) -> &crate::datagram::reuse::Steering {
+        &self.steering
+    }
+
     pub(crate) fn counters(&self) -> &Counters {
         &self.counters
     }
@@ -1549,25 +1584,14 @@ impl Endpoint {
         (self.shared.steering).start(&*self.shared.socket, threads, || routes.not_ip())
     }
 
-    // The threads use it to give all datagrams back to the endpoint.
-    #[cfg(all(target_os = "linux", feature = "tun"))]
-    pub(crate) fn steering(&self) -> Arc<crate::datagram::reuse::Steering> {
-        self.shared.steering.clone()
-    }
-
     // Updates the program after a change of the non-IP tunnels.
     fn steer_again(&self) {
         #[cfg(all(target_os = "linux", feature = "tun"))]
-        {
-            let routes = &self.shared.routes;
-            if !routes.not_ip_changed() {
-                return;
-            }
-            let steering = &self.shared.steering;
-            if let Err(error) = steering.update(&*self.shared.socket, || routes.not_ip()) {
-                tracing::warn!("cannot update how the threads share the datagrams: {error}");
-            }
-        }
+        steer_again(
+            &self.shared.routes,
+            &self.shared.steering,
+            &*self.shared.socket,
+        );
     }
 
     // For the datagrams that the threads leave.
@@ -1589,6 +1613,7 @@ impl Endpoint {
             routes: self.shared.routes.clone(),
             capture: self.shared.capture.clone(),
             counters: self.shared.socket.counters().clone(),
+            steering: self.shared.steering.clone(),
         })
     }
 }

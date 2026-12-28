@@ -525,6 +525,16 @@ impl RouteTable {
             .collect()
     }
 
+    // Says whether the tunnel of a session of the data path carries frames.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    pub(super) fn set_frames(&self, teid: u32, frames: bool) {
+        let mut routes = lock(&self.routes);
+        routes.not_ip_changed |= match frames {
+            true => routes.not_ip.insert(teid, Payload::Ethernet).is_none(),
+            false => routes.not_ip.remove(&teid).is_some(),
+        };
+    }
+
     #[cfg(all(target_os = "linux", feature = "tun"))]
     pub(super) fn not_ip_changed(&self) -> bool {
         lock(&self.routes).not_ip_changed
