@@ -104,17 +104,10 @@ impl Forwarder {
                 self.count(rule, octets);
             }
             To::Program => {
-                self.count(rule, octets);
-                let packet = HeldPacket {
-                    session: source.session,
-                    counter: rule.counter.as_ref().map(|(number, _)| *number),
-                    octets: datagram.to_vec(),
-                    start,
-                    frame: source.frames,
-                    qfi,
-                    ecn: outer,
-                };
-                self.hold(packet, ways);
+                if self.passes(rule, octets) {
+                    let packet = source.held(rule, datagram, start, qfi, outer);
+                    self.hold(packet, ways);
+                }
             }
             To::Network(tun, addresses) => {
                 // An empty G-PDU has nothing for Linux.
@@ -209,17 +202,10 @@ impl Forwarder {
                     self.count(rule, *length);
                 }
                 To::Program => {
-                    self.count(rule, *length);
-                    let packet = HeldPacket {
-                        session: source.session,
-                        counter: rule.counter.as_ref().map(|(number, _)| *number),
-                        octets: self.datagrams[at..end].to_vec(),
-                        start: 0,
-                        frame: source.frames,
-                        qfi: None,
-                        ecn,
-                    };
-                    self.hold(packet, ways);
+                    if self.passes(rule, *length) {
+                        let packet = source.held(rule, &self.datagrams[at..end], 0, None, ecn);
+                        self.hold(packet, ways);
+                    }
                 }
                 To::Network(tun, addresses) => {
                     let packet = self.datagrams[at..end].to_vec();
@@ -341,12 +327,18 @@ impl Forwarder {
         }
     }
 
-    // Whether the limits of the rule let a packet pass. Counts it if so.
-    fn admit(&mut self, rule: &Rule, octets: usize) -> bool {
+    // Whether the limits of the rule let a packet pass.
+    fn passes(&mut self, rule: &Rule, octets: usize) -> bool {
         let passes = rule.passes(octets, &mut self.now);
-        match passes {
-            true => self.count(rule, octets),
-            false => self.counts.limited += 1,
+        self.counts.limited += u64::from(!passes);
+        passes
+    }
+
+    // As `passes`, and counts the packet if it passes.
+    fn admit(&mut self, rule: &Rule, octets: usize) -> bool {
+        let passes = self.passes(rule, octets);
+        if passes {
+            self.count(rule, octets);
         }
         passes
     }

@@ -319,6 +319,11 @@ impl Action {
         if let Some(mistake) = self.mistake {
             return Err(invalid(format!("invalid action: {mistake}")));
         }
+        if self.way == Way::Discard && self.limits[0].is_some() {
+            return Err(invalid(
+                "invalid action: expected no limit for a packet to discard",
+            ));
+        }
         let Way::Tunnel {
             local,
             remote,
@@ -391,7 +396,12 @@ impl Action {
 
     /// Gives the packet to your program, as an [`Event::Packet`].
     ///
-    /// Use it to page an idle UE, or to answer a Router Solicitation.
+    /// Use it to page an idle UE: [`DataPath::send`](crate::data_path::DataPath::send)
+    /// then sends the packet. To answer a Router Solicitation, send a G-PDU of your
+    /// own with [`Endpoint::send_to`](crate::Endpoint::send_to), which has no limits
+    /// and no counters.
+    ///
+    /// With a [`limit`](Self::limit), a flood for one UE costs your program less.
     pub fn program() -> Self {
         Self::new(Way::Program)
     }
@@ -463,6 +473,10 @@ impl Action {
     ///
     /// [`Usage::counter`] returns the count by the same number. Several rules of
     /// a session can share a number. The packets are counted after the limits.
+    ///
+    /// A packet for your program is not counted yet: give the number again to the
+    /// action of [`DataPath::send`](crate::data_path::DataPath::send). Here, it
+    /// becomes [`HeldPacket::counter`].
     pub fn counter(mut self, number: u16) -> Self {
         self.counter = Some(number);
         self

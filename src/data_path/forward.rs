@@ -7,11 +7,12 @@ use std::sync::atomic::AtomicU64;
 
 use tokio::sync::mpsc as channel;
 
+use super::events::Queue;
 use super::forwarder::{Device, Forwarder, Ways};
 use super::sessions::{Counter, From, Names, Prefix, Session};
 use super::{
-    Address, Command, Core, DataPath, EVENTS, Events, SendBuffers, Waits, endpoint_at, fast_path,
-    hosts_of, io, tell, view,
+    Address, Command, Core, DataPath, Events, SendBuffers, Waits, endpoint_at, fast_path, hosts_of,
+    io, tell, view,
 };
 use crate::Packet;
 use crate::forwarding::{Action, Event, Forwarding, HeldPacket, Usage};
@@ -231,12 +232,12 @@ impl DataPath {
     /// Returns what the sessions tell the program: packets of
     /// [`Action::program`], and Error Indications.
     ///
-    /// Up to 4,096 events wait. After that, and before the first call, new ones
-    /// are lost and counted in [`ForwardingStats::lost`]. Another call ends the
-    /// former receiver.
+    /// Up to 4,096 events wait, 128 of one session. After that, and before the first
+    /// call, new ones are lost, and the packets among them are counted in
+    /// [`ForwardingStats::lost`]. Another call ends the former receiver.
     pub fn events(&self) -> channel::Receiver<Event> {
-        let (events, receiver) = channel::channel(EVENTS);
-        *lock(&self.core.events) = Some(events);
+        let (queue, receiver) = Queue::new();
+        *lock(&self.core.events) = Some(queue);
         receiver
     }
 

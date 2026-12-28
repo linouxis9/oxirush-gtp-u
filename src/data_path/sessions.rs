@@ -10,7 +10,7 @@ use super::numbers::Numbers;
 use super::{HEADER, fast_path, io};
 use crate::filter::{PacketFilter, Read};
 use crate::forwarding::{
-    Action, Container, Forwarding, Origin, Usage, Volume, Way, invalid, oriented,
+    Action, Container, Forwarding, HeldPacket, Origin, Usage, Volume, Way, invalid, oriented,
 };
 use crate::{ExtensionHeader, Packet, PduSessionContainer, RemoteTunnel};
 
@@ -375,6 +375,26 @@ impl Source {
         (self.rules.iter())
             .find(|(filter, _)| read.matches(filter))
             .map_or(&self.otherwise, |(_, rule)| rule)
+    }
+
+    // For the program: a G-PDU whose packet is at `start`, or a packet of a device.
+    pub(super) fn held(
+        &self,
+        rule: &Rule,
+        octets: &[u8],
+        start: usize,
+        qfi: Option<u8>,
+        ecn: u8,
+    ) -> HeldPacket {
+        HeldPacket {
+            session: self.session,
+            counter: rule.counter.as_ref().map(|(number, _)| *number),
+            octets: octets.to_vec(),
+            start,
+            frame: self.frames,
+            qfi,
+            ecn,
+        }
     }
 
     fn actions(&self) -> impl Iterator<Item = &Rule> {
@@ -946,6 +966,7 @@ mod tests {
                 "expected a tunnel",
             ),
             (one(Action::program().dscp(1)), "expected a tunnel"),
+            (one(Action::discard().limit(1)), "expected no limit"),
             (one(way.limit(1).limit(2).limit(3)), "at most two limits"),
             (one(way.limit(1)), "no limit 1"),
             (one(way).limit(1, 7), "at least 8 bit/s"),

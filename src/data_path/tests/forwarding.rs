@@ -277,7 +277,8 @@ async fn the_program_holds_the_packets_of_an_idle_ue() {
     let _events = upf.data_path.events();
     assert!(events.recv().await.is_none());
     let usage = upf.data_path.end_forward(SESSION).await.unwrap();
-    assert_eq!(usage.counter(3).packets, 21);
+    // Those that the program sent, not those that it got.
+    assert_eq!(usage.counter(3).packets, 0);
     assert_eq!(usage.counter(4).packets, 21);
     let gone = upf.data_path.send(&held[0], &way).unwrap_err();
     assert_eq!(gone.kind(), io::ErrorKind::NotFound);
@@ -468,4 +469,45 @@ fn the_flows_of_an_ethernet_session_use_all_threads() {
             assert_eq!(sockets_in_use(), 1);
         });
     });
+}
+
+// The first packet of an idle UE reaches the program, whatever another UE sends. A
+// limit also applies to the packets for the program.
+#[tokio::test]
+async fn the_packets_of_one_session_leave_room_for_the_events_of_others() {
+    let upf = Upf::local().await;
+    let gnb = peer("127.0.0.1:0");
+    let limited = Action::program().limit(1);
+    for (session, teid, action) in [
+        (1, 0x11, Action::program()),
+        (2, 0x12, Action::program()),
+        (3, 0x13, limited),
+    ] {
+        let idle = Forwarding::new()
+            .limit(1, 8_000)
+            .from_tunnel(upf.n3(), teid, action);
+        upf.data_path.forward(session, &idle).unwrap();
+    }
+    let mut events = upf.data_path.events();
+    let stats = || upf.data_path.stats().forwarding;
+    let send = |teid, count| {
+        for index in 0..count {
+            let packet = numbered(index).repeat(5);
+            let g_pdu = Packet::uplink(teid, 9, packet).encode().unwrap();
+            gnb.send_to(&g_pdu, upf.n3()).unwrap();
+        }
+    };
+    send(0x11, 200);
+    wait_until(|| stats().held + stats().lost == 200).await;
+    assert_eq!((stats().held, stats().lost), (128, 72));
+    send(0x12, 1);
+    // 15,000 octets pass, and one packet more.
+    send(0x13, 100);
+    wait_until(|| stats().held + stats().limited == 229).await;
+    let mut counts = [0; 4];
+    while let Ok(Event::Packet(packet)) = events.try_recv() {
+        counts[packet.session() as usize] += 1;
+    }
+    assert_eq!(counts[1..3], [128, 1]);
+    assert!((14..=16).contains(&counts[3]), "{counts:?}");
 }

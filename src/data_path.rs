@@ -115,6 +115,7 @@ use tracing::{debug, error, warn};
 // The eBPF programs of `DataPath::use_fast_path`, where the crate has them.
 #[cfg(fast_path)]
 use crate::ebpf::sessions as fast_path;
+mod events;
 #[cfg(not(fast_path))]
 mod fast_path;
 mod forward;
@@ -123,6 +124,7 @@ mod numbers;
 mod offload;
 mod sessions;
 
+use events::{Events, tell};
 use forward::ForwardingCounters;
 pub use forward::ForwardingStats;
 use forwarder::{Device, Forwarder, Ways};
@@ -151,8 +153,6 @@ const TAKEN: std::time::Duration = std::time::Duration::from_secs(1);
 // The longest wait of a round of End Markers for the other threads. A marker
 // that arrives during a round waits for the next one too.
 const DRAIN: std::time::Duration = std::time::Duration::from_millis(100);
-// The events that wait for the receiver of `DataPath::events`.
-const EVENTS: usize = 4096;
 // The most End Markers of an endpoint that a thread keeps for its next round.
 const NEXT: usize = 1024;
 // The room for a packet of a TUN, and for the GTP-U header in front of it. The
@@ -1306,14 +1306,6 @@ fn spawn(
             .collect(),
     );
     Ok(threads)
-}
-
-// The sender for the receiver of `DataPath::events`.
-type Events = Mutex<Option<channel::Sender<Event>>>;
-
-// Whether the program takes the event.
-fn tell(events: &Events, event: Event) -> bool {
-    (lock(events).as_ref()).is_some_and(|events| events.try_send(event).is_ok())
 }
 
 // For the messages of a thread to the others.
