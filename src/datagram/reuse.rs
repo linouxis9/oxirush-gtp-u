@@ -306,42 +306,36 @@ fn flags(base: u32) -> Vec<Op> {
 }
 
 // Finds the packet in the frame at `at`, behind at most one VLAN tag. Otherwise
-// jumps to `teid`, also if the datagram ends before the fields that [`packet`]
-// reads: a frame can claim more than it has, and a read past the datagram would
-// pick socket 0.
+// jumps to `teid`.
 fn frame(at: u32) -> Vec<Op> {
     use Op::*;
     let label = |name: &'static str| (name, at);
-    // Checks the version and that the ports are within the datagram.
-    let ip = |version: &'static str, packet: u32, ports: u32| {
-        [
-            Label(label(version)),
-            Length,
-            Jge(packet + ports + 4, ("next", 0), label("other frame")),
-            Ja(("", packet)),
-        ]
-    };
-    let mut ops = vec![
+    vec![
         Label(label("frame")),
+        Length,
+        Jge(at + 18, ("next", 0), label("other frame")),
         Load(libc::BPF_H, at + 12),
         Jeq(0x8100, ("next", 0), label("untagged")),
         Load(libc::BPF_H, at + 16),
-        Jeq(0x0800, label("tagged 4"), ("next", 0)),
-        Jeq(0x86dd, label("tagged 6"), label("other frame")),
+        Jeq(0x0800, label("tagged ip"), ("next", 0)),
+        Jeq(0x86dd, label("tagged ip"), label("other frame")),
         Label(label("untagged")),
-        Jeq(0x0800, label("untagged 4"), ("next", 0)),
-        Jeq(0x86dd, label("untagged 6"), label("other frame")),
-    ];
-    ops.extend(ip("tagged 4", at + 18, 20));
-    ops.extend(ip("tagged 6", at + 18, 40));
-    ops.extend(ip("untagged 4", at + 14, 20));
-    ops.extend(ip("untagged 6", at + 14, 40));
-    ops.extend([Label(label("other frame")), Ja(("teid", 0))]);
-    ops
+        Jeq(0x0800, label("ip"), ("next", 0)),
+        Jeq(0x86dd, label("ip"), label("other frame")),
+        Label(label("tagged ip")),
+        Ja(("", at + 18)),
+        Label(label("ip")),
+        Ja(("", at + 14)),
+        Label(label("other frame")),
+        Ja(("teid", 0)),
+    ]
 }
 
-// Hashes the packet at `at`, or jumps to `teid` if it is not plain IP. Behind
-// an Ethernet header (`at` above 16), padding can follow.
+// Hashes the packet at `at`, or jumps to `teid` if it is not plain IP. Behind an
+// Ethernet header (`at` above 16), padding can follow.
+//
+// Each program here first checks that the datagram has the fields that it reads: a
+// read past its end would pick socket 0.
 fn packet(at: u32) -> Vec<Op> {
     use Op::*;
     let label = |name: &'static str| (name, at);
@@ -351,8 +345,11 @@ fn packet(at: u32) -> Vec<Op> {
         0..=16 => JeqX(label(yes), label("not ip")),
         _ => JgtX(label("not ip"), label(yes)),
     };
+    let long_enough = |length| Jge(at + length, ("next", 0), label("not ip"));
     let mut ops = vec![
         Label(label("")),
+        Length,
+        long_enough(24),
         Load(libc::BPF_B, at),
         Jeq(0x45, label("ipv4"), ("next", 0)),
         Alu(libc::BPF_AND, 0xf0),
@@ -387,6 +384,7 @@ fn packet(at: u32) -> Vec<Op> {
         // IPv6: its payload length is what follows the fixed header.
         Label(label("ipv6")),
         Length,
+        long_enough(44),
         Alu(libc::BPF_SUB, at + 40),
         Tax,
         Load(libc::BPF_H, at + 4),
@@ -969,6 +967,10 @@ mod tests {
             tag(&cut),
             tag(&alone),
             tag(&short),
+            // Without a whole Ethernet header.
+            Vec::new(),
+            cut[..12].to_vec(),
+            tag(&cut)[..16].to_vec(),
         ] {
             let went = steer(4, &program, &shapes(ethernet, &frame));
             assert_eq!(went, [1 + ethernet as usize % 4; 3], "{frame:02x?}");
@@ -1012,6 +1014,33 @@ mod tests {
     }
 
     // Up to `NOT_IP`, Linux must accept the program.
+    // Of a packet that ends inside its headers, whose length says so.
+    #[test]
+    fn a_packet_cut_inside_its_headers_keeps_to_its_teid() {
+        let mut datagrams = Vec::new();
+        for length in 0..48 {
+            for mut packet in [ipv4(TCP, 1, (1000, 80), 0), ipv6(UDP, 1, (1000, 80))] {
+                packet.truncate(length);
+                let field = match packet.first() {
+                    Some(0x45) => packet.get_mut(3).map(|octet| (octet, length)),
+                    _ => (packet.get_mut(5)).map(|octet| (octet, length.saturating_sub(40))),
+                };
+                if let Some((octet, length)) = field {
+                    *octet = length as u8;
+                }
+                let whole = match packet.first() {
+                    Some(0x45) => length >= 24,
+                    _ => length >= 44,
+                };
+                if !whole {
+                    datagrams.extend(shapes(7, &packet));
+                }
+            }
+        }
+        let went = steer(4, &by_flow(4, &[]), &datagrams);
+        assert!(went.iter().all(|socket| *socket == 1 + 7 % 4), "{went:?}");
+    }
+
     #[test]
     fn many_tunnels_not_of_ip_keep_every_tunnel_to_its_teid() {
         let not_ip: Vec<(u32, Payload)> = (1..=NOT_IP as u32 + 1)
