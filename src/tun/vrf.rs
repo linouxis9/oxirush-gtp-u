@@ -80,10 +80,13 @@ pub(crate) fn is_random_name(name: &str) -> bool {
 /// uses the UE's sessions and no other network of the host.
 ///
 /// If the UE has several sessions, Linux uses the route with the lowest
-/// metric. IPv6 also has routes by source. For IPv4, bind the socket to
-/// the desired TUN, for example with `ping -I NAME`, or register each address
-/// with [`DataPath::set_ipv4_source`](crate::data_path::DataPath::set_ipv4_source)
-/// or `FastPath::set_ipv4_source` to select the session in the uplink shortcut.
+/// metric. IPv6 also has routes by source. For IPv4, you can bind the
+/// socket to a specific TUN, for example with `ping -I NAME`.
+///
+/// To select a session by its IPv4 source address, register each TUN
+/// with [`DataPath::set_ipv4_source`](crate::data_path::DataPath::set_ipv4_source).
+/// If you also use the fast path, register the same addresses with
+/// `FastPath::set_ipv4_source` before installing the shortcuts.
 ///
 /// A second IPv6 session needs a kernel with `CONFIG_IPV6_SUBTREES`. Without
 /// it, adding the session fails with
