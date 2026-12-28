@@ -67,7 +67,7 @@ mod psc;
 mod key;
 // For `layout`.
 use key::Source;
-use matcher::{EthernetFilter, EthernetKey, Filter, Key};
+use matcher::{EthernetFilter, Filter};
 
 const SHOT: i32 = TC_ACT_SHOT as i32;
 
@@ -392,6 +392,40 @@ pub fn classify_frame(ctx: TcContext) -> i32 {
 fn word_of(ctx: &TcContext, index: usize) -> u32 {
     // SAFETY: the context's packet.
     unsafe { (*ctx.skb.skb).cb[index] }
+}
+
+// The linear part behind a number of octets that only the running program knows.
+//
+// The verifier follows checks only from one address to constant offsets. So the
+// compiler may not add such an offset to the number first: it cannot see through the
+// volatile read.
+struct Behind {
+    data: usize,
+    end: usize,
+}
+
+impl Behind {
+    #[inline(always)]
+    fn new(ctx: &TcContext, octets: usize) -> Self {
+        let data = ctx.data() + octets;
+        Self {
+            // SAFETY: a local variable.
+            data: unsafe { (&raw const data).read_volatile() },
+            end: ctx.data_end(),
+        }
+    }
+}
+
+impl Linear for Behind {
+    #[inline(always)]
+    fn data(&self) -> usize {
+        self.data
+    }
+
+    #[inline(always)]
+    fn data_end(&self) -> usize {
+        self.end
+    }
 }
 
 // What is behind the outer headers: the packet or the frame is at `ETH`. Makes the

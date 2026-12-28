@@ -111,40 +111,6 @@ impl Linear for TcContext {
     }
 }
 
-// The linear part behind a number of octets that only the running program knows.
-//
-// The verifier follows checks only from one address to constant offsets. So the
-// compiler may not add such an offset to the number first: it cannot see through the
-// volatile read.
-pub struct Behind {
-    data: usize,
-    end: usize,
-}
-
-impl Behind {
-    #[inline(always)]
-    pub fn new(ctx: &TcContext, octets: usize) -> Self {
-        let data = ctx.data() + octets;
-        Self {
-            // SAFETY: a local variable.
-            data: unsafe { (&raw const data).read_volatile() },
-            end: ctx.data_end(),
-        }
-    }
-}
-
-impl Linear for Behind {
-    #[inline(always)]
-    fn data(&self) -> usize {
-        self.data
-    }
-
-    #[inline(always)]
-    fn data_end(&self) -> usize {
-        self.end
-    }
-}
-
 // `None` if the linear part ends before `N` octets.
 #[inline(always)]
 pub fn at<const N: usize>(ctx: &impl Linear, offset: usize) -> Option<&[u8; N]> {

@@ -37,9 +37,7 @@ use stage::*;
 #[path = "../tun/sources/key.rs"]
 mod key;
 use key::Source;
-use matcher::{
-    C_TAG, EthernetFilter, EthernetKey, Filter, HAS_ETHERTYPE, Key, S_TAG, TAGS,
-};
+use matcher::{EthernetFilter, Filter, TAGS};
 
 // Interface index of a TUN to its state number. An element can be reused for
 // another key while a program reads it, so the program must check that the
