@@ -17,6 +17,10 @@ pub const HEADERS: usize = ETH + IP + UDP + GTP_EXTENSION + 4;
 pub const LINEAR: usize = ETH + IP + UDP + 16 + IPV6 + 13;
 pub const ETH_P_IP: u16 = 0x0800;
 pub const ETH_P_IPV6: u16 = 0x86dd;
+// The TPIDs of the 802.1Q C-TAG and S-TAG.
+pub const ETH_P_8021Q: u16 = 0x8100;
+pub const ETH_P_8021AD: u16 = 0x88a8;
+pub const VLAN: usize = 4;
 pub const IP: usize = 20;
 pub const IPV6: usize = 40;
 pub const UDP: usize = 8;

@@ -16,7 +16,6 @@ use aya_ebpf::bindings::{
 };
 use aya_ebpf::helpers::{
     bpf_redirect, bpf_redirect_neigh, bpf_set_hash, bpf_skb_change_head, bpf_skb_change_type,
-    bpf_skb_vlan_pop,
 };
 use aya_ebpf::macros::{classifier, map};
 use aya_ebpf::maps::{HashMap, PerCpuArray, ProgramArray};
@@ -41,17 +40,6 @@ use key::Source;
 use matcher::{
     C_TAG, EthernetFilter, EthernetKey, Filter, HAS_ETHERTYPE, Key, S_TAG, TAGS,
 };
-
-// The most that `decap` reads for a frame: up to the ports of an IPv6 packet.
-const LINEAR_FRAME: usize = ETH + IP + UDP + 16 + ETH + IPV6 + 4;
-// The TPIDs of the 802.1Q C-TAG and S-TAG.
-const ETH_P_8021Q: u16 = 0x8100;
-const ETH_P_8021AD: u16 = 0x88a8;
-const VLAN: usize = 4;
-// The shortest frame that the programs carry. `bpf_skb_adjust_room`, which
-// gives a frame back to userspace, keeps an IPv4 header's length after the
-// Ethernet header.
-const SHORTEST_FRAME: usize = ETH + IP;
 
 // Interface index of a TUN to its state number. An element can be reused for
 // another key while a program reads it, so the program must check that the
@@ -167,90 +155,15 @@ pub fn uplink(ctx: TcContext) -> i32 {
     }
 }
 
-// Egress of a TAP. Gives the frames of a TAP with a shortcut to the stage,
-// behind another Ethernet header of type IPv4, which the helpers of `encap`
-// need. Linux can hold a VLAN tag beside the frame: it is written into the
-// frame first.
-//
-// These frames go to userspace: shorter than [`SHORTEST_FRAME`], with a tag
-// both beside and in the frame, and large segments other than TCP.
+// Egress of a TAP. Gives the frames of a TAP with a shortcut to the stage.
 #[classifier]
 pub fn uplink_frame(ctx: TcContext) -> i32 {
-    let skb = ctx.skb.skb;
-    // SAFETY: the context is this program's packet.
-    let (tap, mark, protocol, tagged, tag_protocol, control, segment) = unsafe {
-        (
-            (*skb).ifindex,
-            (*skb).mark,
-            (*skb).protocol,
-            (*skb).vlan_present,
-            (*skb).vlan_proto,
-            (*skb).vlan_tci,
-            (*skb).gso_size,
-        )
-    };
-    let key = tap | FRAMES;
-    if mark == TO_READER
-        || ctx.len() < SHORTEST_FRAME as u32
-        || UPLINKS.get_ptr(&key).is_none()
-    {
-        return NEXT;
-    }
-    let tag_inside = protocol == u32::from(ETH_P_8021Q.to_be())
-        || protocol == u32::from(ETH_P_8021AD.to_be());
-    if tagged != 0 && tag_inside {
-        return NEXT;
-    }
-    // Linux segments these after this program. For UDP, the segmentation
-    // completes the checksums, but the helper below moves the packet and not
-    // the start of its checksum, so Linux would drop it. For TCP, the device
-    // completes the checksum, and its start moves with the packet.
-    if segment != 0 && !tcp_frame(&ctx, protocol) {
-        return NEXT;
-    }
-    let room = if tagged != 0 { ETH + VLAN } else { ETH };
-    // SAFETY: a helper on this program's packet, which zeroes the octets
-    // that it adds. A frame that Linux does not let a program make longer,
-    // which the helper leaves as it was, goes to the TAP's reader.
-    if unsafe { bpf_skb_change_head(skb, room as u32, 0) } != 0 {
-        return NEXT;
-    }
-    let mut written = true;
-    if tagged != 0 {
-        // Moves the addresses four octets forward and puts the tag behind them.
-        // `vlan_proto` is in network order, `vlan_tci` in host order.
-        let tag = [(tag_protocol as u16).to_ne_bytes(), (control as u16).to_be_bytes()];
-        written = at::<12>(&ctx, room).copied().is_some_and(|addresses| {
-            ctx.store(ETH, &addresses, 0).is_ok()
-                && ctx.store(ETH + 12, &tag, 0).is_ok()
-                // SAFETY: a helper on this program's packet, which here
-                // only forgets the tag beside the frame: the frame's
-                // protocol is no tag's.
-                && unsafe { bpf_skb_vlan_pop(skb) } == 0
-        });
-    }
-    if !written || ctx.store(ETH - 2, &ETH_P_IP.to_be_bytes(), 0).is_err() {
-        count(UPLINK_DROPS);
-        return TC_ACT_SHOT as i32;
-    }
-    // SAFETY: the context's packet, and a helper.
-    unsafe {
-        (*skb).mark = key;
-        bpf_redirect(STAGE.load(), 0) as i32
-    }
-}
-
-// Whether TCP follows the Ethernet header. `protocol` is in network order.
-#[inline(always)]
-fn tcp_frame(ctx: &TcContext, protocol: u32) -> bool {
-    let next = if protocol == u32::from(ETH_P_IP.to_be()) {
-        at::<1>(ctx, ETH + 9)
-    } else if protocol == u32::from(ETH_P_IPV6.to_be()) {
-        at::<1>(ctx, ETH + 6)
-    } else {
-        None
-    };
-    next.is_some_and(|next| next[0] == IPPROTO_TCP)
+    frame_to_stage(
+        &ctx,
+        |tap| UPLINKS.get_ptr(tap).is_some(),
+        || STAGE.load(),
+        || count(UPLINK_DROPS),
+    )
 }
 
 // Returns the packet to its TUN or TAP, for userspace: `uplink` and
@@ -538,7 +451,9 @@ pub fn decap(ctx: TcContext) -> i32 {
         return pass;
     };
     if tun & FRAMES != 0 {
-        return decap_frame(&ctx, IP + UDP + gtp, total, tun & !FRAMES);
+        return frame_to_tap(&ctx, IP + UDP + gtp, total, tun & !FRAMES, || {
+            count(DOWNLINK_PACKETS)
+        });
     }
     let size = IP + UDP + gtp;
     let Some((ipv4, tcp, marked)) = inner_rules(&ctx, ETH + size, outer, number) else {
@@ -606,43 +521,6 @@ fn set_last_merged(number: u32, period: u32) {
         // SAFETY: a field of a map value. The programs write and read it whole.
         unsafe { (&raw mut (*state).merged).write_volatile(period) };
     }
-}
-
-// Gives the frame of a G-PDU to the ingress of its TAP. `size` is the length of
-// the outer headers, `total` that of the G-PDU. No ECN field changes, and
-// nothing is merged, because GRO could merge the frames of two TAPs. Frames
-// shorter than [`SHORTEST_FRAME`], and G-PDUs with octets after them, go to
-// userspace.
-#[inline(always)]
-fn decap_frame(ctx: &TcContext, size: usize, total: u32, tap: u32) -> i32 {
-    if ETH as u32 + total != ctx.len() || total < (size + SHORTEST_FRAME) as u32 {
-        return NEXT;
-    }
-    let want = ctx.len().min(LINEAR_FRAME as u32);
-    if ctx.data() + want as usize > ctx.data_end() && ctx.pull_data(want).is_err() {
-        return NEXT;
-    }
-    let frame = ETH + size;
-    let Some(header) = at::<ETH>(ctx, frame).copied() else {
-        return NEXT;
-    };
-    let Some(hash) = frame_hash(ctx, frame) else {
-        return NEXT;
-    };
-    // Writes the frame's Ethernet header over the outer one, then removes what
-    // is between. If the helper fails, userspace takes the G-PDU: nobody reads
-    // its Ethernet header any more.
-    if ctx.store(0, &header, 0).is_err()
-        || ctx
-            .adjust_room(-((size + ETH) as i32), BPF_ADJ_ROOM_MAC, 0)
-            .is_err()
-    {
-        return NEXT;
-    }
-    count(DOWNLINK_PACKETS);
-    // SAFETY: a helper.
-    unsafe { bpf_set_hash(ctx.skb.skb, hash) };
-    receive(ctx, tap)
 }
 
 // Ingress of the near end. Gives the merged TCP packets of `decap` to their TUN.
@@ -821,21 +699,6 @@ fn ethernet_key(ctx: &TcContext, frame: usize, key: &mut EthernetKey) -> Option<
     None
 }
 
-
-// The flow hash of a frame: that of its IP packet, or of its Ethernet
-// addresses. Never 0.
-#[inline(always)]
-fn frame_hash(ctx: &TcContext, frame: usize) -> Option<u32> {
-    let header = at::<ETH>(ctx, frame)?;
-    let ethertype = u16::from_be_bytes([header[12], header[13]]);
-    if (ethertype == ETH_P_IP || ethertype == ETH_P_IPV6)
-        && let Some(hash) = flow_hash(ctx, frame + ETH)
-    {
-        return Some(hash);
-    }
-    let hash = mix(mix(mix(0, header, 0), header, 4), header, 8);
-    Some((hash ^ hash >> 16) | 1)
-}
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
