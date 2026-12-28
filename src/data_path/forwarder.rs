@@ -1,6 +1,6 @@
 //! Applies the rules of the sessions to packets, for a thread of the data path.
 
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 
 use super::sessions::{Counter, Prefix, Rule, Source, To, Tunnel, may_send};
@@ -24,7 +24,7 @@ pub(super) struct Device {
 // Where the packets of a thread go, or those of `DataPath::send`.
 pub(super) trait Ways {
     // The socket of an endpoint, by its number.
-    fn socket(&self, endpoint: usize) -> Option<RawFd>;
+    fn socket(&self, endpoint: usize) -> Option<Arc<OwnedFd>>;
     // The device with a number.
     fn device(&self, tun: u32) -> Option<Device>;
     // Whether the program takes the event.
@@ -380,7 +380,10 @@ impl Forwarder {
         }
         for messages in (self.messages).chunk_by(|one, next| one.endpoint == next.endpoint) {
             let (sent, unsent) = match ways.socket(messages[0].endpoint) {
-                Some(socket) => send(socket, &[], &self.datagrams, messages, buffers, waits),
+                Some(socket) => {
+                    let socket = socket.as_raw_fd();
+                    send(socket, &[], &self.datagrams, messages, buffers, waits)
+                }
                 None => (0, messages.iter().map(|message| message.count).sum()),
             };
             self.counts.forwarded += sent as u64;
@@ -433,7 +436,6 @@ fn understood(message: &[u8], tunnel: bool) -> bool {
 mod tests {
     use std::cell::RefCell;
     use std::net::SocketAddr;
-    use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixDatagram;
 
     use super::*;
@@ -480,7 +482,7 @@ mod tests {
     }
 
     impl Ways for Network {
-        fn socket(&self, _: usize) -> Option<RawFd> {
+        fn socket(&self, _: usize) -> Option<Arc<OwnedFd>> {
             None
         }
 

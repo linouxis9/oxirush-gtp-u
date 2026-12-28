@@ -2436,9 +2436,9 @@ struct Threads<'a> {
 }
 
 impl Ways for Threads<'_> {
-    fn socket(&self, endpoint: usize) -> Option<RawFd> {
+    fn socket(&self, endpoint: usize) -> Option<Arc<OwnedFd>> {
         let member = self.sockets.get(endpoint)?.as_ref()?;
-        Some(member.socket.as_raw_fd())
+        Some(member.socket.clone())
     }
 
     fn device(&self, tun: u32) -> Option<Device> {

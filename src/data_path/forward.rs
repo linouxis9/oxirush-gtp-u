@@ -2,7 +2,8 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::OwnedFd;
+use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use tokio::sync::mpsc as channel;
@@ -371,10 +372,9 @@ impl Names for Members<'_> {
 }
 
 impl Ways for Members<'_> {
-    // The threads keep the socket while the endpoint is among the addresses.
-    fn socket(&self, endpoint: usize) -> Option<RawFd> {
+    fn socket(&self, endpoint: usize) -> Option<Arc<OwnedFd>> {
         let address = self.addresses.get(endpoint)?.as_ref()?;
-        Some(address.members.first()?.upgrade()?.as_raw_fd())
+        address.members.first()?.upgrade()
     }
 
     fn device(&self, tun: u32) -> Option<Device> {
