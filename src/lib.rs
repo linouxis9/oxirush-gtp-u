@@ -1,9 +1,9 @@
 //! GTP-U, the protocol that carries user traffic in 5G and 4G networks (3GPP
 //! TS 29.281).
 //!
-//! The crate has a codec, a Tokio endpoint for the tunnels of a base station,
-//! and a UPF to test against. On Linux it adds TUN devices and an eBPF fast
-//! path.
+//! The crate has a codec, a Tokio endpoint for tunnels, and a UPF to test
+//! against. On Linux it adds TUN devices, an eBPF fast path for a base station,
+//! and the forwarding of a UPF.
 //!
 //! It has no control plane: you set up each tunnel with a method call.
 //!
@@ -62,6 +62,7 @@
 //! | Connect a tunnel to a TUN device | [`Endpoint::attach_tun`], [`tun::TunConfig`] |
 //! | Carry the packets of a TUN in the kernel | [`ebpf::FastPath`] |
 //! | Handle ping replies and router messages of a TUN yourself | [`data_path::DataPath`] |
+//! | Forward sessions as a UPF or an SGW-U | [`forwarding::Forwarding`] |
 //!
 // These links need every feature on Linux, as docs.rs has.
 #![cfg_attr(

@@ -5,7 +5,8 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 Encode and decode GTP-U messages for 4G and 5G (3GPP TS 29.281). You can also open a
-base station's tunnels over UDP and connect them to Linux TUN or TAP devices.
+base station's tunnels over UDP and connect them to Linux TUN or TAP devices, or
+forward the sessions of a UPF.
 
 - The **UE** is the user's device. **Uplink** goes from the UE to the network.
   **Downlink** goes from the network to the UE.
@@ -92,10 +93,11 @@ helpers, without Tokio. The minimum Rust version is 1.88.
 | Keep a message | `Packet::into_owned` | |
 | Send and receive packets in your program | `Endpoint::send` and the receiver of `Endpoint::bind` | `endpoint` |
 | Test without a real UPF | `upf_sim::UpfSimulator` | `endpoint` |
-| Forward G-PDUs from one tunnel into another | `upf_sim::Session::relay` | `endpoint` |
+| Relay G-PDUs in the test UPF | `upf_sim::Session::relay` | `endpoint` |
 | Connect a tunnel to a TUN, ping replies included | `Endpoint::attach_tun` | `tun` |
 | Replace the TUN of a tunnel | `Endpoint::detach_tun` | `tun` |
 | Handle the router messages and ping replies of a TUN yourself | `data_path::DataPath` | `tun` |
+| Forward sessions as a UPF or an SGW-U | `DataPath::forward` | `tun` |
 | Let the kernel carry the packets, with a userspace reader for the rest | `ebpf::FastPath` | `ebpf` |
 | Carry several IPv4 sessions of one VRF | `set_ipv4_source` of `DataPath` and of `FastPath` | `tun`, `ebpf` |
 | Convert a message to JSON | `Packet::to_tree`, `Packet::from_tree` | `tree` |
@@ -209,6 +211,99 @@ If your distribution refuses this, use `sudo unshare --net`.
 With `DataPath::create_tun`, your program must pass ping replies to the TUN.
 Otherwise `ping` times out. Set `TunConfig::with_echo_replies()` to have the data
 path carry those replies.
+
+## Forward sessions as a UPF
+
+A `Forwarding` has the rules of one session: where its packets come from, and what
+happens to them. A 5G anchor forwards between the base station (N3) and the network (N6):
+
+```rust,no_run
+use std::net::{IpAddr, SocketAddr};
+
+use oxirush_gtp_u::data_path::DataPath;
+use oxirush_gtp_u::forwarding::{Action, Forwarding};
+use oxirush_gtp_u::tun::{Routing, TunConfig};
+use oxirush_gtp_u::{Endpoint, RemoteTunnel};
+
+// Numbers that you choose
+const SESSION: u64 = 7;
+const AMBR: u16 = 1;
+const UPLINK: u16 = 1;
+const DOWNLINK: u16 = 2;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let n3: SocketAddr = "192.0.2.1:2152".parse()?;
+    let (endpoint, _received) = Endpoint::bind(n3).await?;
+    let data_path = DataPath::new()?;
+    data_path.add_endpoint(&endpoint)?;
+
+    // One TUN for all sessions. Linux routes the addresses of the UEs to it
+    let pools = vec![("10.45.0.0".parse()?, 16)];
+    let n6 = data_path.create_tun(TunConfig::new("n6", Routing::Network { pools }))?;
+
+    let ue: IpAddr = "10.45.0.2".parse()?;
+    let gnb = RemoteTunnel::new("192.0.2.9:2152".parse()?, 0x2001);
+    let downlink = Action::tunnel(n3, gnb).qfi(9).limit(AMBR).counter(DOWNLINK);
+    let anchor = Forwarding::new()
+        .limit(AMBR, 100_000_000) // bit/s
+        .from_tunnel(n3, 0x1001, Action::network(&n6).counter(UPLINK))
+        .from_network(&n6, &[(ue, 32)], downlink);
+    data_path.forward(SESSION, &anchor)?;
+
+    let usage = data_path.usage(SESSION)?;
+    println!("{} octets to the UE", usage.counter(DOWNLINK).octets);
+    Ok(())
+}
+```
+
+[`examples/upf.rs`](examples/upf.rs) runs this against a base station, without root.
+
+An intermediate UPF has another UPF (N9) in the place of the network. `Action::tunnel`
+keeps the QFI that arrives:
+
+```rust
+use std::net::SocketAddr;
+
+use oxirush_gtp_u::RemoteTunnel;
+use oxirush_gtp_u::forwarding::{Action, Forwarding};
+
+fn relay(n3: SocketAddr, n9: SocketAddr, gnb: RemoteTunnel, anchor: RemoteTunnel) -> Forwarding {
+    Forwarding::new()
+        .from_tunnel(n3, 0x1002, Action::tunnel(n9, anchor))
+        .from_tunnel(n9, 0x1003, Action::tunnel(n3, gnb))
+}
+```
+
+An uplink classifier has filters too. Here, the packets for 198.51.100.0/24 go to a local
+network:
+
+```rust
+use oxirush_gtp_u::filter::{Direction, FilterList, PacketFilter};
+use oxirush_gtp_u::forwarding::Action;
+
+// The rules for `from_tunnel` on N3
+fn uplink(local: Action, anchor: Action) -> FilterList<Action> {
+    let edge = PacketFilter::new(Direction::Bidirectional)
+        .remote_ipv4([198, 51, 100, 0].into(), [255, 255, 255, 0].into());
+    FilterList::from(anchor).with(edge, local)
+}
+```
+
+The answers of the local network need rules as well. The documentation of the module
+`forwarding` has the whole session.
+
+| To | Use |
+|---|---|
+| Hold the packets of an idle UE | `Action::program`, `DataPath::events` and `DataPath::send` |
+| Learn that a peer lost its tunnel | `Event::ErrorIndication` |
+| Report usage | `Action::counter` and `DataPath::usage` |
+| Limit a QoS flow and its session | `Forwarding::limit` and `Action::limit` |
+| Move a UE to another base station | `DataPath::forward`, `DataPath::settled`, then an End Marker |
+| Forward an Ethernet session | A TAP for each session, all in one Linux bridge |
+
+Your program brings the control plane, such as PFCP. Threads carry the packets of these
+sessions. The fast path does not have them.
 
 ## Apply one policy during and after attachment
 

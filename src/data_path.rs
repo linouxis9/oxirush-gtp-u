@@ -7,6 +7,10 @@
 //! To carry packets in the kernel, use
 //! [`ebpf::FastPath`](crate::ebpf::FastPath).
 //!
+//! A UPF or an SGW-U forwards its sessions with [`DataPath::forward`]. The module
+//! [`forwarding`](crate::forwarding) has its examples. The rest of this page is
+//! about the TUNs of a base station.
+//!
 //! # Packets for your program
 //!
 //! The threads leave some packets to your program. If the UE needs them, write

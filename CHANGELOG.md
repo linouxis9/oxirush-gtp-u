@@ -80,6 +80,12 @@ TUN:
 - With `TunConfig::echo_replies`, a `DataPath` and a `FastPath` carry the ping replies of a TUN. Otherwise, they leave them to your program.
 - `tun::wait_removed` reports pending and in-progress removals. Check the log for failures.
 
+UPF and SGW-U:
+
+- `DataPath::forward` forwards the sessions of a UPF or an SGW-U: from tunnel to tunnel, and between tunnels and a network. The module `forwarding` has their rules, with packet filters, QFIs, DSCPs, limits and counters.
+- `DataPath::events` returns the packets that a rule gives to your program, and the Error Indications of the peers. `DataPath::send` sends such a packet.
+- `Routing::Network` creates one TUN for the UEs of all sessions.
+
 Fast path:
 
 - `FastPathStats` includes pending and failed downlink interface counts.

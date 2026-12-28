@@ -58,6 +58,10 @@ tokio = { version = "1.39", features = ["io-util", "macros", "net", "process", "
 libc = "0.2.172"
 
 [[example]]
+name = "upf"
+required-features = ["tun"]
+
+[[example]]
 name = "tun"
 required-features = ["tun"]
 
