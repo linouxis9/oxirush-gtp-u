@@ -1439,7 +1439,7 @@ fn counter(path: &str) -> u64 {
 /// go-gtp's relay and the VRFs of its TUNs; or a UPF.
 struct Gnb {
     endpoint: Option<Endpoint>,
-    /// That of a UPF, and its network device.
+    /// The data path of a UPF, and its network device.
     data_path: Option<DataPath>,
     _n6: Option<TunPort>,
     fast_path: Option<FastPath>,
@@ -1611,7 +1611,7 @@ impl Gnb {
         ip_batch(&format!(
             "link set lo up\naddress add {SERVER} dev lo\naddress add {SERVER6} dev lo\n"
         ));
-        let fast_path = start.elapsed();
+        let before = start.elapsed();
         const UPLINK: u16 = 1;
         const DOWNLINK: u16 = 2;
         let mut teids = vec![0; 2 * args.tuns];
@@ -1646,7 +1646,7 @@ impl Gnb {
             args.tuns,
             args.family(),
             setup.as_secs_f64(),
-            (setup - fast_path).as_secs_f64(),
+            (setup - before).as_secs_f64(),
         );
         Self {
             endpoint: Some(endpoint),
