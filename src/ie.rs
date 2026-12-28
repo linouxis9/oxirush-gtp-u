@@ -19,7 +19,7 @@ use crate::{Cause, Error, ExtensionHeaderType, InformationElementType, Part};
 /// // An Error Indication names the G-PDU that caused it
 /// let elements = [
 ///     InformationElement::TeidDataI(0x1001),
-///     InformationElement::GtpUPeerAddress("127.0.0.10".parse().unwrap()),
+///     InformationElement::GtpUPeerAddress("127.0.0.10".parse()?),
 /// ];
 /// let octets = InformationElement::encode_all(&elements)?;
 /// assert_eq!(InformationElement::decode_all(&octets)?, elements);
@@ -27,7 +27,7 @@ use crate::{Cause, Error, ExtensionHeaderType, InformationElementType, Part};
 ///     format!("{elements:?}"),
 ///     "[TeidDataI(0x00001001), GtpUPeerAddress(127.0.0.10)]"
 /// );
-/// # Ok::<(), oxirush_gtp_u::Error>(())
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]

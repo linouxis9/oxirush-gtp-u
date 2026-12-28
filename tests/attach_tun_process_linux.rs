@@ -260,7 +260,8 @@ async fn an_address_is_free_once_a_test_upf_was_shut_down_and_dropped() {
         let bound = UpfSimulator::bind(address).await;
         let (upf, _observed) = bound.unwrap_or_else(|error| panic!("round {round}: {error}"));
         let gnb = "127.0.0.1:2152".parse().unwrap();
-        upf.set_session(Session::new(1, 1, gnb, 9)).unwrap();
+        upf.set_session(Session::new(1, RemoteTunnel::new(gnb, 1), 9))
+            .unwrap();
         let routing = Routing::Upf { ue_address: ue(1) };
         upf.attach_tun(1, TunConfig::new("oxu1", routing)).unwrap();
         upf.shutdown().await.unwrap();

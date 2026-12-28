@@ -96,8 +96,15 @@ async fn the_downlink_of_n3_has_its_qos_flow_and_that_of_s1_u_none() {
             .install(1, session as u8, remote, qfi, Payload::Ip)
             .unwrap();
         let provisioned = match qfi {
-            Some(qfi) => Session::new(remote.teid, local, ran.local_addr().unwrap(), qfi),
-            None => Session::s1_u(remote.teid, local, ran.local_addr().unwrap()),
+            Some(qfi) => Session::new(
+                remote.teid,
+                RemoteTunnel::new(ran.local_addr().unwrap(), local),
+                qfi,
+            ),
+            None => Session::s1_u(
+                remote.teid,
+                RemoteTunnel::new(ran.local_addr().unwrap(), local),
+            ),
         };
         upf.set_session(provisioned).unwrap();
         ran.send(1, session as u8, udp(b"echo")).await.unwrap();
@@ -124,8 +131,10 @@ async fn the_echo_service_answers_in_the_qos_flow_of_the_packet() {
         .unwrap();
     let ran = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let address = ran.local_addr().unwrap();
-    upf.set_session(Session::new(1, 0x11, address, 9)).unwrap();
-    upf.set_session(Session::s1_u(2, 0x12, address)).unwrap();
+    upf.set_session(Session::new(1, RemoteTunnel::new(address, 0x11), 9))
+        .unwrap();
+    upf.set_session(Session::s1_u(2, RemoteTunnel::new(address, 0x12)))
+        .unwrap();
     for (uplink, answered) in [
         (Packet::uplink(1, 9, udp(b"echo")), Some(9)),
         (Packet::uplink(1, 2, udp(b"echo")), Some(2)),
@@ -159,8 +168,7 @@ async fn n3_packets_follow_the_target_after_a_path_switch() {
     let source_teid = source.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
     upf.set_session(Session::new(
         remote.teid,
-        source_teid,
-        source.local_addr().unwrap(),
+        RemoteTunnel::new(source.local_addr().unwrap(), source_teid),
         9,
     ))
     .unwrap();
@@ -177,9 +185,12 @@ async fn n3_packets_follow_the_target_after_a_path_switch() {
     );
 
     let target_teid = target.install(2, 1, remote, Some(9), Payload::Ip).unwrap();
-    upf.switch_downlink(remote.teid, target.local_addr().unwrap(), target_teid)
-        .await
-        .unwrap();
+    upf.switch_downlink(
+        remote.teid,
+        RemoteTunnel::new(target.local_addr().unwrap(), target_teid),
+    )
+    .await
+    .unwrap();
     // The old path ends with an End Marker.
     let marker = next(&mut source_rx).await;
     assert_eq!(
@@ -213,7 +224,7 @@ async fn n3_packets_follow_the_target_after_a_path_switch() {
         std::net::IpAddr::V6(_) => target_address,
     };
     for address in [target_address, mapped] {
-        upf.switch_downlink(remote.teid, address, target_teid)
+        upf.switch_downlink(remote.teid, RemoteTunnel::new(address, target_teid))
             .await
             .unwrap();
     }
@@ -234,18 +245,22 @@ async fn a_failed_end_marker_leaves_the_session_switched() {
         .unwrap();
     let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     // An IPv4 socket cannot send to the IPv6 address of the old path.
-    upf.set_session(Session::new(1, 2, "[2001:db8::1]:2152".parse().unwrap(), 9))
-        .unwrap();
+    upf.set_session(Session::new(
+        1,
+        RemoteTunnel::new("[2001:db8::1]:2152".parse().unwrap(), 2),
+        9,
+    ))
+    .unwrap();
     assert!(
-        upf.switch_downlink(1, target.local_addr().unwrap(), 3)
+        upf.switch_downlink(1, RemoteTunnel::new(target.local_addr().unwrap(), 3))
             .await
             .is_err()
     );
-    assert_eq!(upf.session(1).unwrap().downlink_teid, 3);
+    assert_eq!(upf.session(1).unwrap().remote.teid, 3);
     upf.send_downlink(1, vec![0x45]).await.unwrap();
     assert_eq!(reply(&target).await.teid, 3);
     // Switching to the path that the session has sends nothing.
-    upf.switch_downlink(1, target.local_addr().unwrap(), 3)
+    upf.switch_downlink(1, RemoteTunnel::new(target.local_addr().unwrap(), 3))
         .await
         .unwrap();
     let mut buffer = [0; 128];
@@ -263,13 +278,14 @@ async fn a_qfi_above_63_is_refused_and_leaves_the_session_as_it_was() {
         .unwrap();
     let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let address = target.local_addr().unwrap();
-    upf.set_session(Session::new(1, 2, address, 9)).unwrap();
+    upf.set_session(Session::new(1, RemoteTunnel::new(address, 2), 9))
+        .unwrap();
     // A session is made with any QFI, and refused where it is given: for
     // the TEID of a session that exists and for a new one, whether the QFI
     // came through `new` or through the field.
-    let mut changed = Session::new(1, 2, address, 9);
+    let mut changed = Session::new(1, RemoteTunnel::new(address, 2), 9);
     changed.qfi = Some(64);
-    for session in [changed, Session::new(5, 6, address, 64)] {
+    for session in [changed, Session::new(5, RemoteTunnel::new(address, 6), 64)] {
         let error = upf.set_session(session).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         // The error of the codec, which a G-PDU with that QFI gets.
@@ -286,7 +302,8 @@ async fn a_qfi_above_63_is_refused_and_leaves_the_session_as_it_was() {
     upf.send_downlink(1, vec![0x45]).await.unwrap();
     assert_eq!(reply(&target).await.qfi(), Some(9));
     // 63 is the highest QFI.
-    upf.set_session(Session::new(5, 6, address, 63)).unwrap();
+    upf.set_session(Session::new(5, RemoteTunnel::new(address, 6), 63))
+        .unwrap();
 }
 
 fn qfi_error(qfi: u64) -> Error {
@@ -303,8 +320,12 @@ async fn observer_drops_are_counted_without_delaying_path_management() {
         .await
         .unwrap();
     let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    upf.set_session(Session::new(1, 2, peer.local_addr().unwrap(), 9))
-        .unwrap();
+    upf.set_session(Session::new(
+        1,
+        RemoteTunnel::new(peer.local_addr().unwrap(), 2),
+        9,
+    ))
+    .unwrap();
     let address = upf.local_addr().unwrap();
     let pdu = Packet::uplink(1, 9, vec![0x45]).encode().unwrap();
     // Pace each datagram until it is queued/dropped, so this tests the
@@ -357,7 +378,8 @@ async fn shutdown_stops_all_clones() {
         .unwrap();
     let other = upf.clone();
     let address = upf.local_addr().unwrap();
-    upf.set_session(Session::new(1, 2, address, 9)).unwrap();
+    upf.set_session(Session::new(1, RemoteTunnel::new(address, 2), 9))
+        .unwrap();
     assert!(upf.is_running());
     upf.shutdown().await.unwrap();
     assert!(!other.is_running());
@@ -375,7 +397,7 @@ async fn shutdown_stops_all_clones() {
     );
     assert_eq!(
         other
-            .switch_downlink(1, address, 3)
+            .switch_downlink(1, RemoteTunnel::new(address, 3))
             .await
             .unwrap_err()
             .kind(),
@@ -404,8 +426,7 @@ async fn error_indication_from_the_upf_reaches_the_tunnel() {
     let downlink_teid = gnb.install(4, 2, remote, Some(9), Payload::Ip).unwrap();
     upf.set_session(Session::new(
         remote.teid,
-        downlink_teid,
-        gnb.local_addr().unwrap(),
+        RemoteTunnel::new(gnb.local_addr().unwrap(), downlink_teid),
         9,
     ))
     .unwrap();
@@ -445,7 +466,8 @@ async fn no_g_pdu_of_a_former_path_comes_after_its_end_marker() {
         .unwrap();
     let gnb = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let address = gnb.local_addr().unwrap();
-    upf.set_session(Session::new(1, 1, address, 9)).unwrap();
+    upf.set_session(Session::new(1, RemoteTunnel::new(address, 1), 9))
+        .unwrap();
     let to = upf.local_addr().unwrap();
     let request = Packet::uplink(1, 9, udp(b"x")).encode().unwrap();
     // At most 16 requests wait for their answer: together a tenth of the
@@ -462,7 +484,9 @@ async fn no_g_pdu_of_a_former_path_comes_after_its_end_marker() {
     let mut buffer = [0; 2048];
     let (mut ended, mut answers) = (0, 0);
     for teid in 2..=5000 {
-        upf.switch_downlink(1, address, teid).await.unwrap();
+        upf.switch_downlink(1, RemoteTunnel::new(address, teid))
+            .await
+            .unwrap();
         let marker = async {
             while ended < teid - 1 {
                 let size = gnb.recv(&mut buffer).await.unwrap();
@@ -503,8 +527,7 @@ async fn built_in_n6_reflects_icmp_echo() {
     let downlink_teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
     upf.set_session(Session::new(
         remote.teid,
-        downlink_teid,
-        gnb.local_addr().unwrap(),
+        RemoteTunnel::new(gnb.local_addr().unwrap(), downlink_teid),
         9,
     ))
     .unwrap();
@@ -540,8 +563,12 @@ async fn session_of(
         .unwrap();
     let gnb = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let address = gnb.local_addr().unwrap();
-    upf.set_session(session(Session::new(0x1001, 0x2001, address, 9)))
-        .unwrap();
+    upf.set_session(session(Session::new(
+        0x1001,
+        RemoteTunnel::new(address, 0x2001),
+        9,
+    )))
+    .unwrap();
     (upf, observed, gnb)
 }
 
@@ -720,7 +747,10 @@ async fn zero_is_only_valid_for_the_peers_teid() {
     let ran = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let address = ran.local_addr().unwrap();
     upf.set_indication_and_notification_port(address.port());
-    for session in [Session::s1_u(0, 7, address), Session::new(0, 7, address, 9)] {
+    for session in [
+        Session::s1_u(0, RemoteTunnel::new(address, 7)),
+        Session::new(0, RemoteTunnel::new(address, 7), 9),
+    ] {
         let error = upf.set_session(session).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert!(upf.session(0).is_none());
@@ -735,7 +765,10 @@ async fn zero_is_only_valid_for_the_peers_teid() {
     assert_eq!(copy.disposition, Disposition::Discarded(Reason::NoTunnel));
     assert_eq!(copy.reply, None);
     assert_eq!(upf.stats().unknown_teid_g_pdus, 1);
-    for session in [Session::s1_u(1, 0, address), Session::new(2, 0, address, 9)] {
+    for session in [
+        Session::s1_u(1, RemoteTunnel::new(address, 0)),
+        Session::new(2, RemoteTunnel::new(address, 0), 9),
+    ] {
         upf.set_session(session).unwrap();
         upf.send_downlink(session.uplink_teid, udp(b"data"))
             .await
@@ -755,7 +788,7 @@ async fn a_session_has_a_family_and_a_prefix_of_64_bits() {
         .await
         .unwrap();
     let gnb = "127.0.0.1:2152".parse().unwrap();
-    let session = Session::new(1, 2, gnb, 9);
+    let session = Session::new(1, RemoteTunnel::new(gnb, 2), 9);
     let not_64 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
     let mut prefix_without_ipv6 = session.with_ipv6(PREFIX);
     prefix_without_ipv6.ipv6 = false;
@@ -998,7 +1031,12 @@ async fn an_ethernet_session_has_no_family_of_ip_and_no_tun() {
     let (upf, _) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap())
         .await
         .unwrap();
-    let session = Session::new(1, 2, "127.0.0.1:2152".parse().unwrap(), 9).ethernet();
+    let session = Session::new(
+        1,
+        RemoteTunnel::new("127.0.0.1:2152".parse().unwrap(), 2),
+        9,
+    )
+    .ethernet();
     assert!(session.ethernet && !session.ipv4 && !session.ipv6);
     let error = upf.set_session(session.with_ipv6(PREFIX)).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
@@ -1071,8 +1109,12 @@ async fn its_indications_and_notifications_go_to_the_port_that_it_is_given() {
     let gnb_listener = UdpSocket::bind("127.0.0.28:0").await.unwrap();
     let gnb = UdpSocket::bind("127.0.0.28:0").await.unwrap();
     upf.set_indication_and_notification_port(gnb_listener.local_addr().unwrap().port());
-    upf.set_session(Session::new(10, 20, gnb.local_addr().unwrap(), 5))
-        .unwrap();
+    upf.set_session(Session::new(
+        10,
+        RemoteTunnel::new(gnb.local_addr().unwrap(), 20),
+        5,
+    ))
+    .unwrap();
     let to = upf.local_addr().unwrap();
     let send = |packet: OwnedPacket| {
         let gnb = &gnb;
@@ -1131,11 +1173,11 @@ async fn a_configured_downlink_qfi_can_differ_from_the_uplink() {
     let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let to = upf.local_addr().unwrap();
     let serving = peer.local_addr().unwrap();
-    let session = Session::new(1, 2, serving, 9);
+    let session = Session::new(1, RemoteTunnel::new(serving, 2), 9);
     for (route, expected) in [
         (session, Some(5)),
         (session.with_fixed_qfi(), Some(9)),
-        (Session::s1_u(1, 2, serving), None),
+        (Session::s1_u(1, RemoteTunnel::new(serving, 2)), None),
     ] {
         upf.set_session(route).unwrap();
         let uplink = Packet::uplink(1, 5, udp(b"flow"));
@@ -1157,7 +1199,7 @@ async fn a_delayed_reply_follows_the_session_but_not_a_reused_teid() {
     upf.set_echo_service(false);
     let initial = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let session = Session::new(10, 20, initial.local_addr().unwrap(), 5);
+    let session = Session::new(10, RemoteTunnel::new(initial.local_addr().unwrap(), 20), 5);
     upf.set_session(session).unwrap();
     let uplink = Packet::uplink(10, 7, udp(b"request"));
     initial
@@ -1165,7 +1207,7 @@ async fn a_delayed_reply_follows_the_session_but_not_a_reused_teid() {
         .await
         .unwrap();
     let request = next(&mut observed).await;
-    upf.switch_downlink(10, target.local_addr().unwrap(), 30)
+    upf.switch_downlink(10, RemoteTunnel::new(target.local_addr().unwrap(), 30))
         .await
         .unwrap();
     assert_eq!(reply(&initial).await.message_type, MessageType::END_MARKER);
@@ -1184,20 +1226,24 @@ async fn a_delayed_reply_follows_the_session_but_not_a_reused_teid() {
     assert_eq!(upf.suspended_downlink_drops(10), Some(1));
     let old = upf.session(10);
     assert_eq!(
-        upf.update_downlink(10, session.gnb_address, 40, Some(64))
+        upf.update_downlink(10, RemoteTunnel::new(session.remote.address, 40), Some(64))
             .unwrap_err()
             .kind(),
         io::ErrorKind::InvalidInput
     );
     assert_eq!(upf.session(10), old);
     assert_eq!(upf.suspended_downlink_drops(10), Some(1));
-    upf.update_downlink(10, session.gnb_address, 40, None)
+    upf.update_downlink(10, RemoteTunnel::new(session.remote.address, 40), None)
         .unwrap();
     upf.send_reply(&request, &udp(b"resumed")).await.unwrap();
     let answer = reply(&initial).await;
     assert_eq!((answer.teid, answer.qfi()), (40, None));
-    upf.update_downlink(10, target.local_addr().unwrap(), 50, Some(3))
-        .unwrap();
+    upf.update_downlink(
+        10,
+        RemoteTunnel::new(target.local_addr().unwrap(), 50),
+        Some(3),
+    )
+    .unwrap();
     upf.send_downlink(10, udp(b"new flow")).await.unwrap();
     let answer = reply(&target).await;
     assert_eq!((answer.teid, answer.qfi()), (50, Some(3)));
@@ -1227,7 +1273,7 @@ async fn a_suspended_session_sends_no_downlink() {
         .await
         .unwrap();
     let gnb = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let session = Session::new(10, 20, gnb.local_addr().unwrap(), 5);
+    let session = Session::new(10, RemoteTunnel::new(gnb.local_addr().unwrap(), 20), 5);
     upf.set_session(session).unwrap();
     assert_eq!(upf.suspended_downlink_drops(10), None);
     assert_eq!(
@@ -1253,7 +1299,7 @@ async fn a_suspended_session_sends_no_downlink() {
     assert_eq!(upf.suspended_downlink_drops(10), Some(2));
     // A path again, with no End Marker: the downlink comes on it
     let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    upf.switch_downlink(10, target.local_addr().unwrap(), 30)
+    upf.switch_downlink(10, RemoteTunnel::new(target.local_addr().unwrap(), 30))
         .await
         .unwrap();
     assert_eq!(upf.suspended_downlink_drops(10), None);
@@ -1285,8 +1331,12 @@ async fn sends_downlink_packets_and_rejects_unknown_sessions() {
         .await
         .unwrap();
     let gnb = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    upf.set_session(Session::new(10, 20, gnb.local_addr().unwrap(), 5))
-        .unwrap();
+    upf.set_session(Session::new(
+        10,
+        RemoteTunnel::new(gnb.local_addr().unwrap(), 20),
+        5,
+    ))
+    .unwrap();
     upf.send_downlink(10, &[0x60, 0][..]).await.unwrap();
     let downlink = reply(&gnb).await;
     assert_eq!((downlink.teid, downlink.qfi()), (20, Some(5)));
@@ -1295,7 +1345,7 @@ async fn sends_downlink_packets_and_rejects_unknown_sessions() {
     let missing = upf.send_downlink(11, vec![]).await.unwrap_err();
     assert_eq!(missing.kind(), io::ErrorKind::NotFound);
     let missing = upf
-        .switch_downlink(11, gnb.local_addr().unwrap(), 1)
+        .switch_downlink(11, RemoteTunnel::new(gnb.local_addr().unwrap(), 1))
         .await
         .unwrap_err();
     assert_eq!(missing.kind(), io::ErrorKind::NotFound);
@@ -1315,8 +1365,12 @@ async fn accepts_uplink_from_another_address_of_the_gnb() {
         .unwrap();
     let gnb = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let other_address = UdpSocket::bind("127.0.0.2:0").await.unwrap();
-    upf.set_session(Session::new(10, 20, gnb.local_addr().unwrap(), 5))
-        .unwrap();
+    upf.set_session(Session::new(
+        10,
+        RemoteTunnel::new(gnb.local_addr().unwrap(), 20),
+        5,
+    ))
+    .unwrap();
     other_address
         .send_to(
             &Packet::uplink(10, 5, udp(b"x")).encode().unwrap(),
@@ -1355,8 +1409,12 @@ async fn a_program_that_answers_for_n6_turns_the_echo_service_off() {
             Payload::Ip,
         )
         .unwrap();
-    upf.set_session(Session::new(0x1001, teid, gnb.local_addr().unwrap(), 9))
-        .unwrap();
+    upf.set_session(Session::new(
+        0x1001,
+        RemoteTunnel::new(gnb.local_addr().unwrap(), teid),
+        9,
+    ))
+    .unwrap();
     gnb.send(1, 5, udp(b"ping")).await.unwrap();
     let uplink = next(&mut uplinks).await;
     let (from, to, payload) = ip::parse_udp(&uplink.packet.payload).unwrap();
@@ -1404,8 +1462,8 @@ async fn a_relay_forwards_both_directions_without_echoing() {
     let to = upf.local_addr().unwrap();
     let left = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let right = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let up = Session::relay(10, 20, right.local_addr().unwrap());
-    let down = Session::relay(30, 40, left.local_addr().unwrap());
+    let up = Session::relay(10, RemoteTunnel::new(right.local_addr().unwrap(), 20));
+    let down = Session::relay(30, RemoteTunnel::new(left.local_addr().unwrap(), 40));
     upf.set_session(up).unwrap();
     upf.set_session(down).unwrap();
     for (from, destination, route, sequence) in [
@@ -1418,7 +1476,7 @@ async fn a_relay_forwards_both_directions_without_echoing() {
         let seen = next(&mut observed).await;
         assert_eq!(seen.packet, packet);
         assert_eq!(seen.from, from.local_addr().unwrap());
-        packet.teid = route.downlink_teid;
+        packet.teid = route.remote.teid;
         assert_eq!(reply(destination).await, packet);
     }
     upf.shutdown().await.unwrap();
@@ -1436,7 +1494,7 @@ async fn a_relay_keeps_the_extension_bytes_for_the_next_peer() {
     let mut capture = upf.capture();
     let left = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let right = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let route = Session::relay(1, 2, right.local_addr().unwrap());
+    let route = Session::relay(1, RemoteTunnel::new(right.local_addr().unwrap(), 2));
     upf.set_session(route).unwrap();
     upf.capture_session(1, true).unwrap();
 
@@ -1507,8 +1565,10 @@ async fn a_relay_refuses_unknown_required_headers_and_reports_the_drop() {
     let right = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let peer = right.local_addr().unwrap();
     upf.set_indication_and_notification_port(left.local_addr().unwrap().port());
-    upf.set_session(Session::relay(1, 2, peer)).unwrap();
-    upf.set_session(Session::s1_u(3, 4, peer)).unwrap();
+    upf.set_session(Session::relay(1, RemoteTunnel::new(peer, 2)))
+        .unwrap();
+    upf.set_session(Session::s1_u(3, RemoteTunnel::new(peer, 4)))
+        .unwrap();
     let to = upf.local_addr().unwrap();
 
     // An endpoint needs to understand 10. A relay needs to understand 11
@@ -1553,10 +1613,10 @@ async fn a_relay_moves_suspends_and_retires_one_direction() {
     let left = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let right = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let peer = right.local_addr().unwrap();
-    let route = Session::relay(10, 20, peer);
+    let route = Session::relay(10, RemoteTunnel::new(peer, 20));
     assert!(route.is_relay());
     assert_eq!(
-        upf.set_session(Session::relay(0, 20, peer))
+        upf.set_session(Session::relay(0, RemoteTunnel::new(peer, 20)))
             .unwrap_err()
             .kind(),
         io::ErrorKind::InvalidInput
@@ -1576,7 +1636,7 @@ async fn a_relay_moves_suspends_and_retires_one_direction() {
         );
     }
     assert_eq!(
-        upf.update_downlink(10, peer, 30, Some(9))
+        upf.update_downlink(10, RemoteTunnel::new(peer, 30), Some(9))
             .unwrap_err()
             .kind(),
         io::ErrorKind::InvalidInput
@@ -1596,12 +1656,13 @@ async fn a_relay_moves_suspends_and_retires_one_direction() {
 
     // Updating to a peer TEID of zero is valid. Switching an active
     // direction sends the End Marker on its old path.
-    upf.update_downlink(10, peer, 0, None).unwrap();
+    upf.update_downlink(10, RemoteTunnel::new(peer, 0), None)
+        .unwrap();
     upf.capture_session(10, false).unwrap();
     let packet = Packet::g_pdu(10, udp(b"active"));
     left.send_to(&packet.encode().unwrap(), to).await.unwrap();
     let earlier = next(&mut observed).await;
-    upf.switch_downlink(10, left.local_addr().unwrap(), 40)
+    upf.switch_downlink(10, RemoteTunnel::new(left.local_addr().unwrap(), 40))
         .await
         .unwrap();
     assert_eq!(reply(&right).await, Packet::g_pdu(0, udp(b"active")));
@@ -1610,7 +1671,8 @@ async fn a_relay_moves_suspends_and_retires_one_direction() {
     assert_eq!(reply(&left).await, Packet::g_pdu(40, udp(b"active")));
     upf.remove_session(10);
     assert!(upf.session(10).is_none());
-    upf.set_session(Session::s1_u(10, 50, peer)).unwrap();
+    upf.set_session(Session::s1_u(10, RemoteTunnel::new(peer, 50)))
+        .unwrap();
     assert_eq!(
         upf.send_reply(&earlier, b"late").await.unwrap_err().kind(),
         io::ErrorKind::NotFound
@@ -1633,7 +1695,7 @@ async fn a_relay_distinguishes_a_family_drop_from_a_failed_send() {
     let mut capture = upf.capture();
     let to = upf.local_addr().unwrap();
     let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let route = Session::relay(1, 2, "[::1]:2152".parse().unwrap());
+    let route = Session::relay(1, RemoteTunnel::new("[::1]:2152".parse().unwrap(), 2));
     upf.set_session(route.without_ipv4()).unwrap();
     upf.capture_session(1, true).unwrap();
     let wire = Packet::g_pdu(1, udp(b"payload")).encode().unwrap();
@@ -1652,7 +1714,7 @@ async fn a_relay_distinguishes_a_family_drop_from_a_failed_send() {
         Disposition::Discarded(Reason::RelaySend)
     );
     assert_eq!(upf.stats().relay_drops, 1);
-    upf.update_downlink(1, peer.local_addr().unwrap(), 3, None)
+    upf.update_downlink(1, RemoteTunnel::new(peer.local_addr().unwrap(), 3), None)
         .unwrap();
     peer.send_to(&wire, to).await.unwrap();
     assert_eq!(next(&mut capture).await.disposition, Disposition::Tunnel);
@@ -1668,8 +1730,11 @@ async fn a_capture_change_takes_effect_on_the_next_datagram() {
         .await
         .unwrap();
     upf.set_echo_service(false);
-    upf.set_session(Session::s1_u(1, 2, peer.local_addr().unwrap()))
-        .unwrap();
+    upf.set_session(Session::s1_u(
+        1,
+        RemoteTunnel::new(peer.local_addr().unwrap(), 2),
+    ))
+    .unwrap();
     upf.capture_session(1, true).unwrap();
     let to = upf.local_addr().unwrap();
     for (number, capture) in [(1, false), (2, true), (3, false)] {
@@ -1698,7 +1763,7 @@ async fn an_uplink_qfi_rule_is_independent_of_downlink_marking() {
         .unwrap();
     let mut capture = upf.capture();
     let to = upf.local_addr().unwrap();
-    let session = Session::new(1, 0, ran.local_addr().unwrap(), 9)
+    let session = Session::new(1, RemoteTunnel::new(ran.local_addr().unwrap(), 0), 9)
         .with_fixed_qfi()
         .with_uplink_qfis([5, 0])
         .unwrap();
@@ -1756,7 +1821,7 @@ async fn uplink_sources_and_qfi_are_both_checked_after_a_path_update() {
     let to = upf.local_addr().unwrap();
     let v4 = Ipv4Addr::new(10, 60, 0, 2);
     let prefix = "2001:db8:1::".parse().unwrap();
-    let session = Session::new(1, 2, peer, 9)
+    let session = Session::new(1, RemoteTunnel::new(peer, 2), 9)
         .with_fixed_qfi()
         .with_uplink_qfis([5])
         .unwrap()
@@ -1766,7 +1831,8 @@ async fn uplink_sources_and_qfi_are_both_checked_after_a_path_update() {
     assert_eq!(session.ipv6_prefix, None);
     upf.set_session(session).unwrap();
     upf.capture_session(1, true).unwrap();
-    upf.update_downlink(1, peer, 3, Some(7)).unwrap();
+    upf.update_downlink(1, RemoteTunnel::new(peer, 3), Some(7))
+        .unwrap();
 
     let ping = |source| {
         let request = Icmpv6Message::EchoRequest(EchoMessage::new(7, 1, b"ping"));
@@ -1819,7 +1885,8 @@ async fn uplink_sources_and_qfi_are_both_checked_after_a_path_update() {
     assert_eq!(reply(&ran).await.qfi(), Some(7));
 
     // Replacing the session without filters clears both restrictions.
-    upf.set_session(Session::new(1, 4, peer, 9)).unwrap();
+    upf.set_session(Session::new(1, RemoteTunnel::new(peer, 4), 9))
+        .unwrap();
     ran.send_to(&plain.encode().unwrap(), to).await.unwrap();
     assert_eq!(next(&mut observed).await.packet, plain);
     assert_eq!(reply(&ran).await.qfi(), Some(9));
@@ -1828,5 +1895,5 @@ async fn uplink_sources_and_qfi_are_both_checked_after_a_path_update() {
         upf.set_session(session.ethernet()).unwrap_err().kind(),
         io::ErrorKind::InvalidInput
     );
-    assert_eq!(upf.session(1).unwrap().downlink_teid, 4);
+    assert_eq!(upf.session(1).unwrap().remote.teid, 4);
 }

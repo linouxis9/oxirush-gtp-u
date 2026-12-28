@@ -35,18 +35,18 @@
 //! const AMBR: u16 = 1;
 //!
 //! # #[tokio::main(flavor = "current_thread")]
-//! # async fn main() -> std::io::Result<()> {
-//! let n3: SocketAddr = "192.0.2.1:2152".parse().unwrap();
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let n3: SocketAddr = "192.0.2.1:2152".parse()?;
 //! let (endpoint, _received) = Endpoint::bind(n3).await?;
 //! let data_path = DataPath::new()?;
 //! data_path.add_endpoint(&endpoint)?;
 //!
 //! // One device for all sessions. Linux routes the UE addresses to it
-//! let pools = vec![("10.45.0.0".parse().unwrap(), 16)];
+//! let pools = vec![("10.45.0.0".parse()?, 16)];
 //! let n6 = data_path.create_tun(TunConfig::new("n6", Routing::Network { pools }))?;
 //!
-//! let ue: IpAddr = "10.45.0.2".parse().unwrap();
-//! let gnb = RemoteTunnel::new("192.0.2.9:2152".parse().unwrap(), 0x2001);
+//! let ue: IpAddr = "10.45.0.2".parse()?;
+//! let gnb = RemoteTunnel::new("192.0.2.9:2152".parse()?, 0x2001);
 //! let anchor = Forwarding::new()
 //!     .limit(AMBR, 100_000_000) // bit/s
 //!     .from_tunnel(n3, 0x11, Action::network(&n6).counter(UPLINK))

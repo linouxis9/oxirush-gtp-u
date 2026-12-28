@@ -31,7 +31,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let remote = RemoteTunnel::new(upf.local_addr()?, 0x1001);
     let teid = gnb.install(1, 5, remote, Some(9), Payload::Ip)?;
-    upf.set_session(Session::new(0x1001, teid, gnb.local_addr()?, 9))?;
+    let to_gnb = RemoteTunnel::new(gnb.local_addr()?, teid);
+    upf.set_session(Session::new(0x1001, to_gnb, 9))?;
 
     // Install the same policy for the first packet and any userspace fallback.
     let policy = Shortcut::one(local, teid, remote, Some(9));

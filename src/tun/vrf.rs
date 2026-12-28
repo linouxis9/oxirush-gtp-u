@@ -101,12 +101,12 @@ pub(crate) fn is_random_name(name: &str) -> bool {
 /// use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig, TunPort, Vrf};
 ///
 /// # #[tokio::main(flavor = "current_thread")]
-/// # async fn main() -> std::io::Result<()> {
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// // The VRF of a UE, named by its IMSI, and the TUN of its first session
 /// let vrf = Vrf::create("208930000000001", 1001)?;
 /// let routing = Routing::UeVrf {
 ///     vrf: vrf.clone(),
-///     addresses: Addresses::ipv4("10.45.0.2".parse().unwrap()),
+///     addresses: Addresses::ipv4("10.45.0.2".parse()?),
 ///     metric: 1,
 /// };
 /// let tun = TunPort::create(TunConfig::new("ue1", routing))?;

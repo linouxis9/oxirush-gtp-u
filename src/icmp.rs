@@ -14,14 +14,14 @@
 //! // The UE sends a ping, the server replies, and the UE reads the reply
 //! let (ue, server): (IpAddr, IpAddr) = ("10.45.0.2".parse()?, "192.0.2.1".parse()?);
 //! let request = icmp::echo_request(ue, server, 0x4f58, 1, b"ping")?;
-//! let reply = icmp::reply_to(&request).unwrap();
+//! let reply = icmp::reply_to(&request).ok_or("no reply")?;
 //! let echo = icmp::parse_echo(&reply)?;
 //! assert_eq!((echo.kind, echo.source, echo.destination), (EchoKind::Reply, server, ue));
 //! assert_eq!((echo.identifier, echo.sequence, echo.payload), (0x4f58, 1, b"ping".as_slice()));
 //!
 //! // The same functions take IPv6 addresses
 //! let (ue, server): (IpAddr, IpAddr) = ("2001:db8:64:1::2".parse()?, "2001:db8:46::10".parse()?);
-//! let reply = icmp::reply_to(&icmp::echo_request(ue, server, 0x4f58, 2, b"ping")?).unwrap();
+//! let reply = icmp::reply_to(&icmp::echo_request(ue, server, 0x4f58, 2, b"ping")?).ok_or("no reply")?;
 //! assert_eq!(icmp::parse_echo(&reply)?.destination, ue);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
@@ -42,7 +42,7 @@
 //! let read = Icmpv6::decode(&packet)?;
 //! read.validate()?;
 //! let Icmpv6Message::RouterAdvertisement(advertisement) = &read.message else {
-//!     panic!("not a Router Advertisement");
+//!     return Err("expected a Router Advertisement".into());
 //! };
 //! assert!(advertisement.prefixes[0].autonomous);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
@@ -199,10 +199,10 @@ pub fn echo_request(
 /// assert!(matches!(error, Error::InvalidChecksum { what: Part::IcmpMessage, .. }));
 ///
 /// // A UDP packet is not a ping
-/// let (source, destination) = ("127.0.0.1:1".parse().unwrap(), "127.0.0.1:2".parse().unwrap());
+/// let (source, destination) = ("127.0.0.1:1".parse()?, "127.0.0.1:2".parse()?);
 /// let udp = oxirush_gtp_u::ip::udp(source, destination, b"")?;
 /// assert_eq!(icmp::parse_echo(&udp), Err(Error::UnexpectedPacket(Expected::Icmp)));
-/// # Ok::<(), oxirush_gtp_u::Error>(())
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn parse_echo(bytes: &[u8]) -> Result<Echo<'_>, Error> {
     if bytes.first().is_some_and(|first| first >> 4 == 6) {

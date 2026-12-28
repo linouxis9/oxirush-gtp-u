@@ -73,14 +73,14 @@ pub fn fragment_protocol(packet: &[u8]) -> Option<u8> {
 /// use oxirush_gtp_u::{icmp, ip};
 ///
 /// # let (ue, server) = ("10.45.0.2".parse()?, "192.0.2.1".parse()?);
-/// # let mut reply = icmp::reply_to(&icmp::echo_request(ue, server, 1, 1, &[7; 2952])?).unwrap();
+/// # let mut reply = icmp::reply_to(&icmp::echo_request(ue, server, 1, 1, &[7; 2952])?).ok_or("no reply")?;
 /// # reply[6] = 0; // clear Don't Fragment
 /// # reply[10..12].fill(0);
 /// # let sum = ip::checksum(&[&reply[..20]]);
 /// # reply[10..12].copy_from_slice(&sum.to_be_bytes());
 /// # // Sets the flags and the offset, in units of 8 octets
 /// # let fragment = |field: u16, data: &[u8]| {
-/// #     let length = u16::try_from(20 + data.len()).unwrap();
+/// #     let length = 20 + data.len() as u16;
 /// #     let mut header = reply[..20].to_vec();
 /// #     header[2..4].copy_from_slice(&length.to_be_bytes());
 /// #     header[6..8].copy_from_slice(&field.to_be_bytes());
@@ -97,7 +97,7 @@ pub fn fragment_protocol(packet: &[u8]) -> Option<u8> {
 ///
 /// // The two fragments of an Echo Reply arrive in the wrong order
 /// assert_eq!(reassembly.push(&second, now), None);
-/// let packet = reassembly.push(&first, now).unwrap();
+/// let packet = reassembly.push(&first, now).ok_or("a fragment is missing")?;
 /// assert_eq!(icmp::parse_echo(&packet)?.payload.len(), 2952);
 /// # assert_eq!(*packet, reply);
 /// # Ok::<(), Box<dyn std::error::Error>>(())

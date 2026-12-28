@@ -102,7 +102,7 @@ async fn the_data_path_carries_a_short_cut_tunnel_both_ways() {
 
     let remote = RemoteTunnel::new(upf.local_addr().unwrap(), 0x1001);
     let teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
-    upf.set_session(Session::new(remote.teid, teid, local, 9))
+    upf.set_session(Session::new(remote.teid, RemoteTunnel::new(local, teid), 9))
         .unwrap();
     let tun = data_path.create_tun(ue_tun("oxd1", 1)).unwrap();
     // Linux 6.2 and later give it the datagrams of a flow joined.
@@ -490,7 +490,7 @@ async fn tcp_stream(tun_mtu: Option<u32>) {
     data_path.add_endpoint(&gnb).unwrap();
     let remote = RemoteTunnel::new(upf.local_addr().unwrap(), 0x1001);
     let teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
-    upf.set_session(Session::new(remote.teid, teid, local, 9))
+    upf.set_session(Session::new(remote.teid, RemoteTunnel::new(local, teid), 9))
         .unwrap();
     let n6 = TunConfig::new(
         "oxn1",

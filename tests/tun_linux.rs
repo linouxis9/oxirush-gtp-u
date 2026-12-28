@@ -262,7 +262,8 @@ async fn replacing_an_attached_session_closes_its_old_tun() {
         .await
         .unwrap();
     let peer = "127.0.0.1:2152".parse().unwrap();
-    upf.set_session(Session::new(1, 2, peer, 9)).unwrap();
+    upf.set_session(Session::new(1, RemoteTunnel::new(peer, 2), 9))
+        .unwrap();
     upf.attach_tun(
         1,
         TunConfig::new(
@@ -275,10 +276,13 @@ async fn replacing_an_attached_session_closes_its_old_tun() {
     .unwrap();
     assert!(exists("oxreplace"));
     // A handover retains the session's N6 attachment.
-    upf.switch_downlink(1, peer, 3).await.unwrap();
+    upf.switch_downlink(1, RemoteTunnel::new(peer, 3))
+        .await
+        .unwrap();
     assert!(exists("oxreplace"));
     // Reprovisioning the TEID must not carry the old UE's N6 into it.
-    upf.set_session(Session::new(1, 4, peer, 9)).unwrap();
+    upf.set_session(Session::new(1, RemoteTunnel::new(peer, 4), 9))
+        .unwrap();
     assert!(
         gone("oxreplace"),
         "replacement session inherited the old TUN"
@@ -295,7 +299,8 @@ async fn shutting_down_the_upf_closes_attachments_and_rejects_new_ones() {
     let other = upf.clone();
     let address = upf.local_addr().unwrap();
     let socket_inode = loopback_udp_inode(address.port());
-    upf.set_session(Session::new(1, 2, address, 9)).unwrap();
+    upf.set_session(Session::new(1, RemoteTunnel::new(address, 2), 9))
+        .unwrap();
     let config = TunConfig::new(
         "oxshutdown",
         Routing::Upf {
@@ -562,8 +567,7 @@ async fn upf_tun_routes_the_kernel_s_reply_back_to_n3() {
     let downlink_teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
     upf.set_session(Session::new(
         remote.teid,
-        downlink_teid,
-        gnb.local_addr().unwrap(),
+        RemoteTunnel::new(gnb.local_addr().unwrap(), downlink_teid),
         9,
     ))
     .unwrap();
@@ -620,9 +624,12 @@ async fn upf_tun_routes_the_kernel_s_reply_back_to_n3() {
     }
     assert_eq!(upf.suspended_downlink_drops(remote.teid), Some(1));
     assert!(exists("oxn0"));
-    upf.switch_downlink(remote.teid, gnb.local_addr().unwrap(), downlink_teid)
-        .await
-        .unwrap();
+    upf.switch_downlink(
+        remote.teid,
+        RemoteTunnel::new(gnb.local_addr().unwrap(), downlink_teid),
+    )
+    .await
+    .unwrap();
     let request = icmp::echo(addresses, icmp::REQUEST, 0x1234, 3, b"resumed");
     gnb.send(1, 1, request).await.unwrap();
     let downlink = loop {
@@ -666,8 +673,7 @@ async fn upf_routes_32_tun_sessions_without_crossing_teids() {
             .unwrap();
         upf.set_session(Session::new(
             uplink_teid,
-            downlink_teid,
-            gnb.local_addr().unwrap(),
+            RemoteTunnel::new(gnb.local_addr().unwrap(), downlink_teid),
             9,
         ))
         .unwrap();
@@ -799,8 +805,7 @@ async fn an_endpoint_carries_a_tunnel_s_tun_and_closes_it_with_the_tunnel() {
     let teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
     upf.set_session(Session::new(
         remote.teid,
-        teid,
-        gnb.local_addr().unwrap(),
+        RemoteTunnel::new(gnb.local_addr().unwrap(), teid),
         9,
     ))
     .unwrap();
@@ -903,7 +908,11 @@ fn the_test_upf_carries_its_tun_after_the_end_of_the_caller_s_runtime() {
         let (upf, observed) = bound.unwrap();
         (gnb, upf, observed)
     });
-    let session = Session::new(0x1001, 0x2001, gnb.local_addr().unwrap(), 9);
+    let session = Session::new(
+        0x1001,
+        RemoteTunnel::new(gnb.local_addr().unwrap(), 0x2001),
+        9,
+    );
     upf.set_session(session).unwrap();
     caller
         .block_on(async { upf.attach_tun(0x1001, upf_tun("oxu1", 1)) })
@@ -1232,8 +1241,12 @@ async fn a_captured_g_pdu_goes_to_its_tun() {
     let (upf, mut observed) = UpfSimulator::bind("127.0.0.8:0".parse().unwrap())
         .await
         .unwrap();
-    upf.set_session(Session::new(0x2001, 0x3001, peer.local_addr().unwrap(), 9))
-        .unwrap();
+    upf.set_session(Session::new(
+        0x2001,
+        RemoteTunnel::new(peer.local_addr().unwrap(), 0x3001),
+        9,
+    ))
+    .unwrap();
     let ue_address = addresses.0;
     upf.attach_tun(0x2001, TunConfig::new("oxt1", Routing::Upf { ue_address }))
         .unwrap();

@@ -47,7 +47,9 @@ use crate::path::{self, lock};
 #[cfg(all(target_os = "linux", feature = "tun"))]
 use crate::tun::{TunConfig, TunPort};
 use crate::types::Teid;
-use crate::{InformationElement, MessageType, OwnedPacket, Packet, ReceiveStats, icmp, ip};
+use crate::{
+    InformationElement, MessageType, OwnedPacket, Packet, ReceiveStats, RemoteTunnel, icmp, ip,
+};
 
 /// The link-local address of the test UPF, as the router of an IPv6 session.
 ///
@@ -67,35 +69,37 @@ const ROUTER_LIFETIME: u16 = 64_800;
 ///
 /// ```
 /// # #[tokio::main(flavor = "current_thread")]
-/// # async fn main() -> std::io::Result<()> {
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use oxirush_gtp_u::RemoteTunnel;
 /// use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
 ///
-/// let (peer, _observed) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap()).await?;
+/// let (peer, _observed) = UpfSimulator::bind("127.0.0.1:0".parse()?).await?;
 ///
 /// // The uplink arrives on TEID 0x1001. The downlink goes to TEID 0x2002 of the gNB, in QoS flow 9
-/// let gnb = "127.0.0.1:2152".parse().unwrap();
-/// let session = Session::new(0x1001, 0x2002, gnb, 9);
+/// let gnb = RemoteTunnel::new("127.0.0.1:2152".parse()?, 0x2002);
+/// let session = Session::new(0x1001, gnb, 9);
 /// peer.set_session(session)?;
 /// assert_eq!(
 ///     format!("{session:?}"),
-///     "Session { uplink_teid: 0x00001001, downlink_teid: 0x00002002, \
-///      gnb_address: 127.0.0.1:2152, qfi: Some(9), ipv4: true, ipv6: true, \
+///     "Session { uplink_teid: 0x00001001, \
+///      remote: RemoteTunnel { address: 127.0.0.1:2152, teid: 0x00002002 }, \
+///      qfi: Some(9), ipv4: true, ipv6: true, \
 ///      ipv6_prefix: None, ethernet: false }"
 /// );
 ///
 /// // A QFI has only six bits
-/// assert!(peer.set_session(Session::new(0x1001, 0x2002, gnb, 64)).is_err());
+/// assert!(peer.set_session(Session::new(0x1001, gnb, 64)).is_err());
 ///
 /// // Advertise a /64 prefix to the UE
-/// let ipv4v6 = session.with_ipv6("2001:db8:64:1::".parse().unwrap());
+/// let ipv4v6 = session.with_ipv6("2001:db8:64:1::".parse()?);
 /// peer.set_session(ipv4v6)?;
 ///
 /// // Drop IPv6 packets
 /// peer.set_session(session.without_ipv6())?;
 ///
 /// // A 4G session has no QoS flow
-/// let enb = "127.0.0.2:2152".parse().unwrap();
-/// assert_eq!(Session::s1_u(0x1002, 0x2003, enb).qfi, None);
+/// let enb = RemoteTunnel::new("127.0.0.2:2152".parse()?, 0x2003);
+/// assert_eq!(Session::s1_u(0x1002, enb).qfi, None);
 /// # Ok(())
 /// # }
 /// ```
@@ -106,10 +110,9 @@ pub struct Session {
     ///
     /// It alone identifies the session, whatever address a G-PDU comes from.
     pub uplink_teid: u32,
-    /// The receiving peer's TEID for downlink or relayed packets.
-    pub downlink_teid: u32,
-    /// The address of the gNB, eNB or next peer of a relay.
-    pub gnb_address: SocketAddr,
+    /// The tunnel of the gNB, the eNB or the next peer of a relay, for the
+    /// downlink or the relayed packets.
+    pub remote: RemoteTunnel,
     /// The QoS flow of the downlink, or `None` for 4G.
     ///
     /// Replies follow the QoS flow of the request unless you call
@@ -131,22 +134,21 @@ pub struct Session {
 }
 
 impl Session {
-    /// Creates a 5G session that carries IPv4 and IPv6.
+    /// Creates a 5G session that carries IPv4 and IPv6. `gnb` receives the downlink.
     ///
     /// [`set_session`](UpfSimulator::set_session) fails if `qfi` is above 63.
-    pub fn new(uplink_teid: u32, downlink_teid: u32, gnb_address: SocketAddr, qfi: u8) -> Self {
+    pub fn new(uplink_teid: u32, gnb: RemoteTunnel, qfi: u8) -> Self {
         Self {
             qfi: Some(qfi),
-            ..Self::s1_u(uplink_teid, downlink_teid, gnb_address)
+            ..Self::s1_u(uplink_teid, gnb)
         }
     }
 
-    /// Creates a 4G session that carries IPv4 and IPv6.
-    pub fn s1_u(uplink_teid: u32, downlink_teid: u32, enb_address: SocketAddr) -> Self {
+    /// Creates a 4G session that carries IPv4 and IPv6. `enb` receives the downlink.
+    pub fn s1_u(uplink_teid: u32, enb: RemoteTunnel) -> Self {
         Self {
             uplink_teid,
-            downlink_teid,
-            gnb_address: enb_address,
+            remote: enb,
             qfi: None,
             fixed_qfi: false,
             relay: false,
@@ -160,7 +162,7 @@ impl Session {
         }
     }
 
-    /// Relays G-PDUs received on `local_teid` to `peer_teid` at `peer`.
+    /// Relays G-PDUs received on `local_teid` to `peer`.
     ///
     /// Install one session for each direction. The test UPF forwards the
     /// payload, sequence number and N-PDU number. It preserves extension
@@ -186,20 +188,21 @@ impl Session {
     /// ```
     /// # #[tokio::main(flavor = "current_thread")]
     /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use oxirush_gtp_u::RemoteTunnel;
     /// use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
     ///
     /// let (relay, _received) = UpfSimulator::bind("127.0.0.1:0".parse()?).await?;
     /// let left = "127.0.0.1:3001".parse()?;
     /// let right = "127.0.0.1:3002".parse()?;
-    /// relay.set_session(Session::relay(10, 20, right))?;
-    /// relay.set_session(Session::relay(30, 40, left))?;
+    /// relay.set_session(Session::relay(10, RemoteTunnel::new(right, 20)))?;
+    /// relay.set_session(Session::relay(30, RemoteTunnel::new(left, 40)))?;
     /// # Ok(())
     /// # }
     /// ```
-    pub fn relay(local_teid: u32, peer_teid: u32, peer: SocketAddr) -> Self {
+    pub fn relay(local_teid: u32, peer: RemoteTunnel) -> Self {
         Self {
             relay: true,
-            ..Self::s1_u(local_teid, peer_teid, peer)
+            ..Self::s1_u(local_teid, peer)
         }
     }
 
@@ -243,10 +246,11 @@ impl Session {
     ///
     /// ```
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use oxirush_gtp_u::RemoteTunnel;
     /// use oxirush_gtp_u::upf_sim::Session;
     ///
     /// let peer = "192.0.2.1:2152".parse()?;
-    /// let session = Session::new(1, 2, peer, 9)
+    /// let session = Session::new(1, RemoteTunnel::new(peer, 2), 9)
     ///     .with_fixed_qfi()
     ///     .with_uplink_qfis([5, 7])?
     ///     .with_uplink_ipv4("10.45.0.2".parse()?)
@@ -402,8 +406,7 @@ impl fmt::Debug for Session {
         }
         session
             .field("uplink_teid", &Teid(self.uplink_teid))
-            .field("downlink_teid", &Teid(self.downlink_teid))
-            .field("gnb_address", &self.gnb_address)
+            .field("remote", &self.remote)
             .field("qfi", &self.qfi)
             .field("ipv4", &self.ipv4)
             .field("ipv6", &self.ipv6)
@@ -454,20 +457,21 @@ impl fmt::Debug for UplinkPacket {
 /// # Examples
 ///
 /// ```
+/// use oxirush_gtp_u::RemoteTunnel;
 /// use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
 /// use oxirush_gtp_u::{Packet, ip};
 ///
 /// # #[tokio::main(flavor = "current_thread")]
-/// # async fn main() -> std::io::Result<()> {
-/// let (peer, mut observed) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap()).await?;
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let (peer, mut observed) = UpfSimulator::bind("127.0.0.1:0".parse()?).await?;
 /// // A gNB: here a plain socket
 /// let gnb = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
-/// peer.set_session(Session::new(0x1001, 0x2001, gnb.local_addr()?, 9))?;
+/// peer.set_session(Session::new(0x1001, RemoteTunnel::new(gnb.local_addr()?, 0x2001), 9))?;
 ///
-/// let (ue, server) = ("10.45.0.2:4000".parse().unwrap(), "192.0.2.1:7".parse().unwrap());
+/// let (ue, server) = ("10.45.0.2:4000".parse()?, "192.0.2.1:7".parse()?);
 /// let uplink = Packet::uplink(0x1001, 9, ip::udp(ue, server, b"hello")?);
 /// gnb.send_to(&uplink.encode()?, peer.local_addr()?).await?;
-/// assert_eq!(observed.recv().await.unwrap().packet, uplink);
+/// assert_eq!(observed.recv().await.ok_or("the test UPF is closed")?.packet, uplink);
 ///
 /// // The test UPF sends the UDP data back
 /// let mut datagram = [0; 128];
@@ -584,8 +588,8 @@ impl Sessions {
                     None => session,
                 };
                 match session.qfi {
-                    Some(qfi) => Packet::downlink(session.downlink_teid, qfi, packet),
-                    None => Packet::g_pdu(session.downlink_teid, packet),
+                    Some(qfi) => Packet::downlink(session.remote.teid, qfi, packet),
+                    None => Packet::g_pdu(session.remote.teid, packet),
                 }
             },
         )
@@ -609,7 +613,7 @@ impl Sessions {
                 let packet = packet(session);
                 let sending = pin!(tokio::task::unconstrained(socket.send_in_tunnel(
                     &packet,
-                    session.gnb_address,
+                    session.remote.address,
                     !session.ethernet,
                 )));
                 // Not ready if the socket has no room.
@@ -682,14 +686,14 @@ impl Sessions {
     // By the TEID and the address of the gNB or eNB. A suspended session has
     // none.
     fn indicated(&self, packet: &Packet<'_>) -> Option<Session> {
-        let (teid, peer) = crate::path::indicated_tunnel(packet)?;
+        let (teid, peer) = packet.indicated_tunnel()?;
         let entries = lock(&self.entries);
         // Of several sessions to that end, the first by uplink TEID.
         (entries.values())
             .filter(|entry| {
                 entry.suspended.is_none()
-                    && entry.session.downlink_teid == teid
-                    && entry.session.gnb_address.ip().to_canonical() == peer
+                    && entry.session.remote.teid == teid
+                    && entry.session.remote.address.ip().to_canonical() == peer
             })
             .map(|entry| entry.session)
             .min_by_key(|session| session.uplink_teid)
@@ -996,16 +1000,14 @@ impl UpfSimulator {
     pub fn update_downlink(
         &self,
         uplink_teid: u32,
-        gnb_address: SocketAddr,
-        downlink_teid: u32,
+        remote: RemoteTunnel,
         qfi: Option<u8>,
     ) -> io::Result<()> {
         if let Some(qfi) = qfi {
             path::qfi(qfi)?;
         }
         self.change_downlink(uplink_teid, |session| {
-            session.gnb_address = gnb_address;
-            session.downlink_teid = downlink_teid;
+            session.remote = remote;
             session.qfi = qfi;
         })?;
         Ok(())
@@ -1022,25 +1024,16 @@ impl UpfSimulator {
     /// - [`NotFound`](io::ErrorKind::NotFound): there is no such session.
     /// - The errors of sending the End Marker. The downlink has moved in this
     ///   case.
-    pub async fn switch_downlink(
-        &self,
-        uplink_teid: u32,
-        gnb_address: SocketAddr,
-        downlink_teid: u32,
-    ) -> io::Result<()> {
-        let Some(old) = self.change_downlink(uplink_teid, |session| {
-            session.gnb_address = gnb_address;
-            session.downlink_teid = downlink_teid;
-        })?
-        else {
+    pub async fn switch_downlink(&self, uplink_teid: u32, gnb: RemoteTunnel) -> io::Result<()> {
+        let Some(old) = self.change_downlink(uplink_teid, |session| session.remote = gnb)? else {
             return Ok(());
         };
-        let new = (path::canonical(gnb_address), downlink_teid);
-        if (path::canonical(old.gnb_address), old.downlink_teid) == new {
+        let old = old.remote;
+        if old.teid == gnb.teid && path::canonical(old.address) == path::canonical(gnb.address) {
             return Ok(());
         }
-        let marker = Packet::end_marker(old.downlink_teid);
-        self.shared.socket.send(&marker, old.gnb_address).await
+        let marker = Packet::end_marker(old.teid);
+        self.shared.socket.send(&marker, old.address).await
     }
 
     /// Returns whether the test UPF answers pings and UDP.
@@ -1237,7 +1230,7 @@ impl fmt::Debug for UpfSimulator {
 /// let ue = "10.45.0.2:4000".parse()?;
 /// let server = "192.0.2.1:7".parse()?;
 /// let packet = ip::udp(ue, server, b"hello")?;
-/// let reply = upf_sim::echo_service(&packet).unwrap();
+/// let reply = upf_sim::echo_service(&packet).ok_or("no reply")?;
 /// assert_eq!(ip::parse_udp(&reply)?, (server, ue, b"hello".as_slice()));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
@@ -1422,7 +1415,7 @@ async fn receive(
             let sent = sessions
                 .send_gpdu(&socket, packet.teid, true, Some(installation), |peer| {
                     let mut forwarded = packet.clone();
-                    forwarded.teid = peer.downlink_teid;
+                    forwarded.teid = peer.remote.teid;
                     forwarded.extension_headers.retain_for_relay();
                     forwarded
                 })
@@ -1651,7 +1644,11 @@ mod tests {
 
     #[test]
     fn an_uplink_rule_distinguishes_empty_absent_and_zero_qfis() {
-        let session = Session::new(1, 2, "192.0.2.1:2152".parse().unwrap(), 9);
+        let session = Session::new(
+            1,
+            RemoteTunnel::new("192.0.2.1:2152".parse().unwrap(), 2),
+            9,
+        );
         let plain = Packet::g_pdu(1, b"");
         let zero = Packet::uplink(1, 0, b"");
         let high = Packet::uplink(1, 63, b"");
@@ -1673,7 +1670,7 @@ mod tests {
 
     #[test]
     fn an_uplink_prefix_uses_only_the_chosen_bits_and_needs_a_complete_packet() {
-        let session = Session::s1_u(1, 0, "192.0.2.1:2152".parse().unwrap());
+        let session = Session::s1_u(1, RemoteTunnel::new("192.0.2.1:2152".parse().unwrap(), 0));
         let addr = "2001:db8:1::1".parse::<Ipv6Addr>().unwrap();
         let mut bytes = [0; 40];
         bytes[0] = 0x60;
@@ -1720,7 +1717,7 @@ mod tests {
         let (upf, _) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap())
             .await
             .unwrap();
-        let relay = Session::relay(1, 2, "127.0.0.1:2152".parse().unwrap());
+        let relay = Session::relay(1, RemoteTunnel::new("127.0.0.1:2152".parse().unwrap(), 2));
         upf.set_session(relay).unwrap();
         let mut entries = lock(&upf.shared.sessions.entries);
         let error = tun_slot(&mut entries, 1).err().unwrap();
@@ -1733,7 +1730,7 @@ mod tests {
             .await
             .unwrap();
         let other = upf.clone();
-        let session = Session::s1_u(1, 2, "127.0.0.1:2152".parse().unwrap());
+        let session = Session::s1_u(1, RemoteTunnel::new("127.0.0.1:2152".parse().unwrap(), 2));
         upf.set_session(session).unwrap();
         upf.shutdown().await.unwrap();
 

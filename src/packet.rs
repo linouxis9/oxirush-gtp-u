@@ -96,13 +96,10 @@ pub struct Packet<'a> {
 /// use oxirush_gtp_u::{OwnedPacket, Packet};
 ///
 /// // An owned message can move to another thread
-/// fn keep<T: Send + 'static>(_: T) {}
 /// let octets = Packet::uplink(0x1001, 9, vec![0x45]).encode()?;
 /// let packet: OwnedPacket = Packet::decode(&octets)?.into_owned();
-/// keep(packet.clone());
-/// let (sender, receiver) = std::sync::mpsc::channel::<OwnedPacket>();
-/// std::thread::spawn(move || sender.send(packet).unwrap());
-/// assert_eq!(receiver.recv().unwrap().qfi(), Some(9));
+/// let thread = std::thread::spawn(move || packet.teid);
+/// assert_eq!(thread.join().ok(), Some(0x1001));
 /// # Ok::<(), oxirush_gtp_u::Error>(())
 /// ```
 pub type OwnedPacket = Packet<'static>;
@@ -372,8 +369,8 @@ impl<'a> Packet<'a> {
     /// use oxirush_gtp_u::{OwnedPacket, Packet};
     ///
     /// // Reuse one receive buffer, and keep the G-PDUs of QoS flow 5
-    /// let datagrams = [Packet::uplink(1, 5, vec![1]), Packet::uplink(1, 9, vec![2])]
-    ///     .map(|packet| packet.encode().unwrap());
+    /// let datagrams = [Packet::uplink(1, 5, vec![1]), Packet::uplink(1, 9, vec![2])];
+    /// let datagrams = [datagrams[0].encode()?, datagrams[1].encode()?];
     /// let mut buffer = [0; 2048];
     /// let mut kept: Vec<OwnedPacket> = Vec::new();
     /// for datagram in &datagrams {
@@ -534,6 +531,39 @@ impl Packet<'_> {
             return Err(Error::NoInformationElements(self.message_type));
         }
         InformationElement::decode_all(&self.payload)
+    }
+
+    /// Returns the tunnel that an Error Indication names, or `None` for another
+    /// message or a missing information element.
+    ///
+    /// The TEID is that of the G-PDU that caused it. The address is the one that
+    /// this G-PDU was sent to.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxirush_gtp_u::Packet;
+    ///
+    /// let upf = "192.0.2.8".parse()?;
+    /// let octets = Packet::error_indication(0x1001, upf).encode()?;
+    /// assert_eq!(Packet::decode(&octets)?.indicated_tunnel(), Some((0x1001, upf)));
+    /// assert_eq!(Packet::end_marker(0x1001).indicated_tunnel(), None);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn indicated_tunnel(&self) -> Option<(u32, IpAddr)> {
+        if self.message_type != MessageType::ERROR_INDICATION {
+            return None;
+        }
+        let elements = self.information_elements().ok()?;
+        let teid = elements.iter().find_map(|element| match element {
+            InformationElement::TeidDataI(teid) => Some(*teid),
+            _ => None,
+        })?;
+        let peer = elements.iter().find_map(|element| match element {
+            InformationElement::GtpUPeerAddress(address) => Some(*address),
+            _ => None,
+        })?;
+        Some((teid, peer.to_canonical()))
     }
 
     /// Encodes the message into a new buffer.

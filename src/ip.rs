@@ -98,11 +98,11 @@ impl fmt::Display for Expected {
 /// use oxirush_gtp_u::ip;
 ///
 /// // Build a packet of a UE, and parse it
-/// let (ue, server) = ("10.45.0.2:4000".parse().unwrap(), "192.0.2.1:7".parse().unwrap());
+/// let (ue, server) = ("10.45.0.2:4000".parse()?, "192.0.2.1:7".parse()?);
 /// let packet = ip::udp(ue, server, b"hello")?;
 /// assert_eq!(packet.len(), 20 + 8 + 5);
 /// assert_eq!(ip::parse_udp(&packet)?, (ue, server, b"hello".as_slice()));
-/// # Ok::<(), oxirush_gtp_u::Error>(())
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn udp(
     source: SocketAddrV4,
@@ -141,14 +141,14 @@ pub fn udp(
 /// ```
 /// use oxirush_gtp_u::ip;
 ///
-/// let (ue, server) = ("10.45.0.2:4000".parse().unwrap(), "192.0.2.1:7".parse().unwrap());
+/// let (ue, server) = ("10.45.0.2:4000".parse()?, "192.0.2.1:7".parse()?);
 /// let mut packet = ip::udp(ue, server, b"hello")?;
 /// assert_eq!(ip::parse_udp(&packet)?.2, b"hello");
 ///
 /// // A changed octet fails the checksum
 /// packet[30] ^= 1;
 /// assert!(ip::parse_udp(&packet).is_err());
-/// # Ok::<(), oxirush_gtp_u::Error>(())
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn parse_udp(bytes: &[u8]) -> Result<(SocketAddrV4, SocketAddrV4, &[u8]), Error> {
     let packet = parse(bytes)?;
@@ -260,10 +260,11 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Ipv4Packet<'_>, Error> {
 /// use oxirush_gtp_u::ip;
 ///
 /// // The header of an SCTP packet of 120 octets
-/// let (source, destination) = ("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap());
+/// let (source, destination) = ("10.0.0.1".parse()?, "10.0.0.2".parse()?);
 /// let header = ip::header(source, destination, 132, 120);
 /// assert_eq!(header[..10], [0x45, 0, 0, 120, 0, 0, 0x40, 0, 64, 132]);
 /// assert_eq!(ip::checksum(&[&header]), 0);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn header(source: Ipv4Addr, destination: Ipv4Addr, protocol: u8, total_length: u16) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(usize::from(total_length));

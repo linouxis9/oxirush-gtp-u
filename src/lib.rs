@@ -38,7 +38,8 @@
 //!
 //!     // Copy a message to keep it, or to send it to another thread
 //!     let kept: OwnedPacket = decoded.into_owned();
-//!     std::thread::spawn(move || assert_eq!(kept.qfi(), Some(9))).join().unwrap();
+//!     let thread = std::thread::spawn(move || kept.teid);
+//!     assert_eq!(thread.join().ok(), Some(0x1234_5678));
 //!     Ok(())
 //! }
 //! ```

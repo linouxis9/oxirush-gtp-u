@@ -266,7 +266,11 @@ async fn an_endpoint_reports_each_ipv6_address_once_packets_from_it_go_into_the_
             let teid = gnb.install(1, 5, remote, Some(9), Payload::Ip).unwrap();
             not_found(gnb, "RAN UE 1 session 5 has no TUN");
             let prefix = Ipv6Addr::new(0x2001, 0xdb8, round, *number, 0, 0, 0, 0);
-            let session = Session::new(0x1001, teid, gnb.local_addr().unwrap(), 9);
+            let session = Session::new(
+                0x1001,
+                RemoteTunnel::new(gnb.local_addr().unwrap(), teid),
+                9,
+            );
             upf.set_session(session.with_ipv6(prefix)).unwrap();
             let routing = Routing::UePolicy {
                 addresses: Addresses::ipv6(Ipv6::InterfaceIdentifier(7)),

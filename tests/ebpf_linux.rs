@@ -346,7 +346,11 @@ async fn a_tap_is_carried_in_the_kernel_with_its_tags() {
         .install(1, 1, remote, Some(9), Payload::Ethernet)
         .unwrap();
     let (upf, mut observed) = UpfSimulator::bind(UPF.parse().unwrap()).await.unwrap();
-    let session = Session::new(remote.teid, downlink_teid, gnb.local_addr().unwrap(), 9);
+    let session = Session::new(
+        remote.teid,
+        RemoteTunnel::new(gnb.local_addr().unwrap(), downlink_teid),
+        9,
+    );
     upf.set_session(session.ethernet()).unwrap();
     let routing = Routing::UeEthernet { vrf: None };
     let port = TunPort::create(TunConfig::new("oxt1", routing)).unwrap();
@@ -959,8 +963,7 @@ async fn upf(
     let (upf, observed) = UpfSimulator::bind(UPF.parse().unwrap()).await.unwrap();
     upf.set_session(Session::new(
         uplink_teid,
-        downlink_teid,
-        gnb.local_addr().unwrap(),
+        RemoteTunnel::new(gnb.local_addr().unwrap(), downlink_teid),
         9,
     ))
     .unwrap();
@@ -1147,9 +1150,12 @@ async fn the_short_cut_follows_handover_modification_and_release() {
     let target_teid = target.install(7, 1, remote, Some(9), Payload::Ip).unwrap();
     fast_path.end_shortcut(port.index());
     shortcut(&fast_path, &target, (7, 1), remote, Some(9), port.index()).unwrap();
-    upf.switch_downlink(remote.teid, target.local_addr().unwrap(), target_teid)
-        .await
-        .unwrap();
+    upf.switch_downlink(
+        remote.teid,
+        RemoteTunnel::new(target.local_addr().unwrap(), target_teid),
+    )
+    .await
+    .unwrap();
     exchange("127.0.0.2:2152", 9).await;
     source.remove_ue(1);
     exchange("127.0.0.2:2152", 9).await;
@@ -1542,7 +1548,11 @@ async fn a_tcp_stream_crosses_a_jumbo_n3(fast: bool) {
         teid: 0x1001,
     };
     let downlink_teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
-    let session = Session::new(remote.teid, downlink_teid, gnb.local_addr().unwrap(), 9);
+    let session = Session::new(
+        remote.teid,
+        RemoteTunnel::new(gnb.local_addr().unwrap(), downlink_teid),
+        9,
+    );
     upf.set_session(session).unwrap();
     let n6 = TunConfig::new("oxn1", Routing::Upf { ue_address: UE }).with_mtu(9000);
     upf.attach_tun(remote.teid, n6).unwrap();
@@ -3057,7 +3067,7 @@ async fn detaching_and_reattaching_keeps_the_tunnel_and_its_fallback_policy() {
     let (upf, mut observed) = UpfSimulator::bind(UPF.parse().unwrap()).await.unwrap();
     let remote = RemoteTunnel::new(upf.local_addr().unwrap(), 0x7001);
     let teid = gnb.install(1, 5, remote, Some(9), Payload::Ip).unwrap();
-    upf.set_session(Session::new(remote.teid, teid, local, 9))
+    upf.set_session(Session::new(remote.teid, RemoteTunnel::new(local, teid), 9))
         .unwrap();
     // A missing policy would send the tunnel's default QFI 9.
     let policy = Shortcut::one(local, teid, remote, Some(5));
@@ -4854,7 +4864,10 @@ async fn what_the_programs_leave_to_the_endpoint_s_tun_goes_by_its_short_cut() {
     let first = gnb.install(1, 5, remotes[0], None, Payload::Ip).unwrap();
     let second = gnb.install(1, 6, remotes[1], None, Payload::Ip).unwrap();
     for remote in remotes {
-        let session = Session::s1_u(remote.teid, second, gnb.local_addr().unwrap());
+        let session = Session::s1_u(
+            remote.teid,
+            RemoteTunnel::new(gnb.local_addr().unwrap(), second),
+        );
         upf.set_session(session).unwrap();
     }
     let routing = Routing::UePolicy {

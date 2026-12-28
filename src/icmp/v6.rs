@@ -61,7 +61,7 @@ pub const ALL_ROUTERS: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 2);
 /// let read = Icmpv6::decode(&packet)?;
 /// assert_eq!((read.source, read.hop_limit), (router, 255));
 /// let Icmpv6Message::RouterAdvertisement(advertisement) = &read.message else {
-///     unreachable!("a Router Advertisement");
+///     return Err("expected a Router Advertisement".into());
 /// };
 /// assert_eq!(advertisement.prefixes[0].prefix_length, 64);
 /// assert!(advertisement.prefixes[0].autonomous);

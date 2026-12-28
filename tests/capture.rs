@@ -439,9 +439,18 @@ impl Peer {
             .await
             .unwrap();
         let gnb = UdpSocket::bind("127.0.0.72:0").await.unwrap();
-        let session = Session::new(0x1001, 0x2001, gnb.local_addr().unwrap(), 9).without_ipv6();
+        let session = Session::new(
+            0x1001,
+            RemoteTunnel::new(gnb.local_addr().unwrap(), 0x2001),
+            9,
+        )
+        .without_ipv6();
         upf.set_session(session).unwrap();
-        let other = Session::new(0x1002, 0x2002, gnb.local_addr().unwrap(), 9);
+        let other = Session::new(
+            0x1002,
+            RemoteTunnel::new(gnb.local_addr().unwrap(), 0x2002),
+            9,
+        );
         upf.set_session(other).unwrap();
         upf.set_echo_service(false);
         let capture = upf.capture();

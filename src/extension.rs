@@ -68,7 +68,7 @@ impl EncodeBuffer for EncodedLength {
 /// let decoded = Packet::decode(&octets)?;
 /// let kinds: Vec<_> = decoded.extension_headers.iter().map(|header| header.kind()).collect();
 /// assert_eq!(kinds, [ExtensionHeaderType::PDU_SESSION_CONTAINER, ExtensionHeaderType(0x21)]);
-/// let other = decoded.extension_headers.get(1).unwrap();
+/// let other = decoded.extension_headers.get(1).ok_or("no second header")?;
 /// assert!(!other.comprehension_required());
 ///
 /// // `Debug` prints the octets of an unknown header
@@ -76,7 +76,7 @@ impl EncodeBuffer for EncodedLength {
 ///     format!("{other:?}"),
 ///     "Other { kind: ExtensionHeaderType(0x21), content: 2 octets 0700 }"
 /// );
-/// # Ok::<(), oxirush_gtp_u::Error>(())
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -936,10 +936,10 @@ fn octets(what: Part, content: &[u8], out: &mut impl EncodeBuffer) -> Result<(),
 /// let octets = packet.encode()?;
 /// let decoded = Packet::decode(&octets)?;
 /// let Some(PduSessionContainer::Downlink(read)) = decoded.pdu_session_container() else {
-///     unreachable!()
+///     return Err("expected downlink information".into());
 /// };
 /// assert_eq!((read.qfi, read.rqi), (9, true));
-/// # Ok::<(), oxirush_gtp_u::Error>(())
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]

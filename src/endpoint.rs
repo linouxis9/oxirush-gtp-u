@@ -99,8 +99,9 @@ impl RemoteTunnel {
     /// use oxirush_gtp_u::RemoteTunnel;
     ///
     /// // The UPF's end, as the core network names it in NGAP
-    /// let upf = RemoteTunnel::new("192.0.2.8:2152".parse().unwrap(), 0x1001);
+    /// let upf = RemoteTunnel::new("192.0.2.8:2152".parse()?, 0x1001);
     /// assert_eq!(format!("{upf:?}"), "RemoteTunnel { address: 192.0.2.8:2152, teid: 0x00001001 }");
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn new(address: SocketAddr, teid: u32) -> Self {
         Self { address, teid }
@@ -146,11 +147,11 @@ impl fmt::Debug for LocalTunnel {
 ///
 /// ```
 /// # #[tokio::main(flavor = "current_thread")]
-/// # async fn main() -> std::io::Result<()> {
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// use oxirush_gtp_u::{Endpoint, Payload, RemoteTunnel};
 ///
-/// let (gnb, _received) = Endpoint::bind("127.0.0.1:0".parse().unwrap()).await?;
-/// let upf = "127.0.0.1:2152".parse().unwrap();
+/// let (gnb, _received) = Endpoint::bind("127.0.0.1:0".parse()?).await?;
+/// let upf = "127.0.0.1:2152".parse()?;
 ///
 /// // Session 5 carries IP packets, and session 6 carries Ethernet frames
 /// gnb.install(1, 5, RemoteTunnel::new(upf, 0x1001), Some(9), Payload::Ip)?;
@@ -199,7 +200,7 @@ impl Payload {
 ///
 /// // The message says which tunnel it arrived on
 /// gnb.send(1, 5, b"an IP packet").await?;
-/// let message = received.recv().await.expect("the endpoint is running");
+/// let message = received.recv().await.ok_or("the endpoint is closed")?;
 /// assert_eq!((message.ran_id, message.session_id), (1, 5));
 /// assert_eq!(message.packet.qfi(), Some(9));
 /// assert_eq!(message.packet.payload, b"an IP packet");
@@ -243,9 +244,9 @@ pub struct ReceivedPacket {
 /// use oxirush_gtp_u::{Endpoint, Payload, RemoteTunnel};
 ///
 /// # #[tokio::main(flavor = "current_thread")]
-/// # async fn main() -> std::io::Result<()> {
-/// let (gnb, _) = Endpoint::bind("127.0.0.1:0".parse().unwrap()).await?;
-/// let (peer, mut received) = Endpoint::bind("127.0.0.1:0".parse().unwrap()).await?;
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let (gnb, _) = Endpoint::bind("127.0.0.1:0".parse()?).await?;
+/// let (peer, mut received) = Endpoint::bind("127.0.0.1:0".parse()?).await?;
 /// // Each side chooses its own TEID, and sends to the TEID of the other side
 /// let gnb_end = RemoteTunnel::new(gnb.local_addr()?, 0x2001);
 /// let peer_end = RemoteTunnel::new(peer.local_addr()?, 0x1001);
@@ -253,7 +254,7 @@ pub struct ReceivedPacket {
 /// peer.install_with_teid(1, 5, 0x1001, gnb_end, Some(9), Payload::Ip)?;
 ///
 /// gnb.send(1, 5, b"an IP packet").await?;
-/// let packet = received.recv().await.unwrap();
+/// let packet = received.recv().await.ok_or("the endpoint is closed")?;
 /// assert_eq!((packet.ran_id, packet.session_id), (1, 5));
 /// assert_eq!(packet.packet.qfi(), Some(9));
 /// # Ok(())
@@ -644,11 +645,11 @@ impl Endpoint {
     ///
     /// ```
     /// # #[tokio::main(flavor = "current_thread")]
-    /// # async fn main() -> std::io::Result<()> {
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// use oxirush_gtp_u::{Endpoint, Payload, RemoteTunnel};
     ///
-    /// let (gnb, _received) = Endpoint::bind("127.0.0.1:0".parse().unwrap()).await?;
-    /// let upf = "127.0.0.1:2152".parse().unwrap();
+    /// let (gnb, _received) = Endpoint::bind("127.0.0.1:0".parse()?).await?;
+    /// let upf = "127.0.0.1:2152".parse()?;
     ///
     /// // UE 1, session 5: QoS flow 9 to TEID 0x1001 of the UPF
     /// let teid = gnb.install(1, 5, RemoteTunnel::new(upf, 0x1001), Some(9), Payload::Ip)?;
@@ -719,20 +720,21 @@ impl Endpoint {
     ///
     /// ```
     /// # #[tokio::main(flavor = "current_thread")]
-    /// # async fn main() -> std::io::Result<()> {
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
     /// use oxirush_gtp_u::{Endpoint, Payload, RemoteTunnel, ip};
     ///
-    /// let (peer, mut observed) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap()).await?;
-    /// let (gnb, _received) = Endpoint::bind("127.0.0.1:0".parse().unwrap()).await?;
+    /// let (peer, mut observed) = UpfSimulator::bind("127.0.0.1:0".parse()?).await?;
+    /// let (gnb, _received) = Endpoint::bind("127.0.0.1:0".parse()?).await?;
     /// let upf = RemoteTunnel::new(peer.local_addr()?, 0x1001);
     /// let teid = gnb.install(1, 5, upf, Some(9), Payload::Ip)?;
-    /// peer.set_session(Session::new(0x1001, teid, gnb.local_addr()?, 9))?;
+    /// let to_gnb = RemoteTunnel::new(gnb.local_addr()?, teid);
+    /// peer.set_session(Session::new(0x1001, to_gnb, 9))?;
     ///
     /// // Send an IP packet of UE 1 in session 5
-    /// let (ue, server) = ("10.45.0.2:4000".parse().unwrap(), "192.0.2.1:7".parse().unwrap());
+    /// let (ue, server) = ("10.45.0.2:4000".parse()?, "192.0.2.1:7".parse()?);
     /// gnb.send(1, 5, ip::udp(ue, server, b"hello")?).await?;
-    /// let uplink = observed.recv().await.unwrap();
+    /// let uplink = observed.recv().await.ok_or("the test UPF is closed")?;
     /// assert_eq!((uplink.uplink_teid, uplink.packet.qfi()), (0x1001, Some(9)));
     ///
     /// // UE 2 has no tunnel
@@ -836,19 +838,19 @@ impl Endpoint {
     /// use oxirush_gtp_u::{Endpoint, Packet, Payload, RemoteTunnel};
     ///
     /// # #[tokio::main(flavor = "current_thread")]
-    /// # async fn main() -> std::io::Result<()> {
-    /// let (gnb, mut received) = Endpoint::bind("127.0.0.1:0".parse().unwrap()).await?;
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let (gnb, mut received) = Endpoint::bind("127.0.0.1:0".parse()?).await?;
     /// let upf = std::net::UdpSocket::bind("127.0.0.1:0")?;
     /// let remote = RemoteTunnel::new(upf.local_addr()?, 0x1001);
     /// let teid = gnb.install(1, 5, remote, Some(9), Payload::Ip)?;
     ///
     /// // The last packet of the tunnel arrives, and the UE leaves
-    /// upf.send_to(&Packet::downlink(teid, 9, b"last").encode().unwrap(), gnb.local_addr()?)?;
+    /// upf.send_to(&Packet::downlink(teid, 9, b"last").encode()?, gnb.local_addr()?)?;
     /// # std::thread::sleep(std::time::Duration::from_millis(100));
     /// gnb.drain().await;
     /// gnb.remove_ue(1);
     ///
-    /// assert_eq!(&*received.recv().await.unwrap().packet.payload, b"last");
+    /// assert_eq!(&*received.recv().await.ok_or("the endpoint is closed")?.packet.payload, b"last");
     /// # Ok(())
     /// # }
     /// ```
@@ -1197,21 +1199,21 @@ impl Endpoint {
     ///
     /// ```no_run
     /// # #[tokio::main(flavor = "current_thread")]
-    /// # async fn main() -> std::io::Result<()> {
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// use oxirush_gtp_u::filter::{Direction, FilterList, PacketFilter};
     /// use oxirush_gtp_u::shortcut::{Shortcut, Target, Tunnel};
     /// use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig};
     /// use oxirush_gtp_u::{Endpoint, Payload, RemoteTunnel};
     ///
-    /// let local = "192.0.2.1:2152".parse().unwrap();
+    /// let local = "192.0.2.1:2152".parse()?;
     /// let (enb, _received) = Endpoint::bind(local).await?;
     /// // The default bearer 5, and a dedicated bearer 6 for the UE's UDP to
     /// // port 5060
-    /// let sgw = "192.0.2.4:2152".parse().unwrap();
+    /// let sgw = "192.0.2.4:2152".parse()?;
     /// let default = enb.install(1, 5, RemoteTunnel::new(sgw, 0x2001), None, Payload::Ip)?;
     /// let dedicated = enb.install(1, 6, RemoteTunnel::new(sgw, 0x2002), None, Payload::Ip)?;
     /// let routing = Routing::UePolicy {
-    ///     addresses: Addresses::ipv4("10.45.0.2".parse().unwrap()),
+    ///     addresses: Addresses::ipv4("10.45.0.2".parse()?),
     ///     table: 100,
     ///     priority: 100,
     /// };
@@ -1266,17 +1268,19 @@ impl Endpoint {
     ///
     /// ```
     /// # #[tokio::main(flavor = "current_thread")]
-    /// # async fn main() -> std::io::Result<()> {
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// use oxirush_gtp_u::upf_sim::UpfSimulator;
     /// use oxirush_gtp_u::{Endpoint, PathEvent};
     ///
-    /// let (peer, _observed) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap()).await?;
-    /// let (gnb, _received) = Endpoint::bind("127.0.0.1:0".parse().unwrap()).await?;
+    /// let (peer, _observed) = UpfSimulator::bind("127.0.0.1:0".parse()?).await?;
+    /// let (gnb, _received) = Endpoint::bind("127.0.0.1:0".parse()?).await?;
     ///
     /// // The response is also an event of the path
     /// let mut events = gnb.path_events();
     /// let round_trip = gnb.echo(peer.local_addr()?).await?;
-    /// let Ok(PathEvent::EchoResponse { from, .. }) = events.recv().await else { unreachable!() };
+    /// let PathEvent::EchoResponse { from, .. } = events.recv().await? else {
+    ///     return Err("expected an Echo Response".into());
+    /// };
     /// assert_eq!(from, peer.local_addr()?);
     /// assert!(round_trip < std::time::Duration::from_secs(3));
     /// # Ok(())
@@ -1310,20 +1314,20 @@ impl Endpoint {
     ///
     /// ```
     /// # #[tokio::main(flavor = "current_thread")]
-    /// # async fn main() -> std::io::Result<()> {
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// use oxirush_gtp_u::Endpoint;
     /// use oxirush_gtp_u::upf_sim::UpfSimulator;
     ///
-    /// let (peer, _observed) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap()).await?;
-    /// let (gnb, _received) = Endpoint::bind("127.0.0.1:0".parse().unwrap()).await?;
+    /// let (peer, _observed) = UpfSimulator::bind("127.0.0.1:0".parse()?).await?;
+    /// let (gnb, _received) = Endpoint::bind("127.0.0.1:0".parse()?).await?;
     ///
     /// gnb.supervise(peer.local_addr()?)?;
-    /// let state = gnb.path_state(peer.local_addr()?).unwrap();
+    /// let state = gnb.path_state(peer.local_addr()?).ok_or("no path")?;
     /// assert!(state.up);
     /// assert_eq!(state.unanswered, 0);
     ///
     /// // Other paths have no state
-    /// assert!(gnb.path_state("127.0.0.1:9".parse().unwrap()).is_none());
+    /// assert!(gnb.path_state("127.0.0.1:9".parse()?).is_none());
     /// # Ok(())
     /// # }
     /// ```

@@ -28,6 +28,9 @@
 | `Routing::UeVrf { address, table, vrf_name }` | `Routing::UeVrf { vrf: Vrf::create(vrf_name, table)?, addresses: Addresses::ipv4(address), metric }`. The session with the lowest `metric` is the default |
 | `icmp::echo_request(ue, server, ..)`, each an `Ipv4Addr` | `icmp::echo_request(ue.into(), server.into(), ..)`, each an `IpAddr` |
 | `echo.source`, `echo.destination`, each an `Ipv4Addr` | Each an `IpAddr` |
+| `Session::new(uplink_teid, downlink_teid, gnb_address, qfi)` of the test UPF, `Session::s1_u(uplink_teid, downlink_teid, enb_address)` | `Session::new(uplink_teid, RemoteTunnel::new(gnb_address, downlink_teid), qfi)`, `Session::s1_u(uplink_teid, RemoteTunnel::new(enb_address, downlink_teid))` |
+| `session.downlink_teid`, `session.gnb_address` | `session.remote.teid`, `session.remote.address` |
+| `test_upf.switch_downlink(uplink_teid, gnb_address, downlink_teid)` | `test_upf.switch_downlink(uplink_teid, RemoteTunnel::new(gnb_address, downlink_teid))` |
 
 `Endpoint::attach_tun` starts up to eight threads per process. Each TUN, and each endpoint with a TUN, then uses up to eight file descriptors. The address of the endpoint gets `SO_REUSEPORT`.
 
@@ -37,6 +40,7 @@ The features `endpoint` and `tun` need tokio 1.39. The fast path also needs `CAP
 
 ### Added
 
+- `Packet::indicated_tunnel` returns the TEID and the address that an Error Indication names.
 - `DataPath::set_ipv4_source` and `FastPath::set_ipv4_source` select the uplink session by source address within a shared VRF.
 - A test UPF session can require one of several uplink QFIs, an exact IPv4 source or an IPv6 source prefix. Rejected packets have a capture reason and a drop counter.
 - `Session::relay` forwards G-PDUs between tunnels, preserving the sequence number and the extension headers intended for the next peer.

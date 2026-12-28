@@ -126,16 +126,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // receives on TEID 0x1001, and the gNB on the TEID that `install` returns
     let upf = RemoteTunnel::new(test_upf.local_addr()?, 0x1001);
     let teid = gnb.install(1, 5, upf, Some(9), Payload::Ip)?;
-    test_upf.set_session(Session::new(0x1001, teid, gnb.local_addr()?, 9))?;
+    let to_gnb = RemoteTunnel::new(gnb.local_addr()?, teid);
+    test_upf.set_session(Session::new(0x1001, to_gnb, 9))?;
 
     // The UE pings 192.0.2.1 through the tunnel
     let (ue, server) = ("10.45.0.2".parse()?, "192.0.2.1".parse()?);
     gnb.send(1, 5, icmp::echo_request(ue, server, 0x4f58, 1, b"ping")?).await?;
-    let uplink = observed.recv().await.expect("the test UPF is running");
+    let uplink = observed.recv().await.ok_or("the test UPF is closed")?;
     assert_eq!((uplink.uplink_teid, uplink.packet.qfi()), (0x1001, Some(9)));
 
     // The reply comes back down the same tunnel
-    let downlink = received.recv().await.expect("the endpoint is running");
+    let downlink = received.recv().await.ok_or("the endpoint is closed")?;
     assert_eq!((downlink.ran_id, downlink.session_id, downlink.packet.qfi()), (1, 5, Some(9)));
     let echo = icmp::parse_echo(&downlink.packet.payload)?;
     assert_eq!((echo.kind, echo.source, echo.destination), (EchoKind::Reply, server, ue));
@@ -156,8 +157,8 @@ identifies the tunnel for packets coming back.
 
 | Interface | Uplink QFI in `install` | Test peer session |
 |---|---|---|
-| 4G S1-U | `None` | `Session::s1_u(peer_teid, local_teid, enb_address)` |
-| 5G N3 | `Some(9)` for flow 9 | `Session::new(peer_teid, local_teid, gnb_address, 9)` |
+| 4G S1-U | `None` | `Session::s1_u(peer_teid, RemoteTunnel::new(enb_address, local_teid))` |
+| 5G N3 | `Some(9)` for flow 9 | `Session::new(peer_teid, RemoteTunnel::new(gnb_address, local_teid), 9)` |
 
 ## Connect a tunnel to a TUN device
 
@@ -178,7 +179,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (gnb, _received) = Endpoint::bind("127.0.0.1:2152".parse()?).await?;
     let upf = RemoteTunnel::new(test_upf.local_addr()?, 0x1001);
     let teid = gnb.install(1, 5, upf, Some(9), Payload::Ip)?;
-    test_upf.set_session(Session::new(0x1001, teid, gnb.local_addr()?, 9))?;
+    let to_gnb = RemoteTunnel::new(gnb.local_addr()?, teid);
+    test_upf.set_session(Session::new(0x1001, to_gnb, 9))?;
 
     // Linux sends the packets from the UE's address into the TUN
     let ue = Ipv4Addr::new(10, 45, 0, 2);
@@ -541,9 +543,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // This datagram ends too early
     peer.send_to(&[0x30, 0xff], gnb.local_addr()?).await?;
 
-    let captured = capture.recv().await.expect("the capture is open");
+    let captured = capture.recv().await.ok_or("the capture is closed")?;
     assert_eq!((captured.octets, captured.disposition), (g_pdu, Disposition::Tunnel));
-    let captured = capture.recv().await.expect("the capture is open");
+    let captured = capture.recv().await.ok_or("the capture is closed")?;
     assert_eq!(captured.disposition, Disposition::Discarded(Reason::Undecodable));
     Ok(())
 }
@@ -614,7 +616,8 @@ arrives.
 |---|---|
 | `received_datagrams` stays 0, without a fast path | The peer sends to another address or port, or a firewall drops the datagrams |
 | `unknown_teid_g_pdus` grows | The peer does not use the TEID that `install` returned |
-| You receive an Error Indication | The peer does not know the TEID of your `RemoteTunnel` |
+| You receive an Error Indication | The peer does not know the TEID of your `RemoteTunnel`. `Packet::indicated_tunnel` returns this TEID and the address |
+| A test gets no Error Indication | It goes to port 2152, whatever the source port of the G-PDU was (TS 29.281 §4.4.2.4). Bind the endpoint to this port, or give the test UPF another one with `set_indication_and_notification_port` |
 | `ping`: "Network is unreachable" | Use the address of the UE: `ping -I 10.45.0.2 192.0.2.1` |
 | `attach_tun`: "File exists" | Another session uses the same `table` or address. If a killed process left its rule, the error says how to remove it |
 | `attach_tun`: "Too many open files" | A TUN uses up to eight file descriptors: raise `ulimit -n` |

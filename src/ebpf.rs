@@ -29,15 +29,15 @@
 //! use oxirush_gtp_u::{Endpoint, Payload, RemoteTunnel};
 //!
 //! # #[tokio::main(flavor = "current_thread")]
-//! # async fn main() -> std::io::Result<()> {
-//! let local = "192.0.2.1:2152".parse().unwrap();
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let local = "192.0.2.1:2152".parse()?;
 //! let (gnb, _received) = Endpoint::bind(local).await?;
 //! let fast_path = FastPath::load()?;
 //!
-//! let remote = RemoteTunnel::new("192.0.2.2:2152".parse().unwrap(), 0x1001);
+//! let remote = RemoteTunnel::new("192.0.2.2:2152".parse()?, 0x1001);
 //! let teid = gnb.install(1, 5, remote, Some(9), Payload::Ip)?;
 //! let routing = Routing::UePolicy {
-//!     addresses: Addresses::ipv4("10.45.0.2".parse().unwrap()),
+//!     addresses: Addresses::ipv4("10.45.0.2".parse()?),
 //!     table: 100,
 //!     priority: 100,
 //! };

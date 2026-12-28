@@ -402,10 +402,10 @@ impl TunConfig {
 /// use oxirush_gtp_u::tun::{Addresses, Routing, TunConfig, TunPort};
 ///
 /// # #[tokio::main(flavor = "current_thread")]
-/// # async fn main() -> std::io::Result<()> {
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// // A TUN of a UE: Linux sends packets from the UE's address into it
 /// let routing = Routing::UePolicy {
-///     addresses: Addresses::ipv4("10.45.0.2".parse().unwrap()),
+///     addresses: Addresses::ipv4("10.45.0.2".parse()?),
 ///     table: 100,
 ///     priority: 100,
 /// };

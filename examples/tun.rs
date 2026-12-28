@@ -29,7 +29,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(9),
         Payload::Ip,
     )?;
-    upf.set_session(Session::new(0x1001, teid, gnb.local_addr()?, 9))?;
+    let to_gnb = RemoteTunnel::new(gnb.local_addr()?, teid);
+    upf.set_session(Session::new(0x1001, to_gnb, 9))?;
 
     // The TUN gets the address of the UE. Linux sends every packet from this
     // address into the TUN. The endpoint closes the TUN with the tunnel.

@@ -366,7 +366,7 @@ impl Core {
     // Tells the program of an Error Indication for a tunnel of a session. Returns
     // `false` if no session sends there.
     pub(crate) fn indicated(&self, packet: &Packet<'_>) -> bool {
-        let remote = crate::path::indicated_tunnel(packet);
+        let remote = packet.indicated_tunnel();
         let known =
             remote.and_then(|(teid, peer)| view(&self.tables).sessions.sending_to(peer, teid));
         let Some((session, remote)) = known else {

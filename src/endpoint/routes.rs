@@ -784,7 +784,7 @@ impl RouteTable {
     // An Error Indication names the peer's TEID and address, not ours. If
     // several tunnels match, the first by RAN UE and session counts.
     pub(super) fn error_indication_session(&self, packet: &Packet<'_>) -> Option<SessionKey> {
-        let remote = crate::path::indicated_tunnel(packet)?;
+        let remote = packet.indicated_tunnel()?;
         lock(&self.routes)
             .by_remote
             .get(&remote)

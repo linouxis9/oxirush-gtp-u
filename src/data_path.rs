@@ -65,17 +65,17 @@
 //! use oxirush_gtp_u::{Endpoint, MessageType, Payload, RemoteTunnel};
 //!
 //! # #[tokio::main(flavor = "current_thread")]
-//! # async fn main() -> std::io::Result<()> {
-//! let local = "192.0.2.1:2152".parse().unwrap();
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let local = "192.0.2.1:2152".parse()?;
 //! let (gnb, mut received) = Endpoint::bind(local).await?;
 //! let data_path = DataPath::new()?;
 //! data_path.add_endpoint(&gnb)?;
 //!
 //! // UE 1, session 5: numbers that you choose
-//! let remote = RemoteTunnel::new("192.0.2.2:2152".parse().unwrap(), 0x1001);
+//! let remote = RemoteTunnel::new("192.0.2.2:2152".parse()?, 0x1001);
 //! let teid = gnb.install(1, 5, remote, Some(9), Payload::Ip)?;
 //! let routing = Routing::UePolicy {
-//!     addresses: Addresses::ipv4("10.45.0.2".parse().unwrap()),
+//!     addresses: Addresses::ipv4("10.45.0.2".parse()?),
 //!     table: 100,
 //!     priority: 100,
 //! };
@@ -1114,6 +1114,9 @@ impl DataPath {
     }
 
     /// Returns the counters.
+    ///
+    /// A thread counts a packet after it has sent it. A program that has just received
+    /// a packet can read a counter without it.
     pub fn stats(&self) -> DataPathStats {
         let c = &self.core.counters;
         DataPathStats {
@@ -4441,8 +4444,12 @@ mod tests {
             data_path.add_endpoint(&gnb).unwrap();
             let remote = RemoteTunnel::new(upf.local_addr().unwrap(), 0x1001);
             let teid = gnb.install(1, 1, remote, Some(9), Payload::Ip).unwrap();
-            upf.set_session(crate::upf_sim::Session::new(remote.teid, teid, local, 9))
-                .unwrap();
+            upf.set_session(crate::upf_sim::Session::new(
+                remote.teid,
+                RemoteTunnel::new(local, teid),
+                9,
+            ))
+            .unwrap();
             let ue = std::net::Ipv4Addr::new(198, 19, 1, 1);
             let routing = crate::tun::Routing::UePolicy {
                 addresses: crate::tun::Addresses::ipv4(ue),
