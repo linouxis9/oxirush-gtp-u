@@ -84,7 +84,7 @@ TUN:
 
 Fast path:
 
-- `FastPath::status` reports both directions without waiting for attachment. `FastPathStats` includes pending and failed downlink interface counts.
+- `FastPathStats` includes pending and failed downlink interface counts.
 - `data_path::DataPath` carries the packets of TUNs on threads, and leaves ping replies and router messages to your program.
 - The eBPF fast path carries IPv6 and Ethernet sessions.
 - The eBPF fast path carries several QoS flows, dedicated bearers and split PDU sessions: up to 11 tunnels and 32 uplink filters for each TUN.

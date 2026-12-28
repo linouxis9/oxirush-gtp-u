@@ -277,24 +277,14 @@ Attachment continues in the background. The endpoint handles packets while the
 programs are pending and if an attachment fails. Packets that exceed the network
 interface's MTU also use the endpoint.
 
-Use `fast.status(tun)` for a snapshot. `WouldBlock` means the state is busy.
-Try again later. `NotFound` means the TUN is absent.
+`fast.attached(tun).await` waits for the uplink program, and
+`fast.downlink_attached(tun).await` for those of the downlink. Both return the error
+of a program that Linux refused. `fast.stats()?` reads the packet counters. They count
+packets before the redirect, so check delivery at the receiver.
 
-| State | Meaning |
-|---|---|
-| `NoShortcut` | No policy selects the downlink interfaces |
-| `Pending` | At least one program is waiting to attach |
-| `Failed(error)` | An attachment failed. Inspect the error and keep the userspace reader |
-| `Attached` | All programs for that direction attached |
-
-`status.is_ready()` requires both directions. Use `fast.stats()?` to read the
-counters and handle a failed read. Packet counters measure work before redirect.
-Check delivery separately at the receiver.
-
-If the network interface to the peer disappears, the watcher ends each
-shortcut that used it. The endpoint policy stays active. Reinstall the
-shortcut after replacing the interface or changing the route, even if the
-new interface uses the same MTU.
+If the network interface to the peer disappears, each shortcut that used it ends,
+with a warning in the log. The endpoint policy stays active. Install the shortcut
+again after you replace the interface or change the route.
 
 [`examples/fast_path.rs`](examples/fast_path.rs) checks both directions for one QoS flow. The
 [`tun`](https://docs.rs/oxirush-gtp-u/latest/oxirush_gtp_u/tun/) module describes VRFs, IPv6

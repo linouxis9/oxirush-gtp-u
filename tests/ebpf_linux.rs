@@ -3082,7 +3082,6 @@ async fn detaching_and_reattaching_keeps_the_tunnel_and_its_fallback_policy() {
                     .await
                     .unwrap()
                     .unwrap();
-                assert!(fast.status(tun).unwrap().is_ready());
             }
             let sent = [pass, u8::from(accelerated)];
             application.send_to(&sent, server).await.unwrap();
@@ -3109,10 +3108,8 @@ async fn detaching_and_reattaching_keeps_the_tunnel_and_its_fallback_policy() {
         drop(application);
         fast.remove_tun(tun);
         gnb.detach_tun(1, 5).unwrap();
-        assert_eq!(
-            fast.status(tun).unwrap_err().kind(),
-            io::ErrorKind::NotFound
-        );
+        let removed = fast.downlink_attached(tun).await.unwrap_err();
+        assert_eq!(removed.kind(), io::ErrorKind::NotFound);
         assert_eq!(gnb.local_teid(1, 5), Some(teid));
         assert!(gone("oxu1"));
 
