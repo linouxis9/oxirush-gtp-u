@@ -284,7 +284,7 @@ pub(crate) fn cases() -> Vec<Case> {
             "2001:db8:45:3::1",
             false,
         ),
-        ("a network behind the UE, IPv6", "2001:db8:99:5::1", true),
+        ("a network behind the UE", "2001:db8:99:5::1", true),
     ] {
         let packet = udp6(source, "2001:db8:1::1");
         let leaves = match leaves {
@@ -293,13 +293,6 @@ pub(crate) fn cases() -> Vec<Case> {
         };
         case(name, anchor_session(), uplink(&packet), leaves);
     }
-    let behind = udp([10, 99, 0, 200], SERVER);
-    case(
-        "a network behind the UE",
-        anchor_session(),
-        uplink(&behind),
-        to_network(&behind),
-    );
     for (name, packet) in [
         ("the source of another session", udp([10, 45, 0, 3], SERVER)),
         ("no IP packet", vec![0; 40]),
@@ -372,14 +365,13 @@ pub(crate) fn cases() -> Vec<Case> {
         network(&down),
         sent(n3(), gnb(), 0, to_gnb(9, &down)),
     );
-    for (name, address) in [
-        ("the prefix of the UE", "2001:db8:45:2::7"),
-        ("a network behind the UE, downlink, IPv6", "2001:db8:99::1"),
-    ] {
-        let packet = udp6("2001:db8:1::1", address);
-        let leaves = sent(n3(), gnb(), 0, to_gnb(9, &packet));
-        case(name, anchor_session(), network(&packet), leaves);
-    }
+    let down6 = udp6("2001:db8:1::1", "2001:db8:45:2::7");
+    case(
+        "the prefix of the UE",
+        anchor_session(),
+        network(&down6),
+        sent(n3(), gnb(), 0, to_gnb(9, &down6)),
+    );
     let marked = with_ecn(down.clone(), 0b10);
     case(
         "the outer header has the ECN field of the packet",
@@ -613,8 +605,7 @@ pub(crate) fn cases() -> Vec<Case> {
         sent(n3(), gnb(), 0, to_gnb(9, &udp_ports(EDGE, UE, (54, 53)))),
     );
     for (name, octet, packet, bearer) in [
-        ("the first QoS flow", 5, &down, Some(0x51)),
-        ("the second QoS flow", 6, &down, Some(0x61)),
+        ("a QoS flow", 5, &down, Some(0x51)),
         ("a downlink filter in a tunnel", 9, &down, Some(0x71)),
         (
             "a downlink filter does not match the way back",

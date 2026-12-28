@@ -185,7 +185,7 @@ impl Forwarding {
         self.with_device(device.index(), addresses, rules.into())
     }
 
-    fn with_device(
+    pub(crate) fn with_device(
         mut self,
         device: u32,
         addresses: &[(IpAddr, u8)],

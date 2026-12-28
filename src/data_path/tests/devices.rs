@@ -13,6 +13,9 @@ use crate::forwarding::cases::{Arrives, Case, Leaves, N6, TAP, Why, cases, gnb, 
 use crate::forwarding::{Action, Forwarding, Origin, Way};
 use crate::tun::{Routing, TunConfig, TunPort};
 
+#[cfg(fast_path)]
+mod random;
+
 const HERE: &str = "addr add 192.0.2.1/32 dev oxca
     addr add 192.0.2.2/32 dev oxca
     addr add 2001:db8:a::1/128 dev oxca nodad
@@ -374,14 +377,8 @@ impl Devices {
         leaves
     }
 
-    // Whether the programs took a packet of the case. Every way must have the same
-    // result.
-    fn carry(&mut self, case: &Case) -> bool {
-        self.data_path
-            .forward(7, &self.renamed(&case.forwarding))
-            .unwrap();
-        let (before, taken) = (self.data_path.stats().forwarding, self.by_programs());
-        match &case.arrives {
+    fn arrive(&self, arrives: &Arrives) {
+        match arrives {
             Arrives::Tunnel(datagram, ecn) => {
                 let peer = &self.peers[usize::from(self.ipv6[0])];
                 match self.ipv6[0] {
@@ -396,6 +393,16 @@ impl Devices {
                 packets.send(port.index(), *device == TAP, packet);
             }
         }
+    }
+
+    // Whether the programs took a packet of the case. Every way must have the same
+    // result.
+    fn carry(&mut self, case: &Case) -> bool {
+        self.data_path
+            .forward(7, &self.renamed(&case.forwarding))
+            .unwrap();
+        let (before, taken) = (self.data_path.stats().forwarding, self.by_programs());
+        self.arrive(&case.arrives);
         let mut expected = case.leaves.clone();
         for leaves in &mut expected {
             if let Leaves::Tunnel { from, to, .. } = leaves {
