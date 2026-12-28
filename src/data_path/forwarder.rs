@@ -151,12 +151,19 @@ impl Forwarder {
         true
     }
 
-    // Sends an End Marker in each tunnel of the rules (TS 29.281 §7.3.2).
+    // Sends an End Marker in the tunnels that it ends (TS 29.281 §7.3.2).
     fn end_marker(&mut self, source: &Source, datagram: &[u8], outer: u8) -> bool {
         if !understood(datagram, true) {
             return false;
         }
-        for tunnel in source.tunnels() {
+        let qfi = Packet::decode(datagram)
+            .ok()
+            .and_then(|marker| marker.qfi());
+        let tunnels = source.tunnels(qfi);
+        if tunnels.is_empty() {
+            self.counts.discarded += 1;
+        }
+        for tunnel in tunnels {
             self.relay(tunnel, datagram, outer);
         }
         true

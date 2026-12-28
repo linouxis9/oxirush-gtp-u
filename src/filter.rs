@@ -362,6 +362,14 @@ impl PacketFilter {
         self.qfis.is_some()
     }
 
+    // Whether a packet of this QoS flow can match, and whether each of them does.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    pub(crate) fn of_flow(&self, qfi: u8) -> (bool, bool) {
+        let named = self.qfis.is_none_or(|qfis| qfis >> (qfi & 0x3f) & 1 != 0);
+        let alone = self.ip.components == 0 && self.ethernet.components == 0;
+        (named, named && alone)
+    }
+
     // The filter for packets towards the UE, of which the other methods read the
     // source as the local end.
     #[cfg(all(target_os = "linux", feature = "tun"))]

@@ -379,10 +379,22 @@ impl Source {
         (self.rules.iter().map(|(_, rule)| rule)).chain([&self.otherwise])
     }
 
-    // Each tunnel that the rules name, once.
-    pub(super) fn tunnels(&self) -> Vec<&Tunnel> {
+    // The tunnels of an End Marker, each once: those that the G-PDUs of its QoS flow
+    // can take (TS 29.244 §5.17.3), or all if it has no QFI.
+    pub(super) fn tunnels(&self, qfi: Option<u8>) -> Vec<&Tunnel> {
+        let mut rules = Vec::new();
+        let mut all = false;
+        for (filter, rule) in &self.rules {
+            let some;
+            (some, all) = qfi.map_or((true, false), |qfi| filter.of_flow(qfi));
+            rules.extend(some.then_some(rule));
+            if all {
+                break;
+            }
+        }
+        rules.extend((!all).then_some(&self.otherwise));
         let mut tunnels: Vec<&Tunnel> = Vec::new();
-        for rule in self.actions() {
+        for rule in rules {
             if let To::Tunnel(tunnel) = &rule.to
                 && !(tunnels.iter())
                     .any(|known| (known.endpoint, known.remote) == (tunnel.endpoint, tunnel.remote))

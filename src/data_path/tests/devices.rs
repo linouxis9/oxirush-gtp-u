@@ -392,6 +392,9 @@ const LEFT: &[&str] = &[
     "a relay removes the extension headers of type 01 alone",
     "a relay passes an End Marker on",
     "an End Marker goes to each tunnel of the rules",
+    "an End Marker goes to the tunnel of its QoS flow",
+    "an End Marker of a QoS flow without a filter",
+    "an End Marker without a tunnel to go to",
     // For the program.
     "a session that ends at the program",
     "a classifier gives the packets of a filter to the program",

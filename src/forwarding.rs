@@ -146,7 +146,9 @@ impl Forwarding {
     /// unspecified address. `teid` is the TEID that you gave the peer. The endpoint
     /// itself must have no tunnel with this TEID.
     ///
-    /// An End Marker goes on to each tunnel that the rules name.
+    /// An End Marker with a QFI goes on to the tunnels that the rules have for this
+    /// QoS flow, and one without a QFI to all tunnels of the rules. If there is none,
+    /// it is discarded. The data path does not tell your program of End Markers.
     pub fn from_tunnel(
         mut self,
         local: SocketAddr,

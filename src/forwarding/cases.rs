@@ -603,11 +603,29 @@ pub(crate) fn cases() -> Vec<Case> {
         class: 0,
         datagram: message(0xfe, 0x30, teid, &[], &[]),
     };
+    let end = tunnel(message(0xfe, 0x30, TEID, &[], &[]));
     case(
         "an End Marker goes to each tunnel of the rules",
         bearers(),
-        tunnel(message(0xfe, 0x30, TEID, &[], &[])),
+        end.clone(),
         vec![bearer(0x51), bearer(0x61), bearer(0x71)],
+    );
+    for (name, qfi, teid) in [
+        ("an End Marker goes to the tunnel of its QoS flow", 6, 0x61),
+        ("an End Marker of a QoS flow without a filter", 9, 0x71),
+    ] {
+        case(
+            name,
+            bearers(),
+            tunnel(marker(TEID, qfi)),
+            vec![bearer(teid)],
+        );
+    }
+    case(
+        "an End Marker without a tunnel to go to",
+        anchor_session(),
+        end.clone(),
+        dropped(Why::Discarded),
     );
 
     // Ethernet.
