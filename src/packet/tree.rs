@@ -140,6 +140,24 @@ const NUMBERS: [&str; 256] = [
     "254", "255",
 ];
 
+#[cfg_attr(docsrs, doc(cfg(feature = "tree")))]
+impl Packet<'_> {
+    /// Returns the message as a tree. The implementation of [`Tree`] describes
+    /// its members.
+    pub fn to_tree(&self) -> Value {
+        Tree::to_tree(self)
+    }
+
+    /// Reads a message from a tree. Names match without case or punctuation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error with the path of the first value that does not fit.
+    pub fn from_tree(value: &Value) -> Result<OwnedPacket, tree::Error> {
+        tree::from_value(value)
+    }
+}
+
 /// Converts to and from a JSON tree with the field names of TS 29.281 and TS
 /// 38.415.
 ///
@@ -894,7 +912,7 @@ mod tests {
     use super::*;
 
     fn read(value: &Value) -> Result<OwnedPacket, String> {
-        tree::from_value(value).map_err(|error| error.to_string())
+        Packet::from_tree(value).map_err(|error| error.to_string())
     }
 
     fn both_ways(packet: &Packet<'_>, written: &Value) {

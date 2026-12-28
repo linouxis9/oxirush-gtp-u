@@ -400,8 +400,8 @@ proptest! {
     /// information elements by their octets where a map does not hold them.
     #[test]
     fn a_message_comes_back_from_its_tree(packet in packet(true)) {
-        let written = oxirush_gtp_u::tree::Tree::to_tree(&packet);
-        let read: Packet = oxirush_gtp_u::tree::from_value(&written).unwrap();
+        let written = packet.to_tree();
+        let read = Packet::from_tree(&written).unwrap();
         prop_assert_eq!(read, packet);
     }
 
@@ -414,7 +414,7 @@ proptest! {
     ) {
         let mut packet = Packet::new(MessageType(message_type), 0, Vec::new());
         packet.set_information_elements(&elements).unwrap();
-        let written = oxirush_gtp_u::tree::Tree::to_tree(&packet);
+        let written = packet.to_tree();
         let ies = written["ies"].as_object().unwrap();
         prop_assert!(!ies.contains_key("octets"), "{}", written);
         let extensions = elements.iter().filter(|element| {
@@ -425,7 +425,7 @@ proptest! {
             element.kind() != InformationElementType::PRIVATE_EXTENSION
         });
         prop_assert_eq!(ies.len(), others.count() + lists);
-        let read: Packet = oxirush_gtp_u::tree::from_value(&written).unwrap();
+        let read = Packet::from_tree(&written).unwrap();
         prop_assert_eq!(read, packet);
     }
 }

@@ -169,8 +169,9 @@ pub use types::{Cause, ExtensionHeaderType, InformationElementType, MessageType}
 
 /// JSON trees of messages, re-exported from oxirush-utils.
 ///
-/// [`Packet`] and [`icmp::Icmpv6`] implement [`tree::Tree`].
-///
+/// [`Packet::to_tree`] and [`Packet::from_tree`] convert a message.
+/// [`icmp::Icmpv6`] implements [`tree::Tree`]: read one with
+/// [`tree::from_value`].
 #[cfg(feature = "tree")]
 #[cfg_attr(docsrs, doc(cfg(feature = "tree")))]
 pub use oxirush_utils::tree;

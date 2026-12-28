@@ -50,7 +50,7 @@ Codec:
 - `Packet::decode` borrows the datagram, and neither copies nor allocates. `into_owned` returns an `OwnedPacket`.
 - `Packet::encode_header` writes a header in front of a payload, without a copy of the payload. `Packet::header_len` returns its length.
 - `MessageType::answers` returns the message types that a message answers.
-- The feature `tree` converts a `Packet` or an `Icmpv6` to a tree that serializes, and back.
+- The feature `tree` converts a `Packet` or an `Icmpv6` to a tree that serializes, and back. A `Packet` has the methods `to_tree` and `from_tree`.
 - `icmp::Icmpv6` encodes, decodes and validates ICMPv6 messages, with Router and Neighbor Discovery.
 - The functions for ICMP Echo messages also take ICMPv6.
 - `ip::Reassembly` reassembles IPv4 and IPv6 fragments.

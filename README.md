@@ -98,7 +98,7 @@ helpers, without Tokio. The minimum Rust version is 1.88.
 | Handle the router messages and ping replies of a TUN yourself | `data_path::DataPath` | `tun` |
 | Let the kernel carry the packets, with a userspace reader for the rest | `ebpf::FastPath` | `ebpf` |
 | Carry several IPv4 sessions of one VRF | `set_ipv4_source` of `DataPath` and of `FastPath` | `tun`, `ebpf` |
-| Convert a message to JSON | `Packet::to_tree` | `tree` |
+| Convert a message to JSON | `Packet::to_tree`, `Packet::from_tree` | `tree` |
 
 ## Send packets through a tunnel
 
@@ -472,9 +472,7 @@ oxirush-gtp-u = { git = "https://github.com/linouxis9/oxirush-gtp-u", default-fe
 ```
 
 ```rust
-use oxirush_gtp_u::Packet;
-use oxirush_gtp_u::tree;
-use oxirush_gtp_u::tree::Tree;
+use oxirush_gtp_u::{Packet, tree};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let message = Packet::error_indication(0x1001, "10.0.0.1".parse()?);
@@ -482,7 +480,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Names match without case or punctuation
     let written = tree!({"message": "echo request", "header": {"teid": 0, "sequence number": 7}});
-    assert_eq!(tree::from_value::<Packet>(&written)?, Packet::echo_request(7));
+    assert_eq!(Packet::from_tree(&written)?, Packet::echo_request(7));
     Ok(())
 }
 ```
