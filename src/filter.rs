@@ -321,14 +321,14 @@ impl PacketFilter {
         self.with_ethernet(ETHERTYPE)
     }
 
-    /// Matches a G-PDU of one of these QoS flows. Only the low 6 bits of each
-    /// QFI count.
+    /// Matches a G-PDU of one of these QoS flows. A QFI is 0 to 63: a larger one
+    /// matches no G-PDU.
     ///
     /// This component is for the packets of a tunnel in a
     /// [`Forwarding`](crate::forwarding::Forwarding). No other packet matches it.
     pub fn qfis(mut self, qfis: impl IntoIterator<Item = u8>) -> Self {
-        let bits = qfis.into_iter().map(|qfi| 1 << (qfi & 0x3f));
-        self.qfis = Some(bits.fold(0, |all, bit: u64| all | bit));
+        let bits = (qfis.into_iter()).filter_map(|qfi| 1u64.checked_shl(qfi.into()));
+        self.qfis = Some(bits.fold(0, |all, bit| all | bit));
         self
     }
 
