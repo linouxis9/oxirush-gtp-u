@@ -305,6 +305,8 @@ struct Shared {
     // The data path that the endpoint uses.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     joined: Arc<Mutex<Option<Joined>>>,
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    sessions: Arc<Sessions>,
     ended: Arc<watch::Sender<Ended>>,
     // The runtime of `bind`, where the tasks of the endpoint run.
     runtime: tokio::runtime::Handle,
@@ -315,6 +317,11 @@ struct Shared {
     completion: tokio::sync::Mutex<Option<JoinHandle<io::Result<()>>>>,
     stopped: AtomicBool,
 }
+
+// The data path of the program, which can have sessions of `DataPath::forward` at this
+// endpoint. Its own cell: `Shared::joined` stays locked while a TUN is created.
+#[cfg(all(target_os = "linux", feature = "tun"))]
+type Sessions = Mutex<Weak<Core>>;
 
 impl Drop for Shared {
     fn drop(&mut self) {
@@ -551,7 +558,7 @@ impl Endpoint {
         let capture = Arc::new(Capture::new());
         let (tx, rx) = mpsc::channel(QUEUE);
         #[cfg(all(target_os = "linux", feature = "tun"))]
-        let joined = Arc::<Mutex<Option<Joined>>>::default();
+        let sessions = Arc::<Sessions>::default();
         let receiving = Receiving {
             socket: socket.lend(),
             routes: routes.clone(),
@@ -559,7 +566,7 @@ impl Endpoint {
             capture: capture.clone(),
             tx,
             #[cfg(all(target_os = "linux", feature = "tun"))]
-            joined: joined.clone(),
+            sessions: sessions.clone(),
         };
         #[cfg(all(target_os = "linux", feature = "tun"))]
         let (left, left_rx) = mpsc::channel(LEFT);
@@ -585,7 +592,9 @@ impl Endpoint {
             #[cfg(all(target_os = "linux", feature = "tun"))]
             steering: Default::default(),
             #[cfg(all(target_os = "linux", feature = "tun"))]
-            joined,
+            joined: Default::default(),
+            #[cfg(all(target_os = "linux", feature = "tun"))]
+            sessions,
             ended,
             runtime: tokio::runtime::Handle::current(),
             routes,
@@ -1542,6 +1551,7 @@ impl Endpoint {
             ));
         }
         *joined = Some(self.joined(core, true)?);
+        *lock(&self.shared.sessions) = Arc::downgrade(core);
         Ok(())
     }
 
@@ -1636,7 +1646,7 @@ struct Receiving {
     capture: Arc<Capture<LocalTunnel>>,
     tx: mpsc::Sender<ReceivedPacket>,
     #[cfg(all(target_os = "linux", feature = "tun"))]
-    joined: Arc<Mutex<Option<Joined>>>,
+    sessions: Arc<Sessions>,
 }
 
 impl Receiving {
@@ -1645,7 +1655,7 @@ impl Receiving {
     fn indicated(&self, packet: &Packet<'_>) -> bool {
         #[cfg(all(target_os = "linux", feature = "tun"))]
         {
-            let core = (lock(&self.joined).as_ref()).and_then(|joined| joined.core.upgrade());
+            let core = lock(&self.sessions).upgrade();
             core.is_some_and(|core| core.indicated(packet))
         }
         #[cfg(not(all(target_os = "linux", feature = "tun")))]
