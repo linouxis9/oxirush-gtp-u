@@ -36,7 +36,7 @@ tree = ["dep:oxirush-utils"]
 tokio = { version = "1.39", features = ["net", "rt", "sync", "time"], optional = true }
 tracing = { version = "0.1.40", optional = true, default-features = false, features = ["std"] }
 # 0.6.0 is not released yet: until then it comes from this revision.
-oxirush-utils = { version = "0.6", git = "https://github.com/linouxis9/oxirush-utils", rev = "6b43791055fad47ff81dce5336c4738462ebc59e", optional = true, default-features = false, features = ["tree"] }
+oxirush-utils = { version = "0.6", git = "https://github.com/linouxis9/oxirush-utils", rev = "fd9186bebf7611f2bd81d3b2073fab7081b23457", optional = true, default-features = false, features = ["tree"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { version = "0.2.172", optional = true }
