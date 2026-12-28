@@ -4,7 +4,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -33,7 +33,7 @@ use crate::tun::rps;
 mod layout;
 use layout::{
     AddressKey, COUNTERS_MAX, FrameFilters, LONG_ROUTES, OTHER_SESSIONS, PEERS_MAX, Peer,
-    ROUTE_BITS, RULES, RULES_MAX, RouteKey, Rule, SOURCES_MAX, SourceState, Usage,
+    ROUTE_BITS, RULES, RULES_MAX, RouteKey, Rule, SOURCES_MAX, SourceState, Tunnel6Key, Usage,
 };
 pub(crate) use layout::{DISCARDED, FORWARDED, LOST, UNKNOWN_ADDRESS, WRONG_ADDRESS};
 
@@ -61,6 +61,8 @@ const PROGRAMS: Object = Object {
 unsafe impl Pod for AddressKey {}
 // SAFETY: as above.
 unsafe impl Pod for RouteKey {}
+// SAFETY: as above.
+unsafe impl Pod for Tunnel6Key {}
 // SAFETY: as above.
 unsafe impl Pod for SourceState {}
 // SAFETY: as above.
@@ -98,6 +100,7 @@ struct State {
     _from_the_start: Option<rps::FromTheStart>,
 
     tunnels: Map<MapData, DownlinkKey, u32>,
+    tunnels6: Map<MapData, Tunnel6Key, u32>,
     addresses: Map<MapData, AddressKey, u32>,
     routes: LpmTrie<MapData, RouteKey, u32>,
     hosts: Map<MapData, [u8; 16], u8>,
@@ -118,7 +121,7 @@ struct State {
 }
 
 // The local address of a tunnel, and the peer's.
-type Ends = (Ipv4Addr, Ipv4Addr);
+type Ends = (IpAddr, IpAddr);
 
 struct KnownPeer {
     number: u32,
@@ -141,17 +144,25 @@ struct Session {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Key {
     Tunnel(DownlinkKey),
+    Tunnel6(Tunnel6Key),
     Address(AddressKey),
     // With the length of the prefix.
     Route(RouteKey, u32),
 }
 
 impl Key {
-    fn tunnel(local: Ipv4Addr, teid: u32) -> Self {
-        Self::Tunnel(DownlinkKey {
-            local: local.octets(),
-            teid: teid.to_be_bytes(),
-        })
+    fn tunnel(local: IpAddr, teid: u32) -> Self {
+        let teid = teid.to_be_bytes();
+        match local {
+            IpAddr::V4(local) => Self::Tunnel(DownlinkKey {
+                local: local.octets(),
+                teid,
+            }),
+            IpAddr::V6(local) => Self::Tunnel6(Tunnel6Key {
+                local: local.octets(),
+                teid,
+            }),
+        }
     }
 
     fn tap(device: u32) -> Self {
@@ -202,6 +213,10 @@ impl Key {
             Self::Tunnel(tunnel) => {
                 write(0, &tunnel.local);
                 write(4, &tunnel.teid);
+            }
+            Self::Tunnel6(tunnel) => {
+                write(0, &tunnel.local);
+                write(16, &tunnel.teid);
             }
             Self::Address(AddressKey {
                 device,
@@ -341,7 +356,7 @@ impl Programs {
                 .ok_or_else(|| io::Error::other(format!("no eBPF map {name}")))
         };
         let (tunnels, addresses, routes) = (map("TUNNELS")?, map("ADDRESSES")?, map("ROUTES")?);
-        let hosts = map("HOSTS")?;
+        let (tunnels6, hosts) = (map("TUNNELS6")?, map("HOSTS")?);
         let (flags, sources, peers) = (map("FLAGS")?, map("SOURCES")?, map("PEERS")?);
         let (usage, counts) = (map("USAGE")?, map("COUNTS")?);
         let (rules, frame_filters) = (map("RULE")?, map("FRAME_FILTERS")?);
@@ -367,6 +382,7 @@ impl Programs {
             spreads,
             _from_the_start: from_the_start,
             tunnels: Map::try_from(tunnels).map_err(io::Error::other)?,
+            tunnels6: Map::try_from(tunnels6).map_err(io::Error::other)?,
             addresses: Map::try_from(addresses).map_err(io::Error::other)?,
             routes: LpmTrie::try_from(routes).map_err(io::Error::other)?,
             hosts: Map::try_from(hosts).map_err(io::Error::other)?,
@@ -458,13 +474,15 @@ impl Programs {
 
     /// Leaves the sessions of an endpoint to userspace.
     pub(crate) fn leave(&self, endpoint: SocketAddr) {
-        let IpAddr::V4(local) = endpoint.ip().to_canonical() else {
-            return;
+        let local = endpoint.ip().to_canonical();
+        let its_own = |key: &Key| match (key, local) {
+            (Key::Tunnel(key), IpAddr::V4(local)) => key.local == local.octets(),
+            (Key::Tunnel6(key), IpAddr::V6(local)) => key.local == local.octets(),
+            _ => false,
         };
         lock(&self.state).leave_to_userspace(|session| {
             session.peers.iter().any(|(own, _)| *own == local)
-                || (session.keys.iter())
-                    .any(|(key, _)| matches!(key, Key::Tunnel(key) if key.local == local.octets()))
+                || session.keys.iter().any(|(key, _)| its_own(key))
         });
     }
 
@@ -560,7 +578,7 @@ impl State {
         // needs a failure of Linux, not a full map.
         for ((key, action), number) in sources.into_iter().zip(&numbers) {
             let merged = (former.keys.iter())
-                .find(|(known, _)| matches!(key, Key::Tunnel(_)) && *known == key)
+                .find(|(known, _)| *known == key)
                 .map(|(_, former)| self.sources.get(former, 0))
                 .transpose()?
                 .map_or(0, |former| former.merged);
@@ -576,6 +594,7 @@ impl State {
             session.keys.push((key, *number));
             match key {
                 Key::Tunnel(key) => self.tunnels.insert(key, number, 0)?,
+                Key::Tunnel6(key) => self.tunnels6.insert(key, number, 0)?,
                 Key::Address(key) => self.addresses.insert(key, number, 0)?,
                 Key::Route(route, length) => {
                     if route.version == 6 && length > 64 {
@@ -596,6 +615,7 @@ impl State {
                 // One that is not there: an insertion failed.
                 let _ = match key {
                     Key::Tunnel(key) => self.tunnels.remove(&key),
+                    Key::Tunnel6(key) => self.tunnels6.remove(&key),
                     Key::Address(key) => self.addresses.remove(&key),
                     Key::Route(route, length) => {
                         self.routes.remove(&Prefix::new(ROUTE_BITS + length, route))
@@ -739,8 +759,12 @@ impl State {
                 container,
                 dscp,
             } => {
-                state.kind = layout::TUNNEL;
-                state.to = self.peer(session, (address_of(local)?, address_of(remote.address)?))?;
+                let ends = (address_of(local)?, address_of(remote.address)?);
+                state.kind = match frames {
+                    true => layout::TUNNEL_OF_FRAMES,
+                    false => layout::TUNNEL,
+                };
+                state.to = self.peer(session, ends)?;
                 state.teid = remote.teid.to_be_bytes();
                 state.class = dscp << 2;
                 match container {
@@ -832,29 +856,43 @@ const LEAVE: layout::Action = layout::Action {
     counter: 0,
 };
 
-// The programs carry tunnels between IPv4 addresses, at port 2152.
-fn address_of(end: SocketAddr) -> Result<Ipv4Addr, Why> {
-    match end.ip().to_canonical() {
-        IpAddr::V4(address) if end.port() == crate::PORT && !address.is_unspecified() => {
-            Ok(address)
-        }
-        _ => Err(format!("the programs carry no tunnel at {end}").into()),
+// The programs carry tunnels at port 2152. A link-local address needs an interface,
+// which they do not compare.
+fn address_of(end: SocketAddr) -> Result<IpAddr, Why> {
+    let address = end.ip().to_canonical();
+    let link_local = matches!(address, IpAddr::V6(address) if address.is_unicast_link_local());
+    match end.port() == crate::PORT && !address.is_unspecified() && !link_local {
+        true => Ok(address),
+        false => Err(format!("the programs carry no tunnel at {end}").into()),
     }
 }
 
 fn peer_of((local, address): Ends, interface: u32, mtu: u32) -> Peer {
-    let (local, address) = (local.octets(), address.octets());
-    let halves = [local, address]
-        .into_iter()
-        .flat_map(|[a, b, c, d]| [[a, b], [c, d]]);
-    // The first octet, "don't fragment", the TTL and the protocol.
-    let fixed = 0x4500 + 0x4000 + (64 << 8 | 17);
+    let octets = |address| {
+        let mut octets = [0; 16];
+        match address {
+            IpAddr::V4(address) => octets[..4].copy_from_slice(&address.octets()),
+            IpAddr::V6(address) => octets = address.octets(),
+        }
+        octets
+    };
+    let ipv6 = local.is_ipv6();
+    let (local, address) = (octets(local), octets(address));
+    let fixed = match ipv6 {
+        // The first octet, "don't fragment", the TTL and the protocol.
+        false => 0x4500 + 0x4000 + (64 << 8 | 17),
+        // The protocol and the ports.
+        true => 17 + 2 * u32::from(crate::PORT),
+    };
+    let halves = [local, address].concat();
+    let halves = halves.as_chunks::<2>().0.iter();
     Peer {
         local,
         address,
+        ipv6: ipv6.into(),
         sum: fixed
             + halves
-                .map(|half| u32::from(u16::from_be_bytes(half)))
+                .map(|half| u32::from(u16::from_be_bytes(*half)))
                 .sum::<u32>(),
         interface,
         mtu,
@@ -967,6 +1005,8 @@ fn reclaim(mut grace: Grace, numbers: &Mutex<Numbers>, tasks: &Receiver<Task>) {
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv4Addr;
+
     use super::*;
     use crate::RemoteTunnel;
 
@@ -980,7 +1020,8 @@ mod tests {
             size_of::<Rule>(),
             size_of::<Filter>() + 8 + size_of::<layout::Action>()
         );
-        assert_eq!(size_of::<Peer>(), 5 * 4);
+        assert_eq!(size_of::<Tunnel6Key>(), 20);
+        assert_eq!(size_of::<Peer>(), 2 * 16 + 4 * 4);
         assert_eq!(size_of::<Usage>(), 16);
     }
 

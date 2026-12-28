@@ -280,24 +280,28 @@ impl Netlink {
         }
     }
 
-    // The interface of the route from `source` to `destination`. Loopback if
-    // both are on this host.
+    // The interface of the route from `source` to `destination`, of one IP version.
+    // Loopback if both are on this host.
     #[cfg(fast_path)]
     pub fn route_interface(
         &mut self,
-        source: std::net::Ipv4Addr,
-        destination: std::net::Ipv4Addr,
+        source: std::net::IpAddr,
+        destination: std::net::IpAddr,
     ) -> io::Result<u32> {
         let mut message = RouteMessage::default();
-        message.header.address_family = AddressFamily::Inet;
-        message.header.destination_prefix_length = 32;
-        message.header.source_prefix_length = 32;
+        let (family, bits) = match source.is_ipv4() {
+            true => (AddressFamily::Inet, 32),
+            false => (AddressFamily::Inet6, 128),
+        };
+        message.header.address_family = family;
+        message.header.destination_prefix_length = bits;
+        message.header.source_prefix_length = bits;
         message
             .attributes
-            .push(RouteAttribute::Destination(RouteAddress::Inet(destination)));
+            .push(RouteAttribute::Destination(destination.into()));
         message
             .attributes
-            .push(RouteAttribute::Source(RouteAddress::Inet(source)));
+            .push(RouteAttribute::Source(source.into()));
         let interface =
             match self.exchange(RouteNetlinkMessage::GetRoute(message), 0)? {
                 Some(RouteNetlinkMessage::NewRoute(route)) => route

@@ -23,6 +23,8 @@ pub const FRAMES: u8 = 4;
 // That of the first of `RULE` that matches: `qfi` rules from the number `to`. The last
 // one matches every packet. `class` is the program that reads them.
 pub const BY_RULE: u8 = 5;
+// `TUNNEL`, for the frames of an Ethernet session.
+pub const TUNNEL_OF_FRAMES: u8 = 6;
 
 // The indexes of `PROGRAMS`.
 pub const CLASSIFY: u32 = 0;
@@ -53,6 +55,14 @@ pub struct RouteKey {
     pub device: u32,
     pub version: u32,
     pub address: [u8; 16],
+}
+
+// The key of `TUNNELS6`: a tunnel of an IPv6 address, in network order.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(C)]
+pub struct Tunnel6Key {
+    pub local: [u8; 16],
+    pub teid: [u8; 4],
 }
 
 // The bits of a [`RouteKey`] in front of the address.
@@ -112,13 +122,17 @@ pub struct FrameFilters {
     pub entry: [EthernetFilter; RULES as usize],
 }
 
-// The two ends of the tunnels to another node, in network order.
+// The two ends of the tunnels to another node, in network order. An IPv4 address has
+// the first 4 octets.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 pub struct Peer {
-    pub local: [u8; 4],
-    pub address: [u8; 4],
-    // The sum of all halves of the IPv4 header that are the same in each G-PDU.
+    pub local: [u8; 16],
+    pub address: [u8; 16],
+    // Whether they are IPv6 addresses.
+    pub ipv6: u32,
+    // The sum of all halves that are the same in each G-PDU: of the IPv4 header, or of
+    // what the UDP checksum covers over IPv6.
     pub sum: u32,
     // The interface that Linux routes to the peer through, and its MTU: 0 if it is
     // gone. The programs leave a longer G-PDU to userspace.

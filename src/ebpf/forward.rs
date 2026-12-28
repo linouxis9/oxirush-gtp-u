@@ -23,7 +23,8 @@ use aya_ebpf::Global;
 use aya_ebpf::bindings::bpf_adj_room_mode::BPF_ADJ_ROOM_MAC;
 use aya_ebpf::bindings::{
     BPF_F_ADJ_ROOM_DECAP_L3_IPV4, BPF_F_ADJ_ROOM_DECAP_L3_IPV6, BPF_F_ADJ_ROOM_ENCAP_L3_IPV4,
-    BPF_F_ADJ_ROOM_ENCAP_L4_UDP, BPF_F_NO_PREALLOC, BPF_F_RECOMPUTE_CSUM, TC_ACT_SHOT,
+    BPF_F_ADJ_ROOM_ENCAP_L3_IPV6, BPF_F_ADJ_ROOM_ENCAP_L4_UDP, BPF_F_NO_PREALLOC,
+    BPF_F_RECOMPUTE_CSUM, TC_ACT_SHOT,
 };
 use aya_ebpf::helpers::{
     bpf_redirect, bpf_redirect_neigh, bpf_set_hash, bpf_skb_change_head, bpf_skb_change_type,
@@ -45,6 +46,9 @@ use forward_layout::*;
 #[allow(dead_code)]
 mod packet;
 use packet::*;
+#[path = "outer6.rs"]
+mod outer6;
+use outer6::*;
 #[path = "stage.rs"]
 #[allow(dead_code)]
 mod stage;
@@ -66,6 +70,10 @@ const SHOT: i32 = TC_ACT_SHOT as i32;
 // The source of a tunnel, by its number in `SOURCES`.
 #[map]
 static TUNNELS: HashMap<DownlinkKey, u32> =
+    HashMap::with_max_entries(SOURCES_MAX, BPF_F_NO_PREALLOC);
+
+#[map]
+static TUNNELS6: HashMap<Tunnel6Key, u32> =
     HashMap::with_max_entries(SOURCES_MAX, BPF_F_NO_PREALLOC);
 
 // The source of the packets to an address of a UE.
@@ -139,8 +147,61 @@ fn source(number: u32) -> Option<&'static SourceState> {
     SOURCES.get_ptr(number).map(|source| unsafe { &*source })
 }
 
+// The length of the GTP-U header of a G-PDU, and the source of its tunnel.
+#[inline(always)]
+fn by_tunnel(ctx: &TcContext) -> Option<(usize, Option<(u32, &'static SourceState)>)> {
+    Some(if is_ipv6(ctx) {
+        let (gtp, key) = g_pdu6(at(ctx, 0)?)?;
+        let source = numbered(TUNNELS6.get_ptr(key)).filter(|(_, source)| {
+            (0..4).all(|at| word(&source.key, 4 * at) == word(&key.local, 4 * at))
+                && word(&source.key, 16) == u32::from_ne_bytes(key.teid)
+        });
+        (gtp, source)
+    } else {
+        let (gtp, key) = g_pdu(at(ctx, 0)?)?;
+        let source = numbered(TUNNELS.get_ptr(key)).filter(|(_, source)| {
+            word(&source.key, 0) == u32::from_ne_bytes(key.local)
+                && word(&source.key, 4) == u32::from_ne_bytes(key.teid)
+        });
+        (gtp, source)
+    })
+}
+
+// The hash of the outer addresses and ports.
+#[inline(always)]
+fn flow(ctx: &TcContext) -> Option<u32> {
+    if is_ipv6(ctx) {
+        let h = at::<HEADERS6>(ctx, 0)?;
+        let mut flow = mix(0, h, ETH + IPV6);
+        let mut at = ETH + 8;
+        while at < ETH + IPV6 {
+            flow = mix(flow, h, at);
+            at += 4;
+        }
+        return Some(flow);
+    }
+    let h = at::<HEADERS>(ctx, 0)?;
+    Some(mix(mix(mix(0, h, ETH + 12), h, ETH + 16), h, ETH + IP))
+}
+
+#[inline(always)]
+fn is_ipv6(ctx: &TcContext) -> bool {
+    // SAFETY: the context is this program's packet.
+    unsafe { (*ctx.skb.skb).protocol == u32::from(ETH_P_IPV6.to_be()) }
+}
+
+// The source whose number a map has. Its key can be another one: an element of a map
+// can be used again while a program reads it.
+#[inline(always)]
+fn numbered(number: Option<*const u32>) -> Option<(u32, &'static SourceState)> {
+    // SAFETY: a map value, valid for this run of the program.
+    let number = unsafe { *number? };
+    Some((number, source(number)?))
+}
+
 // What a G-PDU has around its packet.
 struct Received {
+    ipv6: bool,
     // The length of the outer headers, and of the GTP-U header among them.
     size: usize,
     gtp: usize,
@@ -153,6 +214,51 @@ struct Received {
     checksum: bool,
     // The PDU Session Container as received, or 0.
     container: u32,
+}
+
+impl Received {
+    // `gtp` is the length of the GTP-U header. `None` for a G-PDU that Linux or
+    // userspace has to look at, as an invalid or an empty one.
+    #[inline(always)]
+    fn of(ctx: &TcContext, gtp: usize) -> Option<Self> {
+        if is_ipv6(ctx) {
+            let h = at(ctx, 0)?;
+            Self::new(h, IPV6, gtp, outer_rules6(h, ctx.len())?)
+        } else {
+            let h = at(ctx, 0)?;
+            Self::new(h, IP, gtp, outer_rules(h, ctx.len())?)
+        }
+    }
+
+    // `ip` and `gtp` are the lengths of the IP and the GTP-U header. `total` is that of
+    // the G-PDU with its IP header.
+    #[inline(always)]
+    fn new<const N: usize>(
+        h: &[u8; N],
+        ip: usize,
+        gtp: usize,
+        (total, ecn): (u32, u8),
+    ) -> Option<Self> {
+        let g = ETH + ip + UDP;
+        let size = ip + UDP + gtp;
+        if total <= size as u32 {
+            return None;
+        }
+        Some(Self {
+            ipv6: ip == IPV6,
+            size,
+            gtp,
+            inner: total - size as u32,
+            ecn,
+            flags: h[g],
+            checksum: half(h, ETH + ip + 6) != 0,
+            container: if gtp == 16 {
+                word(h, g + GTP_EXTENSION)
+            } else {
+                0
+            },
+        })
+    }
 }
 
 // Ingress of a network interface that peers are behind.
@@ -171,7 +277,8 @@ pub fn from_tunnel(ctx: TcContext) -> i32 {
     };
     // Linux drops a frame for another host, and gives a tagged frame to its VLAN
     // interface.
-    if protocol != u32::from(ETH_P_IP.to_be()) || kind == PACKET_OTHERHOST || vlan != 0 {
+    let ipv6 = is_ipv6(&ctx);
+    if !ipv6 && protocol != u32::from(ETH_P_IP.to_be()) || kind == PACKET_OTHERHOST || vlan != 0 {
         return NEXT;
     }
     let mut merged = segments > 1;
@@ -185,35 +292,32 @@ pub fn from_tunnel(ctx: TcContext) -> i32 {
         }
         merged = mark == PART;
     }
-    let want = ctx.len().min(LINEAR as u32);
+    let more = if ipv6 { IPV6 - IP } else { 0 };
+    let want = ctx.len().min((LINEAR + more) as u32);
     if ctx.data() + want as usize > ctx.data_end() && ctx.pull_data(want).is_err() {
         return NEXT;
     }
-    let Some(h) = at::<HEADERS>(&ctx, 0) else {
+    let Some((gtp, source)) = by_tunnel(&ctx) else {
         return NEXT;
     };
-    let Some((gtp, key)) = g_pdu(h) else {
-        return NEXT;
-    };
-    // The addresses and the ports.
-    let flow = || mix(mix(mix(0, h, ETH + 12), h, ETH + 16), h, ETH + IP);
-    // Before the lengths: a merged datagram has those of all its parts.
-    let Some((number, source)) = by_tunnel(&key) else {
-        // Another datagram in a merged one can be of a tunnel of a session.
-        return if merged && !returned {
-            through_stage(skb, flow, merged, || STAGE.load())
-        } else {
-            NEXT
-        };
-    };
-    let last = || last_merged(source);
-    if merged {
-        keep_in_order(last, |now| set_last_merged(number, now));
-    }
-    if !returned && (merged || is_kept_in_order(last, |time| set_last_merged(number, time))) {
+    // Before the lengths: a merged datagram has those of all its parts. Without a source,
+    // another one of them can be of a tunnel of a session.
+    let in_order = source.is_some_and(|(number, source)| {
+        let last = || last_merged(source);
+        let set = |time| set_last_merged(number, time);
+        if merged {
+            keep_in_order(last, set);
+        }
+        !returned && is_kept_in_order(last, set)
+    });
+    if !returned && merged || in_order {
+        let flow = || flow(&ctx).unwrap_or_default();
         return through_stage(skb, flow, merged, || STAGE.load());
     }
-    let Some(received) = received(h, gtp, ctx.len()) else {
+    let Some((number, source)) = source else {
+        return NEXT;
+    };
+    let Some(received) = Received::of(&ctx, gtp) else {
         return NEXT;
     };
     if source.action.kind == BY_RULE {
@@ -359,8 +463,13 @@ pub fn take_rule(ctx: TcContext) -> i32 {
     ) else {
         return NEXT;
     };
-    let received = at::<HEADERS>(&ctx, 0)
-        .and_then(|h| g_pdu(h).and_then(|(gtp, _)| received(h, gtp, ctx.len())));
+    let gtp = || {
+        Some(match is_ipv6(&ctx) {
+            true => g_pdu6(at(&ctx, 0)?)?.0,
+            false => g_pdu(at(&ctx, 0)?)?.0,
+        })
+    };
+    let received = gtp().and_then(|gtp| Received::of(&ctx, gtp));
     let Some(received) = received else {
         return NEXT;
     };
@@ -379,44 +488,9 @@ pub fn take_rule_at_far_end(ctx: TcContext) -> i32 {
 }
 
 #[inline(always)]
-fn by_tunnel(key: &DownlinkKey) -> Option<(u32, &'static SourceState)> {
-    // SAFETY: a map value, valid for this run of the program.
-    let number = unsafe { *TUNNELS.get_ptr(key)? };
-    let source = source(number)?;
-    (word(&source.key, 0) == u32::from_ne_bytes(key.local)
-        && word(&source.key, 4) == u32::from_ne_bytes(key.teid))
-    .then_some((number, source))
-}
-
-// `gtp` is the length of the GTP-U header. `None` for a G-PDU that Linux or
-// userspace has to look at, as an invalid or an empty one.
-#[inline(always)]
-fn received(h: &[u8; HEADERS], gtp: usize, length: u32) -> Option<Received> {
-    let (total, ecn) = outer_rules(h, length)?;
-    let g = ETH + IP + UDP;
-    let size = IP + UDP + gtp;
-    if total <= size as u32 {
-        return None;
-    }
-    Some(Received {
-        size,
-        gtp,
-        inner: total - size as u32,
-        ecn,
-        flags: h[g],
-        checksum: half(h, ETH + IP + 6) != 0,
-        container: if gtp == 16 {
-            word(h, g + GTP_EXTENSION)
-        } else {
-            0
-        },
-    })
-}
-
-#[inline(always)]
 fn act(ctx: &TcContext, received: &Received, source: &SourceState, action: &Action) -> i32 {
     match action.kind {
-        TUNNEL => relay(ctx, received, action),
+        TUNNEL | TUNNEL_OF_FRAMES => relay(ctx, received, action),
         NETWORK => to_network(ctx, received, source, action),
         // Forwarded if it leaves the program.
         FRAMES => {
@@ -493,7 +567,8 @@ fn relay(ctx: &TcContext, received: &Received, action: &Action) -> i32 {
     } else {
         8
     };
-    let size = IP + UDP + gtp;
+    let to_ipv6 = peer.ipv6 != 0;
+    let size = if to_ipv6 { IPV6 } else { IP } + UDP + gtp;
     let inner = received.inner;
     if inner + size as u32 > peer.mtu {
         return NEXT;
@@ -501,7 +576,7 @@ fn relay(ctx: &TcContext, received: &Received, action: &Action) -> i32 {
     // A header of the same length, and no checksum to update: the headers change in
     // place. The octets between the TEID and the container, with the sequence
     // number, stay (TS 29.281 §4.3.1).
-    if gtp == received.gtp && !received.checksum {
+    if gtp == received.gtp && !received.checksum && !to_ipv6 {
         let h = headers(peer, action, inner, gtp as u32, received.flags, received.ecn);
         let recompute = u64::from(BPF_F_RECOMPUTE_CSUM);
         let mut stored = ctx.store(ETH, &h, recompute).is_ok();
@@ -516,17 +591,35 @@ fn relay(ctx: &TcContext, received: &Received, action: &Action) -> i32 {
     if received.flags & (GTP_OPTIONAL & !GTP_E) != 0 {
         return NEXT;
     }
-    // Without the outer headers, Linux forgets a checksum that is not complete.
+    let frames = action.kind == TUNNEL_OF_FRAMES;
+    let sum = if to_ipv6 {
+        let Some(sum) = payload_sum(ctx, ETH + received.size, inner, frames) else {
+            return NEXT;
+        };
+        sum
+    } else {
+        0
+    };
+    // Without the outer headers, Linux forgets a checksum that is not complete. For
+    // the helpers, the rest is IPv4, of which fewer octets have to stay.
+    let flags = if received.ipv6 {
+        BPF_F_ADJ_ROOM_DECAP_L3_IPV4
+    } else {
+        0
+    };
     if ctx
-        .adjust_room(-(received.size as i32), BPF_ADJ_ROOM_MAC, 0)
+        .adjust_room(-(received.size as i32), BPF_ADJ_ROOM_MAC, flags.into())
         .is_err()
     {
         return NEXT;
     }
     // Not with the flags for an encapsulation: Linux refuses them for a packet that
-    // another program of this host encapsulated.
-    let written = ctx.adjust_room(size as i32, BPF_ADJ_ROOM_MAC, 0).is_ok()
-        && write(ctx, peer, action, inner, psc, received.ecn);
+    // another program of this host encapsulated. The change to IPv6 adds the
+    // difference of the two headers.
+    let room = if to_ipv6 { size - (IPV6 - IP) } else { size };
+    let written = (!to_ipv6 || ctx.change_proto(ETH_P_IPV6.to_be(), 0).is_ok())
+        && ctx.adjust_room(room as i32, BPF_ADJ_ROOM_MAC, 0).is_ok()
+        && write(ctx, peer, action, inner, psc, received.ecn, sum);
     send(ctx, peer, action, inner, written)
 }
 
@@ -550,16 +643,14 @@ fn headers(peer: &Peer, action: &Action, inner: u32, gtp: u32, flags: u8, ecn: u
     let datagram = inner + UDP as u32 + gtp;
     let total = datagram + IP as u32;
     let class = u32::from(action.class | ecn);
-    let mut sum = peer.sum + class + total;
-    sum = (sum & 0xffff) + (sum >> 16);
-    sum = !((sum & 0xffff) + (sum >> 16)) & 0xffff;
+    let sum = !fold(peer.sum + class + total) & 0xffff;
     [
         (0x45 << 24 | class << 16 | total).to_be(),
         // Don't fragment.
         0x4000_u32.to_be(),
         (64 << 24 | u32::from(IPPROTO_UDP) << 16 | sum).to_be(),
-        u32::from_ne_bytes(peer.local),
-        u32::from_ne_bytes(peer.address),
+        word(&peer.local, 0),
+        word(&peer.address, 0),
         (u32::from(GTPU_PORT) << 16 | u32::from(GTPU_PORT)).to_be(),
         (datagram << 16).to_be(),
         (u32::from(flags) << 24 | u32::from(G_PDU) << 16 | (inner + gtp - 8)).to_be(),
@@ -567,9 +658,21 @@ fn headers(peer: &Peer, action: &Action, inner: u32, gtp: u32, flags: u8, ecn: u
     ]
 }
 
-// Writes the outer headers into the room in front of the packet.
+// Writes the outer headers into the room in front of the packet. `sum` is that of the
+// packet, for a peer with an IPv6 address.
 #[inline(always)]
-fn write(ctx: &TcContext, peer: &Peer, action: &Action, inner: u32, psc: u32, ecn: u8) -> bool {
+fn write(
+    ctx: &TcContext,
+    peer: &Peer,
+    action: &Action,
+    inner: u32,
+    psc: u32,
+    ecn: u8,
+    sum: u32,
+) -> bool {
+    if peer.ipv6 != 0 {
+        return write6(ctx, peer, action, inner, psc, ecn, sum);
+    }
     let (gtp, flags) = if psc != 0 {
         (16, GTP_V1 | GTP_E)
     } else {
@@ -720,10 +823,7 @@ fn by_address(device: u32, address: Address) -> Option<(u32, &'static SourceStat
         version,
         address: [a, b, c, d, e, f, g, h],
     };
-    let with_source = |number| Some((number, source(number)?));
-    // SAFETY: a map value, valid for this run of the program.
-    let number = ADDRESSES.get_ptr(key).map(|number| unsafe { *number });
-    let known = number.and_then(with_source).filter(|(_, source)| {
+    let known = numbered(ADDRESSES.get_ptr(key)).filter(|(_, source)| {
         word(&source.key, 0) == device
             && word(&source.key, 4) == version
             && word(&source.key, 8) == words[0]
@@ -740,8 +840,8 @@ fn by_address(device: u32, address: Address) -> Option<(u32, &'static SourceStat
     route.address[..8].copy_from_slice(&key.address);
     route.address[8..12].copy_from_slice(&octets(words[2]));
     route.address[12..].copy_from_slice(&octets(words[3]));
-    let number = ROUTES.get(Prefix::new(ROUTE_BITS + bits, route)).copied();
-    match number.and_then(with_source) {
+    let route = ROUTES.get(Prefix::new(ROUTE_BITS + bits, route));
+    match numbered(route.map(ptr::from_ref)) {
         // The length of the prefix.
         Some(route) if known.is_none() || word(&route.1.key, 16) > 64 => Some(route),
         _ => known,
@@ -852,7 +952,7 @@ fn into_tunnel(ctx: &TcContext, mark: u32, action: &Action) -> i32 {
         used(action, inner);
         return SHOT;
     }
-    if action.kind != TUNNEL {
+    if action.kind != TUNNEL && action.kind != TUNNEL_OF_FRAMES {
         return to_reader(ctx, mark);
     }
     // The outer header copies the ECN field of the packet (RFC 6040 §4.1). A frame has
@@ -867,11 +967,20 @@ fn into_tunnel(ctx: &TcContext, mark: u32, action: &Action) -> i32 {
         return to_reader(ctx, mark);
     };
     let psc = container(action, 0);
-    let size = IP + UDP + if psc != 0 { 16 } else { 8 };
+    let to_ipv6 = peer.ipv6 != 0;
+    let size = if to_ipv6 { IPV6 } else { IP } + UDP + if psc != 0 { 16 } else { 8 };
     if inner + size as u32 > peer.mtu {
         return to_reader(ctx, mark);
     }
-    let flags = u64::from(BPF_F_ADJ_ROOM_ENCAP_L4_UDP | BPF_F_ADJ_ROOM_ENCAP_L3_IPV4);
+    let (sum, version) = if to_ipv6 {
+        let Some(sum) = payload_sum(ctx, ETH, inner, mark & A_TAP != 0) else {
+            return to_reader(ctx, mark);
+        };
+        (sum, BPF_F_ADJ_ROOM_ENCAP_L3_IPV6)
+    } else {
+        (0, BPF_F_ADJ_ROOM_ENCAP_L3_IPV4)
+    };
+    let flags = u64::from(BPF_F_ADJ_ROOM_ENCAP_L4_UDP | version);
     if ctx
         .adjust_room(size as i32, BPF_ADJ_ROOM_MAC, flags)
         .is_err()
@@ -881,7 +990,7 @@ fn into_tunnel(ctx: &TcContext, mark: u32, action: &Action) -> i32 {
     // SAFETY: helpers on this program's packet. The far end took the frame for
     // another host's, as its destination address is all zeros: a loopback interface
     // would drop it as such.
-    let written = write(ctx, peer, action, inner, psc, ecn)
+    let written = write(ctx, peer, action, inner, psc, ecn, sum)
         && unsafe { bpf_skb_change_type(skb, PACKET_HOST) } == 0;
     // SAFETY: the context's packet.
     unsafe { (*skb).mark = 0 };

@@ -264,8 +264,7 @@ async fn tcp_stream(by: By, outer6: bool, inner: Inner) {
         (forwarding.wrong_address, forwarding.unknown_address),
         (0, 0)
     );
-    // The programs carry no tunnels of IPv6 yet.
-    by.check(&data_path, if outer6 { u64::MAX } else { 20 });
+    by.check(&data_path, 20);
     let usage = data_path.end_forward(7).await.unwrap();
     for counter in [1, 2] {
         let volume = usage.counter(counter);

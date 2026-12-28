@@ -169,7 +169,7 @@ jobs:
           for file in build.sh programs.toml programs.lock config.toml rust-toolchain.toml; do
             grep -qx "ebpf/$file" "$files"
           done
-          for file in programs.rs layout.rs packet.rs stage.rs gtpu.o forward.rs forward_layout.rs forward.o sockets.rs sockets.o; do
+          for file in programs.rs layout.rs packet.rs stage.rs gtpu.o forward.rs forward_layout.rs outer6.rs forward.o sockets.rs sockets.o; do
             grep -qx "src/ebpf/$file" "$files"
           done
 

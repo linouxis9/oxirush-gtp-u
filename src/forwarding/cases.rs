@@ -26,7 +26,7 @@ pub(crate) fn s5() -> SocketAddr {
     "[2001:db8:ffff::1]:2152".parse().unwrap()
 }
 
-fn gnb() -> RemoteTunnel {
+pub(crate) fn gnb() -> RemoteTunnel {
     RemoteTunnel::new("198.51.100.9:2152".parse().unwrap(), 0x2001)
 }
 
@@ -119,14 +119,22 @@ fn udp_ports(from: [u8; 4], to: [u8; 4], ports: (u16, u16)) -> Vec<u8> {
     ip::udp(from, to, b"payload").unwrap()
 }
 
-// Its checksum is not right: nothing here reads it.
 fn udp6(from: &str, to: &str) -> Vec<u8> {
     let (from, to): (Ipv6Addr, Ipv6Addr) = (from.parse().unwrap(), to.parse().unwrap());
     let mut packet = vec![0x60, 0, 0, 0, 0, 15, 17, 64];
     packet.extend(from.octets());
     packet.extend(to.octets());
-    packet.extend([0x0f, 0xa0, 0x13, 0x88, 0, 15, 0, 1]);
+    packet.extend([0x0f, 0xa0, 0x13, 0x88, 0, 15, 0, 0]);
     packet.extend(b"payload");
+    // Of the pseudo header without the padding, and of the datagram.
+    let words = packet[8..].chunks(2);
+    let sum: u32 = words
+        .map(|word| u32::from(word[0]) << 8 | u32::from(*word.get(1).unwrap_or(&0)))
+        .sum::<u32>()
+        + 15
+        + 17;
+    let sum = !((sum & 0xffff) + (sum >> 16)) as u16;
+    packet[46..48].copy_from_slice(&sum.to_be_bytes());
     packet
 }
 
@@ -684,6 +692,7 @@ pub(crate) fn cases() -> Vec<Case> {
         .from_tunnel(n3(), TEID, to_tap())
         .with_device(TAP, &[], gnb_way.qfi(9).into());
     // Such an address could be the start of an IPv4 packet with a congestion mark.
+    // Of ARP.
     let frame = |to: u8, from: u8| {
         let mut frame = vec![0x46, 3, 0, 0, 0, to, 0x46, 3, 0, 0, 0, from, 0x08, 0x06];
         frame.resize(60, 0);
@@ -709,6 +718,14 @@ pub(crate) fn cases() -> Vec<Case> {
     );
     let printer =
         PacketFilter::new(Direction::Bidirectional).destination_mac([0x46, 3, 0, 0, 0, 1]);
+    // An Ethernet frame with an IPv4 packet.
+    let frame = |to, from| {
+        let mut frame = frame(to, from);
+        frame.truncate(12);
+        frame.extend([0x08, 0x00]);
+        frame.extend(udp(UE, SERVER));
+        frame
+    };
     // Without a TAP.
     let to_printer = FilterList::from(way.qfi(9)).with(printer, way.qfi(5));
     let between = Forwarding::new()

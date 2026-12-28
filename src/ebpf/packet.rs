@@ -475,29 +475,35 @@ pub fn g_pdu(h: &[u8; HEADERS]) -> Option<(usize, DownlinkKey)> {
     if h[ip] != 0x45 || h[ip + 9] != IPPROTO_UDP || fragment != 0 || port != GTPU_PORT {
         return None;
     }
-    let flags = h[g + GTP_FLAGS];
-    if flags & 0xf0 != GTP_V1 || h[g + GTP_TYPE] != G_PDU {
-        return None;
-    }
-    let container = g + GTP_EXTENSION;
-    let gtp = if flags & GTP_OPTIONAL == 0 {
-        8
-    } else if flags & GTP_E == 0 {
-        12
-    } else if h[g + GTP_NEXT_TYPE] == PSC
-        && h[container] == 1
-        && h[container + 3] == 0
-        && psc::short(h[container + 1], h[container + 2])
-    {
-        16
-    } else {
-        return None;
-    };
+    let gtp = gtp_header(h, g)?;
     let key = DownlinkKey {
         local: word(h, ip + 16).to_ne_bytes(),
         teid: word(h, g + GTP_TEID).to_ne_bytes(),
     };
     Some((gtp, key))
+}
+
+// The length of the GTP-U header of a G-PDU, which is at `g`.
+#[inline(always)]
+pub fn gtp_header<const N: usize>(h: &[u8; N], g: usize) -> Option<usize> {
+    let flags = h[g + GTP_FLAGS];
+    if flags & 0xf0 != GTP_V1 || h[g + GTP_TYPE] != G_PDU {
+        return None;
+    }
+    let container = g + GTP_EXTENSION;
+    if flags & GTP_OPTIONAL == 0 {
+        Some(8)
+    } else if flags & GTP_E == 0 {
+        Some(12)
+    } else if h[g + GTP_NEXT_TYPE] == PSC
+        && h[container] == 1
+        && h[container + 3] == 0
+        && psc::short(h[container + 1], h[container + 2])
+    {
+        Some(16)
+    } else {
+        None
+    }
 }
 
 // The keys of a frame, for the filters.

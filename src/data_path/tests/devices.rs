@@ -9,19 +9,38 @@ use std::time::{Duration, Instant};
 use super::*;
 use crate::Endpoint;
 use crate::filter::FilterList;
-use crate::forwarding::cases::{Arrives, Case, Leaves, N6, TAP, Why, cases, n3, n9, s5};
+use crate::forwarding::cases::{Arrives, Case, Leaves, N6, TAP, Why, cases, gnb, n3, s5};
 use crate::forwarding::{Action, Forwarding, Origin, Way};
 use crate::tun::{Routing, TunConfig, TunPort};
 
 const HERE: &str = "addr add 192.0.2.1/32 dev oxca
     addr add 192.0.2.2/32 dev oxca
+    addr add 2001:db8:a::1/128 dev oxca nodad
+    addr add 2001:db8:a::2/128 dev oxca nodad
     addr add 2001:db8:ffff::1/128 dev lo nodad
     link set oxca up
-    route add 198.51.100.0/24 dev oxca";
+    route add 198.51.100.0/24 dev oxca
+    -6 route add 2001:db8:b::/64 dev oxca";
 const THERE: &str = "addr add 198.51.100.9/24 dev oxcb
     addr add 198.51.100.10/24 dev oxcb
+    addr add 2001:db8:b::9/64 dev oxcb nodad
+    addr add 2001:db8:b::10/64 dev oxcb nodad
     link set oxcb up
-    route add 192.0.2.0/24 dev oxcb";
+    route add 192.0.2.0/24 dev oxcb
+    -6 route add 2001:db8:a::/64 dev oxcb";
+
+// The nodes at N3 and at N9: the UPF and its peer, as the cases name them and with
+// their IPv6 addresses.
+const NODES: [[[&str; 2]; 2]; 2] = [
+    [
+        ["192.0.2.1:2152", "[2001:db8:a::1]:2152"],
+        ["198.51.100.9:2152", "[2001:db8:b::9]:2152"],
+    ],
+    [
+        ["192.0.2.2:2152", "[2001:db8:a::2]:2152"],
+        ["198.51.100.10:2152", "[2001:db8:b::10]:2152"],
+    ],
+];
 
 fn option(socket: &impl AsRawFd, level: i32, name: i32, value: i32) {
     let length = size_of::<i32>() as libc::socklen_t;
@@ -114,7 +133,8 @@ impl Packets {
     }
 }
 
-// The next datagram of a socket with `IP_RECVTOS`, its TOS octet and its source.
+// The next datagram of a socket with `IP_RECVTOS` or `IPV6_RECVTCLASS`, its Traffic
+// Class and its source.
 fn datagram(socket: &UdpSocket) -> Option<(Vec<u8>, u8, SocketAddr)> {
     let mut octets = vec![0; 2048];
     let mut control = [0u64; 8];
@@ -123,7 +143,7 @@ fn datagram(socket: &UdpSocket) -> Option<(Vec<u8>, u8, SocketAddr)> {
         iov_len: octets.len(),
     };
     // SAFETY: plain data, for which all zeros is valid.
-    let (mut message, mut from): (libc::msghdr, libc::sockaddr_in) =
+    let (mut message, mut from): (libc::msghdr, libc::sockaddr_in6) =
         unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
     message.msg_name = (&raw mut from).cast();
     message.msg_namelen = size_of_val(&from) as libc::socklen_t;
@@ -132,31 +152,49 @@ fn datagram(socket: &UdpSocket) -> Option<(Vec<u8>, u8, SocketAddr)> {
     message.msg_control = control.as_mut_ptr().cast();
     message.msg_controllen = size_of_val(&control) as _;
     // SAFETY: the message points to buffers that outlive the call. Linux wrote one
-    // control message, of one octet.
+    // control message: one octet, or an int for IPv6.
     let (size, class) = unsafe {
         let size = libc::recvmsg(socket.as_raw_fd(), &raw mut message, libc::MSG_DONTWAIT);
         if size < 0 {
             return None;
         }
-        let first = libc::CMSG_FIRSTHDR(&raw const message);
-        (size as usize, *libc::CMSG_DATA(first))
+        let data = libc::CMSG_DATA(libc::CMSG_FIRSTHDR(&raw const message));
+        let class = match i32::from(from.sin6_family) {
+            libc::AF_INET => *data,
+            _ => data.cast::<i32>().read_unaligned() as u8,
+        };
+        (size as usize, class)
     };
     octets.truncate(size);
-    let address = Ipv4Addr::from(u32::from_be(from.sin_addr.s_addr));
-    Some((octets, class, (address, u16::from_be(from.sin_port)).into()))
+    let from = match i32::from(from.sin6_family) {
+        libc::AF_INET => {
+            // SAFETY: for this family, Linux wrote this address.
+            let from = unsafe { &*(&raw const from).cast::<libc::sockaddr_in>() };
+            let address = Ipv4Addr::from(u32::from_be(from.sin_addr.s_addr));
+            (address, u16::from_be(from.sin_port)).into()
+        }
+        _ => {
+            let address = Ipv6Addr::from(from.sin6_addr.s6_addr);
+            (address, u16::from_be(from.sin6_port)).into()
+        }
+    };
+    Some((octets, class, from))
 }
 
 struct Devices {
     data_path: DataPath,
-    _endpoints: [Endpoint; 3],
+    _endpoints: Vec<Endpoint>,
+    // Whether the tunnels of N3 and of N9 are between IPv6 addresses.
+    ipv6: [bool; 2],
     events: channel::Receiver<Event>,
     // The TUN and the TAP, and what Linux receives from them.
     devices: [(TunPort, Packets); 2],
-    peers: [UdpSocket; 2],
+    // Those of `NODES`, in its order.
+    peers: Vec<UdpSocket>,
 }
 
 impl Devices {
-    async fn new(by_programs: bool) -> Self {
+    async fn new(by_programs: bool, ipv6: [bool; 2]) -> Self {
         namespace("link set lo up");
         // SAFETY: gettid has no preconditions.
         let here = unsafe { libc::gettid() };
@@ -170,11 +208,15 @@ impl Devices {
                 .args(["-K", "oxcb", "rx", "off"])
                 .status();
             assert!(status.unwrap().success());
-            ["198.51.100.9:2152", "198.51.100.10:2152"].map(|address| {
+            let peers = NODES.iter().flat_map(|[_, peer]| peer).map(|address| {
                 let socket = UdpSocket::bind(address).unwrap();
-                option(&socket, libc::IPPROTO_IP, libc::IP_RECVTOS, 1);
+                match address.starts_with('[') {
+                    false => option(&socket, libc::IPPROTO_IP, libc::IP_RECVTOS, 1),
+                    true => option(&socket, libc::IPPROTO_IPV6, libc::IPV6_RECVTCLASS, 1),
+                }
                 socket
-            })
+            });
+            peers.collect()
         });
         let peers = peers.join().unwrap();
         run_ip(HERE);
@@ -183,14 +225,16 @@ impl Devices {
             #[cfg(fast_path)]
             data_path.use_fast_path().unwrap();
         }
-        let endpoint = async |local| Endpoint::bind(local).await.unwrap().0;
-        let endpoints = [
-            endpoint(n3()).await,
-            endpoint(n9()).await,
-            endpoint(s5()).await,
-        ];
-        for endpoint in &endpoints {
-            data_path.add_endpoint(endpoint).unwrap();
+        // The addresses that the cases name belong to an endpoint in each test.
+        let mut endpoints = Vec::new();
+        let addresses = NODES.iter().flat_map(|[upf, _]| upf);
+        for local in addresses
+            .map(|address| address.parse().unwrap())
+            .chain([s5()])
+        {
+            let (endpoint, _) = Endpoint::bind(local).await.unwrap();
+            data_path.add_endpoint(&endpoint).unwrap();
+            endpoints.push(endpoint);
         }
         let device = |name, routing| {
             let port = data_path.create_tun(TunConfig::new(name, routing)).unwrap();
@@ -210,6 +254,7 @@ impl Devices {
             events: data_path.events(),
             data_path,
             _endpoints: endpoints,
+            ipv6,
             devices,
             peers,
         }
@@ -220,19 +265,35 @@ impl Devices {
         [N6, TAP].iter().position(|known| *known == device).unwrap()
     }
 
-    // The rules with the devices of this test.
+    // The ends of a tunnel of the cases in this test.
+    fn ends(&self, local: SocketAddr, remote: SocketAddr) -> [SocketAddr; 2] {
+        let place = |address: SocketAddr, end: usize| {
+            let known = |nodes: &[[&str; 2]; 2]| nodes[end][0].parse() == Ok(address);
+            NODES.iter().position(known).unwrap()
+        };
+        let (side, peer) = (place(local, 0), place(remote, 1));
+        let version = usize::from(self.ipv6[side]);
+        [NODES[side][0][version], NODES[peer][1][version]].map(|end| end.parse().unwrap())
+    }
+
+    // The rules with the devices and the nodes of this test.
     fn renamed(&self, forwarding: &Forwarding) -> Forwarding {
         let index = |device| self.devices[Self::place(device)].0.index();
         let renamed = |mut action: Action| {
-            if let Way::Network { device } = &mut action.way {
-                *device = index(*device);
+            match &mut action.way {
+                Way::Network { device } => *device = index(*device),
+                Way::Tunnel { local, remote, .. } => {
+                    [*local, remote.address] = self.ends(*local, remote.address);
+                }
+                _ => {}
             }
             action
         };
         let mut forwarding = forwarding.clone();
         for (origin, rules) in &mut forwarding.sources {
-            if let Origin::Network { device, .. } = origin {
-                *device = index(*device);
+            match origin {
+                Origin::Network { device, .. } => *device = index(*device),
+                Origin::Tunnel { local, .. } => [*local, _] = self.ends(*local, gnb().address),
             }
             let mut list = FilterList::new();
             for (filter, action) in rules.entries() {
@@ -313,37 +374,48 @@ impl Devices {
         let (before, taken) = (self.data_path.stats().forwarding, self.by_programs());
         match &case.arrives {
             Arrives::Tunnel(datagram, ecn) => {
-                let peer = &self.peers[0];
-                option(peer, libc::IPPROTO_IP, libc::IP_TOS, (*ecn).into());
-                peer.send_to(datagram, n3()).unwrap();
+                let peer = &self.peers[usize::from(self.ipv6[0])];
+                match self.ipv6[0] {
+                    false => option(peer, libc::IPPROTO_IP, libc::IP_TOS, (*ecn).into()),
+                    true => option(peer, libc::IPPROTO_IPV6, libc::IPV6_TCLASS, (*ecn).into()),
+                }
+                let [n3, _] = self.ends(n3(), gnb().address);
+                peer.send_to(datagram, n3).unwrap();
             }
             Arrives::Network(device, packet) => {
                 let (port, packets) = &self.devices[Self::place(*device)];
                 packets.send(port.index(), *device == TAP, packet);
             }
         }
+        let mut expected = case.leaves.clone();
+        for leaves in &mut expected {
+            if let Leaves::Tunnel { from, to, .. } = leaves {
+                [*from, *to] = self.ends(*from, *to);
+            }
+        }
         let start = Instant::now();
         let mut leaves = self.left(&before);
-        while leaves.len() < case.leaves.len() && start.elapsed() < Duration::from_secs(2) {
+        while leaves.len() < expected.len() && start.elapsed() < Duration::from_secs(2) {
             std::thread::sleep(Duration::from_micros(200));
             // The drops of this case are counted from its start.
             leaves.retain(|leaves| !matches!(leaves, Leaves::Dropped(_)));
             leaves.extend(self.left(&before));
         }
-        assert_eq!(leaves, case.leaves, "{}: {:02x?}", case.name, case.arrives);
+        assert_eq!(leaves, expected, "{}: {:02x?}", case.name, case.arrives);
         self.by_programs() > taken
     }
 }
 
-// Carries each case, and returns the names of those that the threads carried.
-fn left_to_the_threads(by_programs: bool, checksum: bool) -> Vec<&'static str> {
+// Carries each case, and returns the names of those that the threads carried. `ipv6` is
+// for N3 and for N9. The peer sends its UDP checksums over IPv6 always.
+fn left_to_the_threads(by_programs: bool, ipv6: [bool; 2], checksum: bool) -> Vec<&'static str> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
         .build()
         .unwrap();
     runtime.block_on(async {
-        let mut devices = Devices::new(by_programs).await;
+        let mut devices = Devices::new(by_programs, ipv6).await;
         for peer in &devices.peers {
             option(
                 peer,
@@ -366,10 +438,18 @@ fn left_to_the_threads(by_programs: bool, checksum: bool) -> Vec<&'static str> {
     })
 }
 
+// Whether N3 and N9 have IPv6 addresses.
+const VERSIONS: [[bool; 2]; 4] = [[false, false], [false, true], [true, false], [true, true]];
+
 #[test]
 #[ignore = "needs CAP_NET_ADMIN"]
 fn the_threads_carry_the_shared_cases() {
-    crate::bounded(|| assert_eq!(left_to_the_threads(false, true).len(), cases().len()));
+    for ipv6 in VERSIONS {
+        crate::bounded(move || {
+            let left = left_to_the_threads(false, ipv6, true);
+            assert_eq!(left.len(), cases().len());
+        });
+    }
 }
 
 // What the programs leave to the threads, for each reason.
@@ -408,6 +488,10 @@ const LEFT: &[&str] = &[
 #[cfg(fast_path)]
 const LEFT_WITH_A_CHECKSUM: &str = "a relay keeps the sequence number";
 
+// To an IPv6 address: they read no checksum of its payload from this frame.
+#[cfg(fast_path)]
+const LEFT_TO_IPV6: &str = "a frame of the TAP";
+
 #[cfg(fast_path)]
 #[test]
 #[ignore = "needs CAP_BPF, CAP_NET_ADMIN and CAP_PERFMON"]
@@ -415,10 +499,14 @@ fn the_programs_carry_the_shared_cases() {
     use std::collections::BTreeSet;
 
     crate::bounded(|| {
-        let left = |checksum| BTreeSet::from_iter(left_to_the_threads(true, checksum));
+        let left = |ipv6, checksum| BTreeSet::from_iter(left_to_the_threads(true, ipv6, checksum));
         let mut expected = BTreeSet::from_iter(LEFT.iter().copied());
-        assert_eq!(left(false), expected);
+        assert_eq!(left([false, false], false), expected);
         expected.insert(LEFT_WITH_A_CHECKSUM);
-        assert_eq!(left(true), expected);
+        for ipv6 in VERSIONS {
+            let mut expected = expected.clone();
+            expected.extend(ipv6[0].then_some(LEFT_TO_IPV6));
+            assert_eq!(left(ipv6, true), expected, "{ipv6:?}");
+        }
     });
 }

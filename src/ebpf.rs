@@ -1691,7 +1691,7 @@ impl State {
                 ));
             }
         };
-        let n3 = self.stage.netlink.route_interface(local, peer)?;
+        let n3 = (self.stage.netlink).route_interface(local.into(), peer.into())?;
         Ok((peer, n3))
     }
 
@@ -3431,12 +3431,12 @@ mod tests {
         crate::bounded(|| {
             let mut netlink = Netlink::new().unwrap();
             let (local, peer) = (Ipv4Addr::new(127, 0, 0, 3), Ipv4Addr::new(127, 0, 0, 9));
-            let n3 = netlink.route_interface(local, peer).unwrap();
+            let n3 = netlink.route_interface(local.into(), peer.into()).unwrap();
             assert_eq!(name_of(n3).unwrap(), "lo");
             // TEST-NET-1 is nobody's address: nothing is sent from it.
             assert!(
                 netlink
-                    .route_interface(Ipv4Addr::new(192, 0, 2, 77), peer)
+                    .route_interface(Ipv4Addr::new(192, 0, 2, 77).into(), peer.into())
                     .is_err()
             );
         });
