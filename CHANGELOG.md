@@ -45,7 +45,6 @@ The features `endpoint` and `tun` need tokio 1.39. The fast path also needs `CAP
 - `UpfSimulator::update_downlink` preserves the installed session when the caller handles the End Marker.
 
 - `UpfSimulator::send_reply` follows a handover on the current session and refuses stale replies after a local TEID is reused.
-- `tun::removal_failures` counts failed link and VRF route removals. A failed batch gets one retry per device.
 
 Codec:
 

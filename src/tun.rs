@@ -124,7 +124,7 @@ pub(crate) mod sources;
 mod vrf;
 mod watcher;
 use device::TunDevice;
-pub use retire::{removal_failures, wait_removed};
+pub use retire::wait_removed;
 use routing::RoutingLease;
 pub use vrf::Vrf;
 #[cfg(fast_path)]

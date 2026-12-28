@@ -16,7 +16,6 @@ use crate::netlink::Netlink;
 use crate::path::lock;
 use std::collections::HashSet;
 use std::fs::File;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -130,26 +129,11 @@ pub(super) fn clear(names: &[&str], table: Option<u32>) {
     }
 }
 
-static FAILURES: AtomicU64 = AtomicU64::new(0);
-
-/// Number of failed link and VRF route removals in this process.
-///
-/// A failed batch counts only if individual removal also fails. Each
-/// failed default route counts separately. See the warning log for the
-/// affected device and table. Other threads can add to this count.
-pub fn removal_failures() -> u64 {
-    FAILURES.load(Ordering::Relaxed)
-}
-
-pub(super) fn record_failure() {
-    FAILURES.fetch_add(1, Ordering::Relaxed);
-}
-
 /// Waits up to `timeout` for pending TUN and VRF removals.
 ///
 /// Returns the number of devices still queued or being removed in this process.
 /// A zero count means the worker finished. Removal errors are logged and do
-/// not count as pending work. See [`removal_failures`].
+/// not count as pending work.
 ///
 /// Call this before exiting. If you need to verify cleanup, also check the
 /// links, rules and routes in each device's network namespace.
@@ -298,7 +282,6 @@ fn remove(mut chunk: Vec<Item>, group: u32) {
             }
             Ok(false) => {}
             Err(error) => {
-                record_failure();
                 tracing::warn!("cannot remove device {name} (table {table:?}): {error}");
             }
         }
@@ -371,13 +354,11 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_route_removal_is_recorded_and_the_other_family_is_tried() {
+    fn after_a_failed_route_removal_the_other_family_is_tried() {
         let (mut netlink, replies) = fixture::pair();
         ack(&replies, 1, libc::EPERM);
         ack(&replies, 2, libc::ESRCH);
-        let before = removal_failures();
         remove_routes(&mut netlink, 3344, "vrf7");
-        assert!(removal_failures() > before);
         assert!(matches!(
             requests(&replies).as_slice(),
             [

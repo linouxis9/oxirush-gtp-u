@@ -620,7 +620,6 @@ impl RoutingLease {
             if !matches!(retired, Some(Ok(())))
                 && let Err(error) = remove_link(netlink, index, &self.name)
             {
-                retire::record_failure();
                 failure.get_or_insert_with(|| {
                     context(error, format_args!("remove TUN {}", self.name))
                 });

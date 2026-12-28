@@ -471,7 +471,6 @@ pub(super) fn remove_routes(netlink: &mut Netlink, table: u32, name: &str) {
             // Gone already.
             Err(error) if matches!(error.raw_os_error(), Some(libc::ESRCH | libc::ENOENT)) => {}
             Err(error) => {
-                retire::record_failure();
                 tracing::warn!(
                     "cannot remove the unreachable default route of table {table} of VRF {name}: {error}"
                 );
@@ -503,7 +502,6 @@ impl Drop for Inner {
             Ok(true) => remove_routes(netlink, self.table, &self.name),
             Ok(false) => {}
             Err(error) => {
-                retire::record_failure();
                 tracing::warn!(
                     "cannot remove VRF {} (table {}): {error}",
                     self.name,
