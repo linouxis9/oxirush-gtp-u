@@ -1013,7 +1013,6 @@ mod tests {
         assert!(most <= 2 * 1000 / 8, "{most}");
     }
 
-    // Up to `NOT_IP`, Linux must accept the program.
     // Of a packet that ends inside its headers, whose length says so.
     #[test]
     fn a_packet_cut_inside_its_headers_keeps_to_its_teid() {
@@ -1041,6 +1040,7 @@ mod tests {
         assert!(went.iter().all(|socket| *socket == 1 + 7 % 4), "{went:?}");
     }
 
+    // Up to `NOT_IP`, Linux must accept the program.
     #[test]
     fn many_tunnels_not_of_ip_keep_every_tunnel_to_its_teid() {
         let not_ip: Vec<(u32, Payload)> = (1..=NOT_IP as u32 + 1)

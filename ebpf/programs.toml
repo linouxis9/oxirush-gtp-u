@@ -1,6 +1,7 @@
-# The manifest of the crate that builds src/ebpf/programs.rs for the eBPF
-# target. build.sh copies it to build/Cargo.toml: under that name here, cargo
-# would leave this directory out of the published crate.
+# The manifest of the crate that builds the programs in src/ebpf/ for the eBPF
+# target: programs.rs, sockets.rs and forward.rs. build.sh copies it to
+# build/Cargo.toml: under that name here, cargo would leave this directory out of
+# the published crate.
 [package]
 name = "oxirush-gtp-u-ebpf"
 version = "0.0.0"
