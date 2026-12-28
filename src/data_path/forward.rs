@@ -4,16 +4,16 @@ use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::mpsc as channel;
 
 use super::events::Queue;
 use super::forwarder::{Device, Forwarder, Ways};
-use super::sessions::{Counter, From, Names, Prefix, Session};
+use super::sessions::{Counter, Ingress, Names, Prefix, Session};
 use super::{
-    Address, Command, Core, DataPath, Events, SendBuffers, Waits, endpoint_at, fast_path, hosts_of,
-    io, tell, view,
+    Address, Command, Core, DataPath, Events, SendBuffers, Waits, add, endpoint_at, fast_path,
+    hosts_of, io, tell, view,
 };
 use crate::Packet;
 use crate::forwarding::{Action, Event, Forwarding, HeldPacket, Usage};
@@ -50,17 +50,50 @@ pub struct ForwardingStats {
     pub lost: u64,
 }
 
+impl ForwardingStats {
+    fn each(&mut self) -> [&mut u64; 10] {
+        [
+            &mut self.forwarded,
+            &mut self.forwarded_by_programs,
+            &mut self.held,
+            &mut self.discarded,
+            &mut self.limited,
+            &mut self.wrong_address,
+            &mut self.unknown_address,
+            &mut self.congested,
+            &mut self.invalid,
+            &mut self.lost,
+        ]
+    }
+}
+
+// In the order of `ForwardingStats::each`.
 #[derive(Default)]
-pub(super) struct ForwardingCounters {
-    pub(super) forwarded: AtomicU64,
-    pub(super) held: AtomicU64,
-    pub(super) discarded: AtomicU64,
-    pub(super) limited: AtomicU64,
-    pub(super) wrong_address: AtomicU64,
-    pub(super) unknown_address: AtomicU64,
-    pub(super) congested: AtomicU64,
-    pub(super) invalid: AtomicU64,
-    pub(super) lost: AtomicU64,
+pub(super) struct ForwardingCounters([AtomicU64; 10]);
+
+impl ForwardingCounters {
+    pub(super) fn add(&self, mut stats: ForwardingStats) {
+        for (counter, count) in self.0.iter().zip(stats.each()) {
+            add(counter, *count);
+        }
+    }
+
+    // With the packets of the programs.
+    pub(super) fn read(&self, programs: Option<&fast_path::Programs>) -> ForwardingStats {
+        let mut stats = ForwardingStats::default();
+        for (counter, count) in self.0.iter().zip(stats.each()) {
+            *count = counter.load(Ordering::Relaxed);
+        }
+        if let Some(programs) = programs {
+            stats.forwarded_by_programs = programs.count(fast_path::FORWARDED);
+            stats.forwarded += stats.forwarded_by_programs;
+            stats.discarded += programs.count(fast_path::DISCARDED);
+            stats.wrong_address += programs.count(fast_path::WRONG_ADDRESS);
+            stats.unknown_address += programs.count(fast_path::UNKNOWN_ADDRESS);
+            stats.lost += programs.count(fast_path::LOST);
+        }
+        stats
+    }
 }
 
 impl DataPath {
@@ -139,8 +172,8 @@ impl DataPath {
                 return Err(taken(format!("session {other}")));
             }
             let shortcut = match *from {
-                From::Tunnel(endpoint, teid) => tables.downlinks.contains_key(&(endpoint, teid)),
-                From::Network(tun, _) => tables.uplinks.contains_key(&tun),
+                Ingress::Tunnel(endpoint, teid) => tables.downlinks.contains_key(&(endpoint, teid)),
+                Ingress::Network(tun, _) => tables.uplinks.contains_key(&tun),
             };
             if shortcut {
                 return Err(taken("a shortcut".into()));

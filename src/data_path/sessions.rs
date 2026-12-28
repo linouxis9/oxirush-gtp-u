@@ -16,7 +16,7 @@ use crate::{ExtensionHeader, Packet, PduSessionContainer, RemoteTunnel};
 
 // Where the packets of a source come from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum From {
+pub(super) enum Ingress {
     // The number of an endpoint, and a TEID.
     Tunnel(usize, u32),
     // The number of a TUN, and a network behind it.
@@ -24,7 +24,7 @@ pub(super) enum From {
 }
 
 // For the message of a conflict.
-impl std::fmt::Display for From {
+impl std::fmt::Display for Ingress {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Tunnel(_, teid) => write!(f, "TEID {teid:#010x}"),
@@ -166,10 +166,10 @@ impl Sessions {
     }
 
     // The session that has the source, if there is one.
-    pub(super) fn owner(&self, from: &From) -> Option<u64> {
+    pub(super) fn owner(&self, from: &Ingress) -> Option<u64> {
         match from {
-            From::Tunnel(endpoint, teid) => self.tunnel(*endpoint, *teid),
-            From::Network(tun, prefix) => {
+            Ingress::Tunnel(endpoint, teid) => self.tunnel(*endpoint, *teid),
+            Ingress::Network(tun, prefix) => {
                 (self.networks.get(tun)).and_then(|n| n.sources.get(prefix))
             }
         }
@@ -179,10 +179,10 @@ impl Sessions {
     pub(super) fn insert(&mut self, session: &Session, sources: Sources) {
         for (from, source) in sources {
             match from {
-                From::Tunnel(endpoint, teid) => {
+                Ingress::Tunnel(endpoint, teid) => {
                     self.tunnels.insert((endpoint, teid), source);
                 }
-                From::Network(tun, prefix) => {
+                Ingress::Network(tun, prefix) => {
                     self.networks.entry(tun).or_default().insert(prefix, source);
                 }
             }
@@ -201,10 +201,10 @@ impl Sessions {
                 continue;
             }
             match from {
-                From::Tunnel(endpoint, teid) => {
+                Ingress::Tunnel(endpoint, teid) => {
                     self.tunnels.remove(&(*endpoint, *teid));
                 }
-                From::Network(tun, prefix) => {
+                Ingress::Network(tun, prefix) => {
                     if let Some(network) = self.networks.get_mut(tun) {
                         network.remove(*prefix);
                         if network.sources.is_empty() {
@@ -248,12 +248,12 @@ impl Sessions {
 }
 
 // The sources of one session.
-type Sources = Vec<(From, Arc<Source>)>;
+type Sources = Vec<(Ingress, Arc<Source>)>;
 
 // What the data path keeps of a session.
 pub(super) struct Session {
     number: u64,
-    sources: Vec<From>,
+    sources: Vec<Ingress>,
     remotes: Vec<RemoteTunnel>,
     // All that the session has had.
     counters: BTreeMap<u16, Arc<Counter>>,
@@ -676,7 +676,7 @@ impl Session {
             match origin {
                 Origin::Tunnel { local, teid } => {
                     let (endpoint, _) = names.endpoint(*local)?;
-                    sources.push((From::Tunnel(endpoint, *teid), source));
+                    sources.push((Ingress::Tunnel(endpoint, *teid), source));
                 }
                 Origin::Network { device, addresses } => {
                     let (tun, frames) = names.device(*device)?;
@@ -684,7 +684,7 @@ impl Session {
                         .map(|(address, length)| Prefix::new(*address, *length))
                         .chain(frames.then_some(Prefix::FRAMES));
                     let network =
-                        prefixes.map(|prefix| (From::Network(tun, prefix), source.clone()));
+                        prefixes.map(|prefix| (Ingress::Network(tun, prefix), source.clone()));
                     sources.extend(network);
                 }
             }
@@ -779,7 +779,7 @@ impl Session {
     // The endpoint and the TEID of each tunnel that carries Ethernet frames.
     pub(super) fn frame_tunnels(&self) -> impl Iterator<Item = (usize, u32)> + '_ {
         (self.sources.iter()).filter_map(|from| match from {
-            From::Tunnel(endpoint, teid) if self.frames => Some((*endpoint, *teid)),
+            Ingress::Tunnel(endpoint, teid) if self.frames => Some((*endpoint, *teid)),
             _ => None,
         })
     }

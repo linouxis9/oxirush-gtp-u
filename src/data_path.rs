@@ -1116,11 +1116,6 @@ impl DataPath {
     /// Returns the counters.
     pub fn stats(&self) -> DataPathStats {
         let c = &self.core.counters;
-        let programs = |counter| {
-            let programs = self.core.programs.get();
-            programs.map_or(0, |programs| programs.count(counter))
-        };
-        let by_programs = programs(fast_path::FORWARDED);
         DataPathStats {
             uplink_packets: c.uplink_packets.load(Ordering::Relaxed),
             downlink_packets: c.downlink_packets.load(Ordering::Relaxed),
@@ -1132,21 +1127,7 @@ impl DataPath {
             uplink_discards: c.uplink_discards.load(Ordering::Relaxed),
             downlink_drops: c.downlink_drops.load(Ordering::Relaxed),
             threads_ended: c.threads_ended.load(Ordering::Relaxed),
-            forwarding: ForwardingStats {
-                forwarded: c.forwarding.forwarded.load(Ordering::Relaxed) + by_programs,
-                forwarded_by_programs: by_programs,
-                held: c.forwarding.held.load(Ordering::Relaxed),
-                discarded: c.forwarding.discarded.load(Ordering::Relaxed)
-                    + programs(fast_path::DISCARDED),
-                limited: c.forwarding.limited.load(Ordering::Relaxed),
-                wrong_address: c.forwarding.wrong_address.load(Ordering::Relaxed)
-                    + programs(fast_path::WRONG_ADDRESS),
-                unknown_address: c.forwarding.unknown_address.load(Ordering::Relaxed)
-                    + programs(fast_path::UNKNOWN_ADDRESS),
-                congested: c.forwarding.congested.load(Ordering::Relaxed),
-                invalid: c.forwarding.invalid.load(Ordering::Relaxed),
-                lost: c.forwarding.lost.load(Ordering::Relaxed) + programs(fast_path::LOST),
-            },
+            forwarding: c.forwarding.read(self.core.programs.get()),
         }
     }
 }

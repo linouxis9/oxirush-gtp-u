@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use super::sessions::{Counter, Prefix, Rule, Source, To, Tunnel, may_send};
 use super::{
-    Counters, DATAGRAM, Message, SEGMENTS, SendBuffers, Waits, add, end_marker, g_pdu, offload,
-    send,
+    Counters, DATAGRAM, ForwardingStats, Message, SEGMENTS, SendBuffers, Waits, end_marker, g_pdu,
+    offload, send,
 };
 use crate::Packet;
 use crate::forwarding::{Event, HeldPacket, Volume};
@@ -44,21 +44,7 @@ pub(super) struct Forwarder {
     counted: Option<(Arc<Counter>, Volume)>,
     // When the packets of this round pass the limits.
     now: Option<u64>,
-    counts: Counts,
-}
-
-// See `ForwardingStats`.
-#[derive(Default)]
-struct Counts {
-    forwarded: u64,
-    held: u64,
-    discarded: u64,
-    limited: u64,
-    wrong_address: u64,
-    unknown_address: u64,
-    congested: u64,
-    invalid: u64,
-    lost: u64,
+    counts: ForwardingStats,
 }
 
 impl Forwarder {
@@ -399,22 +385,13 @@ impl Forwarder {
         self.now = None;
         self.coalescer.joined = 0;
         let counts = std::mem::take(&mut self.counts);
-        let c = &counters.forwarding;
-        add(&c.forwarded, counts.forwarded);
-        add(&c.held, counts.held);
-        add(&c.discarded, counts.discarded);
-        add(&c.limited, counts.limited);
-        add(&c.wrong_address, counts.wrong_address);
-        add(&c.unknown_address, counts.unknown_address);
-        add(&c.congested, counts.congested);
-        add(&c.invalid, counts.invalid);
-        add(&c.lost, counts.lost);
+        counters.forwarding.add(counts);
         counts.lost
     }
 }
 
 // Writes `count` packets to a queue, joined or alone.
-fn written(counts: &mut Counts) -> impl FnMut(RawFd, &[u8], u64) + '_ {
+fn written(counts: &mut ForwardingStats) -> impl FnMut(RawFd, &[u8], u64) + '_ {
     |queue, packet, count| {
         // SAFETY: a packet to a TUN's queue.
         let written = unsafe { libc::write(queue, packet.as_ptr().cast(), packet.len()) };
@@ -442,7 +419,7 @@ mod tests {
 
     use super::*;
     use crate::data_path::io;
-    use crate::data_path::sessions::{From, Names, Session, Sessions};
+    use crate::data_path::sessions::{Ingress, Names, Session, Sessions};
     use crate::forwarding::cases::{Arrives, Case, Leaves, N6, TAP, TEID, Why, cases, n3, n9, s5};
     use crate::forwarding::{Action, Forwarding};
 
@@ -631,7 +608,7 @@ mod tests {
             let (_, sources) = Session::new(7, &case.forwarding, None, &network).unwrap();
             let from_tunnel = matches!(case.arrives, Arrives::Tunnel(..));
             let (_, source) = (sources.iter())
-                .find(|(from, _)| matches!(from, From::Tunnel(..)) == from_tunnel)
+                .find(|(from, _)| matches!(from, Ingress::Tunnel(..)) == from_tunnel)
                 .unwrap();
             forwarder.held(
                 source.rule(packet.payload(), packet.qfi()),
