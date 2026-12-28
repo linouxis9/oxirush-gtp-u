@@ -17,6 +17,7 @@
 //! | [`UePolicy`](Routing::UePolicy) | A UE session. Packets sent from its addresses go to the TUN |
 //! | [`UeVrf`](Routing::UeVrf) | A UE session in the UE's [`Vrf`]. Programs in the VRF use the TUN |
 //! | [`Upf`](Routing::Upf) | A session of the test UPF. Packets sent to the UE go to the TUN |
+//! | [`Network`](Routing::Network) | The network side of a UPF. Packets sent to the UEs of all sessions go to the TUN |
 //! | [`UeEthernet`](Routing::UeEthernet) | An Ethernet session. The device is a TAP, without addresses or routes |
 //!
 //! # IPv6
@@ -108,7 +109,7 @@
 use crate::netlink::Netlink;
 use std::fmt;
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use tokio::sync::watch;
 
@@ -273,6 +274,22 @@ pub enum Routing {
         /// The IPv4 address of the UE.
         ue_address: Ipv4Addr,
     },
+    /// The network side of a UPF: packets sent to the UEs of all its sessions go
+    /// to the TUN.
+    ///
+    /// This adds a route to the main table for each pool. Which session has an
+    /// address is up to
+    /// [`DataPath::forward`](crate::data_path::DataPath::forward). To let the UEs
+    /// reach another network, enable forwarding in Linux, and add routes back or
+    /// NAT.
+    ///
+    /// For an Ethernet session, create a TAP with
+    /// [`UeEthernet`](Self::UeEthernet) and add it to a bridge.
+    Network {
+        /// The addresses of the UEs, and of the networks behind them: IPv4 and
+        /// IPv6 networks, each with its prefix length.
+        pools: Vec<(IpAddr, u8)>,
+    },
     /// An Ethernet session of a UE. The device is a TAP.
     ///
     /// The TAP gets no address and no route: add them yourself, or add the TAP
@@ -414,6 +431,10 @@ impl Versions {
                 (addresses.ipv4.is_some(), addresses.ipv6.is_some())
             }
             Routing::Upf { .. } => (true, false),
+            Routing::Network { pools } => (
+                pools.iter().any(|(address, _)| address.is_ipv4()),
+                pools.iter().any(|(address, _)| address.is_ipv6()),
+            ),
             Routing::UeEthernet { .. } => return Self::ALL,
         };
         Self(!(u16::from(!ipv4) << 4 | u16::from(!ipv6) << 6))

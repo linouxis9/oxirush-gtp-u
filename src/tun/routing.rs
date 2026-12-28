@@ -96,11 +96,24 @@ pub(super) fn validate(config: &TunConfig) -> io::Result<()> {
                 )));
             }
         }
+        Routing::Network { pools } => {
+            if pools.is_empty() {
+                return Err(invalid("missing pool: expected at least one".to_owned()));
+            }
+            for (address, length) in pools {
+                let most = if address.is_ipv4() { 32 } else { 128 };
+                if *length > most {
+                    return Err(invalid(format!(
+                        "invalid pool {address}/{length}: expected a prefix length up to {most}"
+                    )));
+                }
+            }
+        }
         Routing::Upf { .. } | Routing::UeEthernet { .. } => {}
     }
     if let Some(mtu) = config.mtu
         && mtu < IPV6_MIN_MTU
-        && ipv6_of(&config.routing).is_some()
+        && config.routing.least_mtu() > 0
     {
         return Err(invalid(format!(
             "invalid MTU: expected at least {IPV6_MIN_MTU} for IPv6, found {mtu}"
@@ -115,9 +128,10 @@ const IPV6_MIN_MTU: u32 = 1280;
 impl Routing {
     // The smallest MTU that a session of this routing can have.
     pub(crate) fn least_mtu(&self) -> u32 {
-        match ipv6_of(self) {
-            Some(_) => IPV6_MIN_MTU,
-            None => 0,
+        match self {
+            Self::Network { pools } if pools.iter().any(|(pool, _)| pool.is_ipv6()) => IPV6_MIN_MTU,
+            _ if ipv6_of(self).is_some() => IPV6_MIN_MTU,
+            _ => 0,
         }
     }
 }
@@ -125,7 +139,7 @@ impl Routing {
 fn ipv6_of(routing: &Routing) -> Option<Ipv6> {
     match routing {
         Routing::UePolicy { addresses, .. } | Routing::UeVrf { addresses, .. } => addresses.ipv6,
-        Routing::Upf { .. } | Routing::UeEthernet { .. } => None,
+        Routing::Upf { .. } | Routing::Network { .. } | Routing::UeEthernet { .. } => None,
     }
 }
 
@@ -271,7 +285,7 @@ pub(super) fn table_of(routing: &Routing) -> Option<u32> {
     match routing {
         Routing::UePolicy { table, .. } => Some(*table),
         Routing::UeVrf { vrf, .. } => Some(vrf.table()),
-        Routing::Upf { .. } => Some(MAIN_TABLE),
+        Routing::Upf { .. } | Routing::Network { .. } => Some(MAIN_TABLE),
         Routing::UeEthernet { .. } => None,
     }
 }
@@ -377,9 +391,10 @@ impl RoutingLease {
                 .map_err(|e| context(e, format_args!("watch the IPv6 addresses of {name}")))?;
             *watched = Some(registration);
             self.addresses = addresses;
-        } else if let Routing::UeEthernet { .. } = routing {
-            // A TAP keeps IPv6 for the addresses that a user adds. It gets no
-            // link-local address, so Linux sends nothing on its own.
+        } else if matches!(routing, Routing::UeEthernet { .. }) || routing.least_mtu() > 0 {
+            // A TAP keeps IPv6 for the addresses that a user adds, and the network
+            // side of a UPF for its routes. They get no link-local address, so Linux
+            // sends nothing on its own.
             write_ipv6_settings(name)
                 .map_err(|e| context(e, format_args!("set up IPv6 on {name}")))?;
         } else {
@@ -388,7 +403,7 @@ impl RoutingLease {
             disable_ipv6(name, index, netlink)
                 .map_err(|e| context(e, format_args!("disable IPv6 on {name}")))?;
         }
-        // `None` for a TAP.
+        // The networks to route to a device without a session's addresses.
         let session = match routing {
             Routing::UePolicy {
                 addresses, table, ..
@@ -405,7 +420,8 @@ impl RoutingLease {
                 *saved_vrf = Some(vrf);
                 Ok((addresses, table, Some(metric)))
             }
-            Routing::Upf { ue_address } => Err(Some(ue_address)),
+            Routing::Upf { ue_address } => Err(vec![(ue_address.into(), 32)]),
+            Routing::Network { pools } => Err(pools),
             Routing::UeEthernet { vrf } => {
                 if let Some(vrf) = vrf {
                     netlink.set_controller(index, vrf.index()).map_err(|e| {
@@ -413,7 +429,7 @@ impl RoutingLease {
                     })?;
                     *saved_vrf = Some(vrf);
                 }
-                Err(None)
+                Err(Vec::new())
             }
         };
         if let Ok((addresses, ..)) = &session {
@@ -453,12 +469,16 @@ impl RoutingLease {
         .map_err(|e| context(e, format_args!("set {name} up")))?;
         let (addresses, table, metric) = match session {
             Ok(session) => session,
-            Err(Some(ue_address)) => {
-                return netlink
-                    .add_route(ue_address, index, MAIN_TABLE)
-                    .map_err(|e| context(e, format_args!("add route {ue_address}/32 via {name}")));
+            Err(networks) => {
+                for (address, length) in networks {
+                    netlink
+                        .add_route(address, length, index, MAIN_TABLE)
+                        .map_err(|e| {
+                            context(e, format_args!("add route {address}/{length} via {name}"))
+                        })?;
+                }
+                return Ok(());
             }
-            Err(None) => return Ok(()),
         };
         // Before the default route, so that a new default session does not take the
         // packets of the others.

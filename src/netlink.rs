@@ -2,7 +2,7 @@
 // second.
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv6Addr};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -283,7 +283,11 @@ impl Netlink {
     // The interface of the route from `source` to `destination`. Loopback if
     // both are on this host.
     #[cfg(fast_path)]
-    pub fn route_interface(&mut self, source: Ipv4Addr, destination: Ipv4Addr) -> io::Result<u32> {
+    pub fn route_interface(
+        &mut self,
+        source: std::net::Ipv4Addr,
+        destination: std::net::Ipv4Addr,
+    ) -> io::Result<u32> {
         let mut message = RouteMessage::default();
         message.header.address_family = AddressFamily::Inet;
         message.header.destination_prefix_length = 32;
@@ -652,13 +656,28 @@ impl Netlink {
         Ok(addresses)
     }
 
-    // A route to `destination/32`.
-    pub fn add_route(&mut self, destination: Ipv4Addr, index: u32, table: u32) -> io::Result<()> {
-        let mut message = route_message(AddressFamily::Inet, table, None);
-        message.header.destination_prefix_length = 32;
-        message
-            .attributes
-            .push(RouteAttribute::Destination(RouteAddress::Inet(destination)));
+    // A route to the network of `address` with a prefix of `length` bits.
+    pub fn add_route(
+        &mut self,
+        address: IpAddr,
+        length: u8,
+        index: u32,
+        table: u32,
+    ) -> io::Result<()> {
+        let mut message = route_message(family(address), table, None);
+        message.header.destination_prefix_length = length;
+        // Linux refuses a route to an address with host bits.
+        let destination = match address {
+            IpAddr::V4(address) => {
+                let mask = u32::MAX.checked_shl(32 - u32::from(length)).unwrap_or(0);
+                RouteAddress::Inet((address.to_bits() & mask).into())
+            }
+            IpAddr::V6(address) => {
+                let mask = u128::MAX.checked_shl(128 - u32::from(length)).unwrap_or(0);
+                RouteAddress::Inet6((address.to_bits() & mask).into())
+            }
+        };
+        (message.attributes).push(RouteAttribute::Destination(destination));
         message.attributes.push(RouteAttribute::Oif(index));
         self.request(
             RouteNetlinkMessage::NewRoute(message),
@@ -1287,7 +1306,7 @@ mod tests {
             isolate();
             let mut netlink = Netlink::new().unwrap();
             let rule = Rule {
-                source: Ipv4Addr::new(198, 19, 9, 1).into(),
+                source: std::net::Ipv4Addr::new(198, 19, 9, 1).into(),
                 prefix: 32,
                 table: 29200,
                 priority: 15200,
