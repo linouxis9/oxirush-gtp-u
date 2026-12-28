@@ -176,7 +176,10 @@ impl Session {
     ///
     /// A relay cannot have a configured QFI, a router prefix, Ethernet or
     /// a TUN. To move one direction, use
-    /// [`UpfSimulator::update_downlink`] with `None` for the QFI.
+    /// [`UpfSimulator::update_downlink`] with `None` for the QFI. To pause it,
+    /// use [`UpfSimulator::suspend_downlink`].
+    /// [`ReceiveStats::relay_drops`](crate::ReceiveStats::relay_drops) counts
+    /// failed sends.
     ///
     /// # Examples
     ///

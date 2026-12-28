@@ -43,7 +43,6 @@ The features `endpoint` and `tun` need tokio 1.39. The fast path also needs `CAP
 - `ReceiveStats::relay_drops` counts failed sends by a relay. `extension_header_drops` counts messages discarded for an unknown required extension header.
 - `Session::with_fixed_qfi` selects the configured downlink flow for automatic and explicit replies.
 - `UpfSimulator::update_downlink` preserves the installed session when the caller handles the End Marker.
-
 - `UpfSimulator::send_reply` follows a handover on the current session and refuses stale replies after a local TEID is reused.
 
 Codec:
@@ -132,7 +131,6 @@ Test UPF:
 - A stopped endpoint refuses new tunnels, tunnel updates, shortcuts and attempts to add it to a data path.
 - After shutdown, `UpfSimulator::set_session` returns `BrokenPipe` and leaves the session table empty.
 - Opening or closing a test UPF capture takes effect on the next datagram even when the receive task was already waiting.
-
 - Removing a peer interface ends its shortcuts. A delayed attachment cannot replace one on a new interface with the same index.
 - Both forwarding paths reject a short PDU Session Container whose flags announce missing fields.
 - Removing a tunnel or replacing its local TEID retires its uplink targets in other sessions' shortcuts.

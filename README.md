@@ -66,17 +66,13 @@ Without eBPF, threads of your process carry the same.
 
 ## Installation
 
-The examples use the 0.4 sources in this checkout. For a project beside
-`oxirush-gtp-u`, add these dependencies to `Cargo.toml`.
+Version 0.4 is not on crates.io yet. Take it from Git:
 
 ```toml
 [dependencies]
-oxirush-gtp-u = { path = "../oxirush-gtp-u", features = ["tun"] }
+oxirush-gtp-u = { git = "https://github.com/linouxis9/oxirush-gtp-u", features = ["tun"] }
 tokio = { version = "1", features = ["macros", "rt", "net", "sync", "time"] }
 ```
-
-For a Git dependency, use `git = "https://github.com/linouxis9/oxirush-gtp-u"`
-in place of `path`. Use the examples from the same revision.
 
 | Feature | Adds | Needs |
 |---------|------|-------|
@@ -87,6 +83,22 @@ in place of `path`. Use the examples from the same revision.
 
 With `default-features = false`, you get the codec, the packet filters, and the IP and ICMP
 helpers, without Tokio. The minimum Rust version is 1.88.
+
+## Which function to use
+
+| To | Use | Feature |
+|---|---|---|
+| Read a message while its buffer lives | `Packet::decode` | |
+| Keep a message | `Packet::into_owned` | |
+| Send and receive packets in your program | `Endpoint::send` and the receiver of `Endpoint::bind` | `endpoint` |
+| Test without a real UPF | `upf_sim::UpfSimulator` | `endpoint` |
+| Forward G-PDUs from one tunnel into another | `upf_sim::Session::relay` | `endpoint` |
+| Connect a tunnel to a TUN, ping replies included | `Endpoint::attach_tun` | `tun` |
+| Replace the TUN of a tunnel | `Endpoint::detach_tun` | `tun` |
+| Handle the router messages and ping replies of a TUN yourself | `data_path::DataPath` | `tun` |
+| Let the kernel carry the packets, with a userspace reader for the rest | `ebpf::FastPath` | `ebpf` |
+| Carry several IPv4 sessions of one VRF | `set_ipv4_source` of `DataPath` and of `FastPath` | `tun`, `ebpf` |
+| Convert a message to JSON | `Packet::to_tree` | `tree` |
 
 ## Send packets through a tunnel
 
@@ -144,38 +156,6 @@ identifies the tunnel for packets coming back.
 | 4G S1-U | `None` | `Session::s1_u(peer_teid, local_teid, enb_address)` |
 | 5G N3 | `Some(9)` for flow 9 | `Session::new(peer_teid, local_teid, gnb_address, 9)` |
 
-## Relay G-PDUs between two peers
-
-Install one direction per local TEID. For example, on a test UPF called
-`relay`, send packets arriving on TEID 10 to the right peer's TEID 20.
-Send packets arriving on TEID 30 to the left peer's TEID 40.
-
-```rust
-use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
-use tokio::net::UdpSocket;
-
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (relay, _received) = UpfSimulator::bind("127.0.0.1:0".parse()?).await?;
-    let left = UdpSocket::bind("127.0.0.1:0").await?;
-    let right = UdpSocket::bind("127.0.0.1:0").await?;
-    relay.set_session(Session::relay(10, 20, right.local_addr()?))?;
-    relay.set_session(Session::relay(30, 40, left.local_addr()?))?;
-    relay.shutdown().await?;
-    Ok(())
-}
-```
-
-A relay forwards only G-PDUs. It keeps the payload, sequence number and
-extension headers meant for the next peer. It does not answer the inner
-packet or add a QoS flow.
-
-Call `capture_session` to see the original datagrams and any failed sends.
-The caller handles received End Markers through the capture.
-
-To move or suspend a direction, use its local TEID with `update_downlink`
-or `suspend_downlink`. Pass `None` for the QFI when updating a relay.
-
 ## Connect a tunnel to a TUN device
 
 With a TUN, Linux programs send and receive through a tunnel. `Endpoint::attach_tun`
@@ -226,19 +206,11 @@ unshare --user --map-root-user --net sh -c 'ip link set lo up && target/debug/ex
 
 If your distribution refuses this, use `sudo unshare --net`.
 
-## Choose who handles each packet
-
-| Use | When | Feature |
-|---|---|---|
-| `Endpoint::attach_tun` | Let the endpoint handle the TUN, including ping replies | `tun` |
-| `data_path::DataPath` | Your program handles router messages and can inspect ping replies | `tun` |
-| `ebpf::FastPath` | Let the kernel carry eligible packets. Keep a userspace reader for the rest | `ebpf` |
-
 With `DataPath::create_tun`, your program must pass ping replies to the TUN.
 Otherwise `ping` times out. Set `TunConfig::with_echo_replies()` to have the data
 path carry those replies.
 
-### Apply one policy during and after attachment
+## Apply one policy during and after attachment
 
 Even a single tunnel may need two QFIs or a discard rule. Give the same
 `Shortcut` to the endpoint and the fast path. Install it on the endpoint before
@@ -289,49 +261,6 @@ again after you replace the interface or change the route.
 [`examples/fast_path.rs`](examples/fast_path.rs) checks both directions for one QoS flow. The
 [`tun`](https://docs.rs/oxirush-gtp-u/latest/oxirush_gtp_u/tun/) module describes VRFs, IPv6
 and Ethernet sessions. [TUNING.md](TUNING.md) lists host settings for higher rates.
-
-### Replace a TUN without releasing its tunnel
-
-Stop traffic and call `gnb.drain().await` if you need the last packets. If a
-separate fast path owns the device index, call `fast.remove_tun(tun)` first.
-Then `gnb.detach_tun(1, 5)?` closes the device and keeps the tunnel, its
-capture settings and the endpoint policy. A downlink packet can now reach
-the endpoint receiver again. A bearer with its own device returns to it.
-
-Wait for `tun::wait_removed` before reusing a device name. The next
-`gnb.attach_tun` starts with the retained policy. Pass the new index to
-`fast.add_tun` and install the policy on the fast path again. The
-[fast path example](examples/fast_path.rs) does this twice on one tunnel.
-
-## Select an IPv4 session in a shared VRF
-
-Linux can send a packet through the TUN with the lowest metric even when
-another session in the same VRF owns the packet's IPv4 source address.
-Register the addresses before enabling the shortcuts. Both `DataPath` and
-`FastPath` have the same call.
-
-```rust,no_run
-use oxirush_gtp_u::data_path::DataPath;
-use oxirush_gtp_u::tun::{TunPort, Vrf};
-
-fn register(path: &DataPath, vrf: &Vrf, first: &TunPort, second: &TunPort)
-    -> std::io::Result<()>
-{
-    path.set_ipv4_source(first.index(), vrf.table(), [10, 45, 0, 2].into())?;
-    path.set_ipv4_source(second.index(), vrf.table(), [10, 45, 0, 3].into())
-}
-```
-
-A packet from `10.45.0.3` on the first TUN now uses the second TUN's
-uplink filters and tunnel. The downlink still goes to the second TUN.
-
-An unknown source stays on the first TUN. If a third TUN in this VRF
-also claims `10.45.0.3`, or the second has no shortcut yet, the first
-TUN's reader gets the packet. Keep reading `TunPort::recv` for these cases.
-
-Calling `set_ipv4_source` again replaces the assignment. `end_shortcut`
-keeps it, and `remove_tun` retires it. These calls do not change Linux
-routes. IPv6 still uses the VRF's routes by source.
 
 ## Run a program through a tunnel
 
@@ -534,12 +463,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Convert a message to JSON
 
-Enable `tree` to convert messages to JSON and back. For this example
-alone, the following dependency brings in the codec and the tree API.
+The feature `tree` converts messages to JSON and back. For this example alone, no
+other feature is needed:
 
 ```toml
 [dependencies]
-oxirush-gtp-u = { path = "../oxirush-gtp-u", default-features = false, features = ["tree"] }
+oxirush-gtp-u = { git = "https://github.com/linouxis9/oxirush-gtp-u", default-features = false, features = ["tree"] }
 ```
 
 ```rust
@@ -607,19 +536,14 @@ Medians of five rounds on a KVM guest (Intel Xeon E5-2680 v4), on 2026-12-21 and
 [CONTRIBUTING.md](CONTRIBUTING.md) says how to run the tests, and
 [SECURITY.md](SECURITY.md) how to report a vulnerability.
 
-## The OxiRush family
-
-- [oxirush-utils](https://github.com/linouxis9/oxirush-utils): 3GPP identities and JSON trees.
-- [oxirush-aper](https://github.com/linouxis9/oxirush-aper): the aligned PER codec of NGAP and S1AP.
-- [oxirush-nas](https://github.com/linouxis9/oxirush-nas): the NAS messages of 5G and 4G.
-- [oxirush-security](https://github.com/linouxis9/oxirush-security): NAS security, AKA and key derivation.
-- [oxirush-ngap](https://github.com/linouxis9/oxirush-ngap): NGAP, between a gNB and an AMF.
-- [oxirush-s1ap](https://github.com/linouxis9/oxirush-s1ap): S1AP, between an eNB and an MME.
-- [oxirush-gtp-u](https://github.com/linouxis9/oxirush-gtp-u): GTP-U tunnels and a test UPF.
-- [oxirush-pfcp](https://github.com/linouxis9/oxirush-pfcp): PFCP, between an SMF and a UPF.
-- [oxirush-sctp](https://github.com/linouxis9/oxirush-sctp): SCTP sockets for NGAP and S1AP.
-
 ## License
 
 Copyright 2025-2026 Valentin D'Emmanuele. Licensed under the Apache License,
 Version 2.0: see [LICENSE](LICENSE).
+
+## Related crates
+
+- [oxirush-pfcp](https://github.com/linouxis9/oxirush-pfcp) handles PFCP, which sets up the tunnels of a UPF.
+- [oxirush-gtpv2c](https://github.com/linouxis9/oxirush-gtpv2c) handles GTPv2-C, which sets up the tunnels of the 4G core.
+- [oxirush-ngap](https://github.com/linouxis9/oxirush-ngap) and
+  [oxirush-s1ap](https://github.com/linouxis9/oxirush-s1ap) carry the TEIDs between a base station and the core.

@@ -924,17 +924,20 @@ impl DataPath {
 
     /// Assigns an IPv4 source address to a TUN in a shared VRF.
     ///
-    /// Call this for each IPv4 TUN before enabling its shortcut. Use the
-    /// interface index and the table of its [`Vrf`](crate::tun::Vrf). Only
-    /// registered TUNs in that table participate. A packet from another
-    /// TUN's address uses that TUN's uplink filters and tunnel. Downlink
-    /// ownership stays with each TUN.
+    /// For an IPv4 packet, Linux picks the TUN of the VRF with the lowest metric,
+    /// even if another session has the source address. After this call, such a
+    /// packet uses the uplink filters and the tunnel of the TUN that has its
+    /// address. The downlink of each tunnel stays on its own TUN.
     ///
-    /// The TUN's own and unknown sources keep its shortcut. If another
-    /// source has several owners or no active shortcut, the ingress reader
-    /// takes the packet. A new assignment replaces the old one.
-    /// [`end_shortcut`](Self::end_shortcut) keeps the assignment.
+    /// Call this for each IPv4 TUN before its shortcut. Use the interface index
+    /// and the table of its [`Vrf`](crate::tun::Vrf). A new assignment replaces
+    /// the old one. [`end_shortcut`](Self::end_shortcut) keeps the assignment.
     /// [`remove_tun`](Self::remove_tun) removes it.
+    ///
+    /// A packet from an unknown address uses the shortcut of the TUN that it came
+    /// through. If several TUNs have the address, or its TUN has no shortcut, read
+    /// the packet with [`TunPort::recv`] from the TUN that it came through. IPv6
+    /// packets follow the routes of the VRF.
     ///
     /// # Errors
     ///
@@ -942,6 +945,20 @@ impl DataPath {
     /// [`InvalidInput`](io::ErrorKind::InvalidInput) for a reserved table
     /// or a non-unicast source and [`Unsupported`](io::ErrorKind::Unsupported)
     /// for a TAP or a TUN without IPv4. An error ends this TUN's shortcut.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use oxirush_gtp_u::data_path::DataPath;
+    /// use oxirush_gtp_u::tun::{TunPort, Vrf};
+    ///
+    /// fn register(path: &DataPath, vrf: &Vrf, first: &TunPort, second: &TunPort)
+    ///     -> std::io::Result<()>
+    /// {
+    ///     path.set_ipv4_source(first.index(), vrf.table(), [10, 45, 0, 2].into())?;
+    ///     path.set_ipv4_source(second.index(), vrf.table(), [10, 45, 0, 3].into())
+    /// }
+    /// ```
     pub fn set_ipv4_source(&self, tun: u32, vrf_table: u32, address: Ipv4Addr) -> io::Result<()> {
         let tuns = lock(&self.core.tuns);
         let (id, port) = tuns.get(&tun).ok_or_else(|| {

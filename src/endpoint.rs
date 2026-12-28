@@ -989,6 +989,8 @@ impl Endpoint {
     /// The endpoint sends subsequent downlink packets to its receiver. A tunnel
     /// carried by the shortcut returns to its own device if it has one.
     /// [`attach_tun`](Self::attach_tun) uses the same policy on the next device.
+    /// Its index is new, so give it to `FastPath::add_tun` and
+    /// `FastPath::shortcut` again.
     ///
     /// If you use a separate fast path, call `FastPath::remove_tun` with the
     /// device index first. Stop senders and call [`drain`](Self::drain) before
