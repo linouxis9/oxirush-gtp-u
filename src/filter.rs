@@ -367,6 +367,19 @@ impl PacketFilter {
         self.qfis.is_some()
     }
 
+    // A bit for each QoS flow that matches, or 0 for any packet.
+    #[cfg_attr(not(fast_path), allow(dead_code))]
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    pub(crate) fn qfi_bits(&self) -> u64 {
+        self.qfis.unwrap_or(0)
+    }
+
+    // Whether no packet can match.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    pub(crate) fn matches_nothing(&self) -> bool {
+        self.qfis == Some(0)
+    }
+
     // Whether a packet of this QoS flow can match, and whether each of them does.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     pub(crate) fn of_flow(&self, qfi: u8) -> (bool, bool) {

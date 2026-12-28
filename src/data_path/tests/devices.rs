@@ -399,6 +399,9 @@ const LEFT: &[&str] = &[
     // For the program.
     "a session that ends at the program",
     "a classifier gives the packets of a filter to the program",
+    "a classifier gives the frames of a filter to the program",
+    // More filters than the programs have room for.
+    "the last of 40 filters",
 ];
 
 // The programs do not rewrite this header in a datagram with a UDP checksum.
@@ -414,13 +417,6 @@ fn the_programs_carry_the_shared_cases() {
     crate::bounded(|| {
         let left = |checksum| BTreeSet::from_iter(left_to_the_threads(true, checksum));
         let mut expected = BTreeSet::from_iter(LEFT.iter().copied());
-        // The programs do not read filters yet.
-        for case in cases() {
-            let sources = &case.forwarding.sources;
-            if sources.iter().any(|(_, rules)| !rules.entries().is_empty()) {
-                expected.insert(case.name);
-            }
-        }
         assert_eq!(left(false), expected);
         expected.insert(LEFT_WITH_A_CHECKSUM);
         assert_eq!(left(true), expected);

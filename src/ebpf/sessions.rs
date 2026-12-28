@@ -21,7 +21,9 @@ use super::{
     Stage, Stop, TcxLink, attach_link, follow_links, name_of,
 };
 use crate::endpoint::Drained;
-use crate::forwarding::{Action, Container, Forwarding, Origin, Volume, Way};
+use crate::filter::matcher::{EthernetFilter, Filter};
+use crate::filter::{Direction, FilterList, PacketFilter};
+use crate::forwarding::{Action, Container, Forwarding, Origin, Volume, Way, oriented};
 use crate::netlink::{LinkChange, LinkEvents, Netlink};
 use crate::path::lock;
 use crate::tun::rps;
@@ -30,8 +32,8 @@ use crate::tun::rps;
 #[allow(dead_code)]
 mod layout;
 use layout::{
-    AddressKey, COUNTERS_MAX, LONG_ROUTES, OTHER_SESSIONS, PEERS_MAX, Peer, ROUTE_BITS, RouteKey,
-    SOURCES_MAX, SourceState, Usage,
+    AddressKey, COUNTERS_MAX, FrameFilters, LONG_ROUTES, OTHER_SESSIONS, PEERS_MAX, Peer,
+    ROUTE_BITS, RULES, RULES_MAX, RouteKey, Rule, SOURCES_MAX, SourceState, Usage,
 };
 pub(crate) use layout::{DISCARDED, FORWARDED, LOST, UNKNOWN_ADDRESS, WRONG_ADDRESS};
 
@@ -43,7 +45,16 @@ const PROGRAMS: Object = Object {
     far: "far_end",
     near: "near_end",
     others: &["from_tunnel", "from_network", "from_tap"],
-    called: ("", &[]),
+    // In the order of `CLASSIFY` and the others.
+    called: (
+        "PROGRAMS",
+        &[
+            "classify",
+            "classify_frame",
+            "take_rule",
+            "take_rule_at_far_end",
+        ],
+    ),
 };
 
 // SAFETY: plain data without implicit padding, as a test checks.
@@ -52,6 +63,10 @@ unsafe impl Pod for AddressKey {}
 unsafe impl Pod for RouteKey {}
 // SAFETY: as above.
 unsafe impl Pod for SourceState {}
+// SAFETY: as above.
+unsafe impl Pod for Rule {}
+// SAFETY: as above.
+unsafe impl Pod for FrameFilters {}
 // SAFETY: as above.
 unsafe impl Pod for Peer {}
 // SAFETY: as above.
@@ -88,6 +103,7 @@ struct State {
     hosts: Map<MapData, [u8; 16], u8>,
     flags: Array<MapData, u32>,
     sources: Array<MapData, SourceState>,
+    rules: Array<MapData, Rule>,
     peers: Array<MapData, Peer>,
     counts: PerCpuArray<MapData, u64>,
 
@@ -116,6 +132,8 @@ struct KnownPeer {
 struct Session {
     // With the numbers of the sources.
     keys: Vec<(Key, u32)>,
+    // The first number of the rules of a source, and how many they are.
+    rules: Vec<(u32, u32)>,
     peers: Vec<Ends>,
     devices: Vec<u32>,
 }
@@ -216,16 +234,20 @@ impl Key {
 // used again after all running programs have ended.
 struct Numbers {
     sources: Pool,
+    rules: Pool,
     peers: Pool,
     counters: Pool,
     usage: PerCpuHashMap<MapData, u32, Usage>,
+    frame_filters: Map<MapData, u32, FrameFilters>,
 }
 
+// The numbers of a map, in rows of 1, 2, 4 and so on to `RULES`.
 struct Pool {
     // The lowest number that was never used.
     next: u32,
     most: u32,
-    free: Vec<u32>,
+    // The first numbers of the free rows, by the logarithm of their length.
+    free: [Vec<u32>; RULES.ilog2() as usize + 1],
 }
 
 impl Pool {
@@ -234,19 +256,25 @@ impl Pool {
         Self {
             next: 1,
             most,
-            free: Vec::new(),
+            free: Default::default(),
         }
     }
 
-    fn take(&mut self) -> Result<u32, Why> {
-        if let Some(number) = self.free.pop() {
+    // The first of `count` numbers in a row.
+    fn take(&mut self, count: u32) -> Result<u32, Why> {
+        let length = count.next_power_of_two();
+        if let Some(number) = self.free[length.ilog2() as usize].pop() {
             return Ok(number);
         }
-        if self.next == self.most {
+        if self.most - self.next < length {
             return Err("a map is full".into());
         }
-        self.next += 1;
-        Ok(self.next - 1)
+        self.next += length;
+        Ok(self.next - length)
+    }
+
+    fn give(&mut self, number: u32, count: u32) {
+        self.free[count.next_power_of_two().ilog2() as usize].push(number);
     }
 }
 
@@ -259,6 +287,7 @@ enum Task {
 
 enum Number {
     Source(u32),
+    Rules(u32, u32),
     Peer(u32),
     Counter(u32),
 }
@@ -315,11 +344,14 @@ impl Programs {
         let hosts = map("HOSTS")?;
         let (flags, sources, peers) = (map("FLAGS")?, map("SOURCES")?, map("PEERS")?);
         let (usage, counts) = (map("USAGE")?, map("COUNTS")?);
+        let (rules, frame_filters) = (map("RULE")?, map("FRAME_FILTERS")?);
         let numbers = Arc::new(Mutex::new(Numbers {
             sources: Pool::new(SOURCES_MAX),
+            rules: Pool::new(RULES_MAX),
             peers: Pool::new(PEERS_MAX),
             counters: Pool::new(COUNTERS_MAX),
             usage: PerCpuHashMap::try_from(usage).map_err(io::Error::other)?,
+            frame_filters: Map::try_from(frame_filters).map_err(io::Error::other)?,
         }));
         let (tasks, to_do) = std::sync::mpsc::channel();
         let grace = Grace::new()?;
@@ -340,6 +372,7 @@ impl Programs {
             hosts: Map::try_from(hosts).map_err(io::Error::other)?,
             flags: Array::try_from(flags).map_err(io::Error::other)?,
             sources: Array::try_from(sources).map_err(io::Error::other)?,
+            rules: Array::try_from(rules).map_err(io::Error::other)?,
             peers: Array::try_from(peers).map_err(io::Error::other)?,
             counts: PerCpuArray::try_from(counts).map_err(io::Error::other)?,
             sessions: HashMap::new(),
@@ -369,11 +402,11 @@ impl Programs {
     /// A new counter, or `None` if there is no room for one.
     pub(crate) fn counter(&self) -> Option<Counter> {
         let mut numbers = lock(&self.numbers);
-        let number = numbers.counters.take().ok()?;
+        let number = numbers.counters.take(1).ok()?;
         let zeros = vec![Usage::default(); aya::util::nr_cpus().ok()?];
         let zeros = PerCpuValues::try_from(zeros).ok()?;
         if numbers.usage.insert(number, zeros, 0).is_err() {
-            numbers.counters.free.push(number);
+            numbers.counters.give(number, 1);
             return None;
         }
         Some(Counter {
@@ -488,14 +521,7 @@ impl State {
     ) -> Result<(), Why> {
         let mut sources = Vec::new();
         for (origin, rules) in &forwarding.sources {
-            if !rules.entries().is_empty() {
-                return Err("it has filters".into());
-            }
-            let action = rules.unmatched().copied().unwrap_or(Action::discard());
-            let mut action = self.action(session, origin, &action, counter)?;
-            if action.kind == layout::NETWORK && forwarding.has_frames() {
-                action.kind = layout::FRAMES;
-            }
+            let action = self.rules(session, origin, rules, forwarding.has_frames(), counter)?;
             match origin {
                 Origin::Tunnel { local, teid } => {
                     sources.push((Key::tunnel(address_of(*local)?, *teid), action));
@@ -518,10 +544,12 @@ impl State {
             let mut numbers = lock(&self.numbers);
             let mut taken = Vec::new();
             for _ in &sources {
-                match numbers.sources.take() {
+                match numbers.sources.take(1) {
                     Ok(number) => taken.push(number),
                     Err(why) => {
-                        numbers.sources.free.extend(taken);
+                        for number in taken {
+                            numbers.sources.give(number, 1);
+                        }
                         return Err(why);
                     }
                 }
@@ -576,6 +604,9 @@ impl State {
             }
             self.retire(Number::Source(number));
         }
+        for (first, count) in session.rules {
+            self.retire(Number::Rules(first, count));
+        }
         for ends in session.peers {
             let Some(peer) = self.known.get_mut(&ends) else {
                 continue;
@@ -629,22 +660,65 @@ impl State {
         }
     }
 
+    // The one action of a source, or its rules.
+    fn rules(
+        &mut self,
+        session: &mut Session,
+        origin: &Origin,
+        rules: &FilterList<Action>,
+        frames: bool,
+        counter: Counters<'_>,
+    ) -> Result<layout::Action, Why> {
+        let otherwise = rules.unmatched().copied().unwrap_or(Action::discard());
+        let mut rules = oriented(origin, rules);
+        if rules.is_empty() {
+            return self.action(session, origin, &otherwise, frames, counter);
+        }
+        rules.push((PacketFilter::new(Direction::Bidirectional), otherwise));
+        let count = rules.len() as u32;
+        if count > RULES {
+            return Err(format!("a source has more than {} filters", RULES - 1).into());
+        }
+        let first = lock(&self.numbers).rules.take(count)?;
+        session.rules.push((first, count));
+        let mut filters = FrameFilters {
+            entry: [EthernetFilter::default(); RULES as usize],
+        };
+        for ((number, entry), (filter, action)) in (first..).zip(&mut filters.entry).zip(&rules) {
+            let (ip, ethernet) = filter.frame_filter();
+            *entry = ethernet;
+            let rule = Rule {
+                filter: ip,
+                qfis: filter.qfi_bits(),
+                action: self.action(session, origin, action, frames, counter)?,
+            };
+            self.rules.set(number, rule, 0)?;
+        }
+        if rules.iter().any(|(filter, _)| filter.reads_frames()) {
+            let mut numbers = lock(&self.numbers);
+            numbers.frame_filters.insert(first, filters, 0)?;
+        }
+        Ok(layout::Action {
+            kind: layout::BY_RULE,
+            qfi: count as u8,
+            class: match frames {
+                true => layout::CLASSIFY_FRAME,
+                false => layout::CLASSIFY,
+            } as u8,
+            to: first,
+            ..LEAVE
+        })
+    }
+
     fn action(
         &mut self,
         session: &mut Session,
         origin: &Origin,
         action: &Action,
+        frames: bool,
         counter: Counters<'_>,
     ) -> Result<layout::Action, Why> {
-        let mut state = layout::Action {
-            kind: layout::LEAVE,
-            container: layout::KEEP,
-            qfi: 0,
-            class: 0,
-            to: 0,
-            teid: [0; 4],
-            counter: 0,
-        };
+        let mut state = LEAVE;
         match action.way {
             Way::Program => return Ok(state),
             Way::Discard => state.kind = layout::DISCARD,
@@ -653,7 +727,10 @@ impl State {
                 if matches!(origin, Origin::Network { .. }) {
                     return Ok(state);
                 }
-                state.kind = layout::NETWORK;
+                state.kind = match frames {
+                    true => layout::FRAMES,
+                    false => layout::NETWORK,
+                };
                 state.to = device;
             }
             Way::Tunnel {
@@ -696,7 +773,7 @@ impl State {
         let peer = match self.known.entry(ends) {
             Entry::Occupied(known) => known.into_mut(),
             Entry::Vacant(unknown) => unknown.insert(KnownPeer {
-                number: lock(&self.numbers).peers.take()?,
+                number: lock(&self.numbers).peers.take(1)?,
                 interface,
                 sessions: 0,
             }),
@@ -743,6 +820,17 @@ impl State {
 }
 
 type Counters<'a> = &'a dyn Fn(u16) -> Option<u32>;
+
+// The action of the packets that the programs leave.
+const LEAVE: layout::Action = layout::Action {
+    kind: layout::LEAVE,
+    container: layout::KEEP,
+    qfi: 0,
+    class: 0,
+    to: 0,
+    teid: [0; 4],
+    counter: 0,
+};
 
 // The programs carry tunnels between IPv4 addresses, at port 2152.
 fn address_of(end: SocketAddr) -> Result<Ipv4Addr, Why> {
@@ -861,11 +949,16 @@ fn reclaim(mut grace: Grace, numbers: &Mutex<Numbers>, tasks: &Receiver<Task>) {
         let mut numbers = lock(numbers);
         for number in retired {
             match number {
-                Number::Source(number) => numbers.sources.free.push(number),
-                Number::Peer(number) => numbers.peers.free.push(number),
+                Number::Source(number) => numbers.sources.give(number, 1),
+                Number::Rules(first, count) => {
+                    // Most rules have no Ethernet filters.
+                    let _ = numbers.frame_filters.remove(&first);
+                    numbers.rules.give(first, count);
+                }
+                Number::Peer(number) => numbers.peers.give(number, 1),
                 Number::Counter(number) => {
                     let _ = numbers.usage.remove(&number);
-                    numbers.counters.free.push(number);
+                    numbers.counters.give(number, 1);
                 }
             }
         }
@@ -883,6 +976,10 @@ mod tests {
         assert_eq!(size_of::<RouteKey>() * 8, (ROUTE_BITS + 128) as usize);
         assert_eq!(size_of::<layout::Action>(), 4 + 3 * 4);
         assert_eq!(size_of::<SourceState>(), 20 + 4 + 4 + 8 + 4 + 16);
+        assert_eq!(
+            size_of::<Rule>(),
+            size_of::<Filter>() + 8 + size_of::<layout::Action>()
+        );
         assert_eq!(size_of::<Peer>(), 5 * 4);
         assert_eq!(size_of::<Usage>(), 16);
     }
@@ -1003,8 +1100,14 @@ mod tests {
             drop(state);
             until("the numbers come back", || {
                 let numbers = lock(&programs.numbers);
-                let all = |pool: &Pool| pool.free.len() as u32 == pool.next - 1;
+                let all = |pool: &Pool| {
+                    let rows = pool.free.iter().zip(0..);
+                    let free: u32 = rows.map(|(row, log)| (row.len() as u32) << log).sum();
+                    free == pool.next - 1
+                };
                 all(&numbers.sources)
+                    && all(&numbers.rules)
+                    && numbers.frame_filters.keys().count() == 0
                     && all(&numbers.peers)
                     && all(&numbers.counters)
                     && numbers.usage.keys().count() == 0

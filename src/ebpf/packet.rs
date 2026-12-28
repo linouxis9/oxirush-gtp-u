@@ -93,9 +93,61 @@ pub fn has_ports(protocol: u8) -> bool {
     matches!(protocol, IPPROTO_TCP | IPPROTO_UDP | IPPROTO_SCTP)
 }
 
+// Where the linear part of a packet starts and ends, as addresses.
+pub trait Linear {
+    fn data(&self) -> usize;
+    fn data_end(&self) -> usize;
+}
+
+impl Linear for TcContext {
+    #[inline(always)]
+    fn data(&self) -> usize {
+        self.data()
+    }
+
+    #[inline(always)]
+    fn data_end(&self) -> usize {
+        self.data_end()
+    }
+}
+
+// The linear part behind a number of octets that only the running program knows.
+//
+// The verifier follows checks only from one address to constant offsets. So the
+// compiler may not add such an offset to the number first: it cannot see through the
+// volatile read.
+pub struct Behind {
+    data: usize,
+    end: usize,
+}
+
+impl Behind {
+    #[inline(always)]
+    pub fn new(ctx: &TcContext, octets: usize) -> Self {
+        let data = ctx.data() + octets;
+        Self {
+            // SAFETY: a local variable.
+            data: unsafe { (&raw const data).read_volatile() },
+            end: ctx.data_end(),
+        }
+    }
+}
+
+impl Linear for Behind {
+    #[inline(always)]
+    fn data(&self) -> usize {
+        self.data
+    }
+
+    #[inline(always)]
+    fn data_end(&self) -> usize {
+        self.end
+    }
+}
+
 // `None` if the linear part ends before `N` octets.
 #[inline(always)]
-pub fn at<const N: usize>(ctx: &TcContext, offset: usize) -> Option<&[u8; N]> {
+pub fn at<const N: usize>(ctx: &impl Linear, offset: usize) -> Option<&[u8; N]> {
     let start = ctx.data() + offset;
     if start + N > ctx.data_end() {
         return None;
@@ -109,7 +161,7 @@ pub fn at<const N: usize>(ctx: &TcContext, offset: usize) -> Option<&[u8; N]> {
 // before the headers, or if there are more than [`EXTENSIONS`] extension
 // headers.
 #[inline(always)]
-pub fn key_of(ctx: &TcContext, ip: usize) -> Option<Key> {
+pub fn key_of(ctx: &impl Linear, ip: usize) -> Option<Key> {
     let mut key = Key {
         source: [0; 2],
         destination: [0; 2],
@@ -127,7 +179,7 @@ pub fn key_of(ctx: &TcContext, ip: usize) -> Option<Key> {
 
 // As [`key_of`], into a `key` of zeros.
 #[inline(always)]
-pub fn read_key(ctx: &TcContext, ip: usize, key: &mut Key) -> Option<()> {
+pub fn read_key(ctx: &impl Linear, ip: usize, key: &mut Key) -> Option<()> {
     if at::<1>(ctx, ip)?[0] >> 4 == 4 {
         let h = at::<IP>(ctx, ip)?;
         let header = usize::from(h[0] & 0x0f) * 4;
@@ -199,7 +251,7 @@ pub fn read_key(ctx: &TcContext, ip: usize, key: &mut Key) -> Option<()> {
 
 // Reads the ports or the SPI only inside both the IP length and the linear data.
 #[inline(always)]
-pub fn transport(ctx: &TcContext, offset: usize, end: usize, key: &mut Key) -> bool {
+pub fn transport(ctx: &impl Linear, offset: usize, end: usize, key: &mut Key) -> bool {
     match key.protocol {
         // TCP, DCCP, UDP, SCTP and UDP-Lite begin with the two ports.
         6 | 17 | 33 | 132 | 136 => {
@@ -457,7 +509,7 @@ pub struct FrameKeys {
 
 // Reads the keys of the frame at `frame`: `ip` is that of the packet behind the tags.
 #[inline(always)]
-pub fn read_frame(ctx: &TcContext, frame: usize, keys: &mut FrameKeys) -> Option<()> {
+pub fn read_frame(ctx: &impl Linear, frame: usize, keys: &mut FrameKeys) -> Option<()> {
     let payload = ethernet_key(ctx, frame, &mut keys.ethernet)?;
     keys.ip = Key {
         source: [0; 2],
@@ -491,7 +543,7 @@ pub fn read_frame(ctx: &TcContext, frame: usize, keys: &mut FrameKeys) -> Option
 // tags, and the EtherType into `key`. Returns the offset behind the EtherType,
 // or `None` if the linear part ends before it.
 #[inline(always)]
-fn ethernet_key(ctx: &TcContext, frame: usize, key: &mut EthernetKey) -> Option<usize> {
+fn ethernet_key(ctx: &impl Linear, frame: usize, key: &mut EthernetKey) -> Option<usize> {
     let header = at::<ETH>(ctx, frame)?;
     let address = |at: usize| {
         u64::from_be_bytes([

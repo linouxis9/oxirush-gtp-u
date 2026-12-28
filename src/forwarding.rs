@@ -284,6 +284,7 @@ pub(crate) fn invalid(what: impl Into<String>) -> io::Error {
 pub(crate) fn oriented(origin: &Origin, rules: &FilterList<Action>) -> Vec<(PacketFilter, Action)> {
     let network = matches!(origin, Origin::Network { .. });
     (rules.entries().iter())
+        .filter(|(filter, _)| !filter.matches_nothing())
         .filter_map(|(filter, action)| {
             let filter = match filter.direction() {
                 Direction::Uplink if network => return None,

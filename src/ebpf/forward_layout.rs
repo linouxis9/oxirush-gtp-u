@@ -1,10 +1,15 @@
 // Shared by the eBPF programs of a UPF (`forward.rs` includes this file) and their
 // loader. All numbers of the maps start at 1, and 0 is none.
 
+use super::{EthernetFilter, Filter};
+
 // The most sources of all sessions. A session has two or three.
 pub const SOURCES_MAX: u32 = 1 << 19;
 pub const PEERS_MAX: u32 = 1 << 16;
 pub const COUNTERS_MAX: u32 = 1 << 19;
+pub const RULES_MAX: u32 = 1 << 18;
+// The most rules of a source, with the one for all other packets.
+pub const RULES: u32 = 32;
 // The most addresses of endpoints.
 pub const HOSTS_MAX: u32 = 1 << 10;
 
@@ -15,6 +20,16 @@ pub const TUNNEL: u8 = 2;
 pub const LEAVE: u8 = 3;
 // To a TAP.
 pub const FRAMES: u8 = 4;
+// That of the first of `RULE` that matches: `qfi` rules from the number `to`. The last
+// one matches every packet. `class` is the program that reads them.
+pub const BY_RULE: u8 = 5;
+
+// The indexes of `PROGRAMS`.
+pub const CLASSIFY: u32 = 0;
+pub const CLASSIFY_FRAME: u32 = 1;
+pub const TAKE_RULE: u32 = 2;
+pub const TAKE_RULE_AT_FAR_END: u32 = 3;
+pub const PROGRAMS_LEN: u32 = 4;
 
 // `Action::container`.
 pub const KEEP: u8 = 0;
@@ -77,6 +92,24 @@ pub struct SourceState {
     // When a merged datagram of the tunnel arrived last, or 0.
     pub merged: u32,
     pub action: Action,
+}
+
+// An element of `RULE`, which changes only while no program can read its number.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(C, align(8))]
+pub struct Rule {
+    // It names the source of the packet as its local end.
+    pub filter: Filter,
+    // A bit for each QoS flow that matches, or 0 for any packet.
+    pub qfis: u64,
+    pub action: Action,
+}
+
+// The Ethernet parts of the filters of a source, by the number of its first rule.
+#[derive(Clone, Copy)]
+#[repr(C, align(8))]
+pub struct FrameFilters {
+    pub entry: [EthernetFilter; RULES as usize],
 }
 
 // The two ends of the tunnels to another node, in network order.

@@ -169,7 +169,11 @@ fn anchor_session() -> Forwarding {
 }
 
 fn relay(action: Action) -> Forwarding {
-    Forwarding::new().from_tunnel(n3(), TEID, action)
+    relay_by(action.into())
+}
+
+fn relay_by(rules: FilterList<Action>) -> Forwarding {
+    Forwarding::new().from_tunnel(n3(), TEID, rules)
 }
 
 // An uplink classifier: the packets for 203.0.113.128/25 go to N6, those of UDP
@@ -658,6 +662,23 @@ pub(crate) fn cases() -> Vec<Case> {
         dropped(Why::Discarded),
     );
 
+    // The programs have room for 31.
+    for (name, count) in [
+        ("the last of 31 filters", 31),
+        ("the last of 40 filters", 40),
+    ] {
+        let filters = (0..count).map(|index| {
+            let port = 5001 + index - count;
+            let filter = PacketFilter::new(Direction::Bidirectional).remote_ports(port, port);
+            (filter, way.qfi(index as u8))
+        });
+        let rules = filters.fold(FilterList::from(way), |rules, (filter, action)| {
+            rules.with(filter, action)
+        });
+        let leaves = relayed(with_container(teid, 1, count as u8 - 1, &up));
+        case(name, relay_by(rules), uplink(&up), leaves);
+    }
+
     // Ethernet.
     let ethernet = Forwarding::new()
         .from_tunnel(n3(), TEID, to_tap())
@@ -720,6 +741,17 @@ pub(crate) fn cases() -> Vec<Case> {
         by_address,
         Arrives::Network(TAP, frame(1, 2)),
         sent(n3(), gnb(), 0, to_gnb(9, &frame(1, 2))),
+    );
+    let to_program = Forwarding::new().with_device(
+        TAP,
+        &[],
+        FilterList::from(gnb_way.qfi(9)).with(printer, Action::program()),
+    );
+    case(
+        "a classifier gives the frames of a filter to the program",
+        to_program,
+        Arrives::Network(TAP, frame(2, 1)),
+        vec![Leaves::Program(None, frame(2, 1))],
     );
     let one_way = PacketFilter::new(Direction::Downlink).destination_mac([0x46, 3, 0, 0, 0, 1]);
     let to_address = Forwarding::new().with_device(

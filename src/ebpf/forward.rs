@@ -9,6 +9,10 @@
 //! | `far_end` | the far end of the stage | what these two send there |
 //! | `near_end` | the near end of the stage | merged TCP packets for a device |
 //!
+//! `from_tunnel` and `far_end` call the others for a source with filters: first
+//! `classify` or `classify_frame`, then `take_rule` or `take_rule_at_far_end`. Each
+//! has a stack of its own, and Linux checks it alone.
+//!
 //! `ebpf/build.sh` builds `forward.o` from this file.
 #![no_std]
 #![no_main]
@@ -26,7 +30,7 @@ use aya_ebpf::helpers::{
 };
 use aya_ebpf::macros::{classifier, map};
 use aya_ebpf::maps::lpm_trie::{Key as Prefix, LpmTrie};
-use aya_ebpf::maps::{Array, HashMap, PerCpuArray, PerCpuHashMap};
+use aya_ebpf::maps::{Array, HashMap, PerCpuArray, PerCpuHashMap, ProgramArray};
 use aya_ebpf::programs::TcContext;
 
 #[path = "layout.rs"]
@@ -55,7 +59,7 @@ mod psc;
 mod key;
 // For `layout`.
 use key::Source;
-use matcher::{EthernetFilter, Filter};
+use matcher::{EthernetFilter, EthernetKey, Filter, Key};
 
 const SHOT: i32 = TC_ACT_SHOT as i32;
 
@@ -85,6 +89,21 @@ static SOURCES: Array<SourceState> = Array::with_max_entries(SOURCES_MAX, 0);
 
 #[map]
 static PEERS: Array<Peer> = Array::with_max_entries(PEERS_MAX, 0);
+
+#[map]
+static RULE: Array<Rule> = Array::with_max_entries(RULES_MAX, 0);
+
+// Only for sources that have such filters.
+#[map]
+static FRAME_FILTERS: HashMap<u32, FrameFilters> =
+    HashMap::with_max_entries(RULES_MAX, BPF_F_NO_PREALLOC);
+
+// The keys of the current frame. A map, because they do not fit on the stack.
+#[map]
+static FRAME_KEYS: PerCpuArray<FrameKeys> = PerCpuArray::with_max_entries(1, 0);
+
+#[map]
+static PROGRAMS: ProgramArray = ProgramArray::with_max_entries(PROGRAMS_LEN, 0);
 
 // By `Action::counter`.
 #[map]
@@ -197,7 +216,166 @@ pub fn from_tunnel(ctx: TcContext) -> i32 {
     let Some(received) = received(h, gtp, ctx.len()) else {
         return NEXT;
     };
+    if source.action.kind == BY_RULE {
+        let qfi = match received.container {
+            0 => NO_QFI,
+            container => u32::from_be(container) >> 8 & 0x3f,
+        };
+        find_rule(&ctx, number, source, received.size, qfi);
+        return NEXT;
+    }
     act(&ctx, &received, source, &source.action)
+}
+
+// The words of a packet that the programs pass on: the source, its rule, the length of
+// the outer headers, which is 0 at the far end, and the QFI.
+const OF_SOURCE: usize = 0;
+const OF_RULE: usize = 1;
+const OUTER: usize = 2;
+const QFI: usize = 3;
+// A shift that gives no bit of `Rule::qfis`.
+const NO_QFI: u32 = 64;
+
+// Has another program find the rule of the packet behind `outer` octets of headers.
+// Returns only after an error.
+#[inline(always)]
+fn find_rule(ctx: &TcContext, number: u32, source: &SourceState, outer: usize, qfi: u32) {
+    // SAFETY: the context's packet, and a helper.
+    unsafe {
+        let words = &mut (*ctx.skb.skb).cb;
+        words[OF_SOURCE] = number;
+        words[OUTER] = outer as u32;
+        words[QFI] = qfi;
+        let _ = PROGRAMS.tail_call(ctx, u32::from(source.action.class));
+    }
+}
+
+// Finds the rule of an IP packet.
+#[classifier]
+pub fn classify(ctx: TcContext) -> i32 {
+    let found = behind(&ctx, ETH + IPV6 + EXTENSIONS * 8 + 8)
+        .and_then(|packet| key_of(&packet, ETH))
+        .and_then(|key| rule_of(&ctx, |_, rule| rule.filter.matches(&key)));
+    take(&ctx, found)
+}
+
+// As `classify`, for a frame. The IP filters compare the packet behind the tags.
+#[classifier]
+pub fn classify_frame(ctx: TcContext) -> i32 {
+    let want = ETH + ETH + matcher::TAGS * VLAN + IPV6 + EXTENSIONS * 8 + 8;
+    let found = behind(&ctx, want).and_then(|packet| {
+        // SAFETY: this CPU's value, which no other program of the CPU uses while this
+        // one runs.
+        let keys = unsafe { &mut *FRAME_KEYS.get_ptr_mut(0)? };
+        read_frame(&packet, ETH, keys)?;
+        let first = source(word_of(&ctx, OF_SOURCE))?.action.to;
+        // SAFETY: a map value, which the loader deletes with the rules.
+        let ethernet = unsafe { FRAME_FILTERS.get(first) };
+        rule_of(&ctx, |index, rule| {
+            rule.filter.matches(&keys.ip)
+                && ethernet.is_none_or(|filters| {
+                    (filters.entry.get(index)).is_some_and(|filter| filter.matches(&keys.ethernet))
+                })
+        })
+    });
+    take(&ctx, found)
+}
+
+#[inline(always)]
+fn word_of(ctx: &TcContext, index: usize) -> u32 {
+    // SAFETY: the context's packet.
+    unsafe { (*ctx.skb.skb).cb[index] }
+}
+
+// What is behind the outer headers: the packet or the frame is at `ETH`. Makes the
+// first `want` octets linear.
+#[inline(always)]
+fn behind(ctx: &TcContext, want: usize) -> Option<Behind> {
+    // The verifier needs the bound.
+    let outer = (word_of(ctx, OUTER) & 127) as usize;
+    let want = ctx.len().min((outer + want) as u32);
+    if ctx.data() + want as usize > ctx.data_end() {
+        ctx.pull_data(want).ok()?;
+    }
+    Some(Behind::new(ctx, outer))
+}
+
+// The number of the first rule that matches. `matches` also gets its place.
+#[inline(always)]
+fn rule_of(ctx: &TcContext, matches: impl Fn(usize, &Rule) -> bool) -> Option<u32> {
+    let action = &source(word_of(ctx, OF_SOURCE))?.action;
+    let qfi = 1u64.checked_shl(word_of(ctx, QFI)).unwrap_or(0);
+    let mut index = 0;
+    while index < RULES {
+        if index >= u32::from(action.qfi) {
+            break;
+        }
+        let rule = rule(action.to + index)?;
+        if (rule.qfis == 0 || rule.qfis & qfi != 0) && matches(index as usize, rule) {
+            return Some(action.to + index);
+        }
+        index += 1;
+    }
+    None
+}
+
+#[inline(always)]
+fn rule(number: u32) -> Option<&'static Rule> {
+    // SAFETY: an element is only written while no program can read it.
+    RULE.get_ptr(number).map(|rule| unsafe { &*rule })
+}
+
+// Has another program take the rule. Without one, userspace takes the packet.
+#[inline(always)]
+fn take(ctx: &TcContext, found: Option<u32>) -> i32 {
+    let far = word_of(ctx, OUTER) == 0;
+    let program = if far {
+        TAKE_RULE_AT_FAR_END
+    } else {
+        TAKE_RULE
+    };
+    if let Some(number) = found {
+        // SAFETY: the context's packet, and a helper, which returns only after an
+        // error.
+        unsafe {
+            (*ctx.skb.skb).cb[OF_RULE] = number;
+            let _ = PROGRAMS.tail_call(ctx, program);
+        }
+    }
+    if far {
+        // SAFETY: the context's packet.
+        to_reader(ctx, unsafe { (*ctx.skb.skb).mark })
+    } else {
+        NEXT
+    }
+}
+
+// Does with a G-PDU what its rule says.
+#[classifier]
+pub fn take_rule(ctx: TcContext) -> i32 {
+    let (Some(source), Some(rule)) = (
+        source(word_of(&ctx, OF_SOURCE)),
+        rule(word_of(&ctx, OF_RULE)),
+    ) else {
+        return NEXT;
+    };
+    let received = at::<HEADERS>(&ctx, 0)
+        .and_then(|h| g_pdu(h).and_then(|(gtp, _)| received(h, gtp, ctx.len())));
+    let Some(received) = received else {
+        return NEXT;
+    };
+    act(&ctx, &received, source, &rule.action)
+}
+
+// Does with a packet of a network device what its rule says.
+#[classifier]
+pub fn take_rule_at_far_end(ctx: TcContext) -> i32 {
+    // SAFETY: the context's packet.
+    let mark = unsafe { (*ctx.skb.skb).mark };
+    let Some(rule) = rule(word_of(&ctx, OF_RULE)) else {
+        return to_reader(&ctx, mark);
+    };
+    into_tunnel(&ctx, mark, &rule.action)
 }
 
 #[inline(always)]
@@ -504,7 +682,7 @@ fn may_send(ctx: &TcContext, offset: usize, source: &SourceState, device: u32) -
     };
     match owner {
         None => Some(false),
-        Some(owner) if owner.session == source.session => Some(true),
+        Some((_, owner)) if owner.session == source.session => Some(true),
         // The network of the other session can be a part of one of this session.
         Some(_) => None,
     }
@@ -529,7 +707,7 @@ enum Address {
 // The source of the packets to an address behind a device: that of the longest
 // prefix.
 #[inline(always)]
-fn by_address(device: u32, address: Address) -> Option<&'static SourceState> {
+fn by_address(device: u32, address: Address) -> Option<(u32, &'static SourceState)> {
     let (version, words, bits) = match address {
         Address::V4(address) => (4, [address, 0, 0, 0], 32),
         Address::V6(address) => (6, address, 128),
@@ -542,9 +720,10 @@ fn by_address(device: u32, address: Address) -> Option<&'static SourceState> {
         version,
         address: [a, b, c, d, e, f, g, h],
     };
+    let with_source = |number| Some((number, source(number)?));
     // SAFETY: a map value, valid for this run of the program.
     let number = ADDRESSES.get_ptr(key).map(|number| unsafe { *number });
-    let known = number.and_then(source).filter(|source| {
+    let known = number.and_then(with_source).filter(|(_, source)| {
         word(&source.key, 0) == device
             && word(&source.key, 4) == version
             && word(&source.key, 8) == words[0]
@@ -562,9 +741,9 @@ fn by_address(device: u32, address: Address) -> Option<&'static SourceState> {
     route.address[8..12].copy_from_slice(&octets(words[2]));
     route.address[12..].copy_from_slice(&octets(words[3]));
     let number = ROUTES.get(Prefix::new(ROUTE_BITS + bits, route)).copied();
-    match number.and_then(source) {
+    match number.and_then(with_source) {
         // The length of the prefix.
-        Some(route) if known.is_none() || word(&route.key, 16) > 64 => Some(route),
+        Some(route) if known.is_none() || word(&route.1.key, 16) > 64 => Some(route),
         _ => known,
     }
 }
@@ -642,65 +821,82 @@ pub fn far_end(ctx: TcContext) -> i32 {
     // The stage has cut large segments. Linux would cut one behind these headers as an
     // IP packet. SAFETY: the context's packet.
     } else if unsafe { (*skb).gso_size } == 0 {
-        Some((Address::Frames, 0))
+        Some(Address::Frames)
     } else {
         None
     };
-    let Some((address, ecn)) = to else {
+    let Some(address) = to else {
         return to_reader(&ctx, mark);
     };
-    let inner = ctx.len() - ETH as u32;
-    let Some(source) = by_address(mark & !A_TAP, address) else {
+    let Some((number, source)) = by_address(mark & !A_TAP, address) else {
         if flag(OTHER_SESSIONS) {
             return to_reader(&ctx, mark);
         }
         count(UNKNOWN_ADDRESS);
         return SHOT;
     };
-    let action = &source.action;
+    if source.action.kind == BY_RULE {
+        find_rule(&ctx, number, source, 0, NO_QFI);
+        return to_reader(&ctx, mark);
+    }
+    into_tunnel(&ctx, mark, &source.action)
+}
+
+// Sends a packet of a network device, at `ETH`, in a tunnel.
+#[inline(always)]
+fn into_tunnel(ctx: &TcContext, mark: u32, action: &Action) -> i32 {
+    let skb = ctx.skb.skb;
+    let inner = ctx.len() - ETH as u32;
     if action.kind == DISCARD {
         count(DISCARDED);
         used(action, inner);
         return SHOT;
     }
     if action.kind != TUNNEL {
-        return to_reader(&ctx, mark);
+        return to_reader(ctx, mark);
     }
+    // The outer header copies the ECN field of the packet (RFC 6040 §4.1). A frame has
+    // none.
+    let ecn = match at::<2>(ctx, ETH) {
+        _ if mark & A_TAP != 0 => 0,
+        Some(first) if first[0] >> 4 == 4 => first[1] & 0b11,
+        Some(first) => first[1] >> 4 & 0b11,
+        None => 0,
+    };
     let Some(peer) = peer(action) else {
-        return to_reader(&ctx, mark);
+        return to_reader(ctx, mark);
     };
     let psc = container(action, 0);
     let size = IP + UDP + if psc != 0 { 16 } else { 8 };
     if inner + size as u32 > peer.mtu {
-        return to_reader(&ctx, mark);
+        return to_reader(ctx, mark);
     }
     let flags = u64::from(BPF_F_ADJ_ROOM_ENCAP_L4_UDP | BPF_F_ADJ_ROOM_ENCAP_L3_IPV4);
     if ctx
         .adjust_room(size as i32, BPF_ADJ_ROOM_MAC, flags)
         .is_err()
     {
-        return to_reader(&ctx, mark);
+        return to_reader(ctx, mark);
     }
     // SAFETY: helpers on this program's packet. The far end took the frame for
     // another host's, as its destination address is all zeros: a loopback interface
     // would drop it as such.
-    let written = write(&ctx, peer, action, inner, psc, ecn)
+    let written = write(ctx, peer, action, inner, psc, ecn)
         && unsafe { bpf_skb_change_type(skb, PACKET_HOST) } == 0;
     // SAFETY: the context's packet.
     unsafe { (*skb).mark = 0 };
-    send(&ctx, peer, action, inner, written)
+    send(ctx, peer, action, inner, written)
 }
 
-// Where the packet at `ETH` goes, and its ECN field.
+// Where the packet at `ETH` goes.
 #[inline(always)]
-fn destination(ctx: &TcContext) -> Option<(Address, u8)> {
+fn destination(ctx: &TcContext) -> Option<Address> {
     if at::<1>(ctx, ETH)?[0] >> 4 == 4 {
-        let ip = at::<IP>(ctx, ETH)?;
-        return Some((Address::V4(word(ip, 16)), ip[1] & 0b11));
+        return Some(Address::V4(word(at::<IP>(ctx, ETH)?, 16)));
     }
     let ip = at::<IPV6>(ctx, ETH)?;
     let address = [word(ip, 24), word(ip, 28), word(ip, 32), word(ip, 36)];
-    (ip[0] >> 4 == 6).then_some((Address::V6(address), ip[1] >> 4 & 0b11))
+    (ip[0] >> 4 == 6).then_some(Address::V6(address))
 }
 
 // Returns the packet to its device, for userspace: `from_network` and `from_tap`
