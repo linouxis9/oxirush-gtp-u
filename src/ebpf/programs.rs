@@ -77,12 +77,6 @@ static FRAME_PROGRAMS: ProgramArray = ProgramArray::with_max_entries(1, 0);
 #[map]
 static FRAME_KEYS: PerCpuArray<FrameKeys> = PerCpuArray::with_max_entries(1, 0);
 
-#[repr(C)]
-struct FrameKeys {
-    ip: Key,
-    ethernet: EthernetKey,
-}
-
 #[map]
 static STATS: PerCpuArray<u64> = PerCpuArray::with_max_entries(UPLINK_DISCARDS + 1, 0);
 
@@ -586,32 +580,7 @@ fn classify_frame(ctx: &TcContext, state: &TunState, number: u32) -> Option<Targ
     // SAFETY: this CPU's value, which no other program of the CPU uses
     // while this one runs.
     let keys = unsafe { &mut *FRAME_KEYS.get_ptr_mut(0)? };
-    let payload = ethernet_key(ctx, ETH, &mut keys.ethernet)?;
-    keys.ip = Key {
-        source: [0; 2],
-        destination: [0; 2],
-        flow_label: 0,
-        spi: 0,
-        ports: [0; 2],
-        family: 0,
-        protocol: 0,
-        traffic_class: 0,
-        read: 0,
-    };
-    let ethernet = &keys.ethernet;
-    let family = match ethernet.ethertype {
-        _ if ethernet.read & HAS_ETHERTYPE == 0 => 0,
-        ETH_P_IP => matcher::IPV4,
-        ETH_P_IPV6 => matcher::IPV6,
-        _ => 0,
-    };
-    if family != 0 {
-        read_key(ctx, payload, &mut keys.ip)?;
-    }
-    // No IP packet of its EtherType.
-    if keys.ip.family != family || family == 0 {
-        keys.ip.family = matcher::NOT_IP;
-    }
+    read_frame(ctx, ETH, keys)?;
     let (key, ethernet) = (&keys.ip, &keys.ethernet);
     let filters = if state.ethernet != 0 {
         // SAFETY: a map value, which the loader deletes with the state.
@@ -639,66 +608,6 @@ fn classify_frame(ctx: &TcContext, state: &TunState, number: u32) -> Option<Targ
     }
     Some(state.otherwise)
 }
-
-// Reads the addresses, the outermost C-TAG and S-TAG of the first [`TAGS`]
-// tags, and the EtherType into `key`. Returns the offset behind the EtherType,
-// or `None` if the linear part ends before it.
-#[inline(always)]
-fn ethernet_key(ctx: &TcContext, frame: usize, key: &mut EthernetKey) -> Option<usize> {
-    let header = at::<ETH>(ctx, frame)?;
-    let address = |at: usize| {
-        u64::from_be_bytes([
-            0,
-            0,
-            header[at],
-            header[at + 1],
-            header[at + 2],
-            header[at + 3],
-            header[at + 4],
-            header[at + 5],
-        ])
-    };
-    *key = EthernetKey {
-        destination: address(0),
-        source: address(6),
-        c_tag_vid: 0,
-        s_tag_vid: 0,
-        ethertype: 0,
-        c_tag_pcp_dei: 0,
-        s_tag_pcp_dei: 0,
-        read: 0,
-        padding: [0; 7],
-    };
-    let mut offset = frame + 12;
-    let mut walked = 0;
-    while walked <= TAGS {
-        let kind = at::<2>(ctx, offset)?;
-        let kind = u16::from_be_bytes(*kind);
-        if kind != ETH_P_8021Q && kind != ETH_P_8021AD {
-            key.ethertype = kind;
-            key.read |= HAS_ETHERTYPE;
-            return Some(offset + 2);
-        }
-        // Too many tags: no EtherType.
-        if walked == TAGS {
-            return Some(offset);
-        }
-        let tag = at::<4>(ctx, offset)?;
-        let control = u16::from_be_bytes([tag[2], tag[3]]);
-        let (vid, pcp_dei) = (control & 0x0fff, (control >> 12) as u8);
-        if kind == ETH_P_8021Q && key.read & C_TAG == 0 {
-            key.read |= C_TAG;
-            (key.c_tag_vid, key.c_tag_pcp_dei) = (vid, pcp_dei);
-        } else if kind == ETH_P_8021AD && key.read & S_TAG == 0 {
-            key.read |= S_TAG;
-            (key.s_tag_vid, key.s_tag_pcp_dei) = (vid, pcp_dei);
-        }
-        offset += VLAN;
-        walked += 1;
-    }
-    None
-}
-
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {

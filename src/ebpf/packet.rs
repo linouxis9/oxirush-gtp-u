@@ -5,7 +5,7 @@ use aya_ebpf::helpers::bpf_ktime_get_coarse_ns;
 use aya_ebpf::programs::TcContext;
 
 use super::layout::{DownlinkKey, ECHO_REPLIES, NO_IPV4, NO_IPV6};
-use super::matcher::{self, HAS_SPI, Key, PORTS};
+use super::matcher::{self, C_TAG, EthernetKey, HAS_ETHERTYPE, HAS_SPI, Key, PORTS, S_TAG, TAGS};
 use super::psc;
 
 pub const ETH: usize = 14;
@@ -446,4 +446,102 @@ pub fn g_pdu(h: &[u8; HEADERS]) -> Option<(usize, DownlinkKey)> {
         teid: word(h, g + GTP_TEID).to_ne_bytes(),
     };
     Some((gtp, key))
+}
+
+// The keys of a frame, for the filters.
+#[repr(C)]
+pub struct FrameKeys {
+    pub ip: Key,
+    pub ethernet: EthernetKey,
+}
+
+// Reads the keys of the frame at `frame`: `ip` is that of the packet behind the tags.
+#[inline(always)]
+pub fn read_frame(ctx: &TcContext, frame: usize, keys: &mut FrameKeys) -> Option<()> {
+    let payload = ethernet_key(ctx, frame, &mut keys.ethernet)?;
+    keys.ip = Key {
+        source: [0; 2],
+        destination: [0; 2],
+        flow_label: 0,
+        spi: 0,
+        ports: [0; 2],
+        family: 0,
+        protocol: 0,
+        traffic_class: 0,
+        read: 0,
+    };
+    let ethernet = &keys.ethernet;
+    let family = match ethernet.ethertype {
+        _ if ethernet.read & HAS_ETHERTYPE == 0 => 0,
+        ETH_P_IP => matcher::IPV4,
+        ETH_P_IPV6 => matcher::IPV6,
+        _ => 0,
+    };
+    if family != 0 {
+        read_key(ctx, payload, &mut keys.ip)?;
+    }
+    // No IP packet of its EtherType.
+    if keys.ip.family != family || family == 0 {
+        keys.ip.family = matcher::NOT_IP;
+    }
+    Some(())
+}
+
+// Reads the addresses, the outermost C-TAG and S-TAG of the first [`TAGS`]
+// tags, and the EtherType into `key`. Returns the offset behind the EtherType,
+// or `None` if the linear part ends before it.
+#[inline(always)]
+fn ethernet_key(ctx: &TcContext, frame: usize, key: &mut EthernetKey) -> Option<usize> {
+    let header = at::<ETH>(ctx, frame)?;
+    let address = |at: usize| {
+        u64::from_be_bytes([
+            0,
+            0,
+            header[at],
+            header[at + 1],
+            header[at + 2],
+            header[at + 3],
+            header[at + 4],
+            header[at + 5],
+        ])
+    };
+    *key = EthernetKey {
+        destination: address(0),
+        source: address(6),
+        c_tag_vid: 0,
+        s_tag_vid: 0,
+        ethertype: 0,
+        c_tag_pcp_dei: 0,
+        s_tag_pcp_dei: 0,
+        read: 0,
+        padding: [0; 7],
+    };
+    let mut offset = frame + 12;
+    let mut walked = 0;
+    while walked <= TAGS {
+        let kind = at::<2>(ctx, offset)?;
+        let kind = u16::from_be_bytes(*kind);
+        if kind != ETH_P_8021Q && kind != ETH_P_8021AD {
+            key.ethertype = kind;
+            key.read |= HAS_ETHERTYPE;
+            return Some(offset + 2);
+        }
+        // Too many tags: no EtherType.
+        if walked == TAGS {
+            return Some(offset);
+        }
+        let tag = at::<4>(ctx, offset)?;
+        let control = u16::from_be_bytes([tag[2], tag[3]]);
+        let (vid, pcp_dei) = (control & 0x0fff, (control >> 12) as u8);
+        if kind == ETH_P_8021Q && key.read & C_TAG == 0 {
+            key.read |= C_TAG;
+            (key.c_tag_vid, key.c_tag_pcp_dei) = (vid, pcp_dei);
+        } else if kind == ETH_P_8021AD && key.read & S_TAG == 0 {
+            key.read |= S_TAG;
+            (key.s_tag_vid, key.s_tag_pcp_dei) = (vid, pcp_dei);
+        }
+        offset += VLAN;
+        walked += 1;
+    }
+    None
 }
