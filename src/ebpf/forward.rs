@@ -293,7 +293,8 @@ pub fn from_tunnel(ctx: TcContext) -> i32 {
     let Some((returned, merged)) = arrival(skb, || STAGE.load()) else {
         return NEXT;
     };
-    let more = if ipv6 { IPV6 - IP } else { 0 };
+    // For a frame, and for a G-PDU between IPv6 addresses.
+    let more = ETH + if ipv6 { IPV6 - IP } else { 0 };
     let want = ctx.len().min((LINEAR + more) as u32);
     if ctx.data() + want as usize > ctx.data_end() && ctx.pull_data(want).is_err() {
         return NEXT;

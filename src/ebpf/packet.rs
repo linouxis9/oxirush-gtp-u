@@ -12,8 +12,9 @@ pub const ETH: usize = 14;
 // The headers that `decap` reads of every G-PDU, up to the first extension
 // header.
 pub const HEADERS: usize = ETH + IP + UDP + GTP_EXTENSION + 4;
-// The most that `decap` reads: up to the data offset of the TCP header of an
-// IPv6 packet, behind the longest GTP-U header that it takes.
+// The most that the programs read behind IPv4 headers, without filters: up to the data
+// offset of the TCP header of an IPv6 packet, behind the longest GTP-U header that
+// they take.
 pub const LINEAR: usize = ETH + IP + UDP + 16 + IPV6 + 13;
 pub const ETH_P_IP: u16 = 0x0800;
 pub const ETH_P_IPV6: u16 = 0x86dd;
