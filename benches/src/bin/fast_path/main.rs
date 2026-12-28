@@ -1,5 +1,5 @@
 //! Measures the packets per second that the fast path, userspace and go-gtp
-//! carry between the TUNs of a gNB and its peer.
+//! carry between the TUNs of a gNB and its peer, or through a UPF.
 //!
 //! ```sh
 //! cargo build --release --bin fast_path

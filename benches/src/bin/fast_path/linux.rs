@@ -26,6 +26,20 @@
 //! path on the far side (10.200.0.4). A segment for an MTU of 1,500 does not
 //! fit a G-PDU on a veth of 1,500: use `--mtu 1400` to stay on the fast path.
 //!
+//! # A UPF
+//!
+//! With `--forward`, the near side is a UPF (`DataPath::forward`) with a session for
+//! each UE, and each packet counts for one of its counters:
+//!
+//! - `n6`: between N3 and one TUN. The server is a program on the near side. The
+//!   uplink is counted at its sockets, and the downlink at `n3`.
+//! - `n9`: between two tunnels, both over `n3`. The far side sends to both, and `n3`
+//!   counts what goes on. The two directions run the same code.
+//!
+//! The backend `ebpf` is `DataPath::use_fast_path`, and `userspace` its threads. They
+//! send several G-PDUs with one call. Linux cuts them in front of `n3`, and this time
+//! belongs to the near side.
+//!
 //! # Options
 //!
 //! What to measure:
@@ -33,12 +47,14 @@
 //! | Option | Effect |
 //! |---|---|
 //! | `--backend B` | `ebpf`, `userspace` (the threads of `Endpoint::attach_tun`), `go-gtp` or `direct` |
+//! | `--forward n6`, `--forward n9` | A UPF instead of a gNB, with `ebpf` or `userspace`. It needs `--rtt-samples 0` |
 //! | `--tuns N`, `--upfs N`, `--flows N` | The number of UEs, of peers, and of inner flows (32 by default) |
 //! | `--tap` | A TAP per UE, for IPv4. It needs `--rtt-samples 0` |
 //! | `--family 6` | IPv6 packets of the UEs. The outer packets stay IPv4 |
 //! | `--sizes L`, `--directions L` | The packet sizes and directions |
 //! | `--mtu N` | The MTU of the TUNs. Linux chooses 1,500 |
 //! | `--filters N` | With `ebpf` and `userspace`: N uplink filters per TUN that no packet matches, to measure their cost |
+//! | `--no-checksum` | The far side sends its G-PDUs without a UDP checksum, as the fast path does. Only these get their new header in place on N9 |
 //! | `--udp-segment N` | N datagrams per system call of the UE (`UDP_SEGMENT`) |
 //! | `--tcp`, `--streams N` | N TCP streams through the first TUN |
 //! | `--setup-only` | Only the setup and the removal of the TUNs |
@@ -86,7 +102,8 @@
 //! One line of JSON per result:
 //!
 //! - `setup`: `seconds` to create the TUNs, `uplinks_seconds` until the last
-//!   program was attached, and `slab_kb_per_tun`, the kernel's memory.
+//!   program was attached, and `slab_kb_per_tun`, the kernel's memory. For a UPF,
+//!   `sessions_seconds` is the time of the sessions alone.
 //! - `teardown`: the time to remove the TUNs and their VRFs.
 //! - `program`: the size of each eBPF program, and its helper calls.
 //! - `rate`: `no_drop_pps` and `no_drop_bps` for a direction and a size, the
@@ -110,10 +127,12 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use aya::programs::{SchedClassifier, TcAttachType, loaded_programs};
+use oxirush_gtp_u::data_path::DataPath;
 use oxirush_gtp_u::ebpf::FastPath;
 use oxirush_gtp_u::filter::{Direction as Way, FilterList, PacketFilter};
+use oxirush_gtp_u::forwarding::{Action, Forwarding};
 use oxirush_gtp_u::shortcut::{Shortcut, Target, Tunnel};
-use oxirush_gtp_u::tun::{Addresses, Ipv6, Routing, TunConfig, Vrf};
+use oxirush_gtp_u::tun::{Addresses, Ipv6, Routing, TunConfig, TunPort, Vrf};
 use oxirush_gtp_u::{Endpoint, Payload, RemoteTunnel};
 
 /// The network of N3, a /24: 10.200.0.0 unless `--n3-net` gives another.
@@ -193,8 +212,19 @@ enum Direction {
     Downlink,
 }
 
+/// Where a UPF sends the packets of its N3 tunnels, and where it gets those for them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Forward {
+    N6,
+    N9,
+}
+
 struct Args {
     backend: Backend,
+    /// The near side is a UPF, not a gNB. It has a session for each UE.
+    forward: Option<Forward>,
+    /// The far side sends its G-PDUs without a UDP checksum.
+    no_checksum: bool,
     tuns: usize,
     /// The UEs' packets are IPv6, not IPv4. N3 is IPv4 either way.
     ipv6: bool,
@@ -293,6 +323,14 @@ impl Args {
         if self.ipv6 { 48 } else { 28 }
     }
 
+    fn forward_json(&self) -> &'static str {
+        match self.forward {
+            None => "null",
+            Some(Forward::N6) => "\"n6\"",
+            Some(Forward::N9) => "\"n9\"",
+        }
+    }
+
     fn family(&self) -> u8 {
         if self.ipv6 { 6 } else { 4 }
     }
@@ -320,6 +358,8 @@ fn cpus(text: &str) -> Vec<usize> {
 fn parse() -> Args {
     let mut args = Args {
         backend: Backend::Ebpf,
+        forward: None,
+        no_checksum: false,
         tuns: 1,
         ipv6: false,
         flows: FLOWS,
@@ -372,6 +412,14 @@ fn parse() -> Args {
                     other => usage(&format!("no backend {other}")),
                 }
             }
+            "--forward" => {
+                args.forward = Some(match value().as_str() {
+                    "n6" => Forward::N6,
+                    "n9" => Forward::N9,
+                    other => usage(&format!("no way {other} to forward packets")),
+                })
+            }
+            "--no-checksum" => args.no_checksum = true,
             "--tuns" => args.tuns = value().parse().unwrap(),
             "--family" => {
                 args.ipv6 = match value().as_str() {
@@ -461,6 +509,19 @@ fn parse() -> Args {
     {
         usage("--tap carries IPv4 datagrams through a tunnel, with --rtt-samples 0");
     }
+    if args.forward.is_some()
+        && (args.tcp
+            || args.tap
+            || args.n3.is_some()
+            || args.filters > 0
+            || args.rtt_samples > 0
+            || !matches!(args.backend, Backend::Ebpf | Backend::Userspace))
+    {
+        usage(
+            "--forward carries datagrams on one host with the backend ebpf or userspace, \
+             with --rtt-samples 0",
+        );
+    }
     if args.streams == 0 || args.streams > 1 && !args.tcp {
         usage("--streams needs one stream at least, and --tcp");
     }
@@ -495,6 +556,7 @@ fn usage(error: &str) -> ! {
     eprintln!(
         "fast_path: {error}\n\
          usage: fast_path --backend ebpf|userspace|go-gtp|direct [--tuns N] [--family 4|6]\n\
+         \x20 [--forward n6|n9] [--no-checksum]\n\
          \x20 [--sizes 64,512,1400] [--flows N] [--upfs N] [--tcp [--streams N]] [--mtu N] [--relay PATH]\n\
          \x20 [--directions uplink,downlink] [--trial S] [--cpu-trial S] [--loss F] [--iterations N]\n\
          \x20 [--rtt-samples N] [--rtt-rate PPS] [--dump DIR] [--app-cpus L] [--path-cpus L]\n\
@@ -573,15 +635,18 @@ pub fn main() {
         let sink = Sink::start(&args);
         for &direction in &args.directions {
             for &size in &args.sizes {
-                let case = match direction {
-                    Direction::Uplink => uplink(
-                        &args,
-                        &gnb,
-                        Some(far.net()),
-                        || topology.transmitted(),
-                        size,
-                    ),
-                    Direction::Downlink => downlink(&args, &gnb, &far, &sink, size),
+                let transmitted = || topology.transmitted();
+                let received = || sink.delivered();
+                let case = match (args.forward, direction) {
+                    (None, Direction::Uplink) | (Some(Forward::N6), Direction::Downlink) => {
+                        near_sends(&args, &gnb, Some(far.net()), transmitted, size)
+                    }
+                    (None, Direction::Downlink) | (Some(Forward::N6), Direction::Uplink) => {
+                        far_sends(&args, &gnb, &far, direction, received, size)
+                    }
+                    (Some(Forward::N9), _) => {
+                        far_sends(&args, &gnb, &far, direction, transmitted, size)
+                    }
                 };
                 println!("{case}");
             }
@@ -688,7 +753,7 @@ fn two_hosts(args: &Args, host: Far, started: SystemTime) {
         // As with one host. The UPF on the far side takes the packets.
         let sent = format!("/sys/class/net/{}/statistics/tx_packets", args.n3_name());
         for &size in &args.sizes {
-            println!("{}", uplink(args, &gnb, None, || counter(&sent), size));
+            println!("{}", near_sends(args, &gnb, None, || counter(&sent), size));
         }
     } else {
         // The UEs' sockets of the downlink listen in every VRF, as with one
@@ -869,6 +934,7 @@ fn far_generators(args: &Args, far: &Far, teids: &[u32]) {
                 let tunnel = flow % args.tuns;
                 let ue = SocketAddr::new(args.ue(tunnel), SERVER_PORT);
                 g_pdu(
+                    Direction::Downlink,
                     teids[tunnel],
                     &downlink_inner(args, tunnel, server, ue, size),
                 )
@@ -1317,6 +1383,12 @@ impl Topology {
         write("/proc/sys/net/ipv6/conf/n3/disable_ipv6", "1");
         ip(&["addr", "add", &format!("{}/24", gnb_address()), "dev", "n3"]);
         ip(&["link", "set", "n3", "up"]);
+        if args.forward.is_some() {
+            // The threads send several G-PDUs together (`UDP_SEGMENT`). Linux cuts them
+            // in front of `n3`, as for a network card without this offload. Otherwise,
+            // `n3` would count them as one packet.
+            ip(&["link", "set", "n3", "gso_max_segs", "1"]);
+        }
         // A destination address that is not that of `n3peer`: Linux then drops the
         // uplink at once, which costs the far side least.
         let mut neighbours = vec![(sink(), "02:00:00:00:00:02"), (peer(), peer_mac.trim())];
@@ -1363,13 +1435,17 @@ fn counter(path: &str) -> u64 {
         .unwrap()
 }
 
-/// The gNB's side: the endpoint, its tunnels and TUNs, and the fast path; or
-/// go-gtp's relay and the VRFs of its TUNs.
+/// The near side: the endpoint of a gNB, its tunnels and TUNs, and the fast path; or
+/// go-gtp's relay and the VRFs of its TUNs; or a UPF.
 struct Gnb {
     endpoint: Option<Endpoint>,
+    /// That of a UPF, and its network device.
+    data_path: Option<DataPath>,
+    _n6: Option<TunPort>,
     fast_path: Option<FastPath>,
     relay: Option<(std::process::Child, Vec<Vrf>)>,
-    /// The local TEID of each tunnel; the last is the round trips'.
+    /// The local TEID of each tunnel; the last is the round trips'. Those of a UPF are
+    /// for the uplink, then for the downlink over N9.
     teids: Vec<u32>,
     names: Vec<String>,
 }
@@ -1379,6 +1455,8 @@ impl Gnb {
         if args.backend == Backend::Direct {
             return Self {
                 endpoint: None,
+                data_path: None,
+                _n6: None,
                 fast_path: None,
                 relay: None,
                 teids: Vec::new(),
@@ -1387,6 +1465,9 @@ impl Gnb {
         }
         if args.backend == Backend::GoGtp {
             return Self::relay(args);
+        }
+        if let Some(forward) = args.forward {
+            return Self::upf(args, forward).await;
         }
         let local = SocketAddrV4::new(gnb_address(), PORT);
         let (endpoint, _received) = Endpoint::bind(SocketAddr::V4(local)).await.unwrap();
@@ -1502,10 +1583,79 @@ impl Gnb {
         );
         Self {
             endpoint: Some(endpoint),
+            data_path: None,
+            _n6: None,
             fast_path,
             relay: None,
             teids,
             names,
+        }
+    }
+
+    /// A UPF with one session for each UE, between two tunnels, or between a tunnel and
+    /// the server, whose address is on `lo`. The far side drops all G-PDUs.
+    async fn upf(args: &Args, forward: Forward) -> Self {
+        let local = SocketAddr::from((gnb_address(), PORT));
+        let (endpoint, _received) = Endpoint::bind(local).await.unwrap();
+        let start = Instant::now();
+        let data_path = DataPath::new().unwrap();
+        data_path.add_endpoint(&endpoint).unwrap();
+        if args.backend == Backend::Ebpf {
+            data_path.use_fast_path().unwrap();
+        }
+        let pools = vec![(ue(0).into(), 16), (ue6(0).into(), 64)];
+        let config = TunConfig::new("oxbn6", Routing::Network { pools });
+        let n6 = data_path
+            .create_tun(config.with_mtu(args.mtu.unwrap_or(1500)))
+            .unwrap();
+        ip_batch(&format!(
+            "link set lo up\naddress add {SERVER} dev lo\naddress add {SERVER6} dev lo\n"
+        ));
+        let fast_path = start.elapsed();
+        const UPLINK: u16 = 1;
+        const DOWNLINK: u16 = 2;
+        let mut teids = vec![0; 2 * args.tuns];
+        for index in 0..args.tuns {
+            let number = index as u32;
+            let (up, down) = (0x2000_0000 + number, 0x3000_0000 + number);
+            (teids[index], teids[args.tuns + index]) = (up, down);
+            let to = |teid| {
+                let peer = SocketAddr::from((sink(), PORT));
+                Action::tunnel(local, RemoteTunnel::new(peer, teid))
+            };
+            let to_gnb = to(0x4000_0000 + number).counter(DOWNLINK);
+            let session = match forward {
+                Forward::N6 => {
+                    let ue = args.ue(index);
+                    let own = (ue, if ue.is_ipv4() { 32 } else { 128 });
+                    Forwarding::new()
+                        .from_tunnel(local, up, Action::network(&n6).counter(UPLINK))
+                        .from_network(&n6, &[own], to_gnb.qfi(QFI))
+                }
+                Forward::N9 => Forwarding::new()
+                    .from_tunnel(local, up, to(0x5000_0000 + number).counter(UPLINK))
+                    .from_tunnel(local, down, to_gnb),
+            };
+            data_path.forward(index as u64, &session).unwrap();
+        }
+        let setup = start.elapsed();
+        println!(
+            "{{\"case\":\"setup\",\"backend\":\"{:?}\",\"forward\":{},\"tuns\":{},\"family\":{},\"seconds\":{:.3},\"sessions_seconds\":{:.3}}}",
+            args.backend,
+            args.forward_json(),
+            args.tuns,
+            args.family(),
+            setup.as_secs_f64(),
+            (setup - fast_path).as_secs_f64(),
+        );
+        Self {
+            endpoint: Some(endpoint),
+            data_path: Some(data_path),
+            _n6: Some(n6),
+            fast_path: None,
+            relay: None,
+            teids,
+            names: vec!["oxbn6".to_owned()],
         }
     }
 
@@ -1581,6 +1731,8 @@ impl Gnb {
         );
         Self {
             endpoint: None,
+            data_path: None,
+            _n6: None,
             fast_path: None,
             relay: Some((child, vrfs)),
             teids,
@@ -1597,6 +1749,9 @@ impl Drop for Gnb {
                 Err(error) => eprintln!("cannot read final fast path counters: {error}"),
             }
         }
+        if let Some(data_path) = self.data_path.take() {
+            eprintln!("data path at the end: {:?}", data_path.stats());
+        }
         if let Some(endpoint) = &self.endpoint {
             eprintln!("endpoint at the end: {:?}", endpoint.stats());
         }
@@ -1609,15 +1764,23 @@ impl Drop for Gnb {
     }
 }
 
+/// The programs that each packet runs: those of a gNB, then those of a UPF.
+const PROGRAMS: [&str; 6] = [
+    "uplink",
+    "encap",
+    "decap",
+    "from_tunnel",
+    "from_network",
+    "far_end",
+];
+
 /// Each program of the fast path that this process loaded: its verified
 /// instructions, its sizes and its map accesses, which `--dump` writes out
 /// with the program's translated instructions.
 fn programs(started: SystemTime, dump: Option<&str>) {
     for program in loaded_programs().flatten() {
         let name = program.name_as_str().unwrap_or_default().to_owned();
-        if !["uplink", "encap", "decap"].contains(&name.as_str())
-            || program.loaded_at().is_none_or(|at| at < started)
-        {
+        if !PROGRAMS.contains(&name.as_str()) || program.loaded_at().is_none_or(|at| at < started) {
             continue;
         }
         let xlated = std::process::Command::new("bpftool")
@@ -2179,6 +2342,9 @@ fn delivered_of(offered: u64, delivered: u64) -> u64 {
 struct Meter<'a> {
     args: &'a Args,
     gnb: &'a Gnb,
+    direction: Direction,
+    /// The generators run on the CPUs of the near side.
+    near_sends: bool,
     /// The `net` directory of the far namespace in procfs, where it is on
     /// this host.
     far: Option<String>,
@@ -2211,13 +2377,19 @@ impl Meter<'_> {
     /// Run `generators` for `seconds`, and measure what `delivered` counts.
     fn trial(
         &self,
-        direction: Direction,
         rate: Option<f64>,
         seconds: f64,
         start: impl FnOnce(Option<f64>, Arc<AtomicBool>) -> Vec<std::thread::JoinHandle<Generated>>,
         delivered: impl Fn() -> u64,
     ) -> Trial {
         let fast = || {
+            if let Some(data_path) = &self.gnb.data_path {
+                let packets = data_path.stats().forwarding.forwarded_by_programs;
+                return match self.direction {
+                    Direction::Uplink => (packets, 0),
+                    Direction::Downlink => (0, packets),
+                };
+            }
             self.gnb.fast_path.as_ref().map_or((0, 0), |fast_path| {
                 let stats = fast_path.stats().expect("read packet counters");
                 (stats.uplink_packets, stats.downlink_packets)
@@ -2273,17 +2445,8 @@ impl Meter<'_> {
             offered,
             delivered: delivered_of(offered, after.0 - before.0),
             near_busy: near.iter().map(busy).sum::<f64>()
-                - if direction == Direction::Uplink {
-                    user
-                } else {
-                    0.0
-                },
-            far_busy: far.iter().map(busy).sum::<f64>()
-                - if direction == Direction::Downlink {
-                    user
-                } else {
-                    0.0
-                },
+                - if self.near_sends { user } else { 0.0 },
+            far_busy: far.iter().map(busy).sum::<f64>() - if self.near_sends { 0.0 } else { user },
             steal: cpus.iter().map(steal).sum(),
             cpus: cpus
                 .iter()
@@ -2312,13 +2475,9 @@ impl Meter<'_> {
 
     // Finds the highest rate that loses at most `loss`, then measures the CPU
     // time there.
-    fn search(
-        &self,
-        direction: Direction,
-        size: usize,
-        run: impl Fn(Option<f64>, f64) -> Trial,
-    ) -> String {
+    fn search(&self, size: usize, run: impl Fn(Option<f64>, f64) -> Trial) -> String {
         let args = self.args;
+        let direction = self.direction;
         let top = run(None, args.trial);
         let mut trials = vec![top.clone()];
         let mut best = None;
@@ -2346,8 +2505,9 @@ impl Meter<'_> {
             .map(|best| best.rate.unwrap_or(best.delivered_rate()));
         let measured = rate.map(|rate| run(Some(rate), args.cpu_trial));
         let mut line = format!(
-            "{{\"case\":\"rate\",\"backend\":\"{:?}\",\"tuns\":{},\"family\":{},\"direction\":\"{direction:?}\",\"size\":{size},\"loss\":{}",
+            "{{\"case\":\"rate\",\"backend\":\"{:?}\",\"forward\":{},\"tuns\":{},\"family\":{},\"direction\":\"{direction:?}\",\"size\":{size},\"loss\":{}",
             args.backend,
+            args.forward_json(),
             args.tuns,
             args.family(),
             args.loss
@@ -2435,9 +2595,10 @@ impl Meter<'_> {
     }
 }
 
-// The programs of the UEs send, and `transmitted` counts the G-PDUs of `n3`.
-// `far` is the `net` directory of the far namespace, if it is on this host.
-fn uplink(
+// The near side sends: the programs of the UEs, or the server on N6 of a UPF.
+// `transmitted` counts the G-PDUs of `n3`. `far` is the `net` directory of the far
+// namespace, if it is on this host.
+fn near_sends(
     args: &Args,
     gnb: &Gnb,
     far: Option<String>,
@@ -2458,19 +2619,28 @@ fn uplink(
     } else {
         let per_tun = (args.flows / args.tuns).max(1);
         let mut flows = Vec::new();
-        for (index, name) in gnb.names.iter().take(args.tuns).enumerate() {
+        for index in 0..args.tuns {
             for flow in 0..per_tun {
-                let from = SocketAddr::new(args.ue(index), 10000 + flow as u16);
-                flows.push((name, from));
+                let port = 10000 + flow as u16;
+                flows.push(match &gnb.names[..] {
+                    // The network device of a UPF.
+                    [n6] if args.forward.is_some() => {
+                        let to = SocketAddr::new(args.ue(index), SERVER_PORT);
+                        (n6, SocketAddr::new(args.server(), port), to)
+                    }
+                    names => {
+                        let to = SocketAddr::new(args.server(), SERVER_PORT);
+                        (&names[index], SocketAddr::new(args.ue(index), port), to)
+                    }
+                });
             }
         }
         // At least one socket per generator. Generators that share a flow have the
         // same addresses and ports.
-        let to = SocketAddr::new(args.server(), SERVER_PORT);
         let payload = size - args.headers();
         let sockets = (0..flows.len().max(args.app_cpus.len()))
             .map(|index| {
-                let (name, from) = flows[index % flows.len()];
+                let (name, from, to) = flows[index % flows.len()];
                 let fd = ue_socket(name, from, to, false);
                 if args.udp_segment > 1 {
                     let segment = payload as libc::c_int;
@@ -2481,11 +2651,19 @@ fn uplink(
             .collect();
         (sockets, vec![0x5a; payload * args.udp_segment])
     };
-    let meter = Meter { args, gnb, far };
+    let meter = Meter {
+        args,
+        gnb,
+        direction: match args.forward {
+            None => Direction::Uplink,
+            Some(_) => Direction::Downlink,
+        },
+        near_sends: true,
+        far,
+    };
     let threads = args.app_cpus.len();
     let run = |rate: Option<f64>, seconds: f64| {
         meter.trial(
-            Direction::Uplink,
             rate,
             seconds,
             |rate, stop| {
@@ -2510,7 +2688,7 @@ fn uplink(
             &transmitted,
         )
     };
-    meter.search(Direction::Uplink, size, run)
+    meter.search(size, run)
 }
 
 /// The UE's programs of the downlink: sockets on the server's port in every
@@ -2725,33 +2903,58 @@ fn downlink_inner(
     [&tap_mac(tunnel)[..], &GATEWAY_MAC, &[0x08, 0x00], &packet].concat()
 }
 
-/// A downlink G-PDU of `teid` with its PDU Session Container, as a UPF
-/// sends it on N3.
-fn g_pdu(teid: u32, inner: &[u8]) -> Vec<u8> {
+/// A G-PDU of `teid` with its PDU Session Container, as a UPF or a gNB sends it on
+/// N3.
+fn g_pdu(direction: Direction, teid: u32, inner: &[u8]) -> Vec<u8> {
+    let pdu_type = match direction {
+        Direction::Downlink => 0x00,
+        Direction::Uplink => 0x10,
+    };
     let mut datagram = vec![0x34, 0xff];
     datagram.extend_from_slice(&((inner.len() + 8) as u16).to_be_bytes());
     datagram.extend_from_slice(&teid.to_be_bytes());
-    datagram.extend_from_slice(&[0, 0, 0, 0x85, 1, 0x00, QFI, 0]);
+    datagram.extend_from_slice(&[0, 0, 0, 0x85, 1, pdu_type, QFI, 0]);
     datagram.extend_from_slice(inner);
     datagram
 }
 
-/// The downlink: the far side sends G-PDUs to the gNB, to each tunnel in
-/// turn, whose packets go to the UE's sockets.
-fn downlink(args: &Args, gnb: &Gnb, far: &Far, sink: &Sink, size: usize) -> String {
+/// The far side sends G-PDUs, to each tunnel of the near side in turn. `delivered`
+/// counts what comes out: the datagrams of the UEs' sockets or of the server on N6, or
+/// the G-PDUs of `n3`.
+fn far_sends(
+    args: &Args,
+    gnb: &Gnb,
+    far: &Far,
+    direction: Direction,
+    delivered: impl Fn() -> u64,
+    size: usize,
+) -> String {
+    let uplink = direction == Direction::Uplink;
+    // The second half of the tunnels of a UPF, for N9.
+    let first = if args.forward.is_some() && !uplink {
+        args.tuns
+    } else {
+        0
+    };
     let flows = args.flows.max(args.tuns);
     // A batch at least, whatever the flows.
     let datagrams: Vec<Vec<u8>> = (0..flows.max(BATCH))
         .map(|index| {
             let flow = index % flows;
-            let server = SocketAddr::new(args.server(), 20000 + (flow % 64) as u16);
+            let port = 20000 + (flow % 64) as u16;
             if args.backend == Backend::Direct {
                 vec![0x5a; size - 28]
             } else {
                 let tunnel = flow % args.tuns;
-                let ue = SocketAddr::new(args.ue(tunnel), SERVER_PORT);
-                let inner = downlink_inner(args, tunnel, server, ue, size);
-                g_pdu(gnb.teids[tunnel], &inner)
+                let (ue, server) = (args.ue(tunnel), args.server());
+                let inner = if uplink {
+                    let (from, to) = (SocketAddr::new(ue, port), (server, SERVER_PORT));
+                    udp_packet(from, to.into(), size)
+                } else {
+                    let (from, to) = (SocketAddr::new(server, port), (ue, SERVER_PORT));
+                    downlink_inner(args, tunnel, from, to.into(), size)
+                };
+                g_pdu(direction, gnb.teids[first + tunnel], &inner)
             }
         })
         .collect();
@@ -2761,6 +2964,7 @@ fn downlink(args: &Args, gnb: &Gnb, far: &Far, sink: &Sink, size: usize) -> Stri
     // G-PDUs over the UPFs, a socket each per thread.
     let ports = if direct { FLOWS } else { args.upfs };
     let upfs = args.upfs;
+    let no_checksum = libc::c_int::from(args.no_checksum);
     let sockets: Vec<OwnedFd> = far.run(move || {
         (0..threads * ports)
             .map(|index| {
@@ -2773,7 +2977,10 @@ fn downlink(args: &Args, gnb: &Gnb, far: &Far, sink: &Sink, size: usize) -> Stri
                     // Not connected. A connected socket gives its packets a hash of
                     // its own (`sk_txhash`), and RPS would use it. Without one,
                     // Linux hashes the outer header, as a network card does.
-                    shared_socket(SocketAddrV4::new(upf(index % upfs), PORT), None)
+                    let fd = shared_socket(SocketAddrV4::new(upf(index % upfs), PORT), None);
+                    let level = libc::SOL_SOCKET;
+                    option(fd.as_raw_fd(), level, libc::SO_NO_CHECK, &no_checksum);
+                    fd
                 }
             })
             .collect()
@@ -2781,11 +2988,12 @@ fn downlink(args: &Args, gnb: &Gnb, far: &Far, sink: &Sink, size: usize) -> Stri
     let meter = Meter {
         args,
         gnb,
+        direction,
+        near_sends: false,
         far: Some(far.net()),
     };
     let run = |rate: Option<f64>, seconds: f64| {
         meter.trial(
-            Direction::Downlink,
             rate,
             seconds,
             |rate, stop| {
@@ -2813,10 +3021,10 @@ fn downlink(args: &Args, gnb: &Gnb, far: &Far, sink: &Sink, size: usize) -> Stri
                     })
                     .collect()
             },
-            || sink.delivered(),
+            &delivered,
         )
     };
-    meter.search(Direction::Downlink, size, run)
+    meter.search(size, run)
 }
 
 /// The round trips at a low rate: a UE's program sends through the last
@@ -2887,7 +3095,7 @@ fn round_trips(args: &Args, gnb: &Gnb, far: &Far, size: usize) -> String {
                 };
                 let (from, to) = inner[udp..udp + 4].split_at_mut(2);
                 from.swap_with_slice(to);
-                let reply = g_pdu(downlink_teid, inner);
+                let reply = g_pdu(Direction::Downlink, downlink_teid, inner);
                 // SAFETY: the reply and its length.
                 unsafe { libc::send(reflector.as_raw_fd(), reply.as_ptr().cast(), reply.len(), 0) };
             }
@@ -3092,7 +3300,11 @@ impl StreamUpf {
                             libc::read(tun.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len())
                         };
                         if length > 0 {
-                            let packet = g_pdu(downlink_teid, &buffer[..length as usize]);
+                            let packet = g_pdu(
+                                Direction::Downlink,
+                                downlink_teid,
+                                &buffer[..length as usize],
+                            );
                             // SAFETY: the packet and its length.
                             unsafe {
                                 libc::send(
@@ -3364,16 +3576,17 @@ fn remote_stream(args: &Args, gnb: &Gnb, far: &mut FarHost) -> String {
     )
 }
 
-// As `downlink`, with the generators on the far host.
+// As `far_sends`, with the generators on the far host.
 fn remote_downlink(args: &Args, gnb: &Gnb, far: &FarHost, sink: &Sink, size: usize) -> String {
     let meter = Meter {
         args,
         gnb,
+        direction: Direction::Downlink,
+        near_sends: false,
         far: None,
     };
     let run = |rate: Option<f64>, seconds: f64| {
         meter.trial(
-            Direction::Downlink,
             rate,
             seconds,
             |rate, _| {
@@ -3390,7 +3603,7 @@ fn remote_downlink(args: &Args, gnb: &Gnb, far: &FarHost, sink: &Sink, size: usi
             || sink.delivered(),
         )
     };
-    meter.search(Direction::Downlink, size, run)
+    meter.search(size, run)
 }
 
 // If the busiest CPU of the far side is busier than this, the far side was the
@@ -3471,6 +3684,8 @@ fn stream(args: &Args, gnb: &Gnb, far: &Far, direction: Direction) -> String {
     let meter = Meter {
         args,
         gnb,
+        direction,
+        near_sends: direction == Direction::Uplink,
         far: Some(far.net()),
     };
     let senders: Vec<(RawFd, usize)> = (pairs.iter())
@@ -3483,7 +3698,6 @@ fn stream(args: &Args, gnb: &Gnb, far: &Far, direction: Direction) -> String {
     };
     let run = |seconds: f64| {
         meter.trial(
-            direction,
             None,
             seconds,
             |_, stop| {

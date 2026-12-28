@@ -190,6 +190,7 @@ The most useful options:
 | Option | Effect |
 |---|---|
 | `--backend` | `ebpf`, `userspace`, `go-gtp`, or `direct` for the limit of the senders without a tunnel |
+| `--forward n6`, `--forward n9` | [A UPF](#a-upf) instead of a gNB |
 | `--tuns N` | The number of UEs |
 | `--tap --rtt-samples 0` | A TAP for each UE instead of a TUN |
 | `--sizes 64,1400` | The sizes of the packets |
@@ -200,6 +201,26 @@ The most useful options:
 
 The other options, the method and the output are described in
 [`src/bin/fast_path/linux.rs`](src/bin/fast_path/linux.rs).
+
+### A UPF
+
+`--forward` measures the sessions of a UPF (`DataPath::forward`) between N3 and N6, or
+between two tunnels. No results are published yet.
+
+```sh
+for way in n6 n9; do
+  for backend in ebpf userspace; do
+    for sessions in 1 1000; do
+      sudo target/release/fast_path --forward $way --backend $backend \
+        --tuns $sessions --rtt-samples 0 --far-gen-cpus 13-17 --far-cpu 1 \
+        > upf-$way-$backend-$sessions.jsonl
+    done
+  done
+done
+```
+
+Each file has both directions, with packets of 64, 512 and 1,400 octets. For N9,
+measure `--no-checksum` with `ebpf` too: the programs then change the header in place.
 
 ### One peer over virtio_net
 
