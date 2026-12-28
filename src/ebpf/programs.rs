@@ -11,11 +11,8 @@ use core::ptr;
 use aya_ebpf::Global;
 use aya_ebpf::bindings::bpf_adj_room_mode::BPF_ADJ_ROOM_MAC;
 use aya_ebpf::bindings::{
-    BPF_F_ADJ_ROOM_DECAP_L3_IPV4, BPF_F_ADJ_ROOM_DECAP_L3_IPV6,
-    BPF_F_ADJ_ROOM_ENCAP_L3_IPV4, BPF_F_ADJ_ROOM_ENCAP_L4_UDP, BPF_F_ADJ_ROOM_FIXED_GSO,
-    BPF_F_INGRESS, BPF_F_NO_PREALLOC, __sk_buff,
-    TC_ACT_SHOT,
-    BPF_F_RECOMPUTE_CSUM, TC_ACT_UNSPEC,
+    BPF_F_ADJ_ROOM_DECAP_L3_IPV4, BPF_F_ADJ_ROOM_DECAP_L3_IPV6, BPF_F_ADJ_ROOM_ENCAP_L3_IPV4,
+    BPF_F_ADJ_ROOM_ENCAP_L4_UDP, BPF_F_NO_PREALLOC, BPF_F_RECOMPUTE_CSUM, TC_ACT_SHOT,
 };
 use aya_ebpf::helpers::{
     bpf_redirect, bpf_redirect_neigh, bpf_set_hash, bpf_skb_change_head, bpf_skb_change_type,
@@ -35,6 +32,9 @@ mod packet;
 use packet::*;
 #[path = "../psc.rs"]
 mod psc;
+#[path = "stage.rs"]
+mod stage;
+use stage::*;
 #[path = "../tun/sources/key.rs"]
 mod key;
 use key::Source;
@@ -53,21 +53,6 @@ const VLAN: usize = 4;
 // Ethernet header.
 const SHORTEST_FRAME: usize = ETH + IP;
 
-
-// The mark of a packet that `encap` returns to userspace, through its TUN.
-const TO_READER: u32 = u32::MAX;
-// Set in the mark of a datagram that `decap` sends through the stage, with the
-// index of the interface that received it.
-const RETURN: u32 = 1 << 30;
-// Set with [`RETURN`] if the datagram is a merged one.
-const PARTS: u32 = 1 << 29;
-// The marks of a datagram that `encap` returns to the interface that received it:
-// a part of a merged one, which the stage cut, and one that arrived alone.
-const PART: u32 = u32::MAX - 1;
-const ALONE: u32 = u32::MAX - 2;
-// Lets the next TCX program or tc filter handle the packet. `TC_ACT_OK` would
-// end the chain.
-const NEXT: i32 = TC_ACT_UNSPEC;
 // Interface index of a TUN to its state number. An element can be reused for
 // another key while a program reads it, so the program must check that the
 // state is the TUN's.
@@ -123,10 +108,6 @@ static STAGE: Global<u32> = Global::new(0);
 // merges them (GRO) before `deliver` gives them to the TUN.
 #[unsafe(no_mangle)]
 static FAR: Global<u32> = Global::new(0);
-
-// The first octets of the source address of a packet that `decap` sends through
-// the stage. The TUN's index follows.
-const MERGED: [u8; 2] = [0x02, 0x00];
 
 #[inline(always)]
 fn state(number: u32) -> Option<&'static TunState> {
@@ -289,19 +270,6 @@ fn to_reader(ctx: &TcContext, mark: u32, frames: bool) -> i32 {
     }
 }
 
-// Removes the stage's header in front of a frame. The segments of a GSO frame
-// must keep their length: otherwise, Linux would make each 14 octets longer,
-// and refuse UDP. `false` if a helper failed, as for a GSO frame of neither TCP
-// nor UDP.
-#[inline(always)]
-fn unstage(ctx: &TcContext) -> bool {
-    at::<ETH>(ctx, ETH).copied().is_some_and(|header| {
-        let fixed = u64::from(BPF_F_ADJ_ROOM_FIXED_GSO);
-        ctx.adjust_room(-(ETH as i32), BPF_ADJ_ROOM_MAC, fixed).is_ok()
-            && ctx.store(0, &header, 0).is_ok()
-    })
-}
-
 // Ingress of the far end. Encapsulates the packet and sends it to the network.
 // Passes a TAP's frame to `encap_frame`.
 #[classifier]
@@ -321,12 +289,7 @@ pub fn encap(ctx: TcContext) -> i32 {
             return TC_ACT_SHOT as i32;
         }
         if mark & RETURN != 0 {
-            let interface = mark & !(RETURN | PARTS);
-            // SAFETY: the context's packet, and a helper.
-            return unsafe {
-                (*skb).mark = if mark & PARTS != 0 { PART } else { ALONE };
-                bpf_redirect(interface, u64::from(BPF_F_INGRESS)) as i32
-            };
+            return return_datagram(skb, mark);
         }
         // The shortcut ended after the packet left the TUN.
         return to_reader(&ctx, mark, false);
@@ -552,15 +515,22 @@ pub fn decap(ctx: TcContext) -> i32 {
     let Some((gtp, key)) = g_pdu(headers) else {
         return pass;
     };
-    let through_stage = || through_stage(skb, headers, merged);
+    let through_stage = || {
+        // The addresses and the ports.
+        let flow =
+            || mix(mix(mix(0, headers, ETH + 12), headers, ETH + 16), headers, ETH + IP);
+        through_stage(skb, flow, merged, || STAGE.load())
+    };
     let Some((state, number)) = short_cut(&key) else {
         // Another datagram in a merged one can be of a tunnel with a shortcut.
         return if merged && !returned { through_stage() } else { pass };
     };
     if merged {
-        keep_in_order(state, number);
+        keep_in_order(|| last_merged(state), |now| set_last_merged(number, now));
     }
-    if !returned && (merged || is_kept_in_order(state, number)) {
+    let kept_in_order =
+        || is_kept_in_order(|| last_merged(state), |time| set_last_merged(number, time));
+    if !returned && (merged || kept_in_order()) {
         return through_stage();
     }
     let tun = state.tun;
@@ -614,48 +584,14 @@ pub fn decap(ctx: TcContext) -> i32 {
     unsafe { bpf_set_hash(skb, hash) };
     let far = FAR.load();
     if tcp && far != 0 {
-        // Through the stage, to be merged. GRO only merges packets with the same
-        // Ethernet header, so the TUN's index in the source address keeps TUNs
-        // apart. The destination address is all zeros, so Linux drops a packet that
-        // `deliver` did not take. If the header cannot be written, the packet goes
-        // unmerged.
-        let [a, b, c, d] = tun.to_be_bytes();
-        let [e, f] = if ipv4 {
-            ETH_P_IP.to_be_bytes()
-        } else {
-            ETH_P_IPV6.to_be_bytes()
-        };
-        let header = [0, 0, 0, 0, 0, 0, MERGED[0], MERGED[1], a, b, c, d, e, f];
+        // If the header cannot be written, the packet goes unmerged.
+        let header = merge_header(tun, ipv4);
         if ctx.store(0, &header, 0).is_ok() {
             // SAFETY: a helper.
             return unsafe { bpf_redirect(far, 0) as i32 };
         }
     }
     receive(&ctx, tun)
-}
-
-// Notes that a datagram of this TUN arrived merged.
-#[inline(always)]
-fn keep_in_order(state: &TunState, number: u32) {
-    let now = period();
-    // Writes once in each period: all CPUs read the state.
-    if last_merged(state) != now {
-        set_last_merged(number, now);
-    }
-}
-
-// Whether a datagram of this TUN arrived merged one or two seconds ago, or later.
-#[inline(always)]
-fn is_kept_in_order(state: &TunState, number: u32) -> bool {
-    let last = last_merged(state);
-    if last == 0 {
-        return false;
-    }
-    if period().wrapping_sub(last) <= 1 {
-        return true;
-    }
-    set_last_merged(number, 0);
-    false
 }
 
 #[inline(always)]
@@ -669,56 +605,6 @@ fn set_last_merged(number: u32, period: u32) {
     if let Some(state) = STATES.get_ptr_mut(&number) {
         // SAFETY: a field of a map value. The programs write and read it whole.
         unsafe { (&raw mut (*state).merged).write_volatile(period) };
-    }
-}
-
-// Sends a datagram through the stage, which cuts a merged one as it cuts the
-// large segments of a UE. `encap` returns each part to the ingress of the
-// interface, where `decap` sees it as if it had arrived alone.
-//
-// A datagram that arrives alone must not overtake the parts of an earlier merged
-// one. Linux gives the datagrams of an outer flow to `decap` in order, on one
-// receive queue. The hash of this flow then takes them through the same CPUs. So
-// the order holds, except:
-//
-// - For a peer that sends the packets of a tunnel from several ports: there was
-//   no order.
-// - Once for a TUN whose datagram was not the first of a merged one: until that
-//   datagram returns, `decap` does not know that it was there.
-// - Once when the TUN leaves the stage, a second or two after its last merged
-//   datagram.
-//
-// Loopback: Linux would not accept the parts there, because their source address
-// is one of this host. All these datagrams go to userspace, which keeps their
-// order too.
-#[inline(always)]
-fn through_stage(skb: *mut __sk_buff, headers: &[u8; HEADERS], merged: bool) -> i32 {
-    // SAFETY: the context's packet, and helpers.
-    unsafe {
-        let interface = (*skb).ifindex;
-        if interface == LOOPBACK || interface >= PARTS {
-            return NEXT;
-        }
-        // The addresses and the ports.
-        let flow = mix(mix(mix(0, headers, ETH + 12), headers, ETH + 16), headers, ETH + IP);
-        // RPS takes no hash of 0.
-        bpf_set_hash(skb, flow | 1);
-        (*skb).mark = RETURN | interface | if merged { PARTS } else { 0 };
-        bpf_redirect(STAGE.load(), 0) as i32
-    }
-}
-
-// Gives the packet to a TUN or TAP, whose RPS then picks a CPU.
-//
-// The packet still has the number of the queue that it arrived on. RPS would
-// look for a TUN queue of this number, and do nothing if there is none. With 0,
-// it uses the first queue of the TUN.
-#[inline(always)]
-fn receive(ctx: &TcContext, tun: u32) -> i32 {
-    // SAFETY: the context is this program's packet, and a helper.
-    unsafe {
-        (*ctx.skb.skb).queue_mapping = 0;
-        bpf_redirect(tun, u64::from(BPF_F_INGRESS)) as i32
     }
 }
 
@@ -759,20 +645,10 @@ fn decap_frame(ctx: &TcContext, size: usize, total: u32, tap: u32) -> i32 {
     receive(ctx, tap)
 }
 
-// Ingress of the near end. Gives the merged TCP packets of `decap` to the TUN
-// whose index is in their source address. Linux never sends a frame with their
-// destination address, all zeros.
+// Ingress of the near end. Gives the merged TCP packets of `decap` to their TUN.
 #[classifier]
 pub fn deliver(ctx: TcContext) -> i32 {
-    let Some(header) = at::<ETH>(&ctx, 0) else {
-        return NEXT;
-    };
-    if header[..6] != [0; 6] || header[6..8] != MERGED {
-        return NEXT;
-    }
-    let tun = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
-    // SAFETY: a helper.
-    unsafe { bpf_redirect(tun, u64::from(BPF_F_INGRESS)) as i32 }
+    deliver_merged(&ctx)
 }
 
 // The state of the TUN that this tunnel has a shortcut to, and its number.
