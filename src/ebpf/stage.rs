@@ -18,14 +18,12 @@ use super::packet::*;
 // The mark of a packet that the far end returns to userspace, through its TUN.
 pub const TO_READER: u32 = u32::MAX;
 // Set in the mark of a datagram that goes through the stage, with the index of the
-// interface that received it.
+// interface that received it. The far end returns it there with the index of the
+// stage instead: the programs of another data path at this interface have another
+// stage, and leave it.
 pub const RETURN: u32 = 1 << 30;
-// Set with [`RETURN`] if the datagram is a merged one.
-pub const PARTS: u32 = 1 << 29;
-// The marks of a datagram that the far end returns to the interface that received
-// it: a part of a merged one, which the stage cut, and one that arrived alone.
-pub const PART: u32 = u32::MAX - 1;
-pub const ALONE: u32 = u32::MAX - 2;
+// Set with [`RETURN`] if the datagram is a merged one, or a part of one.
+const PARTS: u32 = 1 << 29;
 // Lets the next TCX program or tc filter handle the packet. `TC_ACT_OK` would
 // end the chain.
 pub const NEXT: i32 = TC_ACT_UNSPEC;
@@ -109,13 +107,30 @@ pub fn through_stage(
 
 // Returns a datagram of `mark` to the interface that received it.
 #[inline(always)]
-pub fn return_datagram(skb: *mut __sk_buff, mark: u32) -> i32 {
+pub fn return_datagram(skb: *mut __sk_buff, mark: u32, stage: u32) -> i32 {
     let interface = mark & !(RETURN | PARTS);
     // SAFETY: the context's packet, and a helper.
     unsafe {
-        (*skb).mark = if mark & PARTS != 0 { PART } else { ALONE };
+        (*skb).mark = RETURN | mark & PARTS | stage;
         bpf_redirect(interface, u64::from(BPF_F_INGRESS)) as i32
     }
+}
+
+// Whether the stage returned this datagram, and whether it arrived merged. `None` for a
+// merged one that a stage did not cut: a second time would not help.
+#[inline(always)]
+pub fn arrival(skb: *mut __sk_buff, stage: impl FnOnce() -> u32) -> Option<(bool, bool)> {
+    // SAFETY: the context's packet.
+    let (mark, merged) = unsafe { ((*skb).mark, (*skb).gso_segs > 1) };
+    if mark < RETURN {
+        return Some((false, merged));
+    }
+    let returned = mark & !PARTS == RETURN | stage();
+    if returned {
+        // SAFETY: the context's packet. The mark is not for Linux.
+        unsafe { (*skb).mark = 0 };
+    }
+    (!merged).then_some((returned, returned && mark & PARTS != 0))
 }
 
 // The Ethernet header with which a TCP packet for `tun` goes to the far end, to be

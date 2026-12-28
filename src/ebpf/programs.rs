@@ -196,7 +196,7 @@ pub fn encap(ctx: TcContext) -> i32 {
             return TC_ACT_SHOT as i32;
         }
         if mark & RETURN != 0 {
-            return return_datagram(skb, mark);
+            return return_datagram(skb, mark, STAGE.load());
         }
         // The shortcut ended after the packet left the TUN.
         return to_reader(&ctx, mark, false);
@@ -386,31 +386,16 @@ pub fn decap(ctx: TcContext) -> i32 {
     let skb = ctx.skb.skb;
     let pass = NEXT;
     // SAFETY: the context is this program's packet.
-    let (protocol, segments, kind, vlan, mark) = unsafe {
-        (
-            (*skb).protocol,
-            (*skb).gso_segs,
-            (*skb).pkt_type,
-            (*skb).vlan_present,
-            (*skb).mark,
-        )
-    };
+    let (protocol, kind, vlan) =
+        unsafe { ((*skb).protocol, (*skb).pkt_type, (*skb).vlan_present) };
     // Linux drops a frame for another host, and gives a tagged frame to its
     // VLAN interface.
     if protocol != u32::from(ETH_P_IP.to_be()) || kind == PACKET_OTHERHOST || vlan != 0 {
         return pass;
     }
-    let mut merged = segments > 1;
-    let returned = mark == PART || mark == ALONE;
-    if returned {
-        // SAFETY: the context's packet. The mark is not for Linux.
-        unsafe { (*skb).mark = 0 };
-        // The stage did not cut it: a second time would not help.
-        if merged {
-            return pass;
-        }
-        merged = mark == PART;
-    }
+    let Some((returned, merged)) = arrival(skb, || STAGE.load()) else {
+        return pass;
+    };
     // Makes the headers linear if they are not.
     let want = ctx.len().min(LINEAR as u32);
     if ctx.data() + want as usize > ctx.data_end() && ctx.pull_data(want).is_err() {

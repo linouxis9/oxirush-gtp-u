@@ -343,6 +343,83 @@ async fn the_programs_of_a_later_base_station_share_n3() {
     tcp_stream_beside(By::Programs, false, Inner::Ipv4, BaseStation::Last).await;
 }
 
+/// Two UPFs of one host have their programs at the same interface. The second one has a
+/// second link: a tunnel of it gets merged datagrams there, and then one alone at the
+/// shared interface, where the programs of the first one run before its own.
+#[tokio::test]
+#[ignore = "needs CAP_BPF, CAP_NET_ADMIN and CAP_PERFMON"]
+async fn the_programs_of_two_data_paths_share_n3() {
+    isolate();
+    let ran = downlink::n3_veth("1500");
+    // SAFETY: gettid has no preconditions.
+    let here = unsafe { libc::gettid() };
+    let peers = std::thread::spawn(move || {
+        enter(&ran);
+        run(&format!(
+            "ip link add oxn3d type veth peer name oxn3c netns {here}"
+        ));
+        run("ip addr add 10.97.0.2/24 dev oxn3d");
+        run("ip link set oxn3d up");
+        run("ip rule add from 10.97.0.2 table 97");
+        run("ip route add default dev oxn3d table 97");
+        [peer("10.98.0.2:2152"), peer("10.97.0.2:2152")]
+    });
+    let [on_a, on_b] = peers.join().unwrap();
+    run("ip addr add 10.97.0.1/24 dev oxn3c");
+    run("ip link set oxn3c up");
+    run("ip addr add 10.98.0.3/24 dev oxn3a");
+
+    let mut upfs = Vec::new();
+    for (n3, peers) in [
+        ("10.98.0.3:2152", &[&on_a][..]),
+        ("10.98.0.1:2152", &[&on_a, &on_b]),
+    ] {
+        let n3: SocketAddr = n3.parse().unwrap();
+        let (endpoint, _from_n3) = Endpoint::bind(n3).await.unwrap();
+        let data_path = By::Programs.data_path();
+        data_path.add_endpoint(&endpoint).unwrap();
+        for (teid, peer) in (0x11..).zip(peers) {
+            let back = RemoteTunnel::new(peer.local_addr().unwrap(), 0x21);
+            let relay = Forwarding::new().from_tunnel(n3, teid, Action::tunnel(n3, back));
+            data_path.forward(teid.into(), &relay).unwrap();
+        }
+        upfs.push((data_path, endpoint));
+    }
+    let n3: SocketAddr = "10.98.0.1:2152".parse().unwrap();
+    let g_pdu = Packet::g_pdu(0x11, vec![7; 100]).encode().unwrap();
+    let size = g_pdu.len() as libc::c_int;
+    // SAFETY: an int and its length.
+    let status = unsafe {
+        libc::setsockopt(
+            std::os::fd::AsRawFd::as_raw_fd(&on_b),
+            libc::SOL_UDP,
+            libc::UDP_SEGMENT,
+            (&raw const size).cast(),
+            size_of_val(&size) as libc::socklen_t,
+        )
+    };
+    assert_eq!(status, 0, "{}", io::Error::last_os_error());
+    on_b.send_to(&g_pdu.repeat(4), n3).unwrap();
+    for _ in 0..4 {
+        assert_eq!(receive(&on_a).teid, 0x21);
+    }
+    let received = || {
+        let devices = std::fs::read_to_string("/proc/thread-self/net/dev").unwrap();
+        let packets = devices.lines().skip(2).map(|line| {
+            let packets = line.split_whitespace().nth(2);
+            packets.unwrap().parse::<u64>().unwrap()
+        });
+        packets.sum::<u64>()
+    };
+    let before = received();
+    on_a.send_to(&g_pdu, n3).unwrap();
+    assert_eq!(receive(&on_a).teid, 0x21);
+    // At N3, once through the stage, at N3 again.
+    let packets = received() - before;
+    assert!(packets < 10, "one datagram arrived {packets} times");
+    By::Programs.check(&upfs[1].0, 0);
+}
+
 struct Anchor {
     data_path: DataPath,
     n3: SocketAddr,

@@ -284,32 +284,17 @@ impl Received {
 pub fn from_tunnel(ctx: TcContext) -> i32 {
     let skb = ctx.skb.skb;
     // SAFETY: the context is this program's packet.
-    let (protocol, segments, kind, vlan, mark) = unsafe {
-        (
-            (*skb).protocol,
-            (*skb).gso_segs,
-            (*skb).pkt_type,
-            (*skb).vlan_present,
-            (*skb).mark,
-        )
-    };
+    let (protocol, kind, vlan) =
+        unsafe { ((*skb).protocol, (*skb).pkt_type, (*skb).vlan_present) };
     // Linux drops a frame for another host, and gives a tagged frame to its VLAN
     // interface.
     let ipv6 = is_ipv6(&ctx);
     if !ipv6 && protocol != u32::from(ETH_P_IP.to_be()) || kind == PACKET_OTHERHOST || vlan != 0 {
         return NEXT;
     }
-    let mut merged = segments > 1;
-    let returned = mark == PART || mark == ALONE;
-    if returned {
-        // SAFETY: the context's packet. The mark is not for Linux.
-        unsafe { (*skb).mark = 0 };
-        // The stage did not cut it: a second time would not help.
-        if merged {
-            return NEXT;
-        }
-        merged = mark == PART;
-    }
+    let Some((returned, merged)) = arrival(skb, || STAGE.load()) else {
+        return NEXT;
+    };
     let more = if ipv6 { IPV6 - IP } else { 0 };
     let want = ctx.len().min((LINEAR + more) as u32);
     if ctx.data() + want as usize > ctx.data_end() && ctx.pull_data(want).is_err() {
@@ -1011,7 +996,7 @@ pub fn far_end(ctx: TcContext) -> i32 {
         return SHOT;
     }
     if mark & (A_TAP | RETURN) == RETURN {
-        return return_datagram(skb, mark);
+        return return_datagram(skb, mark, STAGE.load());
     }
     let want = ctx.len().min((ETH + IPV6 + EXTENSIONS * 8 + 8) as u32);
     if ctx.data() + want as usize > ctx.data_end() && ctx.pull_data(want).is_err() {
