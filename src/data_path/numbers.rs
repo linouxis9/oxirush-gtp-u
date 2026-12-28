@@ -1,5 +1,5 @@
-//! Hash maps with small numbers as keys: the number of an endpoint or a TUN, or
-//! a TEID.
+//! Hash maps with numbers as keys: the number of an endpoint or a TUN, a TEID, or
+//! an address.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher, RandomState};
@@ -7,9 +7,9 @@ use std::hash::{BuildHasher, Hasher, RandomState};
 // A hash of two multiplications. The default hash costs more than the rest of a
 // lookup.
 //
-// Another node can choose the TEIDs, as an SMF does for a UPF. The random
-// factor keeps it from choosing TEIDs that share a place in the map, which
-// would slow the lookups down.
+// Another node can choose the TEIDs and the addresses, as an SMF does for a UPF.
+// The random factor keeps it from choosing ones that share a place in the map,
+// which would slow the lookups down.
 pub(super) type Numbers<K, V> = HashMap<K, V, Factor>;
 
 // A random odd number.
@@ -68,6 +68,12 @@ impl Hasher for Folded {
         self.numbers = self.numbers.rotate_left(32) ^ number;
     }
 
+    fn write_u128(&mut self, number: u128) {
+        // The factor keeps the halves of many numbers from having one value here.
+        let high = self.numbers ^ (number >> 64) as u64;
+        self.numbers = folded(high, self.factor) ^ number as u64;
+    }
+
     fn finish(&self) -> u64 {
         // The first multiplication breaks up consecutive numbers, which some random
         // factors spread badly.
@@ -121,6 +127,32 @@ mod tests {
         }
         let (most, tags) = spread(0u32..4096);
         assert!(most <= 32 && tags > 100, "{most}, {tags}");
+    }
+
+    // Prefixes of IPv4 and IPv6 addresses, and numbers whose halves differ in the
+    // same bits.
+    #[test]
+    fn addresses_spread_over_a_map() {
+        for (version, step) in [
+            (0x420u32, 1u128),
+            (0x418, 256),
+            (0x640, 1 << 64),
+            (0x638, 1 << 72),
+            (0x680, 1),
+            (0x680, 1 << 64 | 1),
+        ] {
+            let network = if version > 0x600 {
+                0x2001_0db8 << 96
+            } else {
+                10 << 24
+            };
+            let keys = (0..4096).map(|n| (version, network + n * step));
+            let (most, tags) = spread(keys);
+            assert!(
+                most <= 32 && tags > 100,
+                "{most}, {tags}: {version:#x}, {step:#x}"
+            );
+        }
     }
 
     // TEIDs that share a place in a map without a random factor.
