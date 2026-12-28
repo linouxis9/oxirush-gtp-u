@@ -445,9 +445,9 @@ pub fn decap(ctx: TcContext) -> i32 {
         return pass;
     };
     if tun & FRAMES != 0 {
-        return frame_to_tap(&ctx, IP + UDP + gtp, total, tun & !FRAMES, || {
-            count(DOWNLINK_PACKETS)
-        });
+        let forwarded = || count(DOWNLINK_PACKETS);
+        let tap = tun & !FRAMES;
+        return frame_to_tap(&ctx, IP + UDP + gtp, total, tap, || true, forwarded);
     }
     let size = IP + UDP + gtp;
     let Some((ipv4, tcp, marked)) = inner_rules(&ctx, ETH + size, outer, number) else {

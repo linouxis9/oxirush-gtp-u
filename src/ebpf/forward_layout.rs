@@ -7,6 +7,7 @@ use super::{EthernetFilter, Filter};
 pub const SOURCES_MAX: u32 = 1 << 19;
 pub const PEERS_MAX: u32 = 1 << 16;
 pub const COUNTERS_MAX: u32 = 1 << 19;
+pub const LIMITS_MAX: u32 = 1 << 19;
 pub const RULES_MAX: u32 = 1 << 18;
 // The most rules of a source, with the one for all other packets.
 pub const RULES: u32 = 32;
@@ -81,6 +82,8 @@ pub struct Action {
     pub to: u32,
     pub teid: [u8; 4],
     pub counter: u32,
+    // Elements of `LIMITS`, the first one first. 0 is none.
+    pub limits: [u32; 2],
 }
 
 // The packets of one tunnel, or to one network behind a device.
@@ -140,6 +143,16 @@ pub struct Peer {
     pub mtu: u32,
 }
 
+// A virtual schedule, which userspace and the programs share: what the fields mean is
+// in `src/forwarding/limit.rs`.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Limit {
+    pub octet: u64,
+    pub burst: u64,
+    pub next: u64,
+}
+
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct Usage {
@@ -163,4 +176,5 @@ pub const WRONG_ADDRESS: u32 = 2;
 pub const UNKNOWN_ADDRESS: u32 = 3;
 // Packets that a helper failed to change after the outer headers were gone.
 pub const LOST: u32 = 4;
-pub const COUNTS_LEN: u32 = 5;
+pub const LIMITED: u32 = 5;
+pub const COUNTS_LEN: u32 = 6;

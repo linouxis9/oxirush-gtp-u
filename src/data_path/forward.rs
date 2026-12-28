@@ -10,7 +10,7 @@ use tokio::sync::mpsc as channel;
 
 use super::events::Queue;
 use super::forwarder::{Device, Forwarder, Ways};
-use super::sessions::{Counter, Ingress, Names, Prefix, Session};
+use super::sessions::{Counter, Ingress, Limit, Names, Prefix, Session};
 use super::{
     Address, Command, Core, DataPath, Events, SendBuffers, Waits, add, endpoint_at, fast_path,
     hosts_of, io, tell, view,
@@ -88,6 +88,7 @@ impl ForwardingCounters {
             stats.forwarded_by_programs = programs.count(fast_path::FORWARDED);
             stats.forwarded += stats.forwarded_by_programs;
             stats.discarded += programs.count(fast_path::DISCARDED);
+            stats.limited += programs.count(fast_path::LIMITED);
             stats.wrong_address += programs.count(fast_path::WRONG_ADDRESS);
             stats.unknown_address += programs.count(fast_path::UNKNOWN_ADDRESS);
             stats.lost += programs.count(fast_path::LOST);
@@ -186,9 +187,7 @@ impl DataPath {
         tables.sessions.insert(&new, sources);
         drop(tables);
         if let Some(programs) = self.core.programs.get() {
-            programs.forward(session, forwarding, |number| {
-                new.counter_of_programs(number)
-            });
+            programs.forward(session, forwarding, &new);
         }
         drop(names);
         self.core.steer(former, Some(&new));
@@ -403,6 +402,10 @@ impl Names for Members<'_> {
 
     fn counter(&self) -> Counter {
         Counter::with(self.programs.and_then(fast_path::Programs::counter))
+    }
+
+    fn limit(&self) -> Limit {
+        Limit::with(self.programs.and_then(fast_path::Programs::limit))
     }
 }
 

@@ -309,9 +309,18 @@ impl Devices {
 
     // The packets that the programs took.
     fn by_programs(&self) -> u64 {
-        use super::super::fast_path::{DISCARDED, FORWARDED, LOST, UNKNOWN_ADDRESS, WRONG_ADDRESS};
+        use super::super::fast_path::{
+            DISCARDED, FORWARDED, LIMITED, LOST, UNKNOWN_ADDRESS, WRONG_ADDRESS,
+        };
         let programs = self.data_path.core.programs.get();
-        let counters = [FORWARDED, DISCARDED, WRONG_ADDRESS, UNKNOWN_ADDRESS, LOST];
+        let counters = [
+            FORWARDED,
+            DISCARDED,
+            LIMITED,
+            WRONG_ADDRESS,
+            UNKNOWN_ADDRESS,
+            LOST,
+        ];
         programs.map_or(0, |programs| {
             counters
                 .iter()
@@ -498,15 +507,17 @@ const LEFT_TO_IPV6: &str = "a frame of the TAP";
 fn the_programs_carry_the_shared_cases() {
     use std::collections::BTreeSet;
 
-    crate::bounded(|| {
-        let left = |ipv6, checksum| BTreeSet::from_iter(left_to_the_threads(true, ipv6, checksum));
+    let check = |ipv6: [bool; 2], checksum: bool| {
         let mut expected = BTreeSet::from_iter(LEFT.iter().copied());
-        assert_eq!(left([false, false], false), expected);
-        expected.insert(LEFT_WITH_A_CHECKSUM);
-        for ipv6 in VERSIONS {
-            let mut expected = expected.clone();
-            expected.extend(ipv6[0].then_some(LEFT_TO_IPV6));
-            assert_eq!(left(ipv6, true), expected, "{ipv6:?}");
-        }
-    });
+        expected.extend(checksum.then_some(LEFT_WITH_A_CHECKSUM));
+        expected.extend(ipv6[0].then_some(LEFT_TO_IPV6));
+        crate::bounded(move || {
+            let left = left_to_the_threads(true, ipv6, checksum);
+            assert_eq!(BTreeSet::from_iter(left), expected, "{ipv6:?}");
+        });
+    };
+    check([false, false], false);
+    for ipv6 in VERSIONS {
+        check(ipv6, true);
+    }
 }

@@ -5,20 +5,28 @@ use std::net::{IpAddr, SocketAddr};
 
 use super::io;
 use crate::endpoint::Drained;
+use crate::forwarding::limit::Schedule;
 use crate::forwarding::{Forwarding, Volume};
 
 pub(super) enum Programs {}
 
 pub(super) enum Counter {}
 
+pub(super) enum Limit {}
+
 pub(super) const FORWARDED: u32 = 0;
 pub(super) const DISCARDED: u32 = 0;
 pub(super) const WRONG_ADDRESS: u32 = 0;
 pub(super) const UNKNOWN_ADDRESS: u32 = 0;
 pub(super) const LOST: u32 = 0;
+pub(super) const LIMITED: u32 = 0;
 
 impl Programs {
     pub(super) fn counter(&self) -> Option<Counter> {
+        match *self {}
+    }
+
+    pub(super) fn limit(&self) -> Option<Limit> {
         match *self {}
     }
 
@@ -26,7 +34,7 @@ impl Programs {
         match *self {}
     }
 
-    pub(super) fn forward(&self, _: u64, _: &Forwarding, _: impl Fn(u16) -> Option<u32>) {
+    pub(super) fn forward<T>(&self, _: u64, _: &Forwarding, _: &T) {
         match *self {}
     }
 
@@ -52,11 +60,13 @@ impl Programs {
 }
 
 impl Counter {
-    pub(super) fn number(&self) -> u32 {
+    pub(super) fn volume(&self) -> Volume {
         match *self {}
     }
+}
 
-    pub(super) fn volume(&self) -> Volume {
+impl Limit {
+    pub(super) fn schedule(&self) -> &Schedule {
         match *self {}
     }
 }

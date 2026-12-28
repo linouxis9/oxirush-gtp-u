@@ -14,7 +14,7 @@ use oxirush_gtp_u::data_path::DataPath;
 use oxirush_gtp_u::forwarding::{Action, Forwarding};
 use oxirush_gtp_u::shortcut::Shortcut;
 use oxirush_gtp_u::tun::{Addresses, Ipv6, Routing, TunConfig, TunPort};
-use oxirush_gtp_u::{Endpoint, OwnedPacket, Packet, Payload, RemoteTunnel, ip};
+use oxirush_gtp_u::{Endpoint, ExtensionHeader, OwnedPacket, Packet, Payload, RemoteTunnel, ip};
 
 mod downlink;
 mod packet_socket;
@@ -89,6 +89,7 @@ by_both! {
     one_device_serves_all_sessions();
     a_ue_does_not_reach_the_tunnels_of_others();
     a_limit_holds_in_both_directions();
+    a_packet_counts_for_both_limits_or_for_none();
     a_bridge_joins_the_taps_of_ethernet_sessions();
     a_tcp_stream_crosses_an_ethernet_session();
 }
@@ -548,6 +549,55 @@ async fn a_limit_holds_in_both_directions(by: By) {
         }
         assert!(nothing_at(receiver));
     }
+    by.check(&anchor.data_path, 0);
+    // Threads carry a G-PDU with such a header, by the same limit: one packet passes in
+    // 100 ms.
+    let before = stats().limited;
+    let (ue, to) = (SocketAddrV4::new(UE, 4000), SocketAddrV4::new(SERVER, 9000));
+    let packet = ip::udp(ue, to, &[7; 972]).unwrap();
+    let mut g_pdu = Packet::g_pdu(0x11, packet);
+    g_pdu.extension_headers = vec![ExtensionHeader::ServiceClassIndicator(1)].into();
+    for _ in 0..10 {
+        gnb.send_to(&g_pdu.encode().unwrap(), n3).unwrap();
+    }
+    until(|| stats().forwarded + stats().limited == 210).await;
+    assert!(stats().limited - before >= 5, "{:?}", stats());
+}
+
+/// The UE has a limit of its own for the uplink, and one for both directions.
+async fn a_packet_counts_for_both_limits_or_for_none(by: By) {
+    let anchor = Anchor::new(by).await;
+    let (n3, n6) = (anchor.n3, &anchor.n6);
+    let gnb = peer("127.0.0.9:2152");
+    let down = RemoteTunnel::new(gnb.local_addr().unwrap(), 0x21);
+    // At once, 31 packets of 1,000 octets pass the first one, and 16 the second one.
+    let session = Forwarding::new()
+        .limit(1, 2_400_000)
+        .limit(2, 80_000)
+        .from_tunnel(n3, 0x11, Action::network(n6).limit(1).limit(2))
+        .from_network(
+            n6,
+            &[(UE.into(), 32)],
+            Action::tunnel(n3, down).limit(1).counter(2),
+        );
+    anchor.data_path.forward(1, &session).unwrap();
+    let server = peer((SERVER, 9000));
+    let ue = SocketAddrV4::new(UE, 4000);
+    let packet = ip::udp(ue, SocketAddrV4::new(SERVER, 9000), &[7; 972]).unwrap();
+    let g_pdu = Packet::g_pdu(0x11, packet).encode().unwrap();
+    let stats = || anchor.data_path.stats().forwarding;
+    for _ in 0..100 {
+        gnb.send_to(&g_pdu, n3).unwrap();
+    }
+    until(|| stats().forwarded + stats().limited == 100).await;
+    assert!((16..=20).contains(&stats().forwarded), "{:?}", stats());
+    let limited = stats().limited;
+    for _ in 0..12 {
+        server.send_to(&[7; 972], ue).unwrap();
+    }
+    until(|| anchor.data_path.usage(1).unwrap().counter(2).packets == 12).await;
+    assert_eq!(stats().limited, limited);
+    by.check(&anchor.data_path, 0);
 }
 
 /// The TAPs of three Ethernet sessions in one bridge, which learns their

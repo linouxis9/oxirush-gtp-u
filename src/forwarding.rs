@@ -92,6 +92,7 @@ use crate::tun::TunPort;
 
 #[cfg(test)]
 pub(crate) mod cases;
+pub(crate) mod limit;
 
 /// The rules of one session of a UPF or an SGW-U.
 ///

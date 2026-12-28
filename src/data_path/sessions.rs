@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::numbers::Numbers;
 use super::{HEADER, fast_path, io};
 use crate::filter::{PacketFilter, Read};
+use crate::forwarding::limit::Schedule;
 use crate::forwarding::{
     Action, Container, Forwarding, HeldPacket, Origin, Usage, Volume, Way, invalid, oriented,
 };
@@ -295,50 +296,30 @@ impl Counter {
     }
 }
 
-// A virtual schedule: `next` is when the packets so far have been sent at the
-// rate of the limit. A packet passes while this is at most `burst` ahead. Times
-// are of `CLOCK_MONOTONIC`, in nanoseconds.
 #[derive(Default)]
 pub(super) struct Limit {
-    // The time of an octet, in parts of 1 / 65,536.
-    octet: AtomicU64,
-    burst: AtomicU64,
-    next: AtomicU64,
+    own: Schedule,
+    // In place of `own`: that of the eBPF programs, which send by the same limit.
+    programs: Option<fast_path::Limit>,
 }
 
 impl Limit {
-    fn set(&self, bits_per_second: u64, now: u64) {
-        let octet = (8_000_000_000 << 16) / bits_per_second;
-        self.octet.store(octet, Ordering::Relaxed);
-        let least = (15_000 * u128::from(octet)) >> 16;
-        let burst = least.max(100_000_000) as u64;
-        self.burst.store(burst, Ordering::Relaxed);
-        // What passed at a lower rate does not hold up the packets of this one.
-        self.next.fetch_min(now + burst, Ordering::Relaxed);
-    }
-
-    fn time_of(&self, octets: usize) -> u64 {
-        (octets as u64).wrapping_mul(self.octet.load(Ordering::Relaxed)) >> 16
-    }
-
-    fn passes(&self, octets: usize, now: u64) -> bool {
-        let time = self.time_of(octets);
-        let before = self.next.fetch_add(time, Ordering::Relaxed);
-        if before > now + self.burst.load(Ordering::Relaxed) {
-            self.next.fetch_sub(time, Ordering::Relaxed);
-            return false;
+    pub(super) fn with(programs: Option<fast_path::Limit>) -> Self {
+        Self {
+            programs,
+            ..Self::default()
         }
-        if before < now {
-            // Idle time earns nothing. Another thread that added in between keeps
-            // what it added.
-            let (seen, new) = (before + time, now + time);
-            let _ = (self.next).compare_exchange(seen, new, Ordering::Relaxed, Ordering::Relaxed);
-        }
-        true
     }
+}
 
-    fn give_back(&self, octets: usize) {
-        self.next.fetch_sub(self.time_of(octets), Ordering::Relaxed);
+impl std::ops::Deref for Limit {
+    type Target = Schedule;
+
+    fn deref(&self) -> &Schedule {
+        match &self.programs {
+            Some(limit) => limit.schedule(),
+            None => &self.own,
+        }
     }
 }
 
@@ -597,6 +578,9 @@ pub(super) trait Names {
     fn counter(&self) -> Counter {
         Counter::default()
     }
+    fn limit(&self) -> Limit {
+        Limit::default()
+    }
 }
 
 impl Session {
@@ -621,7 +605,8 @@ impl Session {
         };
         for (limit, _) in &forwarding.limits {
             let former = former.and_then(|former| former.limits.get(limit).cloned());
-            session.limits.insert(*limit, former.unwrap_or_default());
+            let state = former.unwrap_or_else(|| Arc::new(names.limit()));
+            session.limits.insert(*limit, state);
         }
         let mut kinds = Vec::new();
         for (origin, _) in &forwarding.sources {
@@ -789,11 +774,18 @@ impl Session {
             counters: (counters.map(|(number, counter)| (*number, counter.volume()))).collect(),
         }
     }
+}
 
-    // The number of a counter among those of the eBPF programs.
-    pub(super) fn counter_of_programs(&self, number: u16) -> Option<u32> {
+#[cfg(fast_path)]
+impl fast_path::Elements for Session {
+    fn counter(&self, number: u16) -> Option<u32> {
         let counter = self.counters.get(&number)?;
         counter.programs.as_ref().map(fast_path::Counter::number)
+    }
+
+    fn limit(&self, number: u16) -> Option<u32> {
+        let limit = self.limits.get(&number)?;
+        limit.programs.as_ref().map(fast_path::Limit::number)
     }
 }
 
@@ -909,48 +901,6 @@ mod tests {
             assert_eq!(found, expected, "round {round}: {destination}");
         }
         assert_eq!(network.sources.len(), known.len());
-    }
-
-    #[test]
-    fn a_limit_passes_its_rate_and_its_burst() {
-        let limit = Limit::default();
-        // 100,000 octets a second: the burst is 15,000 octets.
-        let second = 1_000_000_000;
-        limit.set(800_000, 0);
-        let mut at = 5 * second;
-        let passes = |time: u64| (0..100).filter(|_| limit.passes(1_000, time)).count();
-        // One more passes at the end of the burst.
-        assert_eq!(passes(at), 16);
-        assert_eq!(passes(at), 0);
-        // Each 10 ms, one packet of 1,000 octets.
-        at += second / 10;
-        assert_eq!(passes(at), 10);
-        // A long pause earns no more than the burst.
-        at += 1000 * second;
-        assert_eq!(passes(at), 16);
-
-        // Above 1.2 Mbit/s, the burst is 100 ms: 1,250 packets here.
-        let limit = Limit::default();
-        limit.set(100_000_000, 0);
-        let passed = (0..5_000).filter(|_| limit.passes(1_000, second)).count();
-        assert_eq!(passed, 1_251);
-        // A higher rate starts at once, whatever passed before.
-        let limit = Limit::default();
-        limit.set(8_000, 0);
-        assert!(limit.passes(1_000_000, second) && !limit.passes(1, 2 * second));
-        limit.set(100_000_000, 3 * second);
-        let passed = (0..5_000)
-            .filter(|_| limit.passes(1_000, 3 * second))
-            .count();
-        assert_eq!(passed, 1);
-        assert!(limit.passes(1_000, 3 * second + second / 100));
-        // What another limit refused does not count.
-        let before = limit.next.load(Ordering::Relaxed);
-        limit
-            .next
-            .fetch_add(limit.time_of(1_000), Ordering::Relaxed);
-        limit.give_back(1_000);
-        assert_eq!(limit.next.load(Ordering::Relaxed), before);
     }
 
     #[test]

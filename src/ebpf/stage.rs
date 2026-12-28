@@ -271,13 +271,14 @@ fn tcp_frame(ctx: &TcContext, protocol: u32) -> bool {
 // the outer headers, `total` that of the G-PDU. No ECN field changes, and
 // nothing is merged, because GRO could merge the frames of two TAPs. Frames
 // shorter than [`SHORTEST_FRAME`], and G-PDUs with octets after them, go to
-// userspace.
+// userspace. `passes` can refuse the frame.
 #[inline(always)]
 pub fn frame_to_tap(
     ctx: &TcContext,
     size: usize,
     total: u32,
     tap: u32,
+    passes: impl FnOnce() -> bool,
     forwarded: impl FnOnce(),
 ) -> i32 {
     if ETH as u32 + total != ctx.len() || total < (size + SHORTEST_FRAME) as u32 {
@@ -294,6 +295,9 @@ pub fn frame_to_tap(
     let Some(hash) = frame_hash(ctx, frame) else {
         return NEXT;
     };
+    if !passes() {
+        return TC_ACT_SHOT as i32;
+    }
     // Writes the frame's Ethernet header over the outer one, then removes what
     // is between. If the helper fails, userspace takes the G-PDU: nobody reads
     // its Ethernet header any more.

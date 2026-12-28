@@ -16,18 +16,22 @@
 //! `ebpf/build.sh` builds `forward.o` from this file.
 #![no_std]
 #![no_main]
+// Atomic operations: core's atomic types have none on this target.
+#![feature(core_intrinsics)]
+#![allow(internal_features)]
 
+use core::intrinsics::{AtomicOrdering, atomic_cxchg, atomic_xadd};
 use core::ptr;
 
 use aya_ebpf::Global;
 use aya_ebpf::bindings::bpf_adj_room_mode::BPF_ADJ_ROOM_MAC;
 use aya_ebpf::bindings::{
     BPF_F_ADJ_ROOM_DECAP_L3_IPV4, BPF_F_ADJ_ROOM_DECAP_L3_IPV6, BPF_F_ADJ_ROOM_ENCAP_L3_IPV4,
-    BPF_F_ADJ_ROOM_ENCAP_L3_IPV6, BPF_F_ADJ_ROOM_ENCAP_L4_UDP, BPF_F_NO_PREALLOC,
+    BPF_F_ADJ_ROOM_ENCAP_L3_IPV6, BPF_F_ADJ_ROOM_ENCAP_L4_UDP, BPF_F_MMAPABLE, BPF_F_NO_PREALLOC,
     BPF_F_RECOMPUTE_CSUM, TC_ACT_SHOT,
 };
 use aya_ebpf::helpers::{
-    bpf_redirect, bpf_redirect_neigh, bpf_set_hash, bpf_skb_change_head, bpf_skb_change_type,
+    bpf_ktime_get_coarse_ns, bpf_redirect, bpf_redirect_neigh, bpf_set_hash, bpf_skb_change_head, bpf_skb_change_type,
 };
 use aya_ebpf::macros::{classifier, map};
 use aya_ebpf::maps::lpm_trie::{Key as Prefix, LpmTrie};
@@ -117,6 +121,9 @@ static PROGRAMS: ProgramArray = ProgramArray::with_max_entries(PROGRAMS_LEN, 0);
 #[map]
 static USAGE: PerCpuHashMap<u32, Usage> =
     PerCpuHashMap::with_max_entries(COUNTERS_MAX, BPF_F_NO_PREALLOC);
+
+#[map]
+static LIMITS: Array<Limit> = Array::with_max_entries(LIMITS_MAX, BPF_F_MMAPABLE);
 
 #[map]
 static COUNTS: PerCpuArray<u64> = PerCpuArray::with_max_entries(COUNTS_LEN, 0);
@@ -495,7 +502,8 @@ fn act(ctx: &TcContext, received: &Received, source: &SourceState, action: &Acti
         // Forwarded if it leaves the program.
         FRAMES => {
             let total = received.size as u32 + received.inner;
-            frame_to_tap(ctx, received.size, total, action.to, || {
+            let passes = || passes(action, received.inner);
+            frame_to_tap(ctx, received.size, total, action.to, passes, || {
                 count(FORWARDED);
                 used(action, received.inner);
             })
@@ -520,6 +528,83 @@ fn used(action: &Action, octets: u32) {
             (*usage).packets += 1;
             (*usage).octets += u64::from(octets);
         }
+    }
+}
+
+// Whether the limits of the action let the packet pass. The last step before the packet
+// changes: userspace does the same for a packet that it takes.
+#[inline(always)]
+fn passes(action: &Action, octets: u32) -> bool {
+    let Some(first) = limit(action.limits[0]) else {
+        return true;
+    };
+    // Up to one tick of Linux behind the clock of userspace, which is little against the
+    // shortest burst.
+    // SAFETY: a helper.
+    let now = unsafe { bpf_ktime_get_coarse_ns() };
+    let passes = first.passes(octets, now)
+        && match limit(action.limits[1]) {
+            Some(second) if !second.passes(octets, now) => {
+                first.add(first.time_of(octets).wrapping_neg());
+                false
+            }
+            _ => true,
+        };
+    if !passes {
+        count(LIMITED);
+    }
+    passes
+}
+
+#[inline(always)]
+fn limit(number: u32) -> Option<SharedLimit> {
+    if number == 0 {
+        return None;
+    }
+    LIMITS.get_ptr_mut(number).map(SharedLimit)
+}
+
+// Does what `Schedule` of userspace does.
+struct SharedLimit(*mut Limit);
+
+impl SharedLimit {
+    #[inline(always)]
+    fn time_of(&self, octets: u32) -> u64 {
+        // SAFETY: a map value.
+        u64::from(octets).wrapping_mul(unsafe { (*self.0).octet }) >> 16
+    }
+
+    // Returns the former value of `next`.
+    #[inline(always)]
+    fn add(&self, time: u64) -> u64 {
+        // SAFETY: a map value. All write this field with atomic operations.
+        unsafe {
+            let next = &raw mut (*self.0).next;
+            atomic_xadd::<u64, u64, { AtomicOrdering::SeqCst }>(next, time)
+        }
+    }
+
+    #[inline(always)]
+    fn passes(&self, octets: u32, now: u64) -> bool {
+        let time = self.time_of(octets);
+        let before = self.add(time);
+        // SAFETY: a map value.
+        if before > now + unsafe { (*self.0).burst } {
+            self.add(time.wrapping_neg());
+            return false;
+        }
+        if before < now {
+            // SAFETY: as in `add`.
+            unsafe {
+                let next = &raw mut (*self.0).next;
+                atomic_cxchg::<u64, { AtomicOrdering::SeqCst }, { AtomicOrdering::SeqCst }>(
+                    next,
+                    before.wrapping_add(time),
+                    now.wrapping_add(time),
+                );
+            }
+        }
+        true
     }
 }
 
@@ -577,6 +662,9 @@ fn relay(ctx: &TcContext, received: &Received, action: &Action) -> i32 {
     // place. The octets between the TEID and the container, with the sequence
     // number, stay (TS 29.281 §4.3.1).
     if gtp == received.gtp && !received.checksum && !to_ipv6 {
+        if !passes(action, inner) {
+            return SHOT;
+        }
         let h = headers(peer, action, inner, gtp as u32, received.flags, received.ecn);
         let recompute = u64::from(BPF_F_RECOMPUTE_CSUM);
         let mut stored = ctx.store(ETH, &h, recompute).is_ok();
@@ -600,6 +688,9 @@ fn relay(ctx: &TcContext, received: &Received, action: &Action) -> i32 {
     } else {
         0
     };
+    if !passes(action, inner) {
+        return SHOT;
+    }
     // Without the outer headers, Linux forgets a checksum that is not complete. For
     // the helpers, the rest is IPv4, of which fewer octets have to stay.
     let flags = if received.ipv6 {
@@ -705,6 +796,9 @@ fn to_network(ctx: &TcContext, received: &Received, source: &SourceState, action
     let Some(hash) = flow_hash(ctx, offset) else {
         return NEXT;
     };
+    if !passes(action, received.inner) {
+        return SHOT;
+    }
     if let Some(([first, second], changed)) = marked {
         // As in `decap`: the checksum of IPv4 makes up for the new octet.
         let new = [first, changed];
@@ -980,6 +1074,9 @@ fn into_tunnel(ctx: &TcContext, mark: u32, action: &Action) -> i32 {
     } else {
         (0, BPF_F_ADJ_ROOM_ENCAP_L3_IPV4)
     };
+    if !passes(action, inner) {
+        return SHOT;
+    }
     let flags = u64::from(BPF_F_ADJ_ROOM_ENCAP_L4_UDP | version);
     if ctx
         .adjust_room(size as i32, BPF_ADJ_ROOM_MAC, flags)

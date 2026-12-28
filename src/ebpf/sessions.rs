@@ -5,6 +5,9 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::os::fd::{AsFd, AsRawFd};
+use std::ptr::NonNull;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -23,6 +26,7 @@ use super::{
 use crate::endpoint::Drained;
 use crate::filter::matcher::{EthernetFilter, Filter};
 use crate::filter::{Direction, FilterList, PacketFilter};
+use crate::forwarding::limit::Schedule;
 use crate::forwarding::{Action, Container, Forwarding, Origin, Volume, Way, oriented};
 use crate::netlink::{LinkChange, LinkEvents, Netlink};
 use crate::path::lock;
@@ -32,10 +36,11 @@ use crate::tun::rps;
 #[allow(dead_code)]
 mod layout;
 use layout::{
-    AddressKey, COUNTERS_MAX, FrameFilters, LONG_ROUTES, OTHER_SESSIONS, PEERS_MAX, Peer,
-    ROUTE_BITS, RULES, RULES_MAX, RouteKey, Rule, SOURCES_MAX, SourceState, Tunnel6Key, Usage,
+    AddressKey, COUNTERS_MAX, FrameFilters, LIMITS_MAX, LONG_ROUTES, OTHER_SESSIONS, PEERS_MAX,
+    Peer, ROUTE_BITS, RULES, RULES_MAX, RouteKey, Rule, SOURCES_MAX, SourceState, Tunnel6Key,
+    Usage,
 };
-pub(crate) use layout::{DISCARDED, FORWARDED, LOST, UNKNOWN_ADDRESS, WRONG_ADDRESS};
+pub(crate) use layout::{DISCARDED, FORWARDED, LIMITED, LOST, UNKNOWN_ADDRESS, WRONG_ADDRESS};
 
 // Built from `ebpf/forward.rs` by `ebpf/build.sh`.
 static OBJECT: &[u8] = aya::include_bytes_aligned!("forward.o");
@@ -83,6 +88,7 @@ pub(crate) struct Programs {
     _stop: Stop,
     state: Arc<Mutex<State>>,
     numbers: Arc<Mutex<Numbers>>,
+    limits: Arc<Limits>,
     tasks: Sender<Task>,
 }
 
@@ -252,6 +258,7 @@ struct Numbers {
     rules: Pool,
     peers: Pool,
     counters: Pool,
+    limits: Pool,
     usage: PerCpuHashMap<MapData, u32, Usage>,
     frame_filters: Map<MapData, u32, FrameFilters>,
 }
@@ -305,6 +312,13 @@ enum Number {
     Rules(u32, u32),
     Peer(u32),
     Counter(u32),
+    Limit(u32),
+}
+
+/// The elements of the maps that a session has.
+pub(crate) trait Elements {
+    fn counter(&self, number: u16) -> Option<u32>;
+    fn limit(&self, number: u16) -> Option<u32>;
 }
 
 /// An element of `USAGE`.
@@ -336,6 +350,73 @@ impl Drop for Counter {
     }
 }
 
+/// An element of `LIMITS`.
+pub(crate) struct Limit {
+    number: u32,
+    limits: Arc<Limits>,
+    tasks: Sender<Task>,
+}
+
+impl Limit {
+    pub(crate) fn number(&self) -> u32 {
+        self.number
+    }
+
+    pub(crate) fn schedule(&self) -> &Schedule {
+        // SAFETY: `LIMITS` has this element, and stays mapped with `limits`.
+        unsafe { self.limits.0.add(self.number as usize).as_ref() }
+    }
+}
+
+impl Drop for Limit {
+    fn drop(&mut self) {
+        let _ = self.tasks.send(Task::Retire(Number::Limit(self.number)));
+    }
+}
+
+// The memory of `LIMITS`. Linux keeps the map while it is mapped.
+struct Limits(NonNull<Schedule>);
+
+// SAFETY: all access is atomic, here and in the programs.
+unsafe impl Send for Limits {}
+// SAFETY: as above.
+unsafe impl Sync for Limits {}
+
+impl Limits {
+    const SIZE: usize = LIMITS_MAX as usize * size_of::<Schedule>();
+
+    fn new(map: &aya::maps::Map) -> io::Result<Self> {
+        let aya::maps::Map::Array(map) = map else {
+            return Err(io::Error::other("the eBPF map LIMITS is no array"));
+        };
+        let access = libc::PROT_READ | libc::PROT_WRITE;
+        let descriptor = map.fd().as_fd().as_raw_fd();
+        // SAFETY: a new mapping, of the length of the array.
+        let start = unsafe {
+            let anywhere = std::ptr::null_mut();
+            libc::mmap(
+                anywhere,
+                Self::SIZE,
+                access,
+                libc::MAP_SHARED,
+                descriptor,
+                0,
+            )
+        };
+        match NonNull::new(start.cast()) {
+            Some(start) if start.as_ptr() != libc::MAP_FAILED.cast() => Ok(Self(start)),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+}
+
+impl Drop for Limits {
+    fn drop(&mut self) {
+        // SAFETY: the mapping of `new`, which no `Limit` uses any more.
+        unsafe { libc::munmap(self.0.as_ptr().cast(), Self::SIZE) };
+    }
+}
+
 impl Programs {
     pub(crate) fn load() -> io::Result<Self> {
         RIGHTS.check(LOAD)?;
@@ -360,11 +441,13 @@ impl Programs {
         let (flags, sources, peers) = (map("FLAGS")?, map("SOURCES")?, map("PEERS")?);
         let (usage, counts) = (map("USAGE")?, map("COUNTS")?);
         let (rules, frame_filters) = (map("RULE")?, map("FRAME_FILTERS")?);
+        let limits = Arc::new(Limits::new(&map("LIMITS")?)?);
         let numbers = Arc::new(Mutex::new(Numbers {
             sources: Pool::new(SOURCES_MAX),
             rules: Pool::new(RULES_MAX),
             peers: Pool::new(PEERS_MAX),
             counters: Pool::new(COUNTERS_MAX),
+            limits: Pool::new(LIMITS_MAX),
             usage: PerCpuHashMap::try_from(usage).map_err(io::Error::other)?,
             frame_filters: Map::try_from(frame_filters).map_err(io::Error::other)?,
         }));
@@ -411,6 +494,7 @@ impl Programs {
             _stop: stop,
             state,
             numbers,
+            limits,
             tasks,
         })
     }
@@ -430,6 +514,18 @@ impl Programs {
             numbers: self.numbers.clone(),
             tasks: self.tasks.clone(),
         })
+    }
+
+    /// A new limit, or `None` if there is no room for one.
+    pub(crate) fn limit(&self) -> Option<Limit> {
+        let limit = Limit {
+            number: lock(&self.numbers).limits.take(1).ok()?,
+            limits: self.limits.clone(),
+            tasks: self.tasks.clone(),
+        };
+        // What passed the limit that had the element before.
+        limit.schedule().next.store(0, Ordering::Relaxed);
+        Some(limit)
     }
 
     /// Refuses the packets of a UE to these addresses, which are those of all
@@ -453,15 +549,8 @@ impl Programs {
 
     /// Carries the packets of a session by `forwarding`, which is valid. If the
     /// maps cannot take it, userspace carries it alone.
-    ///
-    /// `counter` gives the number of a counter in the maps.
-    pub(crate) fn forward(
-        &self,
-        session: u64,
-        forwarding: &Forwarding,
-        counter: impl Fn(u16) -> Option<u32>,
-    ) {
-        lock(&self.state).forward(session, forwarding, &counter);
+    pub(crate) fn forward(&self, session: u64, forwarding: &Forwarding, elements: &impl Elements) {
+        lock(&self.state).forward(session, forwarding, elements);
     }
 
     pub(crate) fn end(&self, session: u64) {
@@ -505,10 +594,10 @@ impl Programs {
 }
 
 impl State {
-    fn forward(&mut self, number: u64, forwarding: &Forwarding, counter: Counters<'_>) {
+    fn forward(&mut self, number: u64, forwarding: &Forwarding, elements: &dyn Elements) {
         let former = self.sessions.remove(&number).unwrap_or_default();
         let mut session = Session::default();
-        if let Err(why) = self.write(&mut session, &former, forwarding, counter) {
+        if let Err(why) = self.write(&mut session, &former, forwarding, elements) {
             if self.warned {
                 tracing::debug!("userspace carries session {number} alone: {why}");
             } else {
@@ -535,11 +624,11 @@ impl State {
         session: &mut Session,
         former: &Session,
         forwarding: &Forwarding,
-        counter: Counters<'_>,
+        elements: &dyn Elements,
     ) -> Result<(), Why> {
         let mut sources = Vec::new();
         for (origin, rules) in &forwarding.sources {
-            let action = self.rules(session, origin, rules, forwarding.has_frames(), counter)?;
+            let action = self.rules(session, origin, rules, forwarding.has_frames(), elements)?;
             match origin {
                 Origin::Tunnel { local, teid } => {
                     sources.push((Key::tunnel(address_of(*local)?, *teid), action));
@@ -687,12 +776,12 @@ impl State {
         origin: &Origin,
         rules: &FilterList<Action>,
         frames: bool,
-        counter: Counters<'_>,
+        elements: &dyn Elements,
     ) -> Result<layout::Action, Why> {
         let otherwise = rules.unmatched().copied().unwrap_or(Action::discard());
         let mut rules = oriented(origin, rules);
         if rules.is_empty() {
-            return self.action(session, origin, &otherwise, frames, counter);
+            return self.action(session, origin, &otherwise, frames, elements);
         }
         rules.push((PacketFilter::new(Direction::Bidirectional), otherwise));
         let count = rules.len() as u32;
@@ -710,7 +799,7 @@ impl State {
             let rule = Rule {
                 filter: ip,
                 qfis: filter.qfi_bits(),
-                action: self.action(session, origin, action, frames, counter)?,
+                action: self.action(session, origin, action, frames, elements)?,
             };
             self.rules.set(number, rule, 0)?;
         }
@@ -736,7 +825,7 @@ impl State {
         origin: &Origin,
         action: &Action,
         frames: bool,
-        counter: Counters<'_>,
+        elements: &dyn Elements,
     ) -> Result<layout::Action, Why> {
         let mut state = LEAVE;
         match action.way {
@@ -777,11 +866,14 @@ impl State {
                 }
             }
         }
-        if action.limits.iter().any(Option::is_some) {
-            return Err("it has limits".into());
+        for (limit, number) in state.limits.iter_mut().zip(action.limits) {
+            if let Some(number) = number {
+                *limit = (elements.limit(number)).ok_or("there is no room for its limits")?;
+            }
         }
         if let Some(number) = action.counter {
-            state.counter = counter(number).ok_or("there is no room for its counters")?;
+            state.counter =
+                (elements.counter(number)).ok_or("there is no room for its counters")?;
         }
         Ok(state)
     }
@@ -843,8 +935,6 @@ impl State {
     }
 }
 
-type Counters<'a> = &'a dyn Fn(u16) -> Option<u32>;
-
 // The action of the packets that the programs leave.
 const LEAVE: layout::Action = layout::Action {
     kind: layout::LEAVE,
@@ -854,6 +944,7 @@ const LEAVE: layout::Action = layout::Action {
     to: 0,
     teid: [0; 4],
     counter: 0,
+    limits: [0; 2],
 };
 
 // The programs carry tunnels at port 2152. A link-local address needs an interface,
@@ -994,6 +1085,7 @@ fn reclaim(mut grace: Grace, numbers: &Mutex<Numbers>, tasks: &Receiver<Task>) {
                     numbers.rules.give(first, count);
                 }
                 Number::Peer(number) => numbers.peers.give(number, 1),
+                Number::Limit(number) => numbers.limits.give(number, 1),
                 Number::Counter(number) => {
                     let _ = numbers.usage.remove(&number);
                     numbers.counters.give(number, 1);
@@ -1005,6 +1097,7 @@ fn reclaim(mut grace: Grace, numbers: &Mutex<Numbers>, tasks: &Receiver<Task>) {
 
 #[cfg(test)]
 mod tests {
+    use std::mem::offset_of;
     use std::net::Ipv4Addr;
 
     use super::*;
@@ -1014,8 +1107,8 @@ mod tests {
     fn map_layouts_have_no_implicit_padding() {
         assert_eq!(size_of::<AddressKey>(), 4 + 4 + 8);
         assert_eq!(size_of::<RouteKey>() * 8, (ROUTE_BITS + 128) as usize);
-        assert_eq!(size_of::<layout::Action>(), 4 + 3 * 4);
-        assert_eq!(size_of::<SourceState>(), 20 + 4 + 4 + 8 + 4 + 16);
+        assert_eq!(size_of::<layout::Action>(), 4 + 5 * 4);
+        assert_eq!(size_of::<SourceState>(), 20 + 4 + 4 + 8 + 4 + 24);
         assert_eq!(
             size_of::<Rule>(),
             size_of::<Filter>() + 8 + size_of::<layout::Action>()
@@ -1023,6 +1116,16 @@ mod tests {
         assert_eq!(size_of::<Tunnel6Key>(), 20);
         assert_eq!(size_of::<Peer>(), 2 * 16 + 4 * 4);
         assert_eq!(size_of::<Usage>(), 16);
+        assert_eq!(size_of::<layout::Limit>(), size_of::<Schedule>());
+        assert_eq!(
+            offset_of!(layout::Limit, octet),
+            offset_of!(Schedule, octet)
+        );
+        assert_eq!(
+            offset_of!(layout::Limit, burst),
+            offset_of!(Schedule, burst)
+        );
+        assert_eq!(offset_of!(layout::Limit, next), offset_of!(Schedule, next));
     }
 
     #[test]
@@ -1072,6 +1175,31 @@ mod tests {
         (Programs::load().unwrap(), device)
     }
 
+    // What the sessions of a test share.
+    struct Shared {
+        counter: Counter,
+        limit: Limit,
+    }
+
+    impl Shared {
+        fn new(programs: &Programs) -> Self {
+            Self {
+                counter: programs.counter().unwrap(),
+                limit: programs.limit().unwrap(),
+            }
+        }
+    }
+
+    impl Elements for Shared {
+        fn counter(&self, _: u16) -> Option<u32> {
+            Some(self.counter.number())
+        }
+
+        fn limit(&self, _: u16) -> Option<u32> {
+            Some(self.limit.number())
+        }
+    }
+
     // An anchor of the UE with this number.
     fn anchor(device: u32, ue: u32) -> Forwarding {
         let n3 = "192.0.2.1:2152".parse().unwrap();
@@ -1083,7 +1211,7 @@ mod tests {
             device,
             addresses: vec![(address, 32)],
         };
-        let down = Action::tunnel(n3, gnb).qfi(9);
+        let down = Action::tunnel(n3, gnb).qfi(9).limit(1);
         anchor.sources.push((origin, down.into()));
         anchor
     }
@@ -1093,11 +1221,10 @@ mod tests {
     fn an_ended_session_leaves_nothing_in_the_maps() {
         crate::bounded(|| {
             let (programs, device) = programs();
-            let counter = programs.counter().unwrap();
+            let shared = Shared::new(&programs);
             for round in 0..200 {
                 for ue in 1..=5 {
-                    let number = |_| Some(counter.number());
-                    programs.forward(ue.into(), &anchor(device, ue), number);
+                    programs.forward(ue.into(), &anchor(device, ue), &shared);
                 }
                 if round % 10 == 9 {
                     let (settled, mut wait) = tokio::sync::mpsc::channel(1);
@@ -1122,7 +1249,7 @@ mod tests {
                     RemoteTunnel::new("203.0.113.1:2152".parse().unwrap(), 1),
                 ),
             );
-            programs.forward(1, &without_a_route, |_| None);
+            programs.forward(1, &without_a_route, &shared);
             assert_eq!(
                 lock(&programs.state).flags.get(&OTHER_SESSIONS, 0).unwrap(),
                 1
@@ -1130,7 +1257,8 @@ mod tests {
             programs.end(1);
             programs.end(2);
             programs.remove_device(device);
-            drop(counter);
+            shared.limit.schedule().next.store(7, Ordering::Relaxed);
+            drop(shared);
             let state = lock(&programs.state);
             assert_eq!(state.sessions.len(), 0);
             assert_eq!(state.tunnels.keys().count(), 0);
@@ -1151,8 +1279,15 @@ mod tests {
                     && numbers.frame_filters.keys().count() == 0
                     && all(&numbers.peers)
                     && all(&numbers.counters)
+                    && all(&numbers.limits)
                     && numbers.usage.keys().count() == 0
             });
+            // The next limit with the number starts anew.
+            let next = Shared::new(&programs).limit;
+            assert_eq!(
+                (next.number(), next.schedule().next.load(Ordering::Relaxed)),
+                (1, 0)
+            );
         });
     }
 
@@ -1161,7 +1296,7 @@ mod tests {
     fn the_programs_follow_the_mtu_of_an_interface() {
         crate::bounded(|| {
             let (programs, device) = programs();
-            programs.forward(1, &anchor(device, 1), |_| Some(1));
+            programs.forward(1, &anchor(device, 1), &Shared::new(&programs));
             let mtu = || {
                 let state = lock(&programs.state);
                 let number = state.known.values().next().unwrap().number;
