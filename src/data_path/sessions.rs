@@ -555,6 +555,14 @@ impl Tunnel {
             headers.retain(|header| !matches!(header, ExtensionHeader::PduSessionContainer(_)));
             return;
         };
+        // Both containers have the same QFI (TS 29.281 §5.2.1, TS 38.415 §6.5.2.1).
+        for header in headers.iter_mut() {
+            if let ExtensionHeader::PduSetInformationContainer { content, .. } = header
+                && let [0..0x10, octet, ..] = &mut content[..]
+            {
+                *octet = new << 2 | *octet & 0b11;
+            }
+        }
         let arrived = headers.iter_mut().find_map(|header| match header {
             ExtensionHeader::PduSessionContainer(container) => Some(container),
             _ => None,

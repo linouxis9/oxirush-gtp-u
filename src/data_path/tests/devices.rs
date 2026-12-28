@@ -389,6 +389,7 @@ const LEFT: &[&str] = &[
     "an unknown extension header for the ends of the tunnel",
     "an unknown extension header that a relay has to understand",
     "a relay keeps the other fields of a long container",
+    "a relay changes the QFI in both containers",
     "a relay removes the extension headers of type 01 alone",
     "a relay passes an End Marker on",
     "an End Marker goes to each tunnel of the rules",

@@ -215,6 +215,8 @@ fn bearers() -> Forwarding {
         n3(),
         TEID,
         FilterList::new()
+            // No G-PDU has this QFI.
+            .with(flow(64 + 9), Action::discard())
             .with(flow(5), bearer(0x51).without_container())
             .with(flow(6), bearer(0x61).without_container())
             .with(server, bearer(0x71).without_container()),
@@ -501,6 +503,34 @@ pub(crate) fn cases() -> Vec<Case> {
         relay(way.qfi(5)),
         tunnel(stamped(TEID, 9)),
         relayed(stamped(teid, 5)),
+    );
+    // A PDU Session Container and a PDU Set Information Container.
+    let of_a_set = |teid, qfi: u8| {
+        let rest = [
+            0,
+            0,
+            0,
+            0x85,
+            1,
+            0,
+            qfi,
+            0x04,
+            2,
+            0x08,
+            qfi << 2 | 1,
+            7,
+            3,
+            4,
+            0,
+            0,
+        ];
+        message(0xff, 0x34, teid, &rest, &down)
+    };
+    case(
+        "a relay changes the QFI in both containers",
+        relay(way.qfi(5)),
+        tunnel(of_a_set(TEID, 9)),
+        relayed(of_a_set(teid, 5)),
     );
     // Types 0b00, 0b01 and 0b10, then a container.
     let of_all = [
