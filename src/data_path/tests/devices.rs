@@ -10,7 +10,7 @@ use super::*;
 use crate::Endpoint;
 use crate::filter::FilterList;
 use crate::forwarding::cases::{Arrives, Case, Leaves, N6, TAP, Why, cases, n3, n9};
-use crate::forwarding::{Forwarding, Origin, Way};
+use crate::forwarding::{Action, Forwarding, Origin, Way};
 use crate::tun::{Routing, TunConfig, TunPort};
 
 const HERE: &str = "addr add 192.0.2.1/32 dev oxca
@@ -401,6 +401,8 @@ const LEFT_WITH_A_CHECKSUM: &str = "a relay keeps the sequence number";
 #[test]
 #[ignore = "needs CAP_BPF, CAP_NET_ADMIN and CAP_PERFMON"]
 fn the_programs_carry_the_shared_cases() {
+    use std::collections::BTreeSet;
+
     crate::bounded(|| {
         let left = |checksum| BTreeSet::from_iter(left_to_the_threads(true, checksum));
         let mut expected = BTreeSet::from_iter(LEFT.iter().copied());

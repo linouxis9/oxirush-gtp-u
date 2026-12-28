@@ -6,6 +6,7 @@ use std::time::Duration;
 use super::*;
 use crate::capture::{CapturedDatagram, Reply};
 use crate::filter::{Direction, FilterList, PacketFilter};
+use crate::forwarding::{Action, Forwarding};
 use crate::{
     Endpoint, ExtensionHeader, ExtensionHeaderType, LocalTunnel, MessageType, OwnedPacket, Packet,
     ReceivedPacket, RemoteTunnel,
