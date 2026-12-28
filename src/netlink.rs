@@ -859,7 +859,10 @@ fn announced(mut datagram: &[u8]) -> Vec<LinkChange> {
                 RouteNetlinkMessage::NewLink(link) => {
                     links.extend(link_of(&link).map(LinkChange::Mtu));
                 }
-                RouteNetlinkMessage::DelLink(link) => {
+                // A port that leaves a bridge still exists.
+                RouteNetlinkMessage::DelLink(link)
+                    if link.header.interface_family != AddressFamily::Bridge =>
+                {
                     links.push(LinkChange::Removed(link.header.index));
                 }
                 _ => {}
@@ -1162,19 +1165,25 @@ mod tests {
         assert_eq!(announced(AddressHeaderFlags::empty()), 1);
     }
 
+    // A bridge announces a port that leaves it as removed, with its own family.
     #[cfg(fast_path)]
     #[test]
-    fn a_removed_link_is_announced_without_an_mtu() {
-        let mut link = LinkMessage::default();
-        link.header.index = 47;
-        let mut message = NetlinkMessage::<RouteNetlinkMessage>::new(
-            NetlinkHeader::default(),
-            RouteNetlinkMessage::DelLink(link).into(),
-        );
-        message.finalize();
-        let mut bytes = vec![0; message.buffer_len()];
-        message.serialize(&mut bytes);
-        assert_eq!(announced(&bytes), [LinkChange::Removed(47)]);
+    fn a_removed_link_is_announced_without_an_mtu_and_is_no_bridge_port() {
+        let removed = |family| {
+            let mut link = LinkMessage::default();
+            link.header.interface_family = family;
+            link.header.index = 47;
+            let mut message = NetlinkMessage::<RouteNetlinkMessage>::new(
+                NetlinkHeader::default(),
+                RouteNetlinkMessage::DelLink(link).into(),
+            );
+            message.finalize();
+            let mut bytes = vec![0; message.buffer_len()];
+            message.serialize(&mut bytes);
+            announced(&bytes)
+        };
+        assert_eq!(removed(AddressFamily::Unspec), [LinkChange::Removed(47)]);
+        assert_eq!(removed(AddressFamily::Bridge), []);
     }
 
     // A link without an MTU is ignored. Removing and replacing one stays visible.
