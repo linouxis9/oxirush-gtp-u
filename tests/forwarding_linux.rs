@@ -1,9 +1,10 @@
 //! Tests of the sessions of a UPF with real network devices. They need
-//! `CAP_NET_ADMIN`, and each moves its thread to a new network namespace first.
-//! As root: `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test
-//! --features tun --test forwarding_linux -- --ignored`.
+//! `CAP_BPF`, `CAP_NET_ADMIN` and `CAP_PERFMON`, and each moves its thread to a new
+//! network namespace first. As root:
+//! `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --features ebpf
+//! --test forwarding_linux -- --ignored`.
 
-#![cfg(target_os = "linux")]
+#![cfg(fast_path)]
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
@@ -26,6 +27,69 @@ const UE: Ipv4Addr = Ipv4Addr::new(10, 45, 0, 2);
 const UE6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0x45, 2, 0, 0, 0, 7);
 const SERVER: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 1);
 const SERVER6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 1);
+
+/// What carries the packets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum By {
+    Threads,
+    Programs,
+}
+
+impl By {
+    fn data_path(self) -> DataPath {
+        let data_path = DataPath::new().unwrap();
+        if self == Self::Programs {
+            data_path.use_fast_path().unwrap();
+        }
+        data_path
+    }
+
+    /// Checks that the threads carried `most` packets at most, if this is not their
+    /// test.
+    fn check(self, data_path: &DataPath, most: u64) {
+        let stats = data_path.stats().forwarding;
+        let by_threads = stats.forwarded - stats.forwarded_by_programs;
+        match self {
+            Self::Threads => assert_eq!(stats.forwarded_by_programs, 0),
+            Self::Programs => assert!(by_threads <= most, "{stats:?}"),
+        }
+    }
+}
+
+/// Runs each test with the threads and with the eBPF programs.
+macro_rules! by_both {
+    ($($test:ident();)*) => {
+        mod by_threads {
+            $(
+                #[tokio::test]
+                #[ignore = "needs CAP_NET_ADMIN"]
+                async fn $test() {
+                    super::$test(super::By::Threads).await;
+                }
+            )*
+        }
+
+        mod by_programs {
+            $(
+                #[tokio::test]
+                #[ignore = "needs CAP_BPF, CAP_NET_ADMIN and CAP_PERFMON"]
+                async fn $test() {
+                    super::$test(super::By::Programs).await;
+                }
+            )*
+        }
+    };
+}
+
+by_both! {
+    a_tcp_stream_crosses_a_base_station_and_an_anchor();
+    an_ipv6_stream_crosses_a_base_station_and_an_anchor();
+    a_tcp_stream_crosses_an_n3_of_ipv6();
+    an_ipv6_stream_crosses_an_n3_of_ipv6();
+    one_device_serves_all_sessions();
+    a_limit_holds_in_both_directions();
+    a_bridge_joins_the_taps_of_ethernet_sessions();
+}
 
 fn run(command: &str) {
     let mut words = command.split(' ');
@@ -80,7 +144,7 @@ fn nothing_at(peer: &UdpSocket) -> bool {
 /// A stream of a UE behind a base station of this crate, through the anchor to a
 /// server on N6 and back. Linux joins the segments of both directions, and the
 /// two data paths cut them into G-PDUs.
-async fn tcp_stream(outer6: bool, inner6: bool) {
+async fn tcp_stream(by: By, outer6: bool, inner6: bool) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     isolate();
     let ran = downlink::n3_veth("1500");
@@ -116,7 +180,7 @@ async fn tcp_stream(outer6: bool, inner6: bool) {
     // The anchor.
     enter(&core);
     let (endpoint, _from_n3) = Endpoint::bind(n3).await.unwrap();
-    let data_path = DataPath::new().unwrap();
+    let data_path = by.data_path();
     data_path.add_endpoint(&endpoint).unwrap();
     let n6 = n6(&data_path);
     let gnb_end = RemoteTunnel::new(gnb.local_addr().unwrap(), teid);
@@ -169,6 +233,8 @@ async fn tcp_stream(outer6: bool, inner6: bool) {
         (forwarding.wrong_source, forwarding.unknown_address),
         (0, 0)
     );
+    // The programs carry no tunnels of IPv6 yet.
+    by.check(&data_path, if outer6 { u64::MAX } else { 20 });
     let usage = data_path.end_forward(7).await.unwrap();
     for counter in [1, 2] {
         let volume = usage.counter(counter);
@@ -179,28 +245,20 @@ async fn tcp_stream(outer6: bool, inner6: bool) {
     }
 }
 
-#[tokio::test]
-#[ignore = "needs CAP_NET_ADMIN"]
-async fn a_tcp_stream_crosses_a_base_station_and_an_anchor() {
-    tcp_stream(false, false).await;
+async fn a_tcp_stream_crosses_a_base_station_and_an_anchor(by: By) {
+    tcp_stream(by, false, false).await;
 }
 
-#[tokio::test]
-#[ignore = "needs CAP_NET_ADMIN"]
-async fn an_ipv6_stream_crosses_a_base_station_and_an_anchor() {
-    tcp_stream(false, true).await;
+async fn an_ipv6_stream_crosses_a_base_station_and_an_anchor(by: By) {
+    tcp_stream(by, false, true).await;
 }
 
-#[tokio::test]
-#[ignore = "needs CAP_NET_ADMIN"]
-async fn a_tcp_stream_crosses_an_n3_of_ipv6() {
-    tcp_stream(true, false).await;
+async fn a_tcp_stream_crosses_an_n3_of_ipv6(by: By) {
+    tcp_stream(by, true, false).await;
 }
 
-#[tokio::test]
-#[ignore = "needs CAP_NET_ADMIN"]
-async fn an_ipv6_stream_crosses_an_n3_of_ipv6() {
-    tcp_stream(true, true).await;
+async fn an_ipv6_stream_crosses_an_n3_of_ipv6(by: By) {
+    tcp_stream(by, true, true).await;
 }
 
 struct Anchor {
@@ -211,12 +269,12 @@ struct Anchor {
 }
 
 impl Anchor {
-    async fn new() -> Self {
+    async fn new(by: By) -> Self {
         isolate();
-        let (endpoint, _) = Endpoint::bind("127.0.0.1:0".parse().unwrap())
+        let (endpoint, _) = Endpoint::bind("127.0.0.1:2152".parse().unwrap())
             .await
             .unwrap();
-        let data_path = DataPath::new().unwrap();
+        let data_path = by.data_path();
         data_path.add_endpoint(&endpoint).unwrap();
         Self {
             n3: endpoint.local_addr().unwrap(),
@@ -240,14 +298,12 @@ fn echo(address: impl std::net::ToSocketAddrs) {
 
 /// The sessions share one device. Each gets the packets for its address, its
 /// prefix and the network behind it.
-#[tokio::test]
-#[ignore = "needs CAP_NET_ADMIN"]
-async fn one_device_serves_all_sessions() {
-    let anchor = Anchor::new().await;
+async fn one_device_serves_all_sessions(by: By) {
+    let anchor = Anchor::new(by).await;
     let (n3, n6) = (anchor.n3, &anchor.n6);
     echo((SERVER, 9000));
     echo((SERVER6, 9000));
-    let gnb = peer("127.0.0.9:0");
+    let gnb = peer("127.0.0.9:2152");
     let gnb_address = gnb.local_addr().unwrap();
     let address = |number: u32| Ipv4Addr::from(0x0a2d_0000 + number);
     let prefix = |number: u16, host| Ipv6Addr::new(0x2001, 0xdb8, 0x45, number, 0, 0, 0, host);
@@ -296,6 +352,7 @@ async fn one_device_serves_all_sessions() {
     assert_eq!(ip::parse_udp(&answer.payload).unwrap().1, behind);
     let before = anchor.data_path.stats().forwarding;
     assert_eq!(before.forwarded, 402);
+    by.check(&anchor.data_path, 0);
 
     // The address of another session.
     ask(2, ip::udp(behind, server, b"x").unwrap());
@@ -352,12 +409,10 @@ async fn the_network_side_has_the_routes_of_its_pools() {
 
 /// A limit of the session drops what exceeds it, in each direction and over all
 /// threads.
-#[tokio::test]
-#[ignore = "needs CAP_NET_ADMIN"]
-async fn a_limit_holds_in_both_directions() {
-    let anchor = Anchor::new().await;
+async fn a_limit_holds_in_both_directions(by: By) {
+    let anchor = Anchor::new(by).await;
     let (n3, n6) = (anchor.n3, &anchor.n6);
-    let gnb = peer("127.0.0.9:0");
+    let gnb = peer("127.0.0.9:2152");
     let down = RemoteTunnel::new(gnb.local_addr().unwrap(), 0x21);
     // The first packets that pass have 15,000 octets, and one packet more.
     let session = Forwarding::new()
@@ -395,19 +450,17 @@ async fn a_limit_holds_in_both_directions() {
 
 /// The TAPs of three Ethernet sessions in one bridge, which learns their
 /// addresses (TS 23.501 §5.8.2.5.3).
-#[tokio::test]
-#[ignore = "needs CAP_NET_ADMIN and the bridge module"]
-async fn a_bridge_joins_the_taps_of_ethernet_sessions() {
-    let anchor = Anchor::new().await;
+async fn a_bridge_joins_the_taps_of_ethernet_sessions(by: By) {
+    let anchor = Anchor::new(by).await;
     let n3 = anchor.n3;
     run("ip link add oxbr type bridge stp_state 0 forward_delay 0 mcast_snooping 0");
     run("sysctl -qw net.ipv6.conf.oxbr.disable_ipv6=1");
     run("ip link set oxbr up");
     let mut taps = Vec::new();
     let gnbs = [
-        peer("127.0.0.9:0"),
-        peer("127.0.0.9:0"),
-        peer("127.0.0.9:0"),
+        peer("127.0.0.9:2152"),
+        peer("127.0.0.10:2152"),
+        peer("127.0.0.11:2152"),
     ];
     for (number, gnb) in (1..).zip(&gnbs) {
         let routing = Routing::UeEthernet { vrf: None };

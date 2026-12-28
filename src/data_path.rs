@@ -106,12 +106,17 @@ use std::mem::size_of;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak, mpsc};
 use std::thread::JoinHandle;
 
 use tokio::sync::mpsc as channel;
 use tracing::{debug, error, warn};
 
+// The eBPF programs of `DataPath::use_fast_path`, where the crate has them.
+#[cfg(fast_path)]
+use crate::ebpf::sessions as fast_path;
+#[cfg(not(fast_path))]
+mod fast_path;
 mod forwarder;
 mod numbers;
 mod offload;
@@ -119,7 +124,7 @@ mod sessions;
 
 use forwarder::{Device, Forwarder, Ways};
 use numbers::Numbers;
-use sessions::{From, Names, Session, Sessions, Source as SessionSource};
+use sessions::{Counter, From, Names, Session, Sessions, Source as SessionSource};
 
 use crate::capture::{Disposition, Reason};
 use crate::datagram::{Batch, reuse};
@@ -197,6 +202,9 @@ pub struct DataPathStats {
 pub struct ForwardingStats {
     /// Packets that went into a tunnel or to a network device.
     pub forwarded: u64,
+    /// Those of the forwarded packets that eBPF programs carried
+    /// ([`DataPath::use_fast_path`]).
+    pub forwarded_by_programs: u64,
     /// Packets that the program got as an [`Event::Packet`].
     pub held: u64,
     /// Packets that the rules discard.
@@ -543,6 +551,8 @@ pub(crate) struct Core {
     tables: Arc<RwLock<Tables>>,
     // The sessions of `DataPath::forward`, by the caller's number.
     sessions: Mutex<HashMap<u64, Session>>,
+    // Also have these sessions, after `DataPath::use_fast_path`.
+    programs: OnceLock<fast_path::Programs>,
     events: Arc<Events>,
     // Whether the log has the warning about a TUN without offloads.
     plain: std::sync::atomic::AtomicBool,
@@ -573,6 +583,7 @@ impl Core {
             threads,
             tables,
             sessions: Mutex::default(),
+            programs: OnceLock::new(),
             events,
             plain: std::sync::atomic::AtomicBool::default(),
             counters,
@@ -601,6 +612,7 @@ impl Core {
             addresses: lock(&self.addresses),
             tuns: lock(&self.tuns),
             events: &self.events,
+            programs: self.programs.get(),
         }
     }
 
@@ -767,6 +779,9 @@ impl Core {
         tables.downlinks.retain(|(of, _), _| *of != endpoint);
         tables.sessions.leave(endpoint);
         drop(tables);
+        if let Some(programs) = self.programs.get() {
+            programs.leave(address.local);
+        }
         address.stop();
         address.close();
         self.descriptors
@@ -1174,6 +1189,9 @@ impl DataPath {
     pub fn remove_tun(&self, tun: u32) {
         let removed = lock(&self.core.tuns).remove(&tun);
         if let Some((id, _)) = removed {
+            if let Some(programs) = self.core.programs.get() {
+                programs.remove_device(tun);
+            }
             self.core.take_back(id);
         }
     }
@@ -1181,6 +1199,11 @@ impl DataPath {
     /// Returns the counters.
     pub fn stats(&self) -> DataPathStats {
         let c = &self.core.counters;
+        let programs = |counter| {
+            let programs = self.core.programs.get();
+            programs.map_or(0, |programs| programs.count(counter))
+        };
+        let by_programs = programs(fast_path::FORWARDED);
         DataPathStats {
             uplink_packets: c.uplink_packets.load(Ordering::Relaxed),
             downlink_packets: c.downlink_packets.load(Ordering::Relaxed),
@@ -1193,17 +1216,54 @@ impl DataPath {
             downlink_drops: c.downlink_drops.load(Ordering::Relaxed),
             threads_ended: c.threads_ended.load(Ordering::Relaxed),
             forwarding: ForwardingStats {
-                forwarded: c.forwarding.forwarded.load(Ordering::Relaxed),
+                forwarded: c.forwarding.forwarded.load(Ordering::Relaxed) + by_programs,
+                forwarded_by_programs: by_programs,
                 held: c.forwarding.held.load(Ordering::Relaxed),
-                discarded: c.forwarding.discarded.load(Ordering::Relaxed),
+                discarded: c.forwarding.discarded.load(Ordering::Relaxed)
+                    + programs(fast_path::DISCARDED),
                 limited: c.forwarding.limited.load(Ordering::Relaxed),
-                wrong_source: c.forwarding.wrong_source.load(Ordering::Relaxed),
-                unknown_address: c.forwarding.unknown_address.load(Ordering::Relaxed),
+                wrong_source: c.forwarding.wrong_source.load(Ordering::Relaxed)
+                    + programs(fast_path::WRONG_SOURCE),
+                unknown_address: c.forwarding.unknown_address.load(Ordering::Relaxed)
+                    + programs(fast_path::UNKNOWN_ADDRESS),
                 congested: c.forwarding.congested.load(Ordering::Relaxed),
                 invalid: c.forwarding.invalid.load(Ordering::Relaxed),
-                lost: c.forwarding.lost.load(Ordering::Relaxed),
+                lost: c.forwarding.lost.load(Ordering::Relaxed) + programs(fast_path::LOST),
             },
         }
+    }
+
+    /// Carries the packets of the sessions of [`forward`](Self::forward) in the
+    /// kernel, with eBPF programs.
+    ///
+    /// Call it before the first `forward`, in the network namespace of the endpoints
+    /// and the network devices. It blocks: on a busy host, it can take a second or
+    /// two. `forward` then also blocks for some milliseconds when a session is the
+    /// first one behind a network interface or a device.
+    ///
+    /// The threads carry what the programs leave, by the same rules.
+    /// [`ForwardingStats::forwarded_by_programs`] says how much the programs carry.
+    ///
+    /// # Errors
+    ///
+    /// - [`PermissionDenied`](io::ErrorKind::PermissionDenied): `CAP_BPF`,
+    ///   `CAP_NET_ADMIN` or `CAP_PERFMON` is missing.
+    /// - The data path has a session.
+    /// - Any other error of Linux, for example before Linux 6.6.
+    #[cfg(fast_path)]
+    #[cfg_attr(docsrs, doc(cfg(feature = "ebpf")))]
+    pub fn use_fast_path(&self) -> io::Result<()> {
+        let sessions = lock(&self.core.sessions);
+        if self.core.programs.get().is_some() {
+            return Ok(());
+        }
+        if !sessions.is_empty() {
+            let what = "cannot use the fast path: the data path has sessions";
+            return Err(io::Error::other(what));
+        }
+        let programs = fast_path::Programs::load()?;
+        let _ = self.core.programs.set(programs);
+        Ok(())
     }
 
     /// Forwards the packets of a session by these rules.
@@ -1256,6 +1316,11 @@ impl DataPath {
         new.set_limits(forwarding);
         tables.sessions.insert(&new, sources);
         drop(tables);
+        if let Some(programs) = self.core.programs.get() {
+            programs.forward(session, forwarding, |number| {
+                new.counter_of_programs(number)
+            });
+        }
         drop(names);
         self.core.steer(former, Some(&new));
         sessions.insert(session, new);
@@ -1272,6 +1337,10 @@ impl DataPath {
     pub async fn end_forward(&self, session: u64) -> io::Result<Usage> {
         let ended =
             (lock(&self.core.sessions).remove(&session)).ok_or_else(|| unknown_session(session))?;
+        // The programs first: they leave a packet to the threads if it has no session.
+        if let Some(programs) = self.core.programs.get() {
+            programs.end(session);
+        }
         self.core.tables().sessions.remove(&ended);
         self.core.steer(Some(&ended), None);
         self.settled().await;
@@ -1318,6 +1387,9 @@ impl DataPath {
         let (settled, mut wait) = channel::channel(1);
         for thread in &self.core.threads {
             thread.send(Command::Settle(settled.clone()));
+        }
+        if let Some(programs) = self.core.programs.get() {
+            programs.settle(settled.clone());
         }
         drop(settled);
         // Each thread drops its clone, also one that failed.
@@ -1383,6 +1455,7 @@ struct Members<'a> {
     addresses: std::sync::MutexGuard<'a, Vec<Option<Address>>>,
     tuns: std::sync::MutexGuard<'a, HashMap<u32, (u32, TunPort)>>,
     events: &'a Events,
+    programs: Option<&'a fast_path::Programs>,
 }
 
 impl Names for Members<'_> {
@@ -1396,6 +1469,10 @@ impl Names for Members<'_> {
             io::Error::new(io::ErrorKind::NotFound, what)
         })?;
         Ok((*tun, port.frames()))
+    }
+
+    fn counter(&self) -> Counter {
+        Counter::with(self.programs.and_then(fast_path::Programs::counter))
     }
 }
 
@@ -3146,6 +3223,7 @@ mod tests {
     use std::net::{Ipv6Addr, SocketAddrV4};
     use std::time::Duration;
 
+    mod devices;
     mod forwarding;
 
     #[test]
@@ -3252,6 +3330,10 @@ mod tests {
     fn namespace(script: &str) {
         // SAFETY: unshare only changes this thread's namespace.
         assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0);
+        run_ip(script);
+    }
+
+    fn run_ip(script: &str) {
         for line in script
             .lines()
             .map(str::trim)

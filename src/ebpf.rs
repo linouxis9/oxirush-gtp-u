@@ -178,6 +178,7 @@ mod bound;
 pub use bound::{BoundSockets, BoundSocketsStats};
 mod layout;
 mod offloads;
+pub(crate) mod sessions;
 use layout::{
     Carried, DISCARD, DOWNLINK_PACKETS, DownlinkKey, ECHO_REPLIES, Entry, FILTERS, FRAMES,
     FrameFilters, NO_CONTAINER, NO_IPV4, NO_IPV6, STATE_NUMBERS, TUNNELS, Target, TunState,

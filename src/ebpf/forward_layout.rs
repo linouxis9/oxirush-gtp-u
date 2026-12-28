@@ -1,0 +1,115 @@
+// Shared by the eBPF programs of a UPF (`forward.rs` includes this file) and their
+// loader. All numbers of the maps start at 1, and 0 is none.
+
+// The most sources of all sessions. A session has two or three.
+pub const SOURCES_MAX: u32 = 1 << 19;
+pub const PEERS_MAX: u32 = 1 << 16;
+pub const COUNTERS_MAX: u32 = 1 << 19;
+
+// `Action::kind`. The programs leave the packets of the last one to userspace.
+pub const DISCARD: u8 = 0;
+pub const NETWORK: u8 = 1;
+pub const TUNNEL: u8 = 2;
+pub const LEAVE: u8 = 3;
+
+// `Action::container`.
+pub const KEEP: u8 = 0;
+pub const REMOVE: u8 = 1;
+pub const SET: u8 = 2;
+
+// The key of `ADDRESSES`: an IPv4 address, or an IPv6 network of 64 bits, behind a
+// device.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(C)]
+pub struct AddressKey {
+    pub device: u32,
+    pub version: u32,
+    pub address: [u8; 8],
+}
+
+// The key of `ROUTES`, the other networks behind a device.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(C)]
+pub struct RouteKey {
+    pub device: u32,
+    pub version: u32,
+    pub address: [u8; 16],
+}
+
+// The bits of a [`RouteKey`] in front of the address.
+pub const ROUTE_BITS: u32 = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct Action {
+    pub kind: u8,
+    pub container: u8,
+    // The QFI, with the RQI in bit 0x40.
+    pub qfi: u8,
+    // The outer Traffic Class, without ECN.
+    pub class: u8,
+    // An element of `PEERS`, or the interface index of a device.
+    pub to: u32,
+    pub teid: [u8; 4],
+    pub counter: u32,
+}
+
+// The packets of one tunnel, or to one network behind a device.
+//
+// An element of `SOURCES` changes only while no program can read its number. In a
+// source that they can read, only `merged` changes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct SourceState {
+    // Its key: another key can take an element of a hash map while a program reads
+    // the number in it. For a device, the prefix length follows the key.
+    pub key: [u8; 20],
+    // The number of one source of the session, the same in all of them.
+    pub session: u32,
+    // An address of the UE and its IPv6 network, behind each device of the session.
+    // Or 0.
+    pub ipv4: [u8; 4],
+    pub ipv6: [u8; 8],
+    // When a merged datagram of the tunnel arrived last, or 0.
+    pub merged: u32,
+    pub action: Action,
+}
+
+// The two ends of the tunnels to another node, in network order.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct Peer {
+    pub local: [u8; 4],
+    pub address: [u8; 4],
+    // The sum of all halves of the IPv4 header that are the same in each G-PDU.
+    pub sum: u32,
+    // The interface that Linux routes to the peer through, and its MTU: 0 if it is
+    // gone. The programs leave a longer G-PDU to userspace.
+    pub interface: u32,
+    pub mtu: u32,
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Usage {
+    pub packets: u64,
+    pub octets: u64,
+}
+
+// The indexes of `FLAGS`, whose elements are 0 or 1.
+//
+// `ROUTES` has had an IPv6 network of more than 64 bits, which can be a part of one
+// in `ADDRESSES`.
+pub const LONG_ROUTES: u32 = 0;
+// Userspace has a session with addresses that the programs do not know.
+pub const OTHER_SESSIONS: u32 = 1;
+pub const FLAGS_LEN: u32 = 2;
+
+// The indexes of `COUNTS`.
+pub const FORWARDED: u32 = 0;
+pub const DISCARDED: u32 = 1;
+pub const WRONG_SOURCE: u32 = 2;
+pub const UNKNOWN_ADDRESS: u32 = 3;
+// Packets that a helper failed to change after the outer headers were gone.
+pub const LOST: u32 = 4;
+pub const COUNTS_LEN: u32 = 5;

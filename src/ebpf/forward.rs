@@ -1,0 +1,687 @@
+//! The eBPF programs that forward the sessions of a UPF. Userspace carries every
+//! packet that they leave, by the same rules.
+//!
+//! | Program | Runs at | Takes |
+//! | --- | --- | --- |
+//! | `from_tunnel` | the ingress of a network interface | G-PDUs |
+//! | `from_network` | the egress of a network device of the sessions | packets for the UEs |
+//! | `far_end` | the far end of the stage | what these two send there |
+//! | `near_end` | the near end of the stage | merged TCP packets for a device |
+//!
+//! `ebpf/build.sh` builds `forward.o` from this file.
+#![no_std]
+#![no_main]
+
+use core::ptr;
+
+use aya_ebpf::Global;
+use aya_ebpf::bindings::bpf_adj_room_mode::BPF_ADJ_ROOM_MAC;
+use aya_ebpf::bindings::{
+    BPF_F_ADJ_ROOM_DECAP_L3_IPV4, BPF_F_ADJ_ROOM_DECAP_L3_IPV6, BPF_F_ADJ_ROOM_ENCAP_L3_IPV4,
+    BPF_F_ADJ_ROOM_ENCAP_L4_UDP, BPF_F_NO_PREALLOC, BPF_F_RECOMPUTE_CSUM, TC_ACT_SHOT,
+};
+use aya_ebpf::helpers::{
+    bpf_redirect, bpf_redirect_neigh, bpf_set_hash, bpf_skb_change_head, bpf_skb_change_type,
+};
+use aya_ebpf::macros::{classifier, map};
+use aya_ebpf::maps::lpm_trie::{Key as Prefix, LpmTrie};
+use aya_ebpf::maps::{Array, HashMap, PerCpuArray, PerCpuHashMap};
+use aya_ebpf::programs::TcContext;
+
+#[path = "layout.rs"]
+#[allow(dead_code)]
+mod layout;
+use layout::{DownlinkKey, ECHO_REPLIES};
+#[path = "forward_layout.rs"]
+#[allow(dead_code)]
+mod forward_layout;
+use forward_layout::*;
+#[path = "packet.rs"]
+#[allow(dead_code)]
+mod packet;
+use packet::*;
+#[path = "stage.rs"]
+#[allow(dead_code)]
+mod stage;
+use stage::*;
+#[path = "../filter/matcher.rs"]
+#[allow(dead_code)]
+mod matcher;
+#[path = "../psc.rs"]
+mod psc;
+#[path = "../tun/sources/key.rs"]
+#[allow(dead_code)]
+mod key;
+// For `layout`.
+use key::Source;
+use matcher::{EthernetFilter, Filter};
+
+const SHOT: i32 = TC_ACT_SHOT as i32;
+
+// The source of a tunnel, by its number in `SOURCES`.
+#[map]
+static TUNNELS: HashMap<DownlinkKey, u32> =
+    HashMap::with_max_entries(SOURCES_MAX, BPF_F_NO_PREALLOC);
+
+// The source of the packets to an address of a UE.
+#[map]
+static ADDRESSES: HashMap<AddressKey, u32> =
+    HashMap::with_max_entries(SOURCES_MAX, BPF_F_NO_PREALLOC);
+
+// The source of the packets to another network behind a UE.
+#[map]
+static ROUTES: LpmTrie<RouteKey, u32> = LpmTrie::with_max_entries(SOURCES_MAX, BPF_F_NO_PREALLOC);
+
+#[map]
+static FLAGS: Array<u32> = Array::with_max_entries(FLAGS_LEN, 0);
+
+#[map]
+static SOURCES: Array<SourceState> = Array::with_max_entries(SOURCES_MAX, 0);
+
+#[map]
+static PEERS: Array<Peer> = Array::with_max_entries(PEERS_MAX, 0);
+
+// By `Action::counter`.
+#[map]
+static USAGE: PerCpuHashMap<u32, Usage> =
+    PerCpuHashMap::with_max_entries(COUNTERS_MAX, BPF_F_NO_PREALLOC);
+
+#[map]
+static COUNTS: PerCpuArray<u64> = PerCpuArray::with_max_entries(COUNTS_LEN, 0);
+
+// The two ends of the stage. `FAR` is 0 if the near end does not merge.
+#[unsafe(no_mangle)]
+static STAGE: Global<u32> = Global::new(0);
+#[unsafe(no_mangle)]
+static FAR: Global<u32> = Global::new(0);
+
+#[inline(always)]
+fn count(counter: u32) {
+    if let Some(value) = COUNTS.get_ptr_mut(counter) {
+        // SAFETY: the map gives each CPU its own value.
+        unsafe { *value += 1 };
+    }
+}
+
+#[inline(always)]
+fn flag(flag: u32) -> bool {
+    // SAFETY: a map value.
+    FLAGS.get_ptr(flag).is_some_and(|value| unsafe { *value } != 0)
+}
+
+#[inline(always)]
+fn source(number: u32) -> Option<&'static SourceState> {
+    // SAFETY: an element is only written while no program can read it.
+    SOURCES.get_ptr(number).map(|source| unsafe { &*source })
+}
+
+// What a G-PDU has around its packet.
+struct Received {
+    // The length of the outer headers, and of the GTP-U header among them.
+    size: usize,
+    gtp: usize,
+    // The length of the packet in the tunnel.
+    inner: u32,
+    ecn: u8,
+    // The first octet of the GTP-U header.
+    flags: u8,
+    // Whether it has a UDP checksum.
+    checksum: bool,
+    // The PDU Session Container as received, or 0.
+    container: u32,
+}
+
+// Ingress of a network interface that peers are behind.
+#[classifier]
+pub fn from_tunnel(ctx: TcContext) -> i32 {
+    let skb = ctx.skb.skb;
+    // SAFETY: the context is this program's packet.
+    let (protocol, segments, kind, vlan, mark) = unsafe {
+        (
+            (*skb).protocol,
+            (*skb).gso_segs,
+            (*skb).pkt_type,
+            (*skb).vlan_present,
+            (*skb).mark,
+        )
+    };
+    // Linux drops a frame for another host, and gives a tagged frame to its VLAN
+    // interface.
+    if protocol != u32::from(ETH_P_IP.to_be()) || kind == PACKET_OTHERHOST || vlan != 0 {
+        return NEXT;
+    }
+    let mut merged = segments > 1;
+    let returned = mark == PART || mark == ALONE;
+    if returned {
+        // SAFETY: the context's packet. The mark is not for Linux.
+        unsafe { (*skb).mark = 0 };
+        // The stage did not cut it: a second time would not help.
+        if merged {
+            return NEXT;
+        }
+        merged = mark == PART;
+    }
+    let want = ctx.len().min(LINEAR as u32);
+    if ctx.data() + want as usize > ctx.data_end() && ctx.pull_data(want).is_err() {
+        return NEXT;
+    }
+    let Some(h) = at::<HEADERS>(&ctx, 0) else {
+        return NEXT;
+    };
+    let Some((gtp, key)) = g_pdu(h) else {
+        return NEXT;
+    };
+    // The addresses and the ports.
+    let flow = || mix(mix(mix(0, h, ETH + 12), h, ETH + 16), h, ETH + IP);
+    // Before the lengths: a merged datagram has those of all its parts.
+    let Some((number, source)) = by_tunnel(&key) else {
+        // Another datagram in a merged one can be of a tunnel of a session.
+        return if merged && !returned {
+            through_stage(skb, flow, merged, || STAGE.load())
+        } else {
+            NEXT
+        };
+    };
+    let last = || last_merged(source);
+    if merged {
+        keep_in_order(last, |now| set_last_merged(number, now));
+    }
+    if !returned && (merged || is_kept_in_order(last, |time| set_last_merged(number, time))) {
+        return through_stage(skb, flow, merged, || STAGE.load());
+    }
+    let Some(received) = received(h, gtp, ctx.len()) else {
+        return NEXT;
+    };
+    act(&ctx, &received, source, &source.action)
+}
+
+#[inline(always)]
+fn by_tunnel(key: &DownlinkKey) -> Option<(u32, &'static SourceState)> {
+    // SAFETY: a map value, valid for this run of the program.
+    let number = unsafe { *TUNNELS.get_ptr(key)? };
+    let source = source(number)?;
+    (word(&source.key, 0) == u32::from_ne_bytes(key.local)
+        && word(&source.key, 4) == u32::from_ne_bytes(key.teid))
+    .then_some((number, source))
+}
+
+// `gtp` is the length of the GTP-U header. `None` for a G-PDU that Linux or
+// userspace has to look at, as an invalid or an empty one.
+#[inline(always)]
+fn received(h: &[u8; HEADERS], gtp: usize, length: u32) -> Option<Received> {
+    let (total, ecn) = outer_rules(h, length)?;
+    let g = ETH + IP + UDP;
+    let size = IP + UDP + gtp;
+    if total <= size as u32 {
+        return None;
+    }
+    Some(Received {
+        size,
+        gtp,
+        inner: total - size as u32,
+        ecn,
+        flags: h[g],
+        checksum: half(h, ETH + IP + 6) != 0,
+        container: if gtp == 16 {
+            word(h, g + GTP_EXTENSION)
+        } else {
+            0
+        },
+    })
+}
+
+#[inline(always)]
+fn act(ctx: &TcContext, received: &Received, source: &SourceState, action: &Action) -> i32 {
+    match action.kind {
+        TUNNEL => relay(ctx, received, action),
+        NETWORK => to_network(ctx, received, source, action),
+        DISCARD => {
+            count(DISCARDED);
+            used(action, received.inner);
+            SHOT
+        }
+        _ => NEXT,
+    }
+}
+
+// Counts the packet for its action.
+#[inline(always)]
+fn used(action: &Action, octets: u32) {
+    if action.counter != 0
+        && let Some(usage) = USAGE.get_ptr_mut(action.counter)
+    {
+        // SAFETY: the map gives each CPU its own value.
+        unsafe {
+            (*usage).packets += 1;
+            (*usage).octets += u64::from(octets);
+        }
+    }
+}
+
+// The PDU Session Container to send in place of `received`, or 0 for none.
+#[inline(always)]
+fn container(action: &Action, received: u32) -> u32 {
+    match action.container {
+        REMOVE => 0,
+        SET if received != 0 => {
+            // The type and the other fields stay. An uplink container has another
+            // field in the place of the RQI.
+            let kept = u32::from_be(received) & !(0x3f << 8);
+            let downlink = kept >> 20 & 0xf == u32::from(psc::DOWNLINK);
+            let set = if downlink {
+                action.qfi
+            } else {
+                action.qfi & 0x3f
+            };
+            (kept | u32::from(set) << 8).to_be()
+        }
+        // DL PDU SESSION INFORMATION (TS 38.415 §5.5.2.1).
+        SET => (1 << 24 | u32::from(action.qfi) << 8).to_be(),
+        _ => received,
+    }
+}
+
+#[inline(always)]
+fn peer(action: &Action) -> Option<&'static Peer> {
+    // SAFETY: a map value. The loader changes the interface and the MTU of an
+    // element that the programs read, and nothing else.
+    PEERS.get_ptr(action.to).map(|peer| unsafe { &*peer })
+}
+
+// Sends the packet of a G-PDU in another tunnel.
+#[inline(always)]
+fn relay(ctx: &TcContext, received: &Received, action: &Action) -> i32 {
+    let Some(peer) = peer(action) else {
+        return NEXT;
+    };
+    let psc = container(action, received.container);
+    let gtp = if psc != 0 {
+        16
+    } else if received.gtp == 12 {
+        12
+    } else {
+        8
+    };
+    let size = IP + UDP + gtp;
+    let inner = received.inner;
+    if inner + size as u32 > peer.mtu {
+        return NEXT;
+    }
+    // A header of the same length, and no checksum to update: the headers change in
+    // place. The octets between the TEID and the container, with the sequence
+    // number, stay (TS 29.281 §4.3.1).
+    if gtp == received.gtp && !received.checksum {
+        let h = headers(peer, action, inner, gtp as u32, received.flags, received.ecn);
+        let recompute = u64::from(BPF_F_RECOMPUTE_CSUM);
+        let mut stored = ctx.store(ETH, &h, recompute).is_ok();
+        if psc != received.container {
+            stored &= ctx
+                .store(ETH + IP + UDP + GTP_EXTENSION, &psc, recompute)
+                .is_ok();
+        }
+        return send(ctx, peer, action, inner, stored);
+    }
+    // These would be lost with the header.
+    if received.flags & (GTP_OPTIONAL & !GTP_E) != 0 {
+        return NEXT;
+    }
+    // Without the outer headers, Linux forgets a checksum that is not complete.
+    if ctx
+        .adjust_room(-(received.size as i32), BPF_ADJ_ROOM_MAC, 0)
+        .is_err()
+    {
+        return NEXT;
+    }
+    // Not with the flags for an encapsulation: Linux refuses them for a packet that
+    // another program of this host encapsulated.
+    let written = ctx.adjust_room(size as i32, BPF_ADJ_ROOM_MAC, 0).is_ok()
+        && write(ctx, peer, action, inner, psc, received.ecn);
+    send(ctx, peer, action, inner, written)
+}
+
+// Sends the G-PDU to the peer, if it is `written`.
+#[inline(always)]
+fn send(_ctx: &TcContext, peer: &Peer, action: &Action, inner: u32, written: bool) -> i32 {
+    if !written {
+        count(LOST);
+        return SHOT;
+    }
+    count(FORWARDED);
+    used(action, inner);
+    // SAFETY: a helper.
+    unsafe { bpf_redirect_neigh(peer.interface, ptr::null_mut(), 0, 0) as i32 }
+}
+
+// The IPv4, UDP and GTP-U headers, up to the TEID. `gtp` is the length of the
+// GTP-U header.
+#[inline(always)]
+fn headers(peer: &Peer, action: &Action, inner: u32, gtp: u32, flags: u8, ecn: u8) -> [u32; 9] {
+    let datagram = inner + UDP as u32 + gtp;
+    let total = datagram + IP as u32;
+    let class = u32::from(action.class | ecn);
+    let mut sum = peer.sum + class + total;
+    sum = (sum & 0xffff) + (sum >> 16);
+    sum = !((sum & 0xffff) + (sum >> 16)) & 0xffff;
+    [
+        (0x45 << 24 | class << 16 | total).to_be(),
+        // Don't fragment.
+        0x4000_u32.to_be(),
+        (64 << 24 | u32::from(IPPROTO_UDP) << 16 | sum).to_be(),
+        u32::from_ne_bytes(peer.local),
+        u32::from_ne_bytes(peer.address),
+        (u32::from(GTPU_PORT) << 16 | u32::from(GTPU_PORT)).to_be(),
+        (datagram << 16).to_be(),
+        (u32::from(flags) << 24 | u32::from(G_PDU) << 16 | (inner + gtp - 8)).to_be(),
+        u32::from_ne_bytes(action.teid),
+    ]
+}
+
+// Writes the outer headers into the room in front of the packet.
+#[inline(always)]
+fn write(ctx: &TcContext, peer: &Peer, action: &Action, inner: u32, psc: u32, ecn: u8) -> bool {
+    let (gtp, flags) = if psc != 0 {
+        (16, GTP_V1 | GTP_E)
+    } else {
+        (8, GTP_V1)
+    };
+    let h = headers(peer, action, inner, gtp, flags, ecn);
+    ctx.store(ETH, &h, 0).is_ok()
+        && (psc == 0
+            || ctx
+                .store(ETH + 36, &[u32::from(PSC).to_be(), psc], 0)
+                .is_ok())
+}
+
+// Gives the packet of a G-PDU to a network device, if its source address is the
+// session's.
+#[inline(always)]
+fn to_network(ctx: &TcContext, received: &Received, source: &SourceState, action: &Action) -> i32 {
+    let offset = ETH + received.size;
+    match may_send(ctx, offset, source, action.to) {
+        Some(true) => {}
+        Some(false) => {
+            count(WRONG_SOURCE);
+            return SHOT;
+        }
+        None => return NEXT,
+    }
+    let Some((ipv4, tcp, marked)) = inner_rules(ctx, offset, received.ecn, ECHO_REPLIES) else {
+        return NEXT;
+    };
+    // For the RPS of the device: the hash of the G-PDU is that of its outer flow.
+    let Some(hash) = flow_hash(ctx, offset) else {
+        return NEXT;
+    };
+    if let Some(([first, second], changed)) = marked {
+        // As in `decap`: the checksum of IPv4 makes up for the new octet.
+        let new = [first, changed];
+        let (old, word) = (
+            u16::from_ne_bytes([first, second]),
+            u16::from_ne_bytes(new),
+        );
+        let changed = if ipv4 {
+            ctx.store(offset + 1, &new[1], 0).is_ok()
+                && ctx
+                    .l3_csum_replace(offset + 10, old.into(), word.into(), 2)
+                    .is_ok()
+        } else {
+            let recompute = u64::from(BPF_F_RECOMPUTE_CSUM);
+            ctx.store(offset + 1, &new[1], recompute).is_ok()
+        };
+        if !changed {
+            return NEXT;
+        }
+    }
+    let flags = u64::from(if ipv4 {
+        BPF_F_ADJ_ROOM_DECAP_L3_IPV4
+    } else {
+        BPF_F_ADJ_ROOM_DECAP_L3_IPV6
+    });
+    if ctx
+        .adjust_room(-(received.size as i32), BPF_ADJ_ROOM_MAC, flags)
+        .is_err()
+    {
+        return NEXT;
+    }
+    count(FORWARDED);
+    used(action, received.inner);
+    // SAFETY: a helper.
+    unsafe { bpf_set_hash(ctx.skb.skb, hash) };
+    let far = FAR.load();
+    if tcp && far != 0 {
+        // If the header cannot be written, the packet goes unmerged.
+        let header = merge_header(action.to, ipv4);
+        if ctx.store(0, &header, 0).is_ok() {
+            // SAFETY: a helper.
+            return unsafe { bpf_redirect(far, 0) as i32 };
+        }
+    }
+    receive(ctx, action.to)
+}
+
+// Whether the packet at `offset` comes from an address of the session behind the
+// device. `None` leaves it to userspace.
+#[inline(always)]
+fn may_send(ctx: &TcContext, offset: usize, source: &SourceState, device: u32) -> Option<bool> {
+    let owner = if at::<1>(ctx, offset)?[0] >> 4 == 4 {
+        let ip = at::<IP>(ctx, offset)?;
+        let address = word(ip, 12);
+        if address == u32::from_ne_bytes(source.ipv4) && address != 0 {
+            return Some(true);
+        }
+        by_address(device, Address::V4(address))
+    } else {
+        let ip = at::<IPV6>(ctx, offset)?;
+        if ip[0] >> 4 != 6 {
+            return None;
+        }
+        if word(ip, 8) == word(&source.ipv6, 0)
+            && word(ip, 12) == word(&source.ipv6, 4)
+            && word(ip, 8) != 0
+        {
+            return Some(true);
+        }
+        let address = [word(ip, 8), word(ip, 12), word(ip, 16), word(ip, 20)];
+        by_address(device, Address::V6(address))
+    };
+    match owner {
+        None => Some(false),
+        Some(owner) if owner.session == source.session => Some(true),
+        // The network of the other session can be a part of one of this session.
+        Some(_) => None,
+    }
+}
+
+enum Address {
+    V4(u32),
+    V6([u32; 4]),
+}
+
+// The source of the packets to an address behind a device: that of the longest
+// prefix.
+#[inline(always)]
+fn by_address(device: u32, address: Address) -> Option<&'static SourceState> {
+    let (version, words, bits) = match address {
+        Address::V4(address) => (4, [address, 0, 0, 0], 32),
+        Address::V6(address) => (6, address, 128),
+    };
+    let octets = |word: u32| word.to_ne_bytes();
+    let ([a, b, c, d], [e, f, g, h]) = (octets(words[0]), octets(words[1]));
+    let key = AddressKey {
+        device,
+        version,
+        address: [a, b, c, d, e, f, g, h],
+    };
+    // SAFETY: a map value, valid for this run of the program.
+    let number = ADDRESSES.get_ptr(key).map(|number| unsafe { *number });
+    let known = number.and_then(source).filter(|source| {
+        word(&source.key, 0) == device
+            && word(&source.key, 4) == version
+            && word(&source.key, 8) == words[0]
+            && word(&source.key, 12) == words[1]
+    });
+    if known.is_some() && (version == 4 || !flag(LONG_ROUTES)) {
+        return known;
+    }
+    let mut route = RouteKey {
+        device,
+        version,
+        address: [0; 16],
+    };
+    route.address[..8].copy_from_slice(&key.address);
+    route.address[8..12].copy_from_slice(&octets(words[2]));
+    route.address[12..].copy_from_slice(&octets(words[3]));
+    let number = ROUTES.get(Prefix::new(ROUTE_BITS + bits, route)).copied();
+    match number.and_then(source) {
+        // The length of the prefix.
+        Some(route) if known.is_none() || word(&route.key, 16) > 64 => Some(route),
+        _ => known,
+    }
+}
+
+// When a merged datagram of the tunnel arrived last.
+#[inline(always)]
+fn last_merged(source: &SourceState) -> u32 {
+    // SAFETY: a field of a map value, which another CPU can write now.
+    unsafe { (&raw const source.merged).read_volatile() }
+}
+
+#[inline(always)]
+fn set_last_merged(number: u32, period: u32) {
+    if let Some(source) = SOURCES.get_ptr_mut(number) {
+        // SAFETY: a field of a map value. The programs write and read it whole.
+        unsafe { (&raw mut (*source).merged).write_volatile(period) };
+    }
+}
+
+// Egress of a network device. Gives its packets to the stage, which cuts large
+// segments and completes checksums.
+#[classifier]
+pub fn from_network(ctx: TcContext) -> i32 {
+    let skb = ctx.skb.skb;
+    // SAFETY: the context is this program's packet.
+    let (device, mark, protocol) = unsafe { ((*skb).ifindex, (*skb).mark, (*skb).protocol) };
+    if mark == TO_READER
+        || protocol != u32::from(ETH_P_IP.to_be()) && protocol != u32::from(ETH_P_IPV6.to_be())
+    {
+        return NEXT;
+    }
+    // SAFETY: helpers on this program's packet. The first zeroes the header that it
+    // adds, whose addresses no one reads. If Linux does not allow the packet to
+    // grow, userspace takes it.
+    unsafe {
+        if bpf_skb_change_head(skb, ETH as u32, 0) != 0 {
+            return NEXT;
+        }
+        // The EtherType is in network order already.
+        if ctx.store(ETH - 2, &((*skb).protocol as u16), 0).is_err() {
+            count(LOST);
+            return SHOT;
+        }
+        (*skb).mark = device;
+        bpf_redirect(STAGE.load(), 0) as i32
+    }
+}
+
+// Ingress of the far end of the stage. Sends the packets of the network devices in
+// their tunnels, and returns the datagrams of `from_tunnel`.
+#[classifier]
+pub fn far_end(ctx: TcContext) -> i32 {
+    let skb = ctx.skb.skb;
+    // SAFETY: the context is this program's packet.
+    let mark = unsafe { (*skb).mark };
+    if mark == 0 {
+        // Sent by the stage itself.
+        return SHOT;
+    }
+    if mark & RETURN != 0 {
+        return return_datagram(skb, mark);
+    }
+    let want = ctx.len().min((ETH + IPV6 + EXTENSIONS * 8 + 8) as u32);
+    if ctx.data() + want as usize > ctx.data_end() && ctx.pull_data(want).is_err() {
+        return to_reader(&ctx, mark);
+    }
+    // SAFETY: as in `from_tunnel`.
+    let Some((address, ecn)) = destination(&ctx) else {
+        return to_reader(&ctx, mark);
+    };
+    let inner = ctx.len() - ETH as u32;
+    let Some(source) = by_address(mark, address) else {
+        if flag(OTHER_SESSIONS) {
+            return to_reader(&ctx, mark);
+        }
+        count(UNKNOWN_ADDRESS);
+        return SHOT;
+    };
+    let action = &source.action;
+    if action.kind == DISCARD {
+        count(DISCARDED);
+        used(action, inner);
+        return SHOT;
+    }
+    if action.kind != TUNNEL {
+        return to_reader(&ctx, mark);
+    }
+    let Some(peer) = peer(action) else {
+        return to_reader(&ctx, mark);
+    };
+    let psc = container(action, 0);
+    let size = IP + UDP + if psc != 0 { 16 } else { 8 };
+    if inner + size as u32 > peer.mtu {
+        return to_reader(&ctx, mark);
+    }
+    let flags = u64::from(BPF_F_ADJ_ROOM_ENCAP_L4_UDP | BPF_F_ADJ_ROOM_ENCAP_L3_IPV4);
+    if ctx
+        .adjust_room(size as i32, BPF_ADJ_ROOM_MAC, flags)
+        .is_err()
+    {
+        return to_reader(&ctx, mark);
+    }
+    // SAFETY: helpers on this program's packet. The far end took the frame for
+    // another host's, as its destination address is all zeros: a loopback interface
+    // would drop it as such.
+    let written = write(&ctx, peer, action, inner, psc, ecn)
+        && unsafe { bpf_skb_change_type(skb, PACKET_HOST) } == 0;
+    // SAFETY: the context's packet.
+    unsafe { (*skb).mark = 0 };
+    send(&ctx, peer, action, inner, written)
+}
+
+// Where the packet at `ETH` goes, and its ECN field.
+#[inline(always)]
+fn destination(ctx: &TcContext) -> Option<(Address, u8)> {
+    if at::<1>(ctx, ETH)?[0] >> 4 == 4 {
+        let ip = at::<IP>(ctx, ETH)?;
+        return Some((Address::V4(word(ip, 16)), ip[1] & 0b11));
+    }
+    let ip = at::<IPV6>(ctx, ETH)?;
+    let address = [word(ip, 24), word(ip, 28), word(ip, 32), word(ip, 36)];
+    (ip[0] >> 4 == 6).then_some((Address::V6(address), ip[1] >> 4 & 0b11))
+}
+
+// Returns the packet to its device, for userspace: `from_network` ignores the mark
+// `TO_READER`. A TUN drops the stage's header itself.
+#[inline(always)]
+fn to_reader(ctx: &TcContext, device: u32) -> i32 {
+    // SAFETY: the context's packet, and a helper.
+    unsafe {
+        (*ctx.skb.skb).mark = TO_READER;
+        bpf_redirect(device, 0) as i32
+    }
+}
+
+// Ingress of the near end. Gives the merged TCP packets of `to_network` to their
+// device.
+#[classifier]
+pub fn near_end(ctx: TcContext) -> i32 {
+    deliver_merged(&ctx)
+}
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    loop {}
+}
+
+#[unsafe(link_section = "license")]
+#[unsafe(no_mangle)]
+static LICENSE: [u8; 11] = *b"Apache-2.0\0";

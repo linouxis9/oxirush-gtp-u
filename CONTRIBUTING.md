@@ -39,11 +39,16 @@ cargo test --test wireshark -- --ignored
 
 ## eBPF programs
 
-The compiled programs, `src/ebpf/gtpu.o` and `src/ebpf/sockets.o`, are committed.
-After a change of `src/ebpf/programs.rs` or `src/ebpf/sockets.rs`, run
+The compiled programs are committed. After a change of a source, run
 `ebpf/build.sh` and commit the new objects too. It needs `bpf-linker`, and the
 nightly toolchain of `ebpf/rust-toolchain.toml` with `rust-src`. CI builds the
 objects again and compares.
+
+| Object in `src/ebpf` | Its source | What it does |
+|---|---|---|
+| `gtpu.o` | `programs.rs` | The shortcuts of `FastPath` |
+| `forward.o` | `forward.rs` | The sessions of `DataPath::forward` |
+| `sockets.o` | `sockets.rs` | `BoundSockets` |
 
 ## Fuzzing
 

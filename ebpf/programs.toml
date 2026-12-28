@@ -25,6 +25,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "forward"
+path = "../../src/ebpf/forward.rs"
+test = false
+doc = false
+bench = false
+
 [profile.release]
 lto = true
 panic = "abort"

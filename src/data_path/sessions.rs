@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::numbers::Numbers;
-use super::{HEADER, io};
+use super::{HEADER, fast_path, io};
 use crate::filter::{PacketFilter, Read};
 use crate::forwarding::{
     Action, Container, Forwarding, Origin, Usage, Volume, Way, invalid, oriented,
@@ -260,9 +260,27 @@ pub(super) struct Session {
 pub(super) struct Counter {
     packets: AtomicU64,
     octets: AtomicU64,
+    // What the eBPF programs count.
+    programs: Option<fast_path::Counter>,
 }
 
 impl Counter {
+    pub(super) fn with(programs: Option<fast_path::Counter>) -> Self {
+        Self {
+            programs,
+            ..Self::default()
+        }
+    }
+
+    fn volume(&self) -> Volume {
+        let programs = self.programs.as_ref().map(fast_path::Counter::volume);
+        let programs = programs.unwrap_or_default();
+        Volume {
+            packets: self.packets.load(Ordering::Relaxed) + programs.packets,
+            octets: self.octets.load(Ordering::Relaxed) + programs.octets,
+        }
+    }
+
     pub(super) fn add(&self, volume: Volume) {
         self.packets.fetch_add(volume.packets, Ordering::Relaxed);
         self.octets.fetch_add(volume.octets, Ordering::Relaxed);
@@ -515,6 +533,10 @@ pub(super) trait Names {
     fn endpoint(&self, local: SocketAddr) -> io::Result<(usize, bool)>;
     // The number of a device, and whether it is a TAP.
     fn device(&self, index: u32) -> io::Result<(u32, bool)>;
+    // For a number that the session has not had yet.
+    fn counter(&self) -> Counter {
+        Counter::default()
+    }
 }
 
 impl Session {
@@ -657,8 +679,11 @@ impl Session {
                 })?);
             }
         }
-        let counter = (action.counter)
-            .map(|number| (number, self.counters.entry(number).or_default().clone()));
+        let counter = (action.counter).map(|number| {
+            let counter = self.counters.entry(number);
+            let counter = counter.or_insert_with(|| Arc::new(names.counter()));
+            (number, counter.clone())
+        });
         Ok(Rule {
             to,
             counter,
@@ -692,14 +717,16 @@ impl Session {
     }
 
     pub(super) fn usage(&self) -> Usage {
-        let volume = |counter: &Counter| Volume {
-            packets: counter.packets.load(Ordering::Relaxed),
-            octets: counter.octets.load(Ordering::Relaxed),
-        };
         let counters = self.counters.iter();
         Usage {
-            counters: (counters.map(|(number, counter)| (*number, volume(counter)))).collect(),
+            counters: (counters.map(|(number, counter)| (*number, counter.volume()))).collect(),
         }
+    }
+
+    // The number of a counter among those of the eBPF programs.
+    pub(super) fn counter_of_programs(&self, number: u16) -> Option<u32> {
+        let counter = self.counters.get(&number)?;
+        counter.programs.as_ref().map(fast_path::Counter::number)
     }
 }
 
