@@ -53,7 +53,7 @@ These are medians of three rounds between two network namespaces in one KVM gues
 
 ## Supported sessions
 
-The fast path can carry traffic in both directions for these sessions.
+The fast path can carry traffic in both directions for these sessions of a base station.
 
 - Packet filters select a **5G QoS flow** for each uplink packet.
 - The default and **dedicated 4G bearers** each have their own tunnel.
@@ -98,6 +98,7 @@ helpers, without Tokio. The minimum Rust version is 1.88.
 | Replace the TUN of a tunnel | `Endpoint::detach_tun` | `tun` |
 | Handle the router messages and ping replies of a TUN yourself | `data_path::DataPath` | `tun` |
 | Forward sessions as a UPF or an SGW-U | `DataPath::forward` | `tun` |
+| Let the kernel forward them | `DataPath::use_fast_path` | `ebpf` |
 | Let the kernel carry the packets, with a userspace reader for the rest | `ebpf::FastPath` | `ebpf` |
 | Carry several IPv4 sessions of one VRF | `set_ipv4_source` of `DataPath` and of `FastPath` | `tun`, `ebpf` |
 | Convert a message to JSON | `Packet::to_tree`, `Packet::from_tree` | `tree` |
@@ -303,7 +304,19 @@ The answers of the local network need rules as well. The documentation of the mo
 | Forward an Ethernet session | A TAP for each session, all in one Linux bridge |
 
 Your program brings the control plane, such as PFCP. Threads carry the packets of these
-sessions. The fast path does not have them.
+sessions. With the feature `ebpf`, the kernel does. Say so before the first session:
+
+```rust,no_run
+use oxirush_gtp_u::data_path::DataPath;
+
+fn data_path() -> std::io::Result<DataPath> {
+    let data_path = DataPath::new()?;
+    data_path.use_fast_path()?;
+    Ok(data_path)
+}
+```
+
+Its documentation lists what the threads still carry, and the memory that the kernel takes.
 
 ## Apply one policy during and after attachment
 
@@ -605,9 +618,10 @@ arrives.
 
 - It has no control plane (NGAP, S1AP, PFCP), and no GTP′, GTPv0 or GTPv2.
 - GTP-U has no authentication. Anyone who reaches the port can send packets into a tunnel.
-- The fast path needs IPv4 and port 2152 for the endpoint and its peers. UEs can use IPv6.
-- The fast path sends a zero UDP checksum and skips incoming UDP checksum validation.
-  Use the ordinary UDP socket path for checksum tests.
+- The fast path needs port 2152 for the endpoint and its peers. `FastPath` also needs IPv4
+  between them. UEs can use IPv6.
+- The fast path sends a zero UDP checksum between IPv4 addresses, and does not check the
+  UDP checksum of incoming G-PDUs. Use the ordinary UDP socket path for checksum tests.
 - The crate has no setting to map QoS flows or bearers to the outer DSCP.
 
 ## Performance

@@ -106,8 +106,32 @@ impl DataPath {
     /// two. `forward` then also blocks for some milliseconds when a session is the
     /// first one behind a network interface or a device.
     ///
-    /// The threads carry what the programs leave, by the same rules.
-    /// [`ForwardingStats::forwarded_by_programs`] says how much the programs carry.
+    /// The threads carry what the programs leave, by the same rules, counters and
+    /// limits. [`ForwardingStats::forwarded_by_programs`] says how much the programs
+    /// carry. They leave these packets:
+    ///
+    /// - End Markers, and packets for the program.
+    /// - G-PDUs with another extension header than a PDU Session Container of 4 octets.
+    /// - Packets that are longer than the MTU towards the peer.
+    /// - To a peer with an IPv6 address: packets without a TCP or UDP checksum, such as
+    ///   ICMP and fragments.
+    /// - All packets of a session that has a tunnel at another port than 2152 or at a
+    ///   link-local address, a peer without a route, or more than 31 filters for one
+    ///   tunnel or address. The log says why.
+    ///
+    /// The programs do not check the UDP checksum of a G-PDU. Between IPv4 addresses, they
+    /// send none.
+    ///
+    /// When Linux routes a peer through another interface, call `forward` again for the
+    /// sessions with that peer. The programs follow changes of the MTU themselves.
+    ///
+    /// # Memory
+    ///
+    /// The kernel allocates about 120 MB in this call. All sessions together can have
+    /// 524,287 tunnels and addresses, and as many counters and limits. A session then
+    /// takes about 80 octets for each tunnel and address. A counter takes 90 octets, and
+    /// 16 more for each CPU. For 100,000 sessions of an anchor with two counters, this is
+    /// 85 MB with 16 CPUs, and 210 MB with 56.
     ///
     /// # Errors
     ///

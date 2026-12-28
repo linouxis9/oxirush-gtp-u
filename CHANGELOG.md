@@ -84,6 +84,7 @@ UPF and SGW-U:
 
 - `DataPath::forward` forwards the sessions of a UPF or an SGW-U: from tunnel to tunnel, and between tunnels and a network. The module `forwarding` has their rules, with packet filters, QFIs, DSCPs, limits and counters.
 - `DataPath::events` returns the packets that a rule gives to your program, and the Error Indications of the peers. `DataPath::send` sends such a packet.
+- `DataPath::use_fast_path` has eBPF programs forward these sessions, between IPv4 and IPv6 addresses. The threads carry what the programs leave.
 - `Routing::Network` creates one TUN for the UEs of all sessions.
 
 Fast path:
