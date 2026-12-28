@@ -514,6 +514,7 @@ impl Resolved {
 
 // Publish the new key before retiring the old one. Until the destination
 // state agrees with the key the program returns the packet to its reader.
+// After an error the TUN has no source.
 fn assign_source(
     sources: &mut Sources,
     tun: u32,
@@ -521,33 +522,18 @@ fn assign_source(
     mut publish: impl FnMut(Source, Option<u32>) -> io::Result<()>,
 ) -> io::Result<()> {
     let old = match source {
-        Some(next) => {
-            let old = sources.set(tun, next);
-            if let Err(error) = publish(next, sources.owner(next)) {
-                sources.remove(tun);
-                if let Some(old) = old {
-                    sources.set(tun, old);
-                }
-                return Err(error);
-            }
-            old
-        }
+        Some(next) => sources.set(tun, next),
         None => sources.remove(tun),
     };
-    if let Some(old) = old.filter(|old| Some(*old) != source)
-        && let Err(error) = publish(old, sources.owner(old))
-    {
-        if let Some(next) = source {
-            sources.set(tun, old);
-            if let Err(undo) = publish(next, sources.owner(next)) {
-                return Err(io::Error::other(format!(
-                    "{error}, restoring the previous assignment failed: {undo}"
-                )));
-            }
+    let keys = || source.into_iter().chain(old);
+    let result = keys().try_for_each(|key| publish(key, sources.owner(key)));
+    if result.is_err() {
+        sources.remove(tun);
+        for key in keys() {
+            let _ = publish(key, sources.owner(key));
         }
-        return Err(error);
     }
-    Ok(())
+    result
 }
 
 impl Shortcuts {
@@ -1414,7 +1400,8 @@ impl FastPath {
     /// [`InvalidInput`](io::ErrorKind::InvalidInput) for a reserved table
     /// or a non-unicast address, [`Unsupported`](io::ErrorKind::Unsupported)
     /// for a TAP or a TUN without IPv4, or an error updating the maps.
-    /// An error ends this TUN's shortcut.
+    /// An error ends this TUN's shortcut. An error updating the maps also
+    /// removes its assignment.
     pub fn set_ipv4_source(&self, tun: u32, vrf_table: u32, address: Ipv4Addr) -> io::Result<()> {
         let state = lock(&self.inner.state);
         let device = state.tuns.get(&tun).ok_or_else(|| not_there(tun))?;
@@ -3432,7 +3419,7 @@ mod tests {
     }
 
     #[test]
-    fn a_source_can_move_and_a_refused_assignment_leaves_the_previous_owner() {
+    fn a_source_can_move_and_a_refused_assignment_leaves_the_tun_without_one() {
         let mut sources = Sources::default();
         let a = Source {
             table: 100,
@@ -3465,11 +3452,12 @@ mod tests {
             Err(io::Error::other("full"))
         });
         assert!(failed.is_err());
-        assert_eq!(sources.get(2), Some(a));
-        assert_eq!(sources.owner(a), Some(2));
-        assert_eq!(sources.owner(b), None);
+        for key in [a, b] {
+            assert_eq!(sources.owner(key), None);
+        }
 
-        // A failure removing the old key must also undo the new claim.
+        // A failure removing the old key also ends the new claim.
+        sources.set(2, a);
         let mut writes = Vec::new();
         let failed = assign_source(&mut sources, 2, Some(b), |key, owner| {
             writes.push((key, owner));
@@ -3479,8 +3467,8 @@ mod tests {
             Ok(())
         });
         assert!(failed.is_err());
-        assert_eq!(sources.get(2), Some(a), "old key must keep its owner");
-        assert_eq!(writes, [(b, Some(2)), (a, None), (b, None)]);
+        assert_eq!(sources.get(2), None);
+        assert_eq!(writes, [(b, Some(2)), (a, None), (b, None), (a, None)]);
     }
 
     #[test]
