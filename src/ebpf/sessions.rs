@@ -282,17 +282,24 @@ impl Pool {
         }
     }
 
-    // The first of `count` numbers in a row.
+    // The first of `count` numbers in a row. When no row of this length is free and all
+    // numbers were used, takes a part of a longer row. Its parts are never joined again:
+    // after many short lists of rules, a long one can find the map full.
     fn take(&mut self, count: u32) -> Result<u32, Why> {
-        let length = count.next_power_of_two();
-        if let Some(number) = self.free[length.ilog2() as usize].pop() {
-            return Ok(number);
+        let log = count.next_power_of_two().ilog2() as usize;
+        let length = 1 << log;
+        if self.free[log].is_empty() && self.most - self.next >= length {
+            self.next += length;
+            return Ok(self.next - length);
         }
-        if self.most - self.next < length {
-            return Err("a map is full".into());
+        let mut rows = self.free[log..].iter_mut().zip(log..);
+        let (number, longer) = rows
+            .find_map(|(row, log)| Some((row.pop()?, log)))
+            .ok_or("a map is full")?;
+        for log in log..longer {
+            self.give(number + (1 << log), 1 << log);
         }
-        self.next += length;
-        Ok(self.next - length)
+        Ok(number)
     }
 
     fn give(&mut self, number: u32, count: u32) {
@@ -1289,6 +1296,22 @@ mod tests {
                 (1, 0)
             );
         });
+    }
+
+    #[test]
+    fn a_long_row_gives_its_numbers_to_short_ones() {
+        let mut pool = Pool::new(1 + 64);
+        let long = [pool.take(32).unwrap(), pool.take(20).unwrap()];
+        assert!(pool.take(1).is_err());
+        pool.give(long[0], 32);
+        pool.give(long[1], 20);
+        let mut numbers: Vec<u32> = (0..16)
+            .map(|_| pool.take(3).unwrap())
+            .flat_map(|first| first..first + 4)
+            .collect();
+        numbers.sort_unstable();
+        assert_eq!(numbers, Vec::from_iter(1..=64));
+        assert!(pool.take(1).is_err());
     }
 
     #[test]
