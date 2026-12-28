@@ -334,14 +334,21 @@ async fn an_unknown_extension_header_gets_the_notification() {
     let relay = upf.relay(tunnel_of(&gnb, 0x21), tunnel_of(&anchor, 0x22));
     upf.data_path.forward(SESSION, &relay).unwrap();
     let mut answers = upf.n3.capture();
-    let mut packet = Packet::g_pdu(0x11, numbered(0));
-    (packet.extension_headers.to_mut()).push(ExtensionHeader::Other {
-        kind: ExtensionHeaderType(0xc1),
-        content: vec![1, 2].into(),
-    });
-    gnb.send_to(&packet.encode().unwrap(), upf.n3()).unwrap();
+    let send = |mut packet: Packet<'_>| {
+        (packet.extension_headers.to_mut()).push(ExtensionHeader::Other {
+            kind: ExtensionHeaderType(0xc1),
+            content: vec![1, 2].into(),
+        });
+        gnb.send_to(&packet.encode().unwrap(), upf.n3()).unwrap();
+    };
+    send(Packet::g_pdu(0x11, numbered(0)));
     let expected = MessageType::SUPPORTED_EXTENSION_HEADERS_NOTIFICATION;
     assert_eq!(answer(&mut answers).await, expected);
+    // The endpoint discards an End Marker, and counts it.
+    send(Packet::end_marker(0x11));
+    let marker = tokio::time::timeout(WAIT, answers.recv()).await;
+    let expected = Disposition::Discarded(Reason::ExtensionHeader);
+    assert_eq!(marker.unwrap().unwrap().disposition, expected);
 }
 
 #[tokio::test]

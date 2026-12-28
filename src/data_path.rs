@@ -1656,7 +1656,6 @@ impl Worker {
     // answered, or that waited for `DRAIN`.
     fn release(&mut self, buffers: &mut SendBuffers) {
         let (mut leaving, mut drops) = (0, 0);
-        let mut relayed = Vec::new();
         let ended = |round: &mut Round| {
             round.waits.load(Ordering::Acquire) == 0 || round.since.elapsed() >= DRAIN
         };
@@ -1669,16 +1668,23 @@ impl Worker {
                 );
             }
             if let Some(Some(member)) = self.sockets.get(round.endpoint) {
-                for marker in round.markers {
-                    if let Left::Drained(_) = marker {
+                let ways = Threads {
+                    sockets: &self.sockets,
+                    hosts: &self.hosts,
+                    tuns: &self.tuns,
+                    events: &self.events,
+                };
+                for mut marker in round.markers {
+                    let Left::Datagram(datagram, _, outer) = &mut marker else {
                         continue;
-                    }
-                    if let Left::Datagram(datagram, _, outer) = &marker
-                        && let Some(teid) = end_marker(datagram)
-                        && let Some(source) =
-                            view(&self.tables).sessions.tunnel(round.endpoint, teid)
+                    };
+                    let source = end_marker(datagram).and_then(|teid| {
+                        let tables = view(&self.tables);
+                        tables.sessions.tunnel(round.endpoint, teid).cloned()
+                    });
+                    if let Some(source) = source
+                        && (self.forwarder).g_pdu(&source, datagram, *outer, &ways)
                     {
-                        relayed.push((source.clone(), datagram.clone(), *outer));
                         continue;
                     }
                     match member.left.try_send(marker) {
@@ -1687,6 +1693,7 @@ impl Worker {
                         Err(channel::error::TrySendError::Closed(_)) => {}
                     }
                 }
+                (self.forwarder).finish(&ways, buffers, &mut self.waits, &self.counters);
             }
             if !round.next.is_empty() {
                 self.hold(round.endpoint, round.next);
@@ -1694,20 +1701,6 @@ impl Worker {
         }
         add(&self.counters.downlink_left, leaving);
         add(&self.counters.downlink_drops, drops);
-        if relayed.is_empty() {
-            return;
-        }
-        let ways = Threads {
-            sockets: &self.sockets,
-            hosts: &self.hosts,
-            tuns: &self.tuns,
-            events: &self.events,
-        };
-        for (source, mut datagram, outer) in relayed {
-            self.forwarder.g_pdu(&source, &mut datagram, outer, &ways);
-        }
-        self.forwarder
-            .finish(&ways, buffers, &mut self.waits, &self.counters);
     }
 
     // Holds End Markers until the other threads have carried what their sockets

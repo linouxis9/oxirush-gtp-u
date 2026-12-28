@@ -94,7 +94,8 @@ impl Forwarder {
             }
         };
         let rule = source.rule(&datagram[start..], qfi);
-        if short.is_none() && !understood(datagram, matches!(rule.to, To::Tunnel(_))) {
+        // The program can send its packet in a tunnel too.
+        if short.is_none() && !understood(datagram, !matches!(rule.to, To::Network(..))) {
             return false;
         }
         let octets = datagram.len() - start;
@@ -241,8 +242,9 @@ impl Forwarder {
         if packet.start == 0 {
             let vnet = offload::Vnet::read(&[0; offload::VNET]);
             self.packet(Some(&source), vnet, &packet.octets, ways);
-        } else {
-            self.g_pdu(&source, &mut packet.octets.clone(), packet.ecn, ways);
+        } else if !self.g_pdu(&source, &mut packet.octets.clone(), packet.ecn, ways) {
+            // It has an extension header that the end of a tunnel has to understand.
+            self.counts.invalid += 1;
         }
     }
 
@@ -608,12 +610,13 @@ mod tests {
         for case in cases() {
             let marker =
                 matches!(&case.arrives, Arrives::Tunnel(datagram, _) if datagram[1] == 0xfe);
-            let [Leaves::Tunnel { .. } | Leaves::Network(..)] = &case.leaves[..] else {
-                continue;
+            let leaves = match &case.leaves[..] {
+                _ if marker => continue,
+                [Leaves::Tunnel { .. } | Leaves::Network(..)] => case.leaves,
+                // Too late for an answer.
+                [Leaves::Endpoint] => vec![Leaves::Dropped(Why::Invalid)],
+                _ => continue,
             };
-            if marker {
-                continue;
-            }
             let mut hold = case.forwarding.clone();
             for (_, rules) in &mut hold.sources {
                 *rules = Action::program().into();
@@ -621,7 +624,9 @@ mod tests {
             let mut forwarder = Forwarder::default();
             arrive(&network, &mut forwarder, &hold, &case.arrives);
             let Some(Event::Packet(packet)) = network.events.borrow_mut().pop() else {
-                panic!("{}", case.name);
+                // A relay has to understand it too.
+                assert_eq!(leaves, [Leaves::Dropped(Why::Invalid)], "{}", case.name);
+                continue;
             };
             let (_, sources) = Session::new(7, &case.forwarding, None, &network).unwrap();
             let from_tunnel = matches!(case.arrives, Arrives::Tunnel(..));
@@ -633,7 +638,7 @@ mod tests {
                 &packet,
                 &network,
             );
-            assert_eq!(left(&network, &mut forwarder), case.leaves, "{}", case.name);
+            assert_eq!(left(&network, &mut forwarder), leaves, "{}", case.name);
             sent += 1;
         }
         assert!(sent > 20, "{sent}");
