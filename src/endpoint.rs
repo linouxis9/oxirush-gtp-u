@@ -758,8 +758,9 @@ impl Endpoint {
     /// Indication, also those that wait in its socket. To handle these first,
     /// call [`drain`](Self::drain) before.
     ///
-    /// Before removing a tunnel that another TUN uses, update that TUN's
-    /// shortcut. Otherwise its uplink rules can keep sending to the old peer.
+    /// A rule of another TUN that selected this tunnel now discards matching
+    /// packets. Replace that shortcut to redirect them. End any independent
+    /// fast path shortcut before removing the tunnel.
     pub fn remove(&self, ran_id: u32, session_id: u8) {
         self.shared.routes.remove((ran_id, session_id));
         self.steer_again();
@@ -984,6 +985,35 @@ impl Endpoint {
             joined.held.get_or_insert(core);
         }
         Ok(index)
+    }
+
+    /// Closes the TUN or TAP of a tunnel, keeping the tunnel and its policy.
+    ///
+    /// The endpoint sends subsequent downlink packets to its receiver. A tunnel
+    /// carried by the shortcut returns to its own device if it has one.
+    /// [`attach_tun`](Self::attach_tun) uses the same policy on the next device.
+    ///
+    /// If you use a separate fast path, call `FastPath::remove_tun` with the
+    /// device index first. Stop senders and call [`drain`](Self::drain) before
+    /// detaching if you need the last packets. A packet already assigned to
+    /// the device can still reach it or be lost when it closes.
+    ///
+    /// This blocks for the routing changes. [`wait_removed`](crate::tun::wait_removed)
+    /// waits for removal before you reuse a device name.
+    ///
+    /// # Errors
+    ///
+    /// - [`NotFound`](io::ErrorKind::NotFound) if the tunnel or its device is absent.
+    /// - [`BrokenPipe`](io::ErrorKind::BrokenPipe) if the endpoint is shut down.
+    /// - The first error of [`TunPort::close`](crate::tun::TunPort::close).
+    ///   The device stays detached.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    pub fn detach_tun(&self, ran_id: u32, session_id: u8) -> io::Result<()> {
+        let _joined = lock(&self.shared.joined);
+        if !self.is_running() {
+            return Err(stopped());
+        }
+        self.shared.routes.detach_tun((ran_id, session_id))
     }
 
     /// Returns a receiver of the global IPv6 addresses of a TUN.

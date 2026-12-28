@@ -319,6 +319,25 @@ struct Tables {
 type Alternate = (usize, Option<Arc<Carried>>);
 
 impl Tables {
+    // Retire both directions under one write lock. A lookup already in flight
+    // keeps the original queue, whose number the next device cannot reuse.
+    fn take_back(
+        &mut self,
+        id: u32,
+        replacements: impl IntoIterator<Item = ((usize, u32), Option<u32>)>,
+    ) {
+        for (key, next) in replacements {
+            if self.downlinks.get(&key) == Some(&id) {
+                match next {
+                    Some(tun) => self.downlinks.insert(key, tun),
+                    None => self.downlinks.remove(&key),
+                };
+            }
+        }
+        self.sources.remove(id);
+        forget(self, id);
+    }
+
     // One snapshot of the routes for the whole burst. Most TUNs have no
     // other sources and only look up their own shortcut.
     fn routes<'a>(
@@ -722,12 +741,12 @@ impl Core {
         self.taken(&has)
     }
 
-    fn take_back(&self, id: u32) {
-        {
-            let mut tables = self.tables();
-            tables.sources.remove(id);
-            forget(&mut tables, id);
-        }
+    fn take_back(
+        &self,
+        id: u32,
+        replacements: impl IntoIterator<Item = ((usize, u32), Option<u32>)>,
+    ) {
+        self.tables().take_back(id, replacements);
         for thread in &self.threads {
             thread.send(Command::RemoveTun(id));
         }
@@ -759,15 +778,20 @@ impl Core {
         self.tables().uplinks.insert(id, Arc::new(carried));
         let given = self.give(id, &port, &Owner::Endpoint(delivery));
         // Nobody reads the queue of a thread that failed meanwhile.
-        (given.and_then(|()| self.check())).inspect_err(|_| self.detach(id, &port))?;
+        (given.and_then(|()| self.check())).inspect_err(|_| self.detach(id, &port, []))?;
         Ok((id, port))
     }
 
     // Ends the work of [`attach`](Self::attach).
-    pub(crate) fn detach(&self, id: u32, port: &TunPort) {
+    pub(crate) fn detach(
+        &self,
+        id: u32,
+        port: &TunPort,
+        replacements: impl IntoIterator<Item = ((usize, u32), Option<u32>)>,
+    ) {
         self.descriptors
             .fetch_sub(port.queues().len(), Ordering::Relaxed);
-        self.take_back(id);
+        self.take_back(id, replacements);
     }
 
     // The number of queues of the next TUN, or of sockets of the next endpoint:
@@ -913,7 +937,7 @@ impl DataPath {
         // Router Solicitation once the TUN has its link-local address.
         (given.and_then(|()| self.core.check()))
             .and_then(|()| port.add_link_local())
-            .inspect_err(|_| self.core.take_back(id))?;
+            .inspect_err(|_| self.core.take_back(id, []))?;
         lock(&self.core.tuns).insert(port.index(), (id, port.clone()));
         Ok(port)
     }
@@ -1026,7 +1050,7 @@ impl DataPath {
     pub fn remove_tun(&self, tun: u32) {
         let removed = lock(&self.core.tuns).remove(&tun);
         if let Some((id, _)) = removed {
-            self.core.take_back(id);
+            self.core.take_back(id, []);
         }
     }
 
@@ -2592,6 +2616,32 @@ mod tests {
     use crate::{OwnedPacket, RemoteTunnel, ip};
     use std::net::{Ipv6Addr, SocketAddrV4};
     use std::time::Duration;
+
+    #[test]
+    fn detaching_transfers_downlinks_and_retires_the_old_reader_in_one_step() {
+        let local = "192.0.2.1:2152".parse().unwrap();
+        let peer = "192.0.2.2:2152".parse().unwrap();
+        let mut tables = Tables::default();
+        for tun in [1, 2] {
+            let rule = Shortcut::one(local, tun + 10, RemoteTunnel::new(peer, tun + 20), None);
+            let carried = Carried::new(&rule, false, |_| Ok((0, false))).unwrap();
+            tables.uplinks.insert(tun, Arc::new(carried));
+        }
+        // A second device has its own tunnel, and another endpoint happens
+        // to use the same local TEID.
+        tables
+            .downlinks
+            .extend([((0, 11), 1), ((0, 12), 1), ((0, 13), 2), ((1, 11), 2)]);
+        let in_flight = tables.downlinks[&(0, 12)];
+        tables.take_back(1, [((0, 11), None), ((0, 12), Some(2)), ((0, 13), None)]);
+        assert_eq!(in_flight, 1);
+        assert!(!tables.uplinks.contains_key(&in_flight));
+        assert!(tables.uplinks.contains_key(&2));
+        assert_eq!(tables.downlinks.get(&(0, 11)), None);
+        for key in [(0, 12), (0, 13), (1, 11)] {
+            assert_eq!(tables.downlinks[&key], 2);
+        }
+    }
 
     #[test]
     fn a_shared_vrf_uses_the_source_owners_uplink_and_keeps_each_downlink() {

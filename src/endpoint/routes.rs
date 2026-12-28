@@ -59,13 +59,19 @@ pub(super) struct TunAttachment {
 }
 
 #[cfg(all(target_os = "linux", feature = "tun"))]
+impl TunAttachment {
+    // Release the worker queues once, before closing the port.
+    fn release(&mut self, replacements: impl IntoIterator<Item = ((usize, u32), Option<u32>)>) {
+        if let Some(threads) = std::mem::take(&mut self.threads).upgrade() {
+            threads.detach(self.id, &self.port, replacements);
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "tun"))]
 impl Drop for TunAttachment {
     fn drop(&mut self) {
-        // The threads leave the TUN first. Otherwise, writes that fail would count
-        // as drops.
-        if let Some(threads) = self.threads.upgrade() {
-            threads.detach(self.id, &self.port);
-        }
+        self.release([]);
         if let Err(error) = self.port.close() {
             tracing::warn!("{error}");
         }
@@ -381,6 +387,14 @@ impl Routes {
     }
 }
 
+#[cfg(all(target_os = "linux", feature = "tun"))]
+fn no_device((ran_id, session_id): SessionKey) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("RAN UE {ran_id} session {session_id} has no TUN"),
+    )
+}
+
 pub(super) fn no_tunnel((ran_id, session_id): SessionKey) -> io::Error {
     io::Error::new(
         io::ErrorKind::NotFound,
@@ -665,6 +679,29 @@ impl RouteTable {
     }
 
     #[cfg(all(target_os = "linux", feature = "tun"))]
+    pub(super) fn detach_tun(&self, key: SessionKey) -> io::Result<()> {
+        let mut routes = lock(&self.routes);
+        if !routes.by_session.contains_key(&key) {
+            return Err(no_tunnel(key));
+        }
+        if !routes.has_device(key) {
+            return Err(no_device(key));
+        }
+        let mut device = routes.take_device(key);
+        if let Some(device) = &mut device {
+            // A carried tunnel may have its own device to return to.
+            let replacements = routes.teids(key).into_iter().filter_map(|teid| {
+                let endpoint = routes.threads.as_ref()?.endpoint;
+                Some(((endpoint, teid), routes.downlink_tun(teid)))
+            });
+            device.release(replacements);
+        }
+        // Closing the device needs netlink I/O.
+        drop(routes);
+        device.map_or(Ok(()), |device| device.port.close())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "tun"))]
     pub(super) fn ipv6_addresses(
         &self,
         key: SessionKey,
@@ -673,13 +710,7 @@ impl RouteTable {
         if !routes.by_session.contains_key(&key) {
             return Err(no_tunnel(key));
         }
-        let (ran_id, session_id) = key;
-        let tun = routes.tuns.get(&key).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("RAN UE {ran_id} session {session_id} has no TUN"),
-            )
-        })?;
+        let tun = routes.tuns.get(&key).ok_or_else(|| no_device(key))?;
         Ok(tun.port.ipv6_addresses())
     }
 
@@ -1040,6 +1071,35 @@ mod tests {
     #[cfg(all(target_os = "linux", feature = "tun"))]
     fn mark_device(table: &RouteTable, key: SessionKey) {
         lock(&table.routes).marked.insert(key);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    #[test]
+    fn detaching_keeps_the_tunnel_capture_and_policy_for_the_next_device() {
+        let (table, teids) = four_tunnels();
+        let key = (1, 5);
+        let other = (1, 6);
+        table.capture_tunnel(key, true).unwrap();
+        let policy = last_of(&teids[..2]);
+        let local = policy.local;
+        mark_device(&table, other);
+        table.shortcut(key, policy.clone()).unwrap();
+        mark_device(&table, key);
+        assert_eq!(owner(&table, other), key);
+
+        table.detach_tun(key).unwrap();
+        assert_eq!(owner(&table, other), other);
+        assert_eq!(table.route(key).unwrap().local_teid, teids[0]);
+        assert!(table.captured(key));
+        assert_eq!(*table.tun_slot(key, false, local).unwrap(), policy);
+        for missing in [key, (9, 9)] {
+            assert_eq!(
+                table.detach_tun(missing).unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+        }
+        mark_device(&table, key);
+        assert_eq!(owner(&table, other), key);
     }
 
     // From the moment that the TUN exists. A shortcut that takes a tunnel

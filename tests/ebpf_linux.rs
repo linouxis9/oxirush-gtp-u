@@ -3047,6 +3047,85 @@ async fn a_tunnel_given_to_another_tun_leaves_the_first() {
     assert_eq!(fast_path.stats().unwrap().uplink_packets, 0);
 }
 
+#[tokio::test]
+#[ignore = "needs root"]
+async fn detaching_and_reattaching_keeps_the_tunnel_and_its_fallback_policy() {
+    isolate();
+    let fast = FastPath::load().unwrap();
+    let local = "127.0.0.1:2152".parse().unwrap();
+    let (gnb, mut received) = Endpoint::bind(local).await.unwrap();
+    let (upf, mut observed) = UpfSimulator::bind(UPF.parse().unwrap()).await.unwrap();
+    let remote = RemoteTunnel::new(upf.local_addr().unwrap(), 0x7001);
+    let teid = gnb.install(1, 5, remote, Some(9), Payload::Ip).unwrap();
+    upf.set_session(Session::new(remote.teid, teid, local, 9))
+        .unwrap();
+    // A missing policy would send the tunnel's default QFI 9.
+    let policy = Shortcut::one(local, teid, remote, Some(5));
+    gnb.shortcut(1, 5, &policy).unwrap();
+    let server = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 7);
+    let client = SocketAddrV4::new(UE, 4000);
+    for pass in 0..2 {
+        let routing = Routing::UePolicy {
+            addresses: Addresses::ipv4(UE),
+            table: 29100,
+            priority: 15100,
+        };
+        let tun = gnb
+            .attach_tun(1, 5, TunConfig::new("oxu1", routing))
+            .unwrap();
+        let application = UdpSocket::bind(client).await.unwrap();
+        for accelerated in [false, true] {
+            if accelerated {
+                add_tun(&fast, tun);
+                fast.shortcut(tun, &policy).unwrap();
+                timeout(SECOND, fast.downlink_attached(tun))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(fast.status(tun).unwrap().is_ready());
+            }
+            let sent = [pass, u8::from(accelerated)];
+            application.send_to(&sent, server).await.unwrap();
+            let at_peer = timeout(SECOND, observed.recv()).await.unwrap().unwrap();
+            assert_eq!(
+                (at_peer.uplink_teid, at_peer.packet.qfi()),
+                (remote.teid, Some(5))
+            );
+            assert_eq!(ip::parse_udp(&at_peer.packet.payload).unwrap().2, sent);
+            let mut packet = [0; 32];
+            let n = timeout(SECOND, application.recv(&mut packet))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&packet[..n], sent);
+            gnb.drain().await;
+            assert!(received.try_recv().is_err());
+            assert!(observed.try_recv().is_err());
+            assert_eq!(
+                application.try_recv(&mut packet).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+        drop(application);
+        fast.remove_tun(tun);
+        gnb.detach_tun(1, 5).unwrap();
+        assert_eq!(
+            fast.status(tun).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(gnb.local_teid(1, 5), Some(teid));
+        assert!(gone("oxu1"));
+
+        let inner = ip::udp(server, client, &[pass, 2]).unwrap();
+        upf.send_downlink(remote.teid, &inner).await.unwrap();
+        let packet = timeout(SECOND, received.recv()).await.unwrap().unwrap();
+        assert_eq!(packet.packet.teid, teid);
+        assert_eq!(packet.packet.payload, inner);
+    }
+    let stats = fast.stats().unwrap();
+    assert_eq!((stats.uplink_packets, stats.downlink_packets), (2, 2));
+}
+
 /// The index of a TUN that the endpoint attached puts it on the fast path
 /// and short-cuts its tunnel.
 #[tokio::test]

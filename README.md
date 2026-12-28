@@ -300,6 +300,19 @@ new interface uses the same MTU.
 [`tun`](https://docs.rs/oxirush-gtp-u/latest/oxirush_gtp_u/tun/) module describes VRFs, IPv6
 and Ethernet sessions. [TUNING.md](TUNING.md) lists host settings for higher rates.
 
+### Replace a TUN without releasing its tunnel
+
+Stop traffic and call `gnb.drain().await` if you need the last packets. If a
+separate fast path owns the device index, call `fast.remove_tun(tun)` first.
+Then `gnb.detach_tun(1, 5)?` closes the device and keeps the tunnel, its
+capture settings and the endpoint policy. A downlink packet can now reach
+the endpoint receiver again. A bearer with its own device returns to it.
+
+Wait for `tun::wait_removed` before reusing a device name. The next
+`gnb.attach_tun` starts with the retained policy. Pass the new index to
+`fast.add_tun` and install the policy on the fast path again. The
+[fast path example](examples/fast_path.rs) does this twice on one tunnel.
+
 ## Select an IPv4 session in a shared VRF
 
 Linux can send a packet through the TUN with the lowest metric even when
