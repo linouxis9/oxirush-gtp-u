@@ -90,6 +90,7 @@ by_both! {
     a_ue_does_not_reach_the_tunnels_of_others();
     a_limit_holds_in_both_directions();
     a_bridge_joins_the_taps_of_ethernet_sessions();
+    a_tcp_stream_crosses_an_ethernet_session();
 }
 
 fn run(command: &str) {
@@ -142,10 +143,18 @@ fn nothing_at(peer: &UdpSocket) -> bool {
     nothing
 }
 
+/// What the tunnels carry.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Inner {
+    Ipv4,
+    Ipv6,
+    Ethernet,
+}
+
 /// A stream of a UE behind a base station of this crate, through the anchor to a
 /// server on N6 and back. Linux joins the segments of both directions, and the
 /// two data paths cut them into G-PDUs.
-async fn tcp_stream(by: By, outer6: bool, inner6: bool) {
+async fn tcp_stream(by: By, outer6: bool, inner: Inner) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     isolate();
     let ran = downlink::n3_veth("1500");
@@ -165,39 +174,60 @@ async fn tcp_stream(by: By, outer6: bool, inner6: bool) {
     let ran_path = DataPath::new().unwrap();
     ran_path.add_endpoint(&gnb).unwrap();
     let up = RemoteTunnel::new(n3, 0x11);
-    let teid = gnb.install(1, 1, up, Some(9), Payload::Ip).unwrap();
-    let routing = Routing::UePolicy {
-        addresses: Addresses::ipv4v6(UE, Ipv6::Address(UE6)),
-        table: 29101,
-        priority: 15101,
+    let (payload, routing) = match inner {
+        Inner::Ethernet => (Payload::Ethernet, Routing::UeEthernet { vrf: None }),
+        _ => {
+            let routing = Routing::UePolicy {
+                addresses: Addresses::ipv4v6(UE, Ipv6::Address(UE6)),
+                table: 29101,
+                priority: 15101,
+            };
+            (Payload::Ip, routing)
+        }
     };
+    let teid = gnb.install(1, 1, up, Some(9), payload).unwrap();
     let mtu = gnb.tun_mtu(1, 1).unwrap();
     let ue = ran_path
         .create_tun(TunConfig::new("oxue", routing).with_mtu(mtu))
         .unwrap();
     let shortcut = Shortcut::one(gnb.local_addr().unwrap(), teid, up, Some(9));
     ran_path.shortcut(ue.index(), &shortcut).unwrap();
+    if inner == Inner::Ethernet {
+        run("ip addr add 192.168.77.2/24 dev oxue");
+    }
 
     // The anchor.
     enter(&core);
     let (endpoint, _from_n3) = Endpoint::bind(n3).await.unwrap();
     let data_path = by.data_path();
     data_path.add_endpoint(&endpoint).unwrap();
-    let n6 = n6(&data_path);
-    let gnb_end = RemoteTunnel::new(gnb.local_addr().unwrap(), teid);
     let addresses = [(UE.into(), 32), (UE6.into(), 64)];
+    let (device, addresses) = match inner {
+        Inner::Ethernet => {
+            let config = TunConfig::new("oxe1", Routing::UeEthernet { vrf: None }).with_mtu(mtu);
+            let tap = data_path.create_tun(config).unwrap();
+            run("ip addr add 192.168.77.1/24 dev oxe1");
+            (tap, &[][..])
+        }
+        _ => (n6(&data_path), &addresses[..]),
+    };
+    let gnb_end = RemoteTunnel::new(gnb.local_addr().unwrap(), teid);
     let anchor = Forwarding::new()
-        .from_tunnel(n3, 0x11, Action::network(&n6).counter(1))
+        .from_tunnel(n3, 0x11, Action::network(&device).counter(1))
         .from_network(
-            &n6,
-            &addresses,
+            &device,
+            addresses,
             Action::tunnel(n3, gnb_end).qfi(9).counter(2),
         );
     data_path.forward(7, &anchor).unwrap();
 
-    let (server, from): (SocketAddr, SocketAddr) = match inner6 {
-        false => ((SERVER, 5001).into(), (UE, 0).into()),
-        true => ((SERVER6, 5001).into(), (UE6, 0).into()),
+    let (server, from): (SocketAddr, SocketAddr) = match inner {
+        Inner::Ipv4 => ((SERVER, 5001).into(), (UE, 0).into()),
+        Inner::Ipv6 => ((SERVER6, 5001).into(), (UE6, 0).into()),
+        Inner::Ethernet => (
+            ([192, 168, 77, 1], 5001).into(),
+            ([192, 168, 77, 2], 0).into(),
+        ),
     };
     // The segments that the UE receives fit N3 too.
     let listener = tokio::net::TcpListener::bind(server).await.unwrap();
@@ -208,9 +238,9 @@ async fn tcp_stream(by: By, outer6: bool, inner6: bool) {
         stream.write_all(&data).await.unwrap();
     });
     enter(&ran);
-    let socket = match inner6 {
-        false => tokio::net::TcpSocket::new_v4().unwrap(),
-        true => tokio::net::TcpSocket::new_v6().unwrap(),
+    let socket = match inner {
+        Inner::Ipv6 => tokio::net::TcpSocket::new_v6().unwrap(),
+        _ => tokio::net::TcpSocket::new_v4().unwrap(),
     };
     socket.bind(from).unwrap();
     let connected = tokio::time::timeout(WAIT, socket.connect(server)).await;
@@ -247,19 +277,23 @@ async fn tcp_stream(by: By, outer6: bool, inner6: bool) {
 }
 
 async fn a_tcp_stream_crosses_a_base_station_and_an_anchor(by: By) {
-    tcp_stream(by, false, false).await;
+    tcp_stream(by, false, Inner::Ipv4).await;
 }
 
 async fn an_ipv6_stream_crosses_a_base_station_and_an_anchor(by: By) {
-    tcp_stream(by, false, true).await;
+    tcp_stream(by, false, Inner::Ipv6).await;
+}
+
+async fn a_tcp_stream_crosses_an_ethernet_session(by: By) {
+    tcp_stream(by, false, Inner::Ethernet).await;
 }
 
 async fn a_tcp_stream_crosses_an_n3_of_ipv6(by: By) {
-    tcp_stream(by, true, false).await;
+    tcp_stream(by, true, Inner::Ipv4).await;
 }
 
 async fn an_ipv6_stream_crosses_an_n3_of_ipv6(by: By) {
-    tcp_stream(by, true, true).await;
+    tcp_stream(by, true, Inner::Ipv6).await;
 }
 
 struct Anchor {
@@ -582,4 +616,5 @@ async fn a_bridge_joins_the_taps_of_ethernet_sessions(by: By) {
         (usage.counter(1).packets, usage.counter(1).octets),
         (2, 120)
     );
+    by.check(&anchor.data_path, 0);
 }

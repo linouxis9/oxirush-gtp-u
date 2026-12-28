@@ -414,12 +414,10 @@ fn the_programs_carry_the_shared_cases() {
     crate::bounded(|| {
         let left = |checksum| BTreeSet::from_iter(left_to_the_threads(true, checksum));
         let mut expected = BTreeSet::from_iter(LEFT.iter().copied());
-        // The programs do not read filters and Ethernet frames yet.
+        // The programs do not read filters yet.
         for case in cases() {
-            let later = (case.forwarding.sources.iter()).any(|(origin, rules)| {
-                !rules.entries().is_empty() || matches!(origin, Origin::Network { device: TAP, .. })
-            });
-            if later {
+            let sources = &case.forwarding.sources;
+            if sources.iter().any(|(_, rules)| !rules.entries().is_empty()) {
                 expected.insert(case.name);
             }
         }

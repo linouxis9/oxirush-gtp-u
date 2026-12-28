@@ -221,6 +221,12 @@ impl Forwarding {
     }
 
     // What needs no data path to check.
+    // Whether its tunnels carry Ethernet frames. A source without addresses is a TAP.
+    pub(crate) fn has_frames(&self) -> bool {
+        let a_tap = |origin: &Origin| matches!(origin, Origin::Network { addresses, .. } if addresses.is_empty());
+        self.ethernet || self.sources.iter().any(|(origin, _)| a_tap(origin))
+    }
+
     pub(crate) fn validate(&self) -> io::Result<()> {
         if self.sources.is_empty() {
             return Err(invalid("invalid session: expected at least one source"));

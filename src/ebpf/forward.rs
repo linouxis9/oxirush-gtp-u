@@ -5,6 +5,7 @@
 //! | --- | --- | --- |
 //! | `from_tunnel` | the ingress of a network interface | G-PDUs |
 //! | `from_network` | the egress of a network device of the sessions | packets for the UEs |
+//! | `from_tap` | the egress of the TAP of an Ethernet session | frames for the UE |
 //! | `far_end` | the far end of the stage | what these two send there |
 //! | `near_end` | the near end of the stage | merged TCP packets for a device |
 //!
@@ -31,7 +32,7 @@ use aya_ebpf::programs::TcContext;
 #[path = "layout.rs"]
 #[allow(dead_code)]
 mod layout;
-use layout::{DownlinkKey, ECHO_REPLIES};
+use layout::{DownlinkKey, ECHO_REPLIES, FRAMES as A_TAP};
 #[path = "forward_layout.rs"]
 #[allow(dead_code)]
 mod forward_layout;
@@ -239,6 +240,14 @@ fn act(ctx: &TcContext, received: &Received, source: &SourceState, action: &Acti
     match action.kind {
         TUNNEL => relay(ctx, received, action),
         NETWORK => to_network(ctx, received, source, action),
+        // Forwarded if it leaves the program.
+        FRAMES => {
+            let total = received.size as u32 + received.inner;
+            frame_to_tap(ctx, received.size, total, action.to, || {
+                count(FORWARDED);
+                used(action, received.inner);
+            })
+        }
         DISCARD => {
             count(DISCARDED);
             used(action, received.inner);
@@ -513,6 +522,8 @@ fn is_host([a, b, c, d]: [u32; 4]) -> bool {
 enum Address {
     V4(u32),
     V6([u32; 4]),
+    // All frames of a TAP.
+    Frames,
 }
 
 // The source of the packets to an address behind a device: that of the longest
@@ -522,6 +533,7 @@ fn by_address(device: u32, address: Address) -> Option<&'static SourceState> {
     let (version, words, bits) = match address {
         Address::V4(address) => (4, [address, 0, 0, 0], 32),
         Address::V6(address) => (6, address, 128),
+        Address::Frames => (0, [0; 4], 0),
     };
     let octets = |word: u32| word.to_ne_bytes();
     let ([a, b, c, d], [e, f, g, h]) = (octets(words[0]), octets(words[1]));
@@ -538,7 +550,7 @@ fn by_address(device: u32, address: Address) -> Option<&'static SourceState> {
             && word(&source.key, 8) == words[0]
             && word(&source.key, 12) == words[1]
     });
-    if known.is_some() && (version == 4 || !flag(LONG_ROUTES)) {
+    if version == 0 || known.is_some() && (version == 4 || !flag(LONG_ROUTES)) {
         return known;
     }
     let mut route = RouteKey {
@@ -601,6 +613,12 @@ pub fn from_network(ctx: TcContext) -> i32 {
     }
 }
 
+// Egress of the TAP of an Ethernet session. Gives its frames to the stage.
+#[classifier]
+pub fn from_tap(ctx: TcContext) -> i32 {
+    frame_to_stage(&ctx, |_| true, || STAGE.load(), || count(LOST))
+}
+
 // Ingress of the far end of the stage. Sends the packets of the network devices in
 // their tunnels, and returns the datagrams of `from_tunnel`.
 #[classifier]
@@ -612,19 +630,27 @@ pub fn far_end(ctx: TcContext) -> i32 {
         // Sent by the stage itself.
         return SHOT;
     }
-    if mark & RETURN != 0 {
+    if mark & (A_TAP | RETURN) == RETURN {
         return return_datagram(skb, mark);
     }
     let want = ctx.len().min((ETH + IPV6 + EXTENSIONS * 8 + 8) as u32);
     if ctx.data() + want as usize > ctx.data_end() && ctx.pull_data(want).is_err() {
         return to_reader(&ctx, mark);
     }
-    // SAFETY: as in `from_tunnel`.
-    let Some((address, ecn)) = destination(&ctx) else {
+    let to = if mark & A_TAP == 0 {
+        destination(&ctx)
+    // The stage has cut large segments. Linux would cut one behind these headers as an
+    // IP packet. SAFETY: the context's packet.
+    } else if unsafe { (*skb).gso_size } == 0 {
+        Some((Address::Frames, 0))
+    } else {
+        None
+    };
+    let Some((address, ecn)) = to else {
         return to_reader(&ctx, mark);
     };
     let inner = ctx.len() - ETH as u32;
-    let Some(source) = by_address(mark, address) else {
+    let Some(source) = by_address(mark & !A_TAP, address) else {
         if flag(OTHER_SESSIONS) {
             return to_reader(&ctx, mark);
         }
@@ -677,14 +703,19 @@ fn destination(ctx: &TcContext) -> Option<(Address, u8)> {
     (ip[0] >> 4 == 6).then_some((Address::V6(address), ip[1] >> 4 & 0b11))
 }
 
-// Returns the packet to its device, for userspace: `from_network` ignores the mark
-// `TO_READER`. A TUN drops the stage's header itself.
+// Returns the packet to its device, for userspace: `from_network` and `from_tap`
+// ignore the mark `TO_READER`. A TUN drops the stage's header itself. For a TAP, it is
+// removed here.
 #[inline(always)]
-fn to_reader(ctx: &TcContext, device: u32) -> i32 {
+fn to_reader(ctx: &TcContext, mark: u32) -> i32 {
+    if mark & A_TAP != 0 && !unstage(ctx) {
+        count(LOST);
+        return SHOT;
+    }
     // SAFETY: the context's packet, and a helper.
     unsafe {
         (*ctx.skb.skb).mark = TO_READER;
-        bpf_redirect(device, 0) as i32
+        bpf_redirect(mark & !A_TAP, 0) as i32
     }
 }
 

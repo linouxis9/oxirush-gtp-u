@@ -616,7 +616,7 @@ impl Session {
                 .map(|former| former.counters.clone())
                 .unwrap_or_default(),
             limits: BTreeMap::new(),
-            frames: forwarding.ethernet,
+            frames: forwarding.has_frames(),
             addresses: Vec::new(),
         };
         for (limit, _) in &forwarding.limits {
@@ -649,7 +649,6 @@ impl Session {
                 None => (session.addresses).push((tun, (!frames).then(|| addresses.into()))),
             }
         }
-        session.frames |= kinds.contains(&true);
         let frames = session.frames;
         if frames && kinds.contains(&false) {
             return Err(invalid("invalid session: a TUN carries no Ethernet frames"));

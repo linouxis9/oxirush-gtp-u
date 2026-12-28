@@ -13,6 +13,8 @@ pub const DISCARD: u8 = 0;
 pub const NETWORK: u8 = 1;
 pub const TUNNEL: u8 = 2;
 pub const LEAVE: u8 = 3;
+// To a TAP.
+pub const FRAMES: u8 = 4;
 
 // `Action::container`.
 pub const KEEP: u8 = 0;
@@ -20,7 +22,7 @@ pub const REMOVE: u8 = 1;
 pub const SET: u8 = 2;
 
 // The key of `ADDRESSES`: an IPv4 address, or an IPv6 network of 64 bits, behind a
-// device.
+// device. Or a TAP, of version 0 without an address.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(C)]
 pub struct AddressKey {

@@ -42,7 +42,7 @@ const PROGRAMS: Object = Object {
     octets: OBJECT,
     far: "far_end",
     near: "near_end",
-    others: &["from_tunnel", "from_network"],
+    others: &["from_tunnel", "from_network", "from_tap"],
     called: ("", &[]),
 };
 
@@ -133,6 +133,14 @@ impl Key {
         Self::Tunnel(DownlinkKey {
             local: local.octets(),
             teid: teid.to_be_bytes(),
+        })
+    }
+
+    fn tap(device: u32) -> Self {
+        Self::Address(AddressKey {
+            device,
+            version: 0,
+            address: [0; 8],
         })
     }
 
@@ -484,16 +492,20 @@ impl State {
                 return Err("it has filters".into());
             }
             let action = rules.unmatched().copied().unwrap_or(Action::discard());
-            let action = self.action(session, origin, &action, counter)?;
+            let mut action = self.action(session, origin, &action, counter)?;
+            if action.kind == layout::NETWORK && forwarding.has_frames() {
+                action.kind = layout::FRAMES;
+            }
             match origin {
                 Origin::Tunnel { local, teid } => {
                     sources.push((Key::tunnel(address_of(*local)?, *teid), action));
                 }
-                Origin::Network { addresses, .. } if addresses.is_empty() => {
-                    return Err("it has a TAP".into());
+                Origin::Network { device, addresses } if addresses.is_empty() => {
+                    self.device(session, *device, "from_tap")?;
+                    sources.push((Key::tap(*device), action));
                 }
                 Origin::Network { device, addresses } => {
-                    self.device(session, *device)?;
+                    self.device(session, *device, "from_network")?;
                     sources.extend((addresses.iter()).map(|(address, length)| {
                         (Key::network(*device, *address, *length), action)
                     }));
@@ -708,15 +720,15 @@ impl State {
         Ok(mtu)
     }
 
-    // Has `from_network` on a device of the session.
-    fn device(&mut self, session: &mut Session, index: u32) -> Result<(), Why> {
+    // Has a program on a device of the session.
+    fn device(&mut self, session: &mut Session, index: u32, program: &str) -> Result<(), Why> {
         if session.devices.contains(&index) {
             return Ok(());
         }
         if let Some((sessions, _)) = self.devices.get_mut(&index) {
             *sessions += 1;
         } else {
-            let link = attach_link(&mut self.ebpf, "from_network", index, BPF_TCX_EGRESS)?;
+            let link = attach_link(&mut self.ebpf, program, index, BPF_TCX_EGRESS)?;
             let name = name_of(index)?;
             if self.spreads
                 && let Err(error) = rps::spread(&name, index)
