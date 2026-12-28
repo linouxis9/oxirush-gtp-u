@@ -115,9 +115,9 @@ impl DataPath {
     /// - Packets that are longer than the MTU towards the peer.
     /// - To a peer with an IPv6 address: packets without a TCP or UDP checksum, such as
     ///   ICMP and fragments.
-    /// - All packets of a session that has a tunnel at another port than 2152 or at a
-    ///   link-local address, a peer without a route, or more than 31 filters for one
-    ///   tunnel or address. The log says why.
+    /// - All packets of some sessions. The log says why. Such a session has a tunnel at
+    ///   another port than 2152 or at a link-local address, or a peer without a route.
+    ///   Or it has more than 31 filters for one tunnel or address.
     ///
     /// The programs do not check the UDP checksum of a G-PDU. Between IPv4 addresses, they
     /// send none.
@@ -132,10 +132,11 @@ impl DataPath {
     /// # Memory
     ///
     /// The kernel allocates about 120 MB in this call. All sessions together can have
-    /// 524,287 tunnels and addresses, and as many counters and limits. A session then
-    /// takes about 80 octets for each tunnel and address. A counter takes 90 octets, and
-    /// 16 more for each CPU. For 100,000 sessions of an anchor with two counters, this is
-    /// 85 MB with 16 CPUs, and 210 MB with 56.
+    /// 524,287 tunnels and addresses, and as many counters and limits.
+    ///
+    /// A session then takes about 80 octets for each tunnel and address. A counter takes
+    /// 90 octets, and 16 more for each CPU. For 100,000 sessions of an anchor with two
+    /// counters, this is 85 MB with 16 CPUs, and 210 MB with 56.
     ///
     /// # Errors
     ///
