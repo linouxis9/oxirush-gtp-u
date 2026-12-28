@@ -125,6 +125,10 @@ pub(super) fn validate(config: &TunConfig) -> io::Result<()> {
 // RFC 8200 §5.
 const IPV6_MIN_MTU: u32 = 1280;
 
+// What fits an N3 of 1,500 octets, with the headers of IPv6, of UDP, and of GTP-U with
+// a PDU Session Container.
+const NETWORK_MTU: u32 = 1500 - 40 - 8 - 16;
+
 impl Routing {
     // The smallest MTU that a session of this routing can have.
     pub(crate) fn least_mtu(&self) -> u32 {
@@ -378,7 +382,8 @@ impl RoutingLease {
         };
         // Set the MTU while the TUN is down, because a new MTU resets the one of
         // IPv6.
-        if let Some(mtu) = mtu {
+        let network = matches!(routing, Routing::Network { .. });
+        if let Some(mtu) = mtu.or(network.then_some(NETWORK_MTU)) {
             netlink
                 .set_mtu(index, mtu)
                 .map_err(|e| context(e, format_args!("set the MTU of {name} to {mtu}")))?;

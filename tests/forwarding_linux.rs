@@ -439,6 +439,41 @@ async fn the_network_side_has_the_routes_of_its_pools() {
     assert!(long.contains("invalid pool 10.0.0.0/33"), "{long}");
 }
 
+/// The G-PDU of the longest packet of N6 fits N3.
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN"]
+async fn the_packets_of_n6_go_without_fragments() {
+    isolate();
+    let ran = downlink::n3_veth("1500");
+    run("ip addr add fd98::1/64 dev oxn3a nodad");
+    let core = std::fs::File::open("/proc/thread-self/ns/net").unwrap();
+    enter(&ran);
+    run("ip addr add fd98::2/64 dev oxn3b nodad");
+    let gnb = peer("[fd98::2]:2152");
+    enter(&core);
+    let n3: SocketAddr = "[fd98::1]:2152".parse().unwrap();
+    let (endpoint, _from_n3) = Endpoint::bind(n3).await.unwrap();
+    let data_path = DataPath::new().unwrap();
+    data_path.add_endpoint(&endpoint).unwrap();
+    let n6 = n6(&data_path);
+    let down = RemoteTunnel::new(gnb.local_addr().unwrap(), 0x21);
+    let way = Action::tunnel(n3, down).qfi(9);
+    let session = Forwarding::new().from_network(&n6, &[(UE.into(), 32)], way);
+    data_path.forward(1, &session).unwrap();
+    let link = std::process::Command::new("ip")
+        .args(["link", "show", "dev", "oxn6"])
+        .output();
+    let link = String::from_utf8(link.unwrap().stdout).unwrap();
+    let mtu = link.split(' ').skip_while(|word| *word != "mtu").nth(1);
+    let mtu: usize = mtu.unwrap().parse().unwrap();
+    let server = UdpSocket::bind((SERVER, 9000)).unwrap();
+    server.send_to(&vec![7; mtu - 28], (UE, 4000)).unwrap();
+    assert_eq!(receive(&gnb).payload.len(), mtu);
+    let counters = std::fs::read_to_string("/proc/thread-self/net/snmp6").unwrap();
+    let created = (counters.lines()).find(|line| line.starts_with("Ip6FragCreates"));
+    assert_eq!(created.unwrap().split_whitespace().nth(1), Some("0"));
+}
+
 /// A limit of the session drops what exceeds it, in each direction and over all
 /// threads.
 async fn a_limit_holds_in_both_directions(by: By) {

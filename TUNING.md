@@ -45,6 +45,8 @@ The crate changes only the devices that it creates, except in the last point:
   give the TUN a larger one, a longer packet takes the slower way through
   userspace. For a TUN of `DataPath::create_tun`, take the MTU of
   `Endpoint::tun_mtu`.
+- The TUN of a UPF (`Routing::Network`) gets an MTU of 1,436, for network interfaces
+  of 1,500 octets towards the base stations. Set a larger one for jumbo frames.
 - Each TUN gets its own IPv6 settings. The TUN of a UE session with IPv4 also
   gets a loose `rp_filter`.
 - The packets of the TUNs on the fast path are spread over the CPUs that the

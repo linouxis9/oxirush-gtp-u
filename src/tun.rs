@@ -336,7 +336,9 @@ pub struct TunConfig {
     pub altname: Option<String>,
     /// The MTU. With `None`, a TUN of
     /// [`Endpoint::attach_tun`](crate::Endpoint::attach_tun) gets the MTU of its
-    /// tunnel. Any other TUN gets the default of Linux, 1,500.
+    /// tunnel. One of [`Routing::Network`] gets 1,436: the G-PDUs then fit network
+    /// interfaces of 1,500 octets towards the base stations. Any other TUN gets the
+    /// default of Linux, 1,500.
     ///
     /// A TUN with IPv6 needs at least 1,280.
     pub mtu: Option<u32>,
