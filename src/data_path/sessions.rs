@@ -305,12 +305,14 @@ pub(super) struct Limit {
 }
 
 impl Limit {
-    fn set(&self, bits_per_second: u64) {
+    fn set(&self, bits_per_second: u64, now: u64) {
         let octet = (8_000_000_000 << 16) / bits_per_second;
         self.octet.store(octet, Ordering::Relaxed);
         let least = (15_000 * u128::from(octet)) >> 16;
-        self.burst
-            .store(least.max(100_000_000) as u64, Ordering::Relaxed);
+        let burst = least.max(100_000_000) as u64;
+        self.burst.store(burst, Ordering::Relaxed);
+        // What passed at a lower rate does not hold up the packets of this one.
+        self.next.fetch_min(now + burst, Ordering::Relaxed);
     }
 
     fn time_of(&self, octets: usize) -> u64 {
@@ -660,7 +662,7 @@ impl Session {
     pub(super) fn set_limits(&self, forwarding: &Forwarding) {
         for (number, rate) in &forwarding.limits {
             if let Some(limit) = self.limits.get(number) {
-                limit.set(*rate);
+                limit.set(*rate, monotonic());
             }
         }
     }
@@ -876,8 +878,8 @@ mod tests {
     fn a_limit_passes_its_rate_and_its_burst() {
         let limit = Limit::default();
         // 100,000 octets a second: the burst is 15,000 octets.
-        limit.set(800_000);
         let second = 1_000_000_000;
+        limit.set(800_000, 0);
         let mut at = 5 * second;
         let passes = |time: u64| (0..100).filter(|_| limit.passes(1_000, time)).count();
         // One more passes at the end of the burst.
@@ -892,9 +894,19 @@ mod tests {
 
         // Above 1.2 Mbit/s, the burst is 100 ms: 1,250 packets here.
         let limit = Limit::default();
-        limit.set(100_000_000);
+        limit.set(100_000_000, 0);
         let passed = (0..5_000).filter(|_| limit.passes(1_000, second)).count();
         assert_eq!(passed, 1_251);
+        // A higher rate starts at once, whatever passed before.
+        let limit = Limit::default();
+        limit.set(8_000, 0);
+        assert!(limit.passes(1_000_000, second) && !limit.passes(1, 2 * second));
+        limit.set(100_000_000, 3 * second);
+        let passed = (0..5_000)
+            .filter(|_| limit.passes(1_000, 3 * second))
+            .count();
+        assert_eq!(passed, 1);
+        assert!(limit.passes(1_000, 3 * second + second / 100));
         // What another limit refused does not count.
         let before = limit.next.load(Ordering::Relaxed);
         limit
