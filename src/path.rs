@@ -285,6 +285,20 @@ pub(crate) fn qfi(qfi: u8) -> std::io::Result<()> {
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))
 }
 
+// The TEID and the address of the peer that an Error Indication names.
+pub(crate) fn indicated_tunnel(packet: &Packet<'_>) -> Option<(u32, IpAddr)> {
+    let elements = packet.information_elements().ok()?;
+    let teid = elements.iter().find_map(|element| match element {
+        InformationElement::TeidDataI(teid) => Some(*teid),
+        _ => None,
+    })?;
+    let peer = elements.iter().find_map(|element| match element {
+        InformationElement::GtpUPeerAddress(address) => Some(*address),
+        _ => None,
+    })?;
+    Some((teid, peer.to_canonical()))
+}
+
 // The data stays consistent even if a holder panicked.
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)

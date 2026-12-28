@@ -682,15 +682,7 @@ impl Sessions {
     // By the TEID and the address of the gNB or eNB. A suspended session has
     // none.
     fn indicated(&self, packet: &Packet<'_>) -> Option<Session> {
-        let elements = packet.information_elements().ok()?;
-        let teid = elements.iter().find_map(|element| match element {
-            InformationElement::TeidDataI(teid) => Some(*teid),
-            _ => None,
-        })?;
-        let peer = elements.iter().find_map(|element| match element {
-            InformationElement::GtpUPeerAddress(address) => Some(address.to_canonical()),
-            _ => None,
-        })?;
+        let (teid, peer) = crate::path::indicated_tunnel(packet)?;
         let entries = lock(&self.entries);
         // Of several sessions to that end, the first by uplink TEID.
         (entries.values())

@@ -14,6 +14,7 @@ use std::sync::{Arc, Weak};
 #[cfg(all(target_os = "linux", feature = "tun"))]
 use tokio::sync::watch;
 
+use crate::Packet;
 #[cfg(all(target_os = "linux", feature = "tun"))]
 use crate::data_path::Core;
 use crate::path::lock;
@@ -21,7 +22,6 @@ use crate::path::lock;
 use crate::shortcut::Shortcut;
 #[cfg(all(target_os = "linux", feature = "tun"))]
 use crate::tun::TunPort;
-use crate::{InformationElement, Packet};
 
 use super::{LocalTunnel, Payload, RemoteTunnel};
 
@@ -774,16 +774,7 @@ impl RouteTable {
     // An Error Indication names the peer's TEID and address, not ours. If
     // several tunnels match, the first by RAN UE and session counts.
     pub(super) fn error_indication_session(&self, packet: &Packet<'_>) -> Option<SessionKey> {
-        let elements = packet.information_elements().ok()?;
-        let teid = elements.iter().find_map(|element| match element {
-            InformationElement::TeidDataI(teid) => Some(*teid),
-            _ => None,
-        })?;
-        let peer = elements.iter().find_map(|element| match element {
-            InformationElement::GtpUPeerAddress(address) => Some(*address),
-            _ => None,
-        })?;
-        let remote = (teid, peer.to_canonical());
+        let remote = crate::path::indicated_tunnel(packet)?;
         lock(&self.routes)
             .by_remote
             .get(&remote)
