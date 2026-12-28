@@ -301,9 +301,7 @@ fn follow(watcher: &Arc<Watcher>) -> io::Result<()> {
     let events = AddressEvents::new()?;
     let mut requests = Netlink::new()?;
     // What a former thread missed.
-    if !lock(&watcher.tuns).is_empty() {
-        watcher.ask(&mut requests)?;
-    }
+    let behind = !lock(&watcher.tuns).is_empty() && !watcher.ask(&mut requests)?;
     #[cfg(test)]
     if tests::DEAF.get() {
         return Ok(());
@@ -312,7 +310,7 @@ fn follow(watcher: &Arc<Watcher>) -> io::Result<()> {
     std::thread::Builder::new()
         .name("gtp-u addresses".into())
         .spawn(move || {
-            if let Err(error) = thread.run(events, requests) {
+            if let Err(error) = thread.run(events, requests, behind) {
                 tracing::warn!(
                     "new IPv6 addresses of the TUNs get no rule or route any more: {error}"
                 );
@@ -343,10 +341,15 @@ impl Watcher {
         }
     }
 
-    // Runs until `stop`. After lost announcements it asks for all addresses.
-    // After another error it opens a new socket. A second error within a second
-    // ends it.
-    fn run(&self, mut events: AddressEvents, mut requests: Netlink) -> io::Result<()> {
+    // Runs until `stop`. After lost announcements (`behind`) it asks for all
+    // addresses until it gets a complete list. After another error it opens a new
+    // socket. A second error within a second ends it.
+    fn run(
+        &self,
+        mut events: AddressEvents,
+        mut requests: Netlink,
+        mut behind: bool,
+    ) -> io::Result<()> {
         let mut listened_again: Option<Instant> = None;
         while !self.stop.load(Ordering::Relaxed) {
             #[cfg(test)]
@@ -356,9 +359,7 @@ impl Watcher {
             match events.next() {
                 Ok(changes) => self.apply(&mut requests, changes),
                 Err(error) if error.kind() == io::ErrorKind::TimedOut => {}
-                Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => {
-                    self.ask(&mut requests)?;
-                }
+                Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => behind = true,
                 Err(error) => {
                     if listened_again.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
                         return Err(error);
@@ -368,23 +369,32 @@ impl Watcher {
                     );
                     events = AddressEvents::new()?;
                     listened_again = Some(Instant::now());
-                    self.ask(&mut requests)?;
+                    behind = true;
                 }
+            }
+            if behind {
+                behind = !self.ask(&mut requests)?;
             }
         }
         Ok(())
     }
 
+    // Returns `false`, and changes nothing, if Linux gave no complete list: other
+    // addresses or devices changed meanwhile.
+    //
     // Locks the TUNs before it reads the list, so that an address written in
     // the meantime is not taken for a removed one.
-    fn ask(&self, requests: &mut Netlink) -> io::Result<()> {
+    fn ask(&self, requests: &mut Netlink) -> io::Result<bool> {
         let mut tuns = lock(&self.tuns);
-        let present = requests.ipv6_addresses()?;
+        let present = match requests.ipv6_addresses() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => return Ok(false),
+            present => present?,
+        };
         #[cfg(test)]
         tests::listed();
         let changes = changes(&tuns, &present);
         change(&mut tuns, requests, changes);
-        Ok(())
+        Ok(true)
     }
 
     fn apply(&self, requests: &mut Netlink, changes: Vec<(Ipv6Address, bool)>) {
@@ -548,7 +558,7 @@ mod tests {
             }
         };
         LISTED.set(Some(Box::new(write.clone())));
-        watcher.ask(&mut Netlink::new().unwrap()).unwrap();
+        assert!(watcher.ask(&mut Netlink::new().unwrap()).unwrap());
         write();
         assert_eq!(*addresses.borrow(), [written]);
     }
@@ -870,12 +880,34 @@ mod tests {
         for sequence in 1..=3 {
             replies.done(sequence, netlink_packet_core::NLM_F_DUMP_INTR, 0);
         }
-        assert!(watcher.ask(&mut requests).is_err());
+        assert!(!watcher.ask(&mut requests).unwrap());
         assert!(!receiver.has_changed().unwrap());
         assert_eq!(*receiver.borrow(), [first.address]);
         replies.done(4, 0, 0);
-        watcher.ask(&mut requests).unwrap();
+        assert!(watcher.ask(&mut requests).unwrap());
         assert!(receiver.borrow().is_empty());
+    }
+
+    #[test]
+    fn the_thread_asks_again_after_interrupted_listings() {
+        let (watcher, _registration, addresses) = one_tun(None);
+        let (mut requests, replies) = crate::netlink::fixture::pair();
+        let first = address(NO_DEVICE, "2001:db8:46::1", 64);
+        watcher.apply(&mut requests, vec![(first, true)]);
+        for sequence in 1..=3 {
+            replies.done(sequence, netlink_packet_core::NLM_F_DUMP_INTR, 0);
+        }
+        replies.done(4, 0, 0);
+        let events = AddressEvents::new().unwrap();
+        let thread = watcher.clone();
+        let thread = std::thread::spawn(move || thread.run(events, requests, true));
+        let until = Instant::now() + Duration::from_secs(10);
+        while !addresses.borrow().is_empty() && !thread.is_finished() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        watcher.stop.store(true, Ordering::Relaxed);
+        thread.join().unwrap().unwrap();
+        assert!(addresses.borrow().is_empty());
     }
 
     #[test]

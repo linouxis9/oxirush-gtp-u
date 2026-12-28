@@ -128,7 +128,7 @@ Test UPF:
 ### Fixed
 
 - Echo supervision distinguishes ports on the same address. An Echo Response without a valid Recovery IE reports invalid data.
-- The address watcher keeps the previous set if a multipart update was interrupted.
+- If Linux interrupts a list of the IPv6 addresses, a TUN keeps its addresses and the list is read again.
 - The test UPF rejects local TEID zero.
 - A stopped endpoint refuses new tunnels, tunnel updates, shortcuts and attempts to add it to a data path.
 - After shutdown, `UpfSimulator::set_session` returns `BrokenPipe` and leaves the session table empty.
