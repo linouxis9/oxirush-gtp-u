@@ -33,7 +33,7 @@ use layout::{
     AddressKey, COUNTERS_MAX, LONG_ROUTES, OTHER_SESSIONS, PEERS_MAX, Peer, ROUTE_BITS, RouteKey,
     SOURCES_MAX, SourceState, Usage,
 };
-pub(crate) use layout::{DISCARDED, FORWARDED, LOST, UNKNOWN_ADDRESS, WRONG_SOURCE};
+pub(crate) use layout::{DISCARDED, FORWARDED, LOST, UNKNOWN_ADDRESS, WRONG_ADDRESS};
 
 // Built from `ebpf/forward.rs` by `ebpf/build.sh`.
 static OBJECT: &[u8] = aya::include_bytes_aligned!("forward.o");
@@ -85,6 +85,7 @@ struct State {
     tunnels: Map<MapData, DownlinkKey, u32>,
     addresses: Map<MapData, AddressKey, u32>,
     routes: LpmTrie<MapData, RouteKey, u32>,
+    hosts: Map<MapData, [u8; 16], u8>,
     flags: Array<MapData, u32>,
     sources: Array<MapData, SourceState>,
     peers: Array<MapData, Peer>,
@@ -303,6 +304,7 @@ impl Programs {
                 .ok_or_else(|| io::Error::other(format!("no eBPF map {name}")))
         };
         let (tunnels, addresses, routes) = (map("TUNNELS")?, map("ADDRESSES")?, map("ROUTES")?);
+        let hosts = map("HOSTS")?;
         let (flags, sources, peers) = (map("FLAGS")?, map("SOURCES")?, map("PEERS")?);
         let (usage, counts) = (map("USAGE")?, map("COUNTS")?);
         let numbers = Arc::new(Mutex::new(Numbers {
@@ -327,6 +329,7 @@ impl Programs {
             tunnels: Map::try_from(tunnels).map_err(io::Error::other)?,
             addresses: Map::try_from(addresses).map_err(io::Error::other)?,
             routes: LpmTrie::try_from(routes).map_err(io::Error::other)?,
+            hosts: Map::try_from(hosts).map_err(io::Error::other)?,
             flags: Array::try_from(flags).map_err(io::Error::other)?,
             sources: Array::try_from(sources).map_err(io::Error::other)?,
             peers: Array::try_from(peers).map_err(io::Error::other)?,
@@ -370,6 +373,25 @@ impl Programs {
             numbers: self.numbers.clone(),
             tasks: self.tasks.clone(),
         })
+    }
+
+    /// Refuses the packets of a UE to these addresses, which are those of all
+    /// endpoints.
+    pub(crate) fn set_hosts(&self, hosts: &[IpAddr]) -> io::Result<()> {
+        let hosts = hosts.iter().map(|host| match host.to_canonical() {
+            IpAddr::V4(host) => host.to_ipv6_mapped().octets(),
+            IpAddr::V6(host) => host.octets(),
+        });
+        let hosts: HashSet<[u8; 16]> = hosts.collect();
+        let map = &mut lock(&self.state).hosts;
+        let known: Vec<[u8; 16]> = map.keys().filter_map(Result::ok).collect();
+        for host in known.iter().filter(|host| !hosts.contains(*host)) {
+            map.remove(host).map_err(io::Error::other)?;
+        }
+        for host in hosts {
+            map.insert(host, 0, 0).map_err(io::Error::other)?;
+        }
+        Ok(())
     }
 
     /// Carries the packets of a session by `forwarding`, which is valid. If the

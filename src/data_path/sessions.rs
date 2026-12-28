@@ -61,7 +61,7 @@ pub(super) struct Network {
 
 // The version and the length of a network in one number, and its address. A TAP
 // has the one `Prefix::FRAMES`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct Prefix(u32, u128);
 
 impl Prefix {
@@ -73,6 +73,12 @@ impl Prefix {
             IpAddr::V6(address) => (6, address.to_bits(), 128),
         };
         Self(version << 8 | u32::from(length), 0).of(address, bits)
+    }
+
+    // One address alone.
+    pub(super) fn host(address: IpAddr) -> Self {
+        let address = address.to_canonical();
+        Self::new(address, if address.is_ipv4() { 32 } else { 128 })
     }
 
     // The network of the same length that has `address`, which has `bits` bits.
@@ -442,9 +448,19 @@ fn monotonic() -> u64 {
     now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
 }
 
-pub(super) fn may_send(addresses: &[Prefix], packet: &[u8]) -> bool {
-    address_of(packet, true)
-        .is_some_and(|source| addresses.iter().any(|prefix| within(source, *prefix)))
+// Whether a UE with these addresses can send the packet to the network. Linux gives a
+// packet for one of the `hosts` to an endpoint, where it would be in the tunnel of any
+// session.
+pub(super) fn may_send(
+    addresses: &[Prefix],
+    mut hosts: impl Iterator<Item = Prefix>,
+    packet: &[u8],
+) -> bool {
+    let (Some(source), Some(to)) = (address_of(packet, true), address_of(packet, false)) else {
+        return false;
+    };
+    let to = Prefix(to.0 << 8 | to.2, to.1);
+    addresses.iter().any(|prefix| within(source, *prefix)) && hosts.all(|host| host != to)
 }
 
 // The way out through a tunnel.
@@ -886,9 +902,18 @@ mod tests {
             limits: Vec::new(),
         };
         let v4 = &[("10.0.0.1", 32)][..];
+        let anywhere = "0.0.0.0:2152".parse().unwrap();
+        let of_ipv6 = RemoteTunnel::new("[2001:db8::9]:2152".parse().unwrap(), 1);
         let invalid = [
             (Forwarding::new(), "at least one source"),
             (one(way.qfi(64)), "invalid QFI"),
+            (Forwarding::new().from_tunnel(n3(), 0, way), "invalid TEID"),
+            (
+                Forwarding::new().from_tunnel(anywhere, 1, way),
+                "invalid endpoint 0.0.0.0:2152",
+            ),
+            (one(Action::tunnel(anywhere, gnb)), "invalid endpoint"),
+            (one(Action::tunnel(n3(), of_ipv6)), "cannot send to"),
             (one(way.dscp(64)), "invalid DSCP"),
             (one(way.rqi()), "expected a QFI before rqi"),
             (one(Action::discard().qfi(1)), "expected a tunnel"),

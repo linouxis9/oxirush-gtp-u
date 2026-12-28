@@ -142,9 +142,9 @@ impl Forwarding {
 
     /// Adds the rules for the G-PDUs that arrive in a tunnel.
     ///
-    /// `local` is the address of an endpoint of the data path, and `teid` the
-    /// TEID that you gave the peer. The endpoint itself must have no tunnel with
-    /// this TEID.
+    /// `local` is the address of an endpoint of the data path, and not the
+    /// unspecified address. `teid` is the TEID that you gave the peer. The endpoint
+    /// itself must have no tunnel with this TEID.
     ///
     /// An End Marker goes on to each tunnel that the rules name.
     pub fn from_tunnel(
@@ -220,19 +220,36 @@ impl Forwarding {
             }
         }
         for (origin, _) in &self.sources {
-            if let Origin::Network { addresses, .. } = origin {
-                for (address, length) in addresses {
-                    let most = if address.is_ipv4() { 32 } else { 128 };
-                    if *length > most {
-                        return Err(invalid(format!(
-                            "invalid prefix length of {address}: expected at most {most}, found \
-                             {length}"
-                        )));
-                    }
+            let addresses = match origin {
+                Origin::Tunnel { teid: 0, .. } => return Err(invalid("invalid TEID 0")),
+                Origin::Tunnel { local, .. } => {
+                    specified(*local)?;
+                    continue;
+                }
+                Origin::Network { addresses, .. } => addresses,
+            };
+            for (address, length) in addresses {
+                let most = if address.is_ipv4() { 32 } else { 128 };
+                if *length > most {
+                    return Err(invalid(format!(
+                        "invalid prefix length of {address}: expected at most {most}, found \
+                         {length}"
+                    )));
                 }
             }
         }
         Ok(())
+    }
+}
+
+// A UE could reach the unspecified address through any other address of the host. See
+// `Action::network`.
+fn specified(local: SocketAddr) -> io::Result<()> {
+    match local.ip().to_canonical().is_unspecified() {
+        true => Err(invalid(format!(
+            "invalid endpoint {local}: expected one with an address of this host"
+        ))),
+        false => Ok(()),
     }
 }
 
@@ -301,11 +318,22 @@ impl Action {
             return Err(invalid(format!("invalid action: {mistake}")));
         }
         let Way::Tunnel {
-            container, dscp, ..
+            local,
+            remote,
+            container,
+            dscp,
         } = self.way
         else {
             return Ok(());
         };
+        specified(local)?;
+        let version = |address: SocketAddr| address.ip().to_canonical().is_ipv4();
+        if version(local) != version(remote.address) {
+            return Err(invalid(format!(
+                "invalid tunnel: endpoint {local} cannot send to {}",
+                remote.address
+            )));
+        }
         if let Container::Set { qfi, .. } = container {
             crate::path::qfi(qfi)?;
         }
@@ -344,8 +372,12 @@ impl Action {
     /// there. Linux then routes it.
     ///
     /// The packet is dropped if its source is not an address of the session
-    /// behind this device: see [`Forwarding::from_network`]. A TAP has no such
-    /// check.
+    /// behind this device: see [`Forwarding::from_network`]. So is a packet to the
+    /// address of an endpoint of the data path, where the UE could write into the
+    /// tunnels of other sessions. For the other addresses of this host, see
+    /// [`Routing::Network`](crate::tun::Routing::Network).
+    ///
+    /// A TAP has none of these checks: give its bridge no IP address.
     pub fn network(device: &TunPort) -> Self {
         Self::network_of(device.index())
     }

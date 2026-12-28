@@ -8,10 +8,10 @@ use std::sync::atomic::AtomicU64;
 use tokio::sync::mpsc as channel;
 
 use super::forwarder::{Device, Forwarder, Ways};
-use super::sessions::{Counter, From, Names, Session};
+use super::sessions::{Counter, From, Names, Prefix, Session};
 use super::{
     Address, Command, Core, DataPath, EVENTS, Events, SendBuffers, Waits, endpoint_at, fast_path,
-    io, tell, view,
+    hosts_of, io, tell, view,
 };
 use crate::Packet;
 use crate::forwarding::{Action, Event, Forwarding, HeldPacket, Usage};
@@ -33,8 +33,9 @@ pub struct ForwardingStats {
     pub discarded: u64,
     /// Packets that exceeded a limit.
     pub limited: u64,
-    /// Packets that a UE sent from an address that is not its own.
-    pub wrong_source: u64,
+    /// Packets that a UE sent from an address that is not its own, or to the address
+    /// of an endpoint ([`Action::network`]).
+    pub wrong_address: u64,
     /// Packets from a network device for an address that no session has.
     pub unknown_address: u64,
     /// Packets that do not support ECN, dropped because the network marked their
@@ -53,7 +54,7 @@ pub(super) struct ForwardingCounters {
     pub(super) held: AtomicU64,
     pub(super) discarded: AtomicU64,
     pub(super) limited: AtomicU64,
-    pub(super) wrong_source: AtomicU64,
+    pub(super) wrong_address: AtomicU64,
     pub(super) unknown_address: AtomicU64,
     pub(super) congested: AtomicU64,
     pub(super) invalid: AtomicU64,
@@ -90,6 +91,9 @@ impl DataPath {
             return Err(io::Error::other(what));
         }
         let programs = fast_path::Programs::load()?;
+        // Until the next endpoint finds the programs.
+        let addresses = lock(&self.core.addresses);
+        programs.set_hosts(&hosts_of(&addresses))?;
         let _ = self.core.programs.set(programs);
         Ok(())
     }
@@ -377,5 +381,9 @@ impl Ways for Members<'_> {
 
     fn tell(&self, event: Event) -> bool {
         tell(self.events, event)
+    }
+
+    fn hosts(&self) -> impl Iterator<Item = Prefix> {
+        hosts_of(&self.addresses).into_iter().map(Prefix::host)
     }
 }

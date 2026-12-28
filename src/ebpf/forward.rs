@@ -72,6 +72,10 @@ static ADDRESSES: HashMap<AddressKey, u32> =
 #[map]
 static ROUTES: LpmTrie<RouteKey, u32> = LpmTrie::with_max_entries(SOURCES_MAX, BPF_F_NO_PREALLOC);
 
+// The addresses of the endpoints, those of IPv4 as mapped ones.
+#[map]
+static HOSTS: HashMap<[u8; 16], u8> = HashMap::with_max_entries(HOSTS_MAX, 0);
+
 #[map]
 static FLAGS: Array<u32> = Array::with_max_entries(FLAGS_LEN, 0);
 
@@ -392,15 +396,14 @@ fn write(ctx: &TcContext, peer: &Peer, action: &Action, inner: u32, psc: u32, ec
                 .is_ok())
 }
 
-// Gives the packet of a G-PDU to a network device, if its source address is the
-// session's.
+// Gives the packet of a G-PDU to a network device, if the UE can send it.
 #[inline(always)]
 fn to_network(ctx: &TcContext, received: &Received, source: &SourceState, action: &Action) -> i32 {
     let offset = ETH + received.size;
     match may_send(ctx, offset, source, action.to) {
         Some(true) => {}
         Some(false) => {
-            count(WRONG_SOURCE);
+            count(WRONG_ADDRESS);
             return SHOT;
         }
         None => return NEXT,
@@ -460,11 +463,14 @@ fn to_network(ctx: &TcContext, received: &Received, source: &SourceState, action
 }
 
 // Whether the packet at `offset` comes from an address of the session behind the
-// device. `None` leaves it to userspace.
+// device, and does not go to an endpoint. `None` leaves it to userspace.
 #[inline(always)]
 fn may_send(ctx: &TcContext, offset: usize, source: &SourceState, device: u32) -> Option<bool> {
     let owner = if at::<1>(ctx, offset)?[0] >> 4 == 4 {
         let ip = at::<IP>(ctx, offset)?;
+        if is_host([0, 0, 0xffff_u32.to_be(), word(ip, 16)]) {
+            return Some(false);
+        }
         let address = word(ip, 12);
         if address == u32::from_ne_bytes(source.ipv4) && address != 0 {
             return Some(true);
@@ -474,6 +480,9 @@ fn may_send(ctx: &TcContext, offset: usize, source: &SourceState, device: u32) -
         let ip = at::<IPV6>(ctx, offset)?;
         if ip[0] >> 4 != 6 {
             return None;
+        }
+        if is_host([word(ip, 24), word(ip, 28), word(ip, 32), word(ip, 36)]) {
+            return Some(false);
         }
         if word(ip, 8) == word(&source.ipv6, 0)
             && word(ip, 12) == word(&source.ipv6, 4)
@@ -490,6 +499,15 @@ fn may_send(ctx: &TcContext, offset: usize, source: &SourceState, device: u32) -
         // The network of the other session can be a part of one of this session.
         Some(_) => None,
     }
+}
+
+#[inline(always)]
+fn is_host([a, b, c, d]: [u32; 4]) -> bool {
+    let mut key = [0; 16];
+    for (octets, word) in key.chunks_exact_mut(4).zip([a, b, c, d]) {
+        octets.copy_from_slice(&word.to_ne_bytes());
+    }
+    HOSTS.get_ptr(key).is_some()
 }
 
 enum Address {

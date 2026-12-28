@@ -103,7 +103,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::mem::size_of;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak, mpsc};
@@ -127,7 +127,7 @@ use forward::ForwardingCounters;
 pub use forward::ForwardingStats;
 use forwarder::{Device, Forwarder, Ways};
 use numbers::Numbers;
-use sessions::{Session, Sessions, Source as SessionSource};
+use sessions::{Prefix, Session, Sessions, Source as SessionSource};
 
 use crate::capture::{Disposition, Reason};
 use crate::datagram::{Batch, reuse};
@@ -618,6 +618,7 @@ impl Core {
                     alone: count == 1,
                     left: endpoint.left(),
                     delivery: delivery.clone(),
+                    host: Prefix::host(local.ip()),
                     fault: fault.clone(),
                     _held: endpoint.socket().held(),
                 },
@@ -631,9 +632,14 @@ impl Core {
             members: sockets.iter().map(Arc::downgrade).collect(),
             delivery: delivery.clone(),
         });
+        let told = (self.programs.get())
+            .map_or(Ok(()), |programs| programs.set_hosts(&hosts_of(&addresses)));
         drop(addresses);
         // Nobody reads the socket of a thread that has an error, or that failed.
-        (self.taken(&has).and_then(|()| self.check())).inspect_err(|_| {
+        (told
+            .and_then(|()| self.taken(&has))
+            .and_then(|()| self.check()))
+        .inspect_err(|_| {
             self.leave(index);
             alone();
         })?;
@@ -689,6 +695,9 @@ impl Core {
         drop(tables);
         if let Some(programs) = self.programs.get() {
             programs.leave(address.local);
+            if let Err(error) = programs.set_hosts(&hosts_of(&addresses)) {
+                warn!("cannot take an address from the programs: {error}");
+            }
         }
         address.stop();
         address.close();
@@ -1130,8 +1139,8 @@ impl DataPath {
                 discarded: c.forwarding.discarded.load(Ordering::Relaxed)
                     + programs(fast_path::DISCARDED),
                 limited: c.forwarding.limited.load(Ordering::Relaxed),
-                wrong_source: c.forwarding.wrong_source.load(Ordering::Relaxed)
-                    + programs(fast_path::WRONG_SOURCE),
+                wrong_address: c.forwarding.wrong_address.load(Ordering::Relaxed)
+                    + programs(fast_path::WRONG_ADDRESS),
                 unknown_address: c.forwarding.unknown_address.load(Ordering::Relaxed)
                     + programs(fast_path::UNKNOWN_ADDRESS),
                 congested: c.forwarding.congested.load(Ordering::Relaxed),
@@ -1243,6 +1252,12 @@ fn endpoint_at(addresses: &[Option<Address>], local: SocketAddr) -> io::Result<(
         })
 }
 
+// The IP addresses of the endpoints.
+fn hosts_of(addresses: &[Option<Address>]) -> Vec<IpAddr> {
+    let addresses = addresses.iter().flatten();
+    addresses.map(|address| address.local.ip()).collect()
+}
+
 // Ends the shortcut of a TUN.
 fn forget(tables: &mut Tables, tun: u32) {
     let Some(carried) = tables.uplinks.remove(&tun) else {
@@ -1350,6 +1365,7 @@ struct Member {
     // The way to the endpoint's task, for what the thread does not carry.
     left: channel::Sender<Left>,
     delivery: Arc<Delivery>,
+    host: Prefix,
     // Takes the reason when the thread fails.
     fault: channel::Sender<String>,
     // Dropped after `socket`: a shutdown waits for it.
@@ -1364,6 +1380,8 @@ struct Worker {
     tables: Arc<RwLock<Tables>>,
     counters: Arc<Counters>,
     sockets: Vec<Option<Member>>,
+    // The addresses of the endpoints, each once.
+    hosts: Vec<Prefix>,
     tuns: Numbers<u32, Queue>,
     batch: Batch,
     // A burst of a TUN's packets, each with room for its GTP-U header.
@@ -1505,6 +1523,7 @@ impl Worker {
             tables,
             counters,
             sockets: Vec::new(),
+            hosts: Vec::new(),
             tuns: Numbers::default(),
             batch: Batch::new(),
             other: Vec::new(),
@@ -1676,6 +1695,7 @@ impl Worker {
         }
         let ways = Threads {
             sockets: &self.sockets,
+            hosts: &self.hosts,
             tuns: &self.tuns,
             events: &self.events,
         };
@@ -1729,6 +1749,13 @@ impl Worker {
         });
     }
 
+    fn find_hosts(&mut self) {
+        let members = self.sockets.iter().flatten();
+        self.hosts = members.map(|member| member.host).collect();
+        self.hosts.sort_unstable();
+        self.hosts.dedup();
+    }
+
     // Handles the waiting commands. Returns `false` to stop.
     fn commands(&mut self, buffers: &mut SendBuffers) -> bool {
         while let Ok(command) = self.commands.try_recv() {
@@ -1748,6 +1775,7 @@ impl Worker {
                             self.sockets.resize_with(endpoint + 1, || None);
                         }
                         self.sockets[endpoint] = Some(member);
+                        self.find_hosts();
                     }
                     let _ = taken.send(watched);
                 }
@@ -1756,6 +1784,7 @@ impl Worker {
                     if let Some(member) = self.sockets.get_mut(endpoint) {
                         *member = None;
                     }
+                    self.find_hosts();
                 }
                 Command::Tun {
                     id,
@@ -2003,6 +2032,7 @@ impl Worker {
                     _ => {
                         let ways = Threads {
                             sockets: &self.sockets,
+                            hosts: &self.hosts,
                             tuns: &self.tuns,
                             events: &self.events,
                         };
@@ -2044,6 +2074,7 @@ impl Worker {
             if !self.from.is_empty() {
                 let ways = Threads {
                     sockets: &self.sockets,
+                    hosts: &self.hosts,
                     tuns: &self.tuns,
                     events: &self.events,
                 };
@@ -2352,6 +2383,7 @@ impl Worker {
         };
         let ways = Threads {
             sockets: &self.sockets,
+            hosts: &self.hosts,
             tuns: &self.tuns,
             events: &self.events,
         };
@@ -2401,6 +2433,7 @@ fn view(tables: &RwLock<Tables>) -> std::sync::RwLockReadGuard<'_, Tables> {
 // The ways out of a thread.
 struct Threads<'a> {
     sockets: &'a [Option<Member>],
+    hosts: &'a [Prefix],
     tuns: &'a Numbers<u32, Queue>,
     events: &'a Events,
 }
@@ -2421,6 +2454,10 @@ impl Ways for Threads<'_> {
 
     fn tell(&self, event: Event) -> bool {
         tell(self.events, event)
+    }
+
+    fn hosts(&self) -> impl Iterator<Item = Prefix> {
+        self.hosts.iter().copied()
     }
 }
 

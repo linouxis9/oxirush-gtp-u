@@ -3,7 +3,7 @@
 use std::os::fd::RawFd;
 use std::sync::Arc;
 
-use super::sessions::{Counter, Rule, Source, To, Tunnel, may_send};
+use super::sessions::{Counter, Prefix, Rule, Source, To, Tunnel, may_send};
 use super::{
     Counters, DATAGRAM, Message, SEGMENTS, SendBuffers, Waits, add, end_marker, g_pdu, offload,
     send,
@@ -29,6 +29,8 @@ pub(super) trait Ways {
     fn device(&self, tun: u32) -> Option<Device>;
     // Whether the program takes the event.
     fn tell(&self, event: Event) -> bool;
+    // The addresses of the endpoints.
+    fn hosts(&self) -> impl Iterator<Item = Prefix>;
 }
 
 #[derive(Default)]
@@ -52,7 +54,7 @@ struct Counts {
     held: u64,
     discarded: u64,
     limited: u64,
-    wrong_source: u64,
+    wrong_address: u64,
     unknown_address: u64,
     congested: u64,
     invalid: u64,
@@ -121,8 +123,8 @@ impl Forwarder {
                     return true;
                 }
                 if let Some(addresses) = addresses {
-                    if !may_send(addresses, &datagram[start..]) {
-                        self.counts.wrong_source += 1;
+                    if !may_send(addresses, ways.hosts(), &datagram[start..]) {
+                        self.counts.wrong_address += 1;
                         return true;
                     }
                     if !super::mark(datagram, outer) {
@@ -214,8 +216,12 @@ impl Forwarder {
                 }
                 To::Network(tun, addresses) => {
                     let packet = self.datagrams[at..end].to_vec();
-                    if (addresses.as_ref()).is_some_and(|addresses| !may_send(addresses, &packet)) {
-                        self.counts.wrong_source += 1;
+                    let refused = |addresses: &Arc<[Prefix]>| {
+                        let hosts = ways.hosts();
+                        !may_send(addresses, hosts, &packet)
+                    };
+                    if addresses.as_ref().is_some_and(refused) {
+                        self.counts.wrong_address += 1;
                     } else if self.admit(rule, *length) {
                         self.write(*tun, &packet, ways);
                     }
@@ -394,7 +400,7 @@ impl Forwarder {
         add(&c.held, counts.held);
         add(&c.discarded, counts.discarded);
         add(&c.limited, counts.limited);
-        add(&c.wrong_source, counts.wrong_source);
+        add(&c.wrong_address, counts.wrong_address);
         add(&c.unknown_address, counts.unknown_address);
         add(&c.congested, counts.congested);
         add(&c.invalid, counts.invalid);
@@ -434,7 +440,7 @@ mod tests {
     use super::*;
     use crate::data_path::io;
     use crate::data_path::sessions::{From, Names, Session, Sessions};
-    use crate::forwarding::cases::{Arrives, Case, Leaves, N6, TAP, TEID, Why, cases, n3, n9};
+    use crate::forwarding::cases::{Arrives, Case, Leaves, N6, TAP, TEID, Why, cases, n3, n9, s5};
     use crate::forwarding::{Action, Forwarding};
 
     // Two endpoints, a TUN and a TAP. The number of a device is its index and 1.
@@ -491,6 +497,12 @@ mod tests {
         fn tell(&self, event: Event) -> bool {
             self.events.borrow_mut().push(event);
             true
+        }
+
+        fn hosts(&self) -> impl Iterator<Item = Prefix> {
+            [n3(), n9(), s5()]
+                .map(|address| Prefix::host(address.ip()))
+                .into_iter()
         }
     }
 
@@ -551,7 +563,7 @@ mod tests {
         let counts = &forwarder.counts;
         for (count, why) in [
             (counts.discarded, Why::Discarded),
-            (counts.wrong_source, Why::WrongSource),
+            (counts.wrong_address, Why::WrongAddress),
             (counts.unknown_address, Why::UnknownAddress),
             (counts.congested, Why::Congested),
             (counts.invalid, Why::Invalid),

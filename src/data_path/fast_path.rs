@@ -1,8 +1,9 @@
 //! Stands for the eBPF programs where the crate has none: no value of these types
 //! exists.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
+use super::io;
 use crate::endpoint::Drained;
 use crate::forwarding::{Forwarding, Volume};
 
@@ -12,12 +13,16 @@ pub(super) enum Counter {}
 
 pub(super) const FORWARDED: u32 = 0;
 pub(super) const DISCARDED: u32 = 0;
-pub(super) const WRONG_SOURCE: u32 = 0;
+pub(super) const WRONG_ADDRESS: u32 = 0;
 pub(super) const UNKNOWN_ADDRESS: u32 = 0;
 pub(super) const LOST: u32 = 0;
 
 impl Programs {
     pub(super) fn counter(&self) -> Option<Counter> {
+        match *self {}
+    }
+
+    pub(super) fn set_hosts(&self, _: &[IpAddr]) -> io::Result<()> {
         match *self {}
     }
 

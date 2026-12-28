@@ -283,6 +283,11 @@ pub enum Routing {
     /// reach another network, enable forwarding in Linux, and add routes back or
     /// NAT.
     ///
+    /// The UEs also reach what else listens on this host, for example PFCP or SSH.
+    /// Drop such packets in the firewall: those that come in through this device.
+    ///
+    /// Two devices cannot share a pool, or a part of it.
+    ///
     /// For an Ethernet session, create a TAP with
     /// [`UeEthernet`](Self::UeEthernet) and add it to a bridge.
     Network {

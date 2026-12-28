@@ -21,6 +21,11 @@ pub(crate) fn n9() -> SocketAddr {
     "192.0.2.2:2152".parse().unwrap()
 }
 
+// Of an endpoint without sessions.
+pub(crate) fn s5() -> SocketAddr {
+    "[2001:db8:ffff::1]:2152".parse().unwrap()
+}
+
 fn gnb() -> RemoteTunnel {
     RemoteTunnel::new("198.51.100.9:2152".parse().unwrap(), 0x2001)
 }
@@ -72,7 +77,7 @@ pub(crate) enum Leaves {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Why {
     Discarded,
-    WrongSource,
+    WrongAddress,
     UnknownAddress,
     Congested,
     Invalid,
@@ -270,7 +275,7 @@ pub(crate) fn cases() -> Vec<Case> {
         let packet = udp6(source, "2001:db8:1::1");
         let leaves = match leaves {
             true => to_network(&packet),
-            false => dropped(Why::WrongSource),
+            false => dropped(Why::WrongAddress),
         };
         case(name, anchor_session(), uplink(&packet), leaves);
     }
@@ -290,7 +295,23 @@ pub(crate) fn cases() -> Vec<Case> {
             name,
             anchor_session(),
             uplink(&packet),
-            dropped(Why::WrongSource),
+            dropped(Why::WrongAddress),
+        );
+    }
+    // The endpoint would take it for a G-PDU of any session.
+    for (name, packet) in [
+        ("a packet for the endpoint of N3", udp(UE, [192, 0, 2, 1])),
+        ("a packet for the endpoint of N9", udp(UE, [192, 0, 2, 2])),
+        (
+            "a packet for an endpoint of IPv6",
+            udp6("2001:db8:45:2::1", "2001:db8:ffff::1"),
+        ),
+    ] {
+        case(
+            name,
+            anchor_session(),
+            uplink(&packet),
+            dropped(Why::WrongAddress),
         );
     }
     case(

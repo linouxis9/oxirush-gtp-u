@@ -9,12 +9,13 @@ use std::time::{Duration, Instant};
 use super::*;
 use crate::Endpoint;
 use crate::filter::FilterList;
-use crate::forwarding::cases::{Arrives, Case, Leaves, N6, TAP, Why, cases, n3, n9};
+use crate::forwarding::cases::{Arrives, Case, Leaves, N6, TAP, Why, cases, n3, n9, s5};
 use crate::forwarding::{Action, Forwarding, Origin, Way};
 use crate::tun::{Routing, TunConfig, TunPort};
 
 const HERE: &str = "addr add 192.0.2.1/32 dev oxca
     addr add 192.0.2.2/32 dev oxca
+    addr add 2001:db8:ffff::1/128 dev lo nodad
     link set oxca up
     route add 198.51.100.0/24 dev oxca";
 const THERE: &str = "addr add 198.51.100.9/24 dev oxcb
@@ -147,7 +148,7 @@ fn datagram(socket: &UdpSocket) -> Option<(Vec<u8>, u8, SocketAddr)> {
 
 struct Devices {
     data_path: DataPath,
-    _endpoints: [Endpoint; 2],
+    _endpoints: [Endpoint; 3],
     events: channel::Receiver<Event>,
     // The TUN and the TAP, and what Linux receives from them.
     devices: [(TunPort, Packets); 2],
@@ -182,9 +183,12 @@ impl Devices {
             #[cfg(fast_path)]
             data_path.use_fast_path().unwrap();
         }
-        let endpoints = [n3(), n9()].map(|local| async move { Endpoint::bind(local).await });
-        let [n3, n9] = endpoints;
-        let endpoints = [n3.await.unwrap().0, n9.await.unwrap().0];
+        let endpoint = async |local| Endpoint::bind(local).await.unwrap().0;
+        let endpoints = [
+            endpoint(n3()).await,
+            endpoint(n9()).await,
+            endpoint(s5()).await,
+        ];
         for endpoint in &endpoints {
             data_path.add_endpoint(endpoint).unwrap();
         }
@@ -244,9 +248,9 @@ impl Devices {
 
     // The packets that the programs took.
     fn by_programs(&self) -> u64 {
-        use super::super::fast_path::{DISCARDED, FORWARDED, LOST, UNKNOWN_ADDRESS, WRONG_SOURCE};
+        use super::super::fast_path::{DISCARDED, FORWARDED, LOST, UNKNOWN_ADDRESS, WRONG_ADDRESS};
         let programs = self.data_path.core.programs.get();
-        let counters = [FORWARDED, DISCARDED, WRONG_SOURCE, UNKNOWN_ADDRESS, LOST];
+        let counters = [FORWARDED, DISCARDED, WRONG_ADDRESS, UNKNOWN_ADDRESS, LOST];
         programs.map_or(0, |programs| {
             counters
                 .iter()
@@ -286,7 +290,7 @@ impl Devices {
         let now = self.data_path.stats().forwarding;
         for (count, why) in [
             (now.discarded - before.discarded, Why::Discarded),
-            (now.wrong_source - before.wrong_source, Why::WrongSource),
+            (now.wrong_address - before.wrong_address, Why::WrongAddress),
             (
                 now.unknown_address - before.unknown_address,
                 Why::UnknownAddress,

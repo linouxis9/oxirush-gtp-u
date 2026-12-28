@@ -5,6 +5,8 @@
 pub const SOURCES_MAX: u32 = 1 << 19;
 pub const PEERS_MAX: u32 = 1 << 16;
 pub const COUNTERS_MAX: u32 = 1 << 19;
+// The most addresses of endpoints.
+pub const HOSTS_MAX: u32 = 1 << 10;
 
 // `Action::kind`. The programs leave the packets of the last one to userspace.
 pub const DISCARD: u8 = 0;
@@ -108,7 +110,7 @@ pub const FLAGS_LEN: u32 = 2;
 // The indexes of `COUNTS`.
 pub const FORWARDED: u32 = 0;
 pub const DISCARDED: u32 = 1;
-pub const WRONG_SOURCE: u32 = 2;
+pub const WRONG_ADDRESS: u32 = 2;
 pub const UNKNOWN_ADDRESS: u32 = 3;
 // Packets that a helper failed to change after the outer headers were gone.
 pub const LOST: u32 = 4;

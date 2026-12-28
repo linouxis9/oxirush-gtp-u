@@ -87,6 +87,7 @@ by_both! {
     a_tcp_stream_crosses_an_n3_of_ipv6();
     an_ipv6_stream_crosses_an_n3_of_ipv6();
     one_device_serves_all_sessions();
+    a_ue_does_not_reach_the_tunnels_of_others();
     a_limit_holds_in_both_directions();
     a_bridge_joins_the_taps_of_ethernet_sessions();
 }
@@ -230,7 +231,7 @@ async fn tcp_stream(by: By, outer6: bool, inner6: bool) {
     assert!(forwarding.forwarded > 5_500, "{stats:?}");
     assert_eq!(forwarding.lost, 0, "{stats:?}");
     assert_eq!(
-        (forwarding.wrong_source, forwarding.unknown_address),
+        (forwarding.wrong_address, forwarding.unknown_address),
         (0, 0)
     );
     // The programs carry no tunnels of IPv6 yet.
@@ -270,10 +271,12 @@ struct Anchor {
 
 impl Anchor {
     async fn new(by: By) -> Self {
+        Self::at(by, Ipv4Addr::LOCALHOST).await
+    }
+
+    async fn at(by: By, n3: Ipv4Addr) -> Self {
         isolate();
-        let (endpoint, _) = Endpoint::bind("127.0.0.1:2152".parse().unwrap())
-            .await
-            .unwrap();
+        let (endpoint, _) = Endpoint::bind((n3, 2152).into()).await.unwrap();
         let data_path = by.data_path();
         data_path.add_endpoint(&endpoint).unwrap();
         Self {
@@ -360,8 +363,8 @@ async fn one_device_serves_all_sessions(by: By) {
     let nobody = UdpSocket::bind((SERVER, 0)).unwrap();
     nobody.send_to(b"x", (address(5000), 1)).unwrap();
     let stats = || anchor.data_path.stats().forwarding;
-    until(|| stats().wrong_source == 1 && stats().unknown_address == 1).await;
-    assert_eq!((stats().wrong_source, stats().unknown_address), (1, 1));
+    until(|| stats().wrong_address == 1 && stats().unknown_address == 1).await;
+    assert_eq!((stats().wrong_address, stats().unknown_address), (1, 1));
     assert_eq!(stats().forwarded, before.forwarded);
     assert!(nothing_at(&gnb));
 
@@ -371,6 +374,35 @@ async fn one_device_serves_all_sessions(by: By) {
     ask(1, ip::udp(behind, server, b"x").unwrap());
     until(|| stats().lost == 1).await;
     assert_eq!(stats().lost, 1);
+}
+
+/// A UE sends a G-PDU of another session to the UPF itself, in a packet to N6.
+async fn a_ue_does_not_reach_the_tunnels_of_others(by: By) {
+    let anchor = Anchor::at(by, SERVER).await;
+    let (n3, n6) = (anchor.n3, &anchor.n6);
+    let gnb = peer("127.0.0.9:2152");
+    let server = peer((SERVER, 9000));
+    let other = Ipv4Addr::new(10, 45, 0, 3);
+    for (session, address) in [(1, UE), (2, other)] {
+        let down = RemoteTunnel::new(gnb.local_addr().unwrap(), 0x20 + session);
+        let rules = Forwarding::new()
+            .from_tunnel(n3, 0x10 + session, Action::network(n6).counter(1))
+            .from_network(n6, &[(address.into(), 32)], Action::tunnel(n3, down));
+        anchor.data_path.forward(session.into(), &rules).unwrap();
+    }
+    let g_pdu = |teid, from: SocketAddrV4, to: SocketAddrV4, data: &[u8]| {
+        let packet = ip::udp(from, to, data).unwrap();
+        Packet::g_pdu(teid, packet).encode().unwrap()
+    };
+    let to_server = SocketAddrV4::new(SERVER, 9000);
+    let inner = g_pdu(0x12, SocketAddrV4::new(other, 4000), to_server, b"x");
+    let to_upf = SocketAddrV4::new(SERVER, 2152);
+    let sent = g_pdu(0x11, SocketAddrV4::new(UE, 2152), to_upf, &inner);
+    gnb.send_to(&sent, n3).unwrap();
+    let stats = || anchor.data_path.stats().forwarding;
+    until(|| stats().wrong_address == 1).await;
+    assert_eq!((stats().wrong_address, stats().forwarded), (1, 0));
+    assert!(nothing_at(&server));
 }
 
 /// Linux has the routes of the pools, and sends nothing on its own.
