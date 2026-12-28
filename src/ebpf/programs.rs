@@ -11,12 +11,9 @@ use core::ptr;
 use aya_ebpf::Global;
 use aya_ebpf::bindings::bpf_adj_room_mode::BPF_ADJ_ROOM_MAC;
 use aya_ebpf::bindings::{
-    BPF_F_ADJ_ROOM_DECAP_L3_IPV4, BPF_F_ADJ_ROOM_DECAP_L3_IPV6, BPF_F_ADJ_ROOM_ENCAP_L3_IPV4,
-    BPF_F_ADJ_ROOM_ENCAP_L4_UDP, BPF_F_NO_PREALLOC, BPF_F_RECOMPUTE_CSUM, TC_ACT_SHOT,
+    BPF_F_ADJ_ROOM_ENCAP_L3_IPV4, BPF_F_ADJ_ROOM_ENCAP_L4_UDP, BPF_F_NO_PREALLOC, TC_ACT_SHOT,
 };
-use aya_ebpf::helpers::{
-    bpf_redirect, bpf_redirect_neigh, bpf_set_hash, bpf_skb_change_head, bpf_skb_change_type,
-};
+use aya_ebpf::helpers::{bpf_redirect_neigh, bpf_skb_change_type};
 use aya_ebpf::macros::{classifier, map};
 use aya_ebpf::maps::{HashMap, PerCpuArray, ProgramArray};
 use aya_ebpf::programs::TcContext;
@@ -129,22 +126,7 @@ pub fn uplink(ctx: TcContext) -> i32 {
     if unsafe { *number } & not_carried != 0 {
         return NEXT;
     }
-    // SAFETY: helpers on this program's packet. The helper zeroes the
-    // header that it adds, whose addresses no one reads.
-    unsafe {
-        // Linux does not allow every packet to grow. The helper left this one
-        // unchanged, so userspace takes it.
-        if bpf_skb_change_head(skb, ETH as u32, 0) != 0 {
-            return NEXT;
-        }
-        // The EtherType is in network order already.
-        if ctx.store(ETH - 2, &((*skb).protocol as u16), 0).is_err() {
-            count(UPLINK_DROPS);
-            return TC_ACT_SHOT as i32;
-        }
-        (*skb).mark = tun;
-        bpf_redirect(STAGE.load(), 0) as i32
-    }
+    packet_to_stage(&ctx, tun, || STAGE.load(), || count(UPLINK_DROPS))
 }
 
 // Egress of a TAP. Gives the frames of a TAP with a shortcut to the stage.
@@ -158,21 +140,9 @@ pub fn uplink_frame(ctx: TcContext) -> i32 {
     )
 }
 
-// Returns the packet to its TUN or TAP, for userspace: `uplink` and
-// `uplink_frame` ignore the mark [`TO_READER`]. A TUN drops the stage's header
-// itself. For a TAP (`frames`), it is removed here.
 #[inline(always)]
 fn to_reader(ctx: &TcContext, mark: u32, frames: bool) -> i32 {
-    let skb = ctx.skb.skb;
-    if frames && !unstage(ctx) {
-        count(UPLINK_DROPS);
-        return TC_ACT_SHOT as i32;
-    }
-    // SAFETY: the context's packet, and a helper.
-    unsafe {
-        (*skb).mark = TO_READER;
-        bpf_redirect(mark & !FRAMES, 0) as i32
-    }
+    return_to_reader(ctx, mark, frames, || count(UPLINK_DROPS))
 }
 
 // Ingress of the far end. Encapsulates the packet and sends it to the network.
@@ -433,7 +403,7 @@ pub fn decap(ctx: TcContext) -> i32 {
         return frame_to_tap(&ctx, IP + UDP + gtp, total, tap, 0, || true, forwarded);
     }
     let size = IP + UDP + gtp;
-    let Some((ipv4, tcp, marked)) = inner_rules(&ctx, ETH + size, outer, number) else {
+    let Some(rules) = inner_rules(&ctx, ETH + size, outer, number) else {
         return pass;
     };
     // The flow hash for the RPS of the TUN. Otherwise, Linux would dissect the
@@ -441,49 +411,8 @@ pub fn decap(ctx: TcContext) -> i32 {
     let Some(hash) = flow_hash(&ctx, ETH + size) else {
         return pass;
     };
-    if let Some(([first, second], changed)) = marked {
-        // The IPv4 checksum follows the TOS octet, so the sum of the header, which
-        // is part of the card's sum, stays the same. IPv6 has no checksum: the
-        // card's sum must be updated.
-        let at = ETH + size;
-        let new = [first, changed];
-        let (old, word) = (u16::from_ne_bytes([first, second]), u16::from_ne_bytes(new));
-        let changed = if ipv4 {
-            ctx.store(at + 1, &new[1], 0).is_ok()
-                && (ctx.l3_csum_replace(at + 10, old.into(), word.into(), 2)).is_ok()
-        } else {
-            ctx.store(at + 1, &new[1], u64::from(BPF_F_RECOMPUTE_CSUM)).is_ok()
-        };
-        if !changed {
-            return pass;
-        }
-    }
-    let flags = u64::from(if ipv4 {
-        BPF_F_ADJ_ROOM_DECAP_L3_IPV4
-    } else {
-        BPF_F_ADJ_ROOM_DECAP_L3_IPV6
-    });
-    if ctx
-        .adjust_room(-(size as i32), BPF_ADJ_ROOM_MAC, flags)
-        .is_err()
-    {
-        return pass;
-    }
-    count(DOWNLINK_PACKETS);
-    // SAFETY: a helper. The hash of the G-PDU is that of its outer flow: all
-    // of a UPF's downlink would go to one of the CPUs that the TUN's RPS
-    // spreads over. RPS takes no hash of 0.
-    unsafe { bpf_set_hash(skb, hash) };
-    let far = FAR.load();
-    if tcp && far != 0 {
-        // If the header cannot be written, the packet goes unmerged.
-        let header = merge_header(tun, ipv4);
-        if ctx.store(0, &header, 0).is_ok() {
-            // SAFETY: a helper.
-            return unsafe { bpf_redirect(far, 0) as i32 };
-        }
-    }
-    receive(&ctx, tun)
+    let forwarded = || count(DOWNLINK_PACKETS);
+    packet_to_tun(&ctx, size, rules, hash, tun, || FAR.load(), forwarded)
 }
 
 #[inline(always)]

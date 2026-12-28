@@ -7,7 +7,8 @@
 
 use aya_ebpf::bindings::bpf_adj_room_mode::BPF_ADJ_ROOM_MAC;
 use aya_ebpf::bindings::{
-    __sk_buff, BPF_F_ADJ_ROOM_FIXED_GSO, BPF_F_INGRESS, TC_ACT_SHOT, TC_ACT_UNSPEC,
+    __sk_buff, BPF_F_ADJ_ROOM_DECAP_L3_IPV4, BPF_F_ADJ_ROOM_DECAP_L3_IPV6,
+    BPF_F_ADJ_ROOM_FIXED_GSO, BPF_F_INGRESS, BPF_F_RECOMPUTE_CSUM, TC_ACT_SHOT, TC_ACT_UNSPEC,
 };
 use aya_ebpf::helpers::{bpf_redirect, bpf_set_hash, bpf_skb_change_head, bpf_skb_vlan_pop};
 use aya_ebpf::programs::TcContext;
@@ -138,7 +139,7 @@ pub fn arrival(skb: *mut __sk_buff, stage: impl FnOnce() -> u32) -> Option<(bool
 // source address keeps TUNs apart. The destination address is all zeros, so Linux
 // drops a packet that `deliver_merged` did not take.
 #[inline(always)]
-pub fn merge_header(tun: u32, ipv4: bool) -> [u8; ETH] {
+fn merge_header(tun: u32, ipv4: bool) -> [u8; ETH] {
     let [a, b, c, d] = tun.to_be_bytes();
     let [e, f] = if ipv4 {
         ETH_P_IP.to_be_bytes()
@@ -169,11 +170,109 @@ pub fn deliver_merged(ctx: &TcContext) -> i32 {
 // look for a TUN queue of this number, and do nothing if there is none. With 0,
 // it uses the first queue of the TUN.
 #[inline(always)]
-pub fn receive(ctx: &TcContext, tun: u32) -> i32 {
+fn receive(ctx: &TcContext, tun: u32) -> i32 {
     // SAFETY: the context is this program's packet, and a helper.
     unsafe {
         (*ctx.skb.skb).queue_mapping = 0;
         bpf_redirect(tun, u64::from(BPF_F_INGRESS)) as i32
+    }
+}
+
+// Gives the packet of a G-PDU to its TUN. `size` is the length of the outer headers,
+// `rules` what [`inner_rules`] returned, and `hash` the packet's [`flow_hash`].
+#[inline(always)]
+pub fn packet_to_tun(
+    ctx: &TcContext,
+    size: usize,
+    (ipv4, tcp, marked): (bool, bool, Option<([u8; 2], u8)>),
+    hash: u32,
+    tun: u32,
+    far: impl FnOnce() -> u32,
+    forwarded: impl FnOnce(),
+) -> i32 {
+    if let Some(([first, second], changed)) = marked {
+        // The IPv4 checksum follows the TOS octet, so the sum of the header, which
+        // is part of the card's sum, stays the same. IPv6 has no checksum: the
+        // card's sum must be updated.
+        let at = ETH + size;
+        let new = [first, changed];
+        let (old, word) = (u16::from_ne_bytes([first, second]), u16::from_ne_bytes(new));
+        let changed = if ipv4 {
+            ctx.store(at + 1, &new[1], 0).is_ok()
+                && (ctx.l3_csum_replace(at + 10, old.into(), word.into(), 2)).is_ok()
+        } else {
+            ctx.store(at + 1, &new[1], u64::from(BPF_F_RECOMPUTE_CSUM)).is_ok()
+        };
+        if !changed {
+            return NEXT;
+        }
+    }
+    let flags = u64::from(if ipv4 {
+        BPF_F_ADJ_ROOM_DECAP_L3_IPV4
+    } else {
+        BPF_F_ADJ_ROOM_DECAP_L3_IPV6
+    });
+    if ctx.adjust_room(-(size as i32), BPF_ADJ_ROOM_MAC, flags).is_err() {
+        return NEXT;
+    }
+    forwarded();
+    // SAFETY: a helper. The hash of the G-PDU is that of its outer flow: all
+    // of a UPF's downlink would go to one of the CPUs that the TUN's RPS
+    // spreads over. RPS takes no hash of 0.
+    unsafe { bpf_set_hash(ctx.skb.skb, hash) };
+    let far = far();
+    if tcp && far != 0 {
+        // If the header cannot be written, the packet goes unmerged.
+        let header = merge_header(tun, ipv4);
+        if ctx.store(0, &header, 0).is_ok() {
+            // SAFETY: a helper.
+            return unsafe { bpf_redirect(far, 0) as i32 };
+        }
+    }
+    receive(ctx, tun)
+}
+
+// Gives a packet at the egress of `tun` to the stage, as an Ethernet frame. `lost`
+// counts a packet that a helper failed to change.
+#[inline(always)]
+pub fn packet_to_stage(
+    ctx: &TcContext,
+    tun: u32,
+    stage: impl FnOnce() -> u32,
+    lost: impl FnOnce(),
+) -> i32 {
+    let skb = ctx.skb.skb;
+    // SAFETY: helpers on this program's packet. The first zeroes the header that it
+    // adds, whose addresses no one reads.
+    unsafe {
+        // Linux does not allow every packet to grow. The helper left this one
+        // unchanged, so userspace takes it.
+        if bpf_skb_change_head(skb, ETH as u32, 0) != 0 {
+            return NEXT;
+        }
+        // The EtherType is in network order already.
+        if ctx.store(ETH - 2, &((*skb).protocol as u16), 0).is_err() {
+            lost();
+            return TC_ACT_SHOT as i32;
+        }
+        (*skb).mark = tun;
+        bpf_redirect(stage(), 0) as i32
+    }
+}
+
+// Returns a packet of `mark` from the far end to its TUN or TAP, for userspace: the
+// programs there leave the mark [`TO_READER`]. A TUN drops the stage's header itself.
+// For a TAP (`frames`), it is removed here.
+#[inline(always)]
+pub fn return_to_reader(ctx: &TcContext, mark: u32, frames: bool, lost: impl FnOnce()) -> i32 {
+    if frames && !unstage(ctx) {
+        lost();
+        return TC_ACT_SHOT as i32;
+    }
+    // SAFETY: the context's packet, and a helper.
+    unsafe {
+        (*ctx.skb.skb).mark = TO_READER;
+        bpf_redirect(mark & !FRAMES, 0) as i32
     }
 }
 
@@ -182,7 +281,7 @@ pub fn receive(ctx: &TcContext, tun: u32) -> i32 {
 // and refuse UDP. `false` if a helper failed, as for a GSO frame of neither TCP
 // nor UDP.
 #[inline(always)]
-pub fn unstage(ctx: &TcContext) -> bool {
+fn unstage(ctx: &TcContext) -> bool {
     at::<ETH>(ctx, ETH).copied().is_some_and(|header| {
         let fixed = u64::from(BPF_F_ADJ_ROOM_FIXED_GSO);
         ctx.adjust_room(-(ETH as i32), BPF_ADJ_ROOM_MAC, fixed)

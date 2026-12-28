@@ -26,13 +26,11 @@ use core::ptr;
 use aya_ebpf::Global;
 use aya_ebpf::bindings::bpf_adj_room_mode::BPF_ADJ_ROOM_MAC;
 use aya_ebpf::bindings::{
-    BPF_F_ADJ_ROOM_DECAP_L3_IPV4, BPF_F_ADJ_ROOM_DECAP_L3_IPV6, BPF_F_ADJ_ROOM_ENCAP_L3_IPV4,
-    BPF_F_ADJ_ROOM_ENCAP_L3_IPV6, BPF_F_ADJ_ROOM_ENCAP_L4_UDP, BPF_F_MMAPABLE, BPF_F_NO_PREALLOC,
-    BPF_F_RECOMPUTE_CSUM, TC_ACT_SHOT,
+    BPF_F_ADJ_ROOM_DECAP_L3_IPV4, BPF_F_ADJ_ROOM_ENCAP_L3_IPV4, BPF_F_ADJ_ROOM_ENCAP_L3_IPV6,
+    BPF_F_ADJ_ROOM_ENCAP_L4_UDP, BPF_F_MMAPABLE, BPF_F_NO_PREALLOC, BPF_F_RECOMPUTE_CSUM,
+    TC_ACT_SHOT,
 };
-use aya_ebpf::helpers::{
-    bpf_ktime_get_coarse_ns, bpf_redirect, bpf_redirect_neigh, bpf_set_hash, bpf_skb_change_head, bpf_skb_change_type,
-};
+use aya_ebpf::helpers::{bpf_ktime_get_coarse_ns, bpf_redirect_neigh, bpf_skb_change_type};
 use aya_ebpf::macros::{classifier, map};
 use aya_ebpf::maps::lpm_trie::{Key as Prefix, LpmTrie};
 use aya_ebpf::maps::{Array, HashMap, PerCpuArray, PerCpuHashMap, ProgramArray};
@@ -815,7 +813,7 @@ fn to_network(ctx: &TcContext, received: &Received, source: &SourceState, action
         }
         None => return NEXT,
     }
-    let Some((ipv4, tcp, marked)) = inner_rules(ctx, offset, received.ecn, ECHO_REPLIES) else {
+    let Some(rules) = inner_rules(ctx, offset, received.ecn, ECHO_REPLIES) else {
         return NEXT;
     };
     // For the RPS of the device: the hash of the G-PDU is that of its outer flow.
@@ -825,51 +823,10 @@ fn to_network(ctx: &TcContext, received: &Received, source: &SourceState, action
     if !passes(action, received.inner) {
         return SHOT;
     }
-    if let Some(([first, second], changed)) = marked {
-        // As in `decap`: the checksum of IPv4 makes up for the new octet.
-        let new = [first, changed];
-        let (old, word) = (
-            u16::from_ne_bytes([first, second]),
-            u16::from_ne_bytes(new),
-        );
-        let changed = if ipv4 {
-            ctx.store(offset + 1, &new[1], 0).is_ok()
-                && ctx
-                    .l3_csum_replace(offset + 10, old.into(), word.into(), 2)
-                    .is_ok()
-        } else {
-            let recompute = u64::from(BPF_F_RECOMPUTE_CSUM);
-            ctx.store(offset + 1, &new[1], recompute).is_ok()
-        };
-        if !changed {
-            return NEXT;
-        }
-    }
-    let flags = u64::from(if ipv4 {
-        BPF_F_ADJ_ROOM_DECAP_L3_IPV4
-    } else {
-        BPF_F_ADJ_ROOM_DECAP_L3_IPV6
-    });
-    if ctx
-        .adjust_room(-(received.size as i32), BPF_ADJ_ROOM_MAC, flags)
-        .is_err()
-    {
-        return NEXT;
-    }
-    count(FORWARDED);
-    used(action, received.inner);
-    // SAFETY: a helper.
-    unsafe { bpf_set_hash(ctx.skb.skb, hash) };
-    let far = FAR.load();
-    if tcp && far != 0 {
-        // If the header cannot be written, the packet goes unmerged.
-        let header = merge_header(action.to, ipv4);
-        if ctx.store(0, &header, 0).is_ok() {
-            // SAFETY: a helper.
-            return unsafe { bpf_redirect(far, 0) as i32 };
-        }
-    }
-    receive(ctx, action.to)
+    packet_to_tun(ctx, received.size, rules, hash, action.to, || FAR.load(), || {
+        count(FORWARDED);
+        used(action, received.inner);
+    })
 }
 
 // Whether the packet at `offset` comes from an address of the session behind the
@@ -995,21 +952,7 @@ pub fn from_network(ctx: TcContext) -> i32 {
     {
         return NEXT;
     }
-    // SAFETY: helpers on this program's packet. The first zeroes the header that it
-    // adds, whose addresses no one reads. If Linux does not allow the packet to
-    // grow, userspace takes it.
-    unsafe {
-        if bpf_skb_change_head(skb, ETH as u32, 0) != 0 {
-            return NEXT;
-        }
-        // The EtherType is in network order already.
-        if ctx.store(ETH - 2, &((*skb).protocol as u16), 0).is_err() {
-            count(LOST);
-            return SHOT;
-        }
-        (*skb).mark = device;
-        bpf_redirect(STAGE.load(), 0) as i32
-    }
+    packet_to_stage(&ctx, device, || STAGE.load(), || count(LOST))
 }
 
 // Egress of the TAP of an Ethernet session. Gives its frames to the stage.
@@ -1131,20 +1074,9 @@ fn destination(ctx: &TcContext) -> Option<Address> {
     (ip[0] >> 4 == 6).then_some(Address::V6(address))
 }
 
-// Returns the packet to its device, for userspace: `from_network` and `from_tap`
-// ignore the mark `TO_READER`. A TUN drops the stage's header itself. For a TAP, it is
-// removed here.
 #[inline(always)]
 fn to_reader(ctx: &TcContext, mark: u32) -> i32 {
-    if mark & A_TAP != 0 && !unstage(ctx) {
-        count(LOST);
-        return SHOT;
-    }
-    // SAFETY: the context's packet, and a helper.
-    unsafe {
-        (*ctx.skb.skb).mark = TO_READER;
-        bpf_redirect(mark & !A_TAP, 0) as i32
-    }
+    return_to_reader(ctx, mark, mark & A_TAP != 0, || count(LOST))
 }
 
 // Ingress of the near end. Gives the merged TCP packets of `to_network` to their
