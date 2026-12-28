@@ -12,6 +12,8 @@ use std::time::{Duration, SystemTime};
 
 use oxirush_gtp_u::capture::{Disposition, Reason};
 use oxirush_gtp_u::data_path::DataPath;
+use oxirush_gtp_u::filter::FilterList;
+use oxirush_gtp_u::shortcut::{Shortcut, Target, Tunnel};
 use oxirush_gtp_u::tun::{Addresses, Ipv6, Routing, TunConfig, TunPort};
 use oxirush_gtp_u::upf_sim::{Session, UpfSimulator};
 use oxirush_gtp_u::{Endpoint, MessageType, OwnedPacket, Packet, Payload, RemoteTunnel, ip};
@@ -463,6 +465,38 @@ async fn every_uplink_packet_goes_into_the_tunnel() {
         };
         assert_eq!(&seen.payload[..], &packet[..]);
     }
+}
+
+/// The downlink of a bearer that a shortcut took goes back to the bearer's own TUN.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn detaching_a_tun_returns_a_carried_tunnel_to_its_own() {
+    isolate();
+    let (gnb, mut received, peer, teid) = attached().await;
+    let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 0x3002);
+    let other = gnb.install(1, 2, remote, Some(9), Payload::Ip).unwrap();
+    let routing = Routing::UePolicy {
+        addresses: Addresses::ipv4([10, 46, 0, 2].into()),
+        table: 29101,
+        priority: 15101,
+    };
+    gnb.attach_tun(1, 2, TunConfig::new("oxu2", routing))
+        .unwrap();
+    let tunnels = vec![Tunnel::new(teid, remote), Tunnel::new(other, remote)];
+    let uplink = FilterList::new().otherwise(Target::Discard);
+    let shortcut = Shortcut::new(gnb.local_addr().unwrap(), tunnels, uplink);
+    gnb.shortcut(1, 1, &shortcut).unwrap();
+    let payload = ip::udp(SocketAddrV4::new(N6, 7), SocketAddrV4::new(UE, 9), b"down").unwrap();
+    for name in ["oxu1", "oxu2"] {
+        let tun = capture(name);
+        send(&peer, &gnb, &Packet::downlink(other, 9, &payload)).await;
+        let seen = packets(&tun, 1).await;
+        assert!(seen.contains(&payload), "{name}: {seen:?}");
+        if name == "oxu1" {
+            gnb.detach_tun(1, 1).unwrap();
+        }
+    }
+    assert!(received.try_recv().is_err(), "a G-PDU reached the receiver");
 }
 
 /// A tunnel that is installed again keeps its TUN, also while its downlink

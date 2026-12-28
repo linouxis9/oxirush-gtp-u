@@ -61,9 +61,9 @@ pub(super) struct TunAttachment {
 #[cfg(all(target_os = "linux", feature = "tun"))]
 impl TunAttachment {
     // Release the worker queues once, before closing the port.
-    fn release(&mut self, replacements: impl IntoIterator<Item = ((usize, u32), Option<u32>)>) {
+    fn release(&mut self) {
         if let Some(threads) = std::mem::take(&mut self.threads).upgrade() {
-            threads.detach(self.id, &self.port, replacements);
+            threads.detach(self.id, &self.port);
         }
     }
 }
@@ -71,7 +71,7 @@ impl TunAttachment {
 #[cfg(all(target_os = "linux", feature = "tun"))]
 impl Drop for TunAttachment {
     fn drop(&mut self) {
-        self.release([]);
+        self.release();
         if let Err(error) = self.port.close() {
             tracing::warn!("{error}");
         }
@@ -687,18 +687,15 @@ impl RouteTable {
         if !routes.has_device(key) {
             return Err(no_device(key));
         }
-        let mut device = routes.take_device(key);
-        if let Some(device) = &mut device {
-            // A carried tunnel may have its own device to return to.
-            let replacements = routes.teids(key).into_iter().filter_map(|teid| {
-                let endpoint = routes.threads.as_ref()?.endpoint;
-                Some(((endpoint, teid), routes.downlink_tun(teid)))
-            });
-            device.release(replacements);
-        }
+        let device = routes.take_device(key);
+        // A carried tunnel may have its own device to return to.
+        routes.tell([], routes.teids(key));
         // Closing the device needs netlink I/O.
         drop(routes);
-        device.map_or(Ok(()), |device| device.port.close())
+        device.map_or(Ok(()), |mut device| {
+            device.release();
+            device.port.close()
+        })
     }
 
     #[cfg(all(target_os = "linux", feature = "tun"))]
