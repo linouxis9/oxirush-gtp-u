@@ -42,49 +42,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         table: 100,
         priority: 100,
     };
-    let config = TunConfig::new("ue0", routing);
+    let tun = gnb.attach_tun(1, 5, TunConfig::new("ue0", routing))?;
+    fast_path.add_tun(tun)?;
+    fast_path.shortcut(tun, &policy)?;
     let limit = Duration::from_secs(5);
+    timeout(limit, fast_path.attached(tun)).await??;
+    timeout(limit, fast_path.downlink_attached(tun)).await??;
+
     let server: SocketAddr = "192.0.2.1:7".parse()?;
-    // Attach two devices in turn, keeping the tunnel and its userspace policy.
-    for pass in 0u32..2 {
-        let tun = gnb.attach_tun(1, 5, config.clone())?;
-        fast_path.add_tun(tun)?;
-        fast_path.shortcut(tun, &policy)?;
-        timeout(limit, async {
-            fast_path.attached(tun).await?;
-            fast_path.downlink_attached(tun).await
-        })
-        .await??;
-
-        let socket = tokio::net::UdpSocket::bind((ue, 0)).await?;
-        for sequence in 0..5 {
-            let sent = (pass * 5 + sequence).to_be_bytes();
-            socket.send_to(&sent, server).await?;
-            let mut reply = [0; 16];
-            let (size, from) = timeout(limit, socket.recv_from(&mut reply)).await??;
-            assert_eq!(from, server);
-            assert_eq!(&reply[..size], sent);
-        }
-        println!("{:?}", fast_path.stats()?);
-
-        drop(socket);
-        gnb.drain().await;
-        // The fast path uses the interface index. Release it before Linux
-        // can give that index to a new device.
-        let (path, endpoint) = (fast_path.clone(), gnb.clone());
-        let pending = tokio::task::spawn_blocking(move || {
-            path.remove_tun(tun);
-            endpoint.detach_tun(1, 5)?;
-            Ok::<_, std::io::Error>(oxirush_gtp_u::tun::wait_removed(limit))
-        })
-        .await??;
-        if pending > 0 {
-            return Err(format!("{pending} devices still pending removal").into());
-        }
-        assert_eq!(gnb.local_teid(1, 5), Some(teid));
+    let socket = tokio::net::UdpSocket::bind((ue, 0)).await?;
+    for sequence in 0u32..5 {
+        let sent = sequence.to_be_bytes();
+        socket.send_to(&sent, server).await?;
+        let mut reply = [0; 16];
+        let (size, from) = timeout(limit, socket.recv_from(&mut reply)).await??;
+        assert_eq!((from, &reply[..size]), (server, &sent[..]));
     }
-    gnb.remove(1, 5);
-    upf.remove_session(remote.teid);
+    println!("{:?}", fast_path.stats()?);
+
+    // Before the TUN closes: Linux can give its index to another device.
+    tokio::task::spawn_blocking(move || fast_path.remove_tun(tun)).await?;
     Ok(())
 }
 
