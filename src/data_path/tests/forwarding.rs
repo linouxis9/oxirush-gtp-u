@@ -511,3 +511,32 @@ async fn the_packets_of_one_session_leave_room_for_the_events_of_others() {
     assert_eq!(counts[1..3], [128, 1]);
     assert!((14..=16).contains(&counts[3]), "{counts:?}");
 }
+
+// While a session ends, `forward` can start it again with the same number.
+#[tokio::test]
+async fn a_session_that_starts_while_it_ends_has_its_rules() {
+    let upf = Upf::local().await;
+    let session = Forwarding::new().from_tunnel(upf.n3(), 0x11, Action::discard());
+    for _ in 0..3000 {
+        upf.data_path.forward(SESSION, &session).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread().build();
+                barrier.wait();
+                let ended = upf.data_path.end_forward(SESSION);
+                runtime.unwrap().block_on(ended).unwrap();
+            });
+            barrier.wait();
+            upf.data_path.forward(SESSION, &session).unwrap();
+        });
+        let known = upf.data_path.usage(SESSION).is_ok();
+        let carried = (view(&upf.data_path.core.tables).sessions)
+            .tunnel(0, 0x11)
+            .is_some();
+        assert_eq!(known, carried);
+        if known {
+            upf.data_path.end_forward(SESSION).await.unwrap();
+        }
+    }
+}

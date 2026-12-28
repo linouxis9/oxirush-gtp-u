@@ -168,14 +168,19 @@ impl DataPath {
     ///
     /// Returns [`NotFound`](io::ErrorKind::NotFound) for an unknown session.
     pub async fn end_forward(&self, session: u64) -> io::Result<Usage> {
-        let ended =
-            (lock(&self.core.sessions).remove(&session)).ok_or_else(|| unknown_session(session))?;
-        // The programs first: they leave a packet to the threads if it has no session.
-        if let Some(programs) = self.core.programs.get() {
-            programs.end(session);
-        }
-        self.core.tables().sessions.remove(&ended);
-        self.core.steer(Some(&ended), None);
+        let ended = {
+            // Until all is removed: the session can start again at once.
+            let mut sessions = lock(&self.core.sessions);
+            let ended = (sessions.remove(&session)).ok_or_else(|| unknown_session(session))?;
+            // The programs first: they leave a packet to the threads if it has no
+            // session.
+            if let Some(programs) = self.core.programs.get() {
+                programs.end(session);
+            }
+            self.core.tables().sessions.remove(&ended);
+            self.core.steer(Some(&ended), None);
+            ended
+        };
         self.settled().await;
         Ok(ended.usage())
     }
