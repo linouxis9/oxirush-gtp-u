@@ -583,6 +583,8 @@ impl Endpoint {
     ///
     /// # Errors
     ///
+    /// Returns [`BrokenPipe`](io::ErrorKind::BrokenPipe) if the endpoint has stopped.
+    ///
     /// Returns [`InvalidInput`](io::ErrorKind::InvalidInput) and changes
     /// nothing in these cases:
     ///
@@ -621,6 +623,7 @@ impl Endpoint {
         qfi: Option<u8>,
         payload: Payload,
     ) -> io::Result<u32> {
+        self.check_running()?;
         if let Some(qfi) = qfi {
             crate::path::qfi(qfi)?;
         }
@@ -635,6 +638,7 @@ impl Endpoint {
     ///
     /// # Errors
     ///
+    /// - [`BrokenPipe`](io::ErrorKind::BrokenPipe): the endpoint has stopped.
     /// - [`InvalidInput`](io::ErrorKind::InvalidInput): `local_teid` is 0, or
     ///   [`install`](Self::install) would return this error.
     /// - [`AlreadyExists`](io::ErrorKind::AlreadyExists): another tunnel has
@@ -648,6 +652,7 @@ impl Endpoint {
         qfi: Option<u8>,
         payload: Payload,
     ) -> io::Result<()> {
+        self.check_running()?;
         let key = (ran_id, session_id);
         (self.shared.routes).install_with_teid(key, local_teid, remote, qfi, payload)?;
         self.steer_again();
@@ -700,9 +705,7 @@ impl Endpoint {
             .routes
             .route(key)
             .ok_or_else(|| routes::no_tunnel(key))?;
-        if !self.is_running() {
-            return Err(stopped());
-        }
+        self.check_running()?;
         let ip = route.payload == Payload::Ip;
         let uplink = route.uplink(payload.as_ref());
         (self.shared.socket)
@@ -722,9 +725,7 @@ impl Endpoint {
     ///   encoded.
     /// - The errors of sending the datagram.
     pub async fn send_to(&self, packet: &Packet<'_>, to: SocketAddr) -> io::Result<()> {
-        if !self.is_running() {
-            return Err(stopped());
-        }
+        self.check_running()?;
         let far = RemoteTunnel::new(to, packet.teid);
         let payload = self.shared.routes.payload_to(&far);
         let ip = payload.is_none_or(|payload| payload == Payload::Ip);
@@ -738,9 +739,7 @@ impl Endpoint {
     /// - [`BrokenPipe`](io::ErrorKind::BrokenPipe): the endpoint is shut down.
     /// - The errors of sending the datagram.
     pub async fn send_octets(&self, octets: &[u8], to: SocketAddr) -> io::Result<()> {
-        if !self.is_running() {
-            return Err(stopped());
-        }
+        self.check_running()?;
         self.shared.socket.send_octets(octets, to).await
     }
 
@@ -927,9 +926,7 @@ impl Endpoint {
     /// Panics outside a Tokio runtime.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     pub fn attach_tun(&self, ran_id: u32, session_id: u8, config: TunConfig) -> io::Result<u32> {
-        if !self.is_running() {
-            return Err(stopped());
-        }
+        self.check_running()?;
         let mut joined = lock(&self.shared.joined);
         let first = !(joined.as_ref()).is_some_and(|joined| joined.core.strong_count() > 0);
         let attached = self.attach((ran_id, session_id), config, &mut joined);
@@ -1010,9 +1007,7 @@ impl Endpoint {
     #[cfg(all(target_os = "linux", feature = "tun"))]
     pub fn detach_tun(&self, ran_id: u32, session_id: u8) -> io::Result<()> {
         let _joined = lock(&self.shared.joined);
-        if !self.is_running() {
-            return Err(stopped());
-        }
+        self.check_running()?;
         self.shared.routes.detach_tun((ran_id, session_id))
     }
 
@@ -1139,6 +1134,7 @@ impl Endpoint {
     ///
     /// After an error, the TUN keeps its former shortcut.
     ///
+    /// - [`BrokenPipe`](io::ErrorKind::BrokenPipe): the endpoint has stopped.
     /// - [`InvalidInput`](io::ErrorKind::InvalidInput): the shortcut has no
     ///   tunnel, a target without a tunnel, a QFI above 63, or an address other
     ///   than the endpoint's. Or one of its tunnels has another [`Payload`]
@@ -1184,6 +1180,7 @@ impl Endpoint {
     /// ```
     #[cfg(all(target_os = "linux", feature = "tun"))]
     pub fn shortcut(&self, ran_id: u32, session_id: u8, shortcut: &Shortcut) -> io::Result<()> {
+        self.check_running()?;
         shortcut.validate()?;
         let local = self.local_addr()?;
         let of_tunnels = (shortcut.tunnels.iter()).map(|tunnel| shortcut.local_of(tunnel));
@@ -1236,9 +1233,7 @@ impl Endpoint {
     /// # }
     /// ```
     pub async fn echo(&self, peer: SocketAddr) -> io::Result<Duration> {
-        if !self.is_running() {
-            return Err(stopped());
-        }
+        self.check_running()?;
         paths::exchange(&self.shared.socket, &self.shared.paths, peer, true).await
     }
 
@@ -1283,9 +1278,7 @@ impl Endpoint {
     /// # }
     /// ```
     pub fn supervise(&self, peer: SocketAddr) -> io::Result<()> {
-        if !self.is_running() {
-            return Err(stopped());
-        }
+        self.check_running()?;
         let (socket, paths) = (self.shared.socket.lend(), self.shared.paths.clone());
         self.shared.paths.supervise(peer, || {
             // The caller's runtime may end before the endpoint.
@@ -1389,6 +1382,14 @@ impl Endpoint {
         !self.shared.stopped.load(Ordering::Relaxed) && !self.shared.worker.is_finished()
     }
 
+    fn check_running(&self) -> io::Result<()> {
+        if self.is_running() {
+            Ok(())
+        } else {
+            Err(stopped())
+        }
+    }
+
     /// Waits until the endpoint no longer carries packets, and returns why.
     ///
     /// It returns `Ok` after [`shutdown`](Self::shutdown). It returns at once if
@@ -1438,8 +1439,9 @@ impl Endpoint {
     /// Stops the endpoint for all clones, and closes the TUNs.
     ///
     /// It waits for the endpoint's tasks, and for the threads that carried the
-    /// TUNs to close their sockets. After that, sending returns
-    /// [`BrokenPipe`](io::ErrorKind::BrokenPipe). Calling this again is safe.
+    /// TUNs to close their sockets. After that, sending or installing a tunnel
+    /// returns [`BrokenPipe`](io::ErrorKind::BrokenPipe). You can still inspect
+    /// and remove existing tunnels. Calling this again is safe.
     ///
     /// Then drop every clone: the UDP port stays in use until the last one is
     /// gone. A new [`bind`](Self::bind) before that returns
@@ -1491,6 +1493,7 @@ impl Endpoint {
     #[cfg(all(target_os = "linux", feature = "tun"))]
     pub(crate) fn join(&self, core: &Arc<Core>) -> io::Result<()> {
         let mut joined = lock(&self.shared.joined);
+        self.check_running()?;
         if (joined.as_ref()).is_some_and(|joined| joined.core.strong_count() > 0) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,

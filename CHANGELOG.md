@@ -130,6 +130,7 @@ Test UPF:
 - Echo supervision distinguishes ports on the same address. An Echo Response without a valid Recovery IE reports invalid data.
 - The address watcher keeps the previous set if a multipart update was interrupted.
 - The test UPF rejects local TEID zero.
+- A stopped endpoint refuses new tunnels, tunnel updates, shortcuts and attempts to add it to a data path.
 - After shutdown, `UpfSimulator::set_session` returns `BrokenPipe` and leaves the session table empty.
 - Opening or closing a test UPF capture takes effect on the next datagram even when the receive task was already waiting.
 

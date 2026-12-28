@@ -163,7 +163,7 @@ fn an_endpoint_whose_runtime_ended_says_so() {
 
 #[tokio::test]
 async fn shutdown_is_shared_and_awaits_receiver_completion() {
-    let (endpoint, mut received, peer, _) = setup().await;
+    let (endpoint, mut received, peer, teid) = setup().await;
     let clone = endpoint.clone();
     assert!(endpoint.is_running());
     endpoint.shutdown().await.unwrap();
@@ -178,6 +178,35 @@ async fn shutdown_is_shared_and_awaits_receiver_completion() {
             .kind(),
         io::ErrorKind::BrokenPipe
     );
+
+    // A surviving clone can inspect and release its old routes, but cannot
+    // install a new one or replace the route of an existing tunnel.
+    let remote = RemoteTunnel::new(peer.local_addr().unwrap(), 45);
+    let add = clone.install(8, 1, remote, None, Payload::Ip);
+    let replace = clone.install_with_teid(7, 1, 99, remote, None, Payload::Ip);
+    assert_eq!(
+        (add.map_err(|e| e.kind()), replace.map_err(|e| e.kind())),
+        (
+            Err(io::ErrorKind::BrokenPipe),
+            Err(io::ErrorKind::BrokenPipe)
+        )
+    );
+    assert_eq!(endpoint.local_teid(8, 1), None);
+    assert_eq!(endpoint.local_teid(7, 1), Some(teid));
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    {
+        use oxirush_gtp_u::{data_path::DataPath, shortcut::Shortcut};
+
+        let policy = Shortcut::one(clone.local_addr().unwrap(), teid, remote, None);
+        let error = clone.shortcut(7, 1, &policy).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        let path = DataPath::new().unwrap();
+        let error = path.add_endpoint(&clone).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        timeout(WAIT, clone.shutdown()).await.unwrap().unwrap();
+    }
+    clone.remove(7, 1);
+    assert_eq!(endpoint.local_teid(7, 1), None);
 }
 
 /// Binds, shuts down and drops an endpoint 3,000 times on one address. Returns

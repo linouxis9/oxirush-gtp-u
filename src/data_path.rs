@@ -881,6 +881,7 @@ impl DataPath {
     ///
     /// # Errors
     ///
+    /// - [`BrokenPipe`](io::ErrorKind::BrokenPipe): the endpoint has stopped.
     /// - [`AlreadyExists`](io::ErrorKind::AlreadyExists): the data path has an
     ///   endpoint with this address, or the endpoint uses other threads.
     /// - [`PermissionDenied`](io::ErrorKind::PermissionDenied): the calling
