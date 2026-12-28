@@ -101,6 +101,10 @@ impl DataPath {
     /// Carries the packets of the sessions of [`forward`](Self::forward) in the
     /// kernel, with eBPF programs.
     ///
+    /// The programs take and send G-PDUs before the firewall and the IPsec policies of
+    /// Linux, which the threads obey. Filter N3 and N9 in front of this host, and do not
+    /// call this where Linux protects them with IPsec: the G-PDUs would leave in clear.
+    ///
     /// Call it before the first `forward`, in the network namespace of the endpoints
     /// and the network devices. It blocks: on a busy host, it can take a second or
     /// two. `forward` then also blocks for some milliseconds when a session is the
@@ -120,14 +124,16 @@ impl DataPath {
     ///   Or it has more than 31 filters for one tunnel or address.
     ///
     /// The programs do not check the UDP checksum of a G-PDU. Between IPv4 addresses, they
-    /// send none.
+    /// send none. To an IPv6 address, they compute it from the TCP or UDP checksum of the
+    /// packet: if that one is wrong, so is the other, and the peer drops the G-PDU.
+    /// `forwarded` counts it.
     ///
     /// When Linux routes a peer through another interface, call `forward` again for the
     /// sessions with that peer. The programs follow changes of the MTU themselves.
     ///
-    /// If a [`FastPath`](crate::ebpf::FastPath) uses the same network interface, packets
-    /// can change their order there: a G-PDU that arrives alone can overtake those that
-    /// Linux merged before it (GRO).
+    /// If a [`FastPath`](crate::ebpf::FastPath) or the programs of another `DataPath` use
+    /// the same network interface, packets can change their order there: a G-PDU that
+    /// arrives alone can overtake those that Linux merged before it (GRO).
     ///
     /// # Memory
     ///

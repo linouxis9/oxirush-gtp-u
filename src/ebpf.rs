@@ -12,6 +12,11 @@
 //! - The tunnels of both base stations of a UE in NR-DC.
 //! - IPv4, IPv6 and Ethernet sessions.
 //!
+//! The programs take and send G-PDUs before the firewall and the IPsec policies of
+//! Linux, which userspace obeys. Filter the GTP-U port in front of this host, and do not
+//! use a `FastPath` where Linux protects the tunnels with IPsec: the G-PDUs would leave
+//! in clear.
+//!
 //! [`BoundSockets`] makes another program send through a TUN or a VRF, without
 //! a change to that program.
 //!
@@ -256,6 +261,10 @@ impl FastPathStats {
 /// The eBPF programs that carry the packets of TUNs.
 ///
 /// The [module text](self) has an example, the requirements and the limits.
+///
+/// The programs take and send G-PDUs before the firewall and the IPsec policies of Linux.
+/// Filter the GTP-U port in front of this host, and do not use them where Linux protects
+/// the tunnels with IPsec: the G-PDUs would leave in clear.
 ///
 /// Clones share the programs. Dropping the last clone removes them, and
 /// userspace carries the packets again.

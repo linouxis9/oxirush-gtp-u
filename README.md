@@ -316,7 +316,12 @@ fn data_path() -> std::io::Result<DataPath> {
 }
 ```
 
-Its documentation lists what the threads still carry, and the memory that the kernel takes.
+The programs in the kernel take and send G-PDUs before the firewall and the IPsec policies of
+Linux. Filter N3 and N9 in front of the host, and do not use the programs where Linux protects
+them with IPsec: the G-PDUs would leave in clear.
+
+The documentation of `use_fast_path` lists what the threads still carry, and the memory that
+the kernel takes.
 
 ## Apply one policy during and after attachment
 
@@ -616,8 +621,12 @@ arrives.
 
 ## Limits
 
+- GTP-U has no authentication. Anyone who reaches the port can send packets into a tunnel:
+  let only the peers reach it. The firewall of the host does this for the sockets. The fast
+  path takes G-PDUs before that firewall, so filter them in front of the host.
+- The fast path does not follow the IPsec policies of Linux: where they protect the tunnels,
+  its G-PDUs would leave in clear. Do not use it there.
 - It has no control plane (NGAP, S1AP, PFCP), and no GTP′, GTPv0 or GTPv2.
-- GTP-U has no authentication. Anyone who reaches the port can send packets into a tunnel.
 - The fast path needs port 2152 for the endpoint and its peers. `FastPath` also needs IPv4
   between them. UEs can use IPv6.
 - The fast path sends a zero UDP checksum between IPv4 addresses, and does not check the

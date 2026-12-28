@@ -283,8 +283,10 @@ pub enum Routing {
     /// reach another network, enable forwarding in Linux, and add routes back or
     /// NAT.
     ///
-    /// The UEs also reach what else listens on this host, for example PFCP or SSH.
-    /// Drop such packets in the firewall: those that come in through this device.
+    /// The UEs also reach what else listens on this host, for example PFCP or SSH. With
+    /// forwarding, they reach the nodes behind N3, N4 and N9 too, their GTP-U port
+    /// included. Drop such packets in the firewall: those that come in through this
+    /// device.
     ///
     /// Two devices cannot share a pool, or a part of it.
     ///
