@@ -1414,6 +1414,18 @@ enum Found {
     Session(u32),
 }
 
+// Adds the source of a packet to `Worker::from`. Packets of one source often follow
+// each other: only the first needs a clone, which the other threads notice.
+fn from(from: &mut Vec<Arc<SessionSource>>, source: Option<&Arc<SessionSource>>) -> Found {
+    let Some(source) = source else {
+        return Found::Endpoint;
+    };
+    if !from.last().is_some_and(|last| Arc::ptr_eq(last, source)) {
+        from.push(source.clone());
+    }
+    Found::Session(from.len() as u32 - 1)
+}
+
 impl Drop for Worker {
     fn drop(&mut self) {
         if self.stopped {
@@ -1942,18 +1954,7 @@ impl Worker {
                             .then(|| teid(datagram).or_else(|| end_marker(datagram)))
                             .flatten()
                             .and_then(|teid| tables.sessions.tunnel(endpoint, teid));
-                        let Some(source) = source else {
-                            return Found::Endpoint;
-                        };
-                        // Datagrams of one tunnel often follow each other.
-                        if !self
-                            .from
-                            .last()
-                            .is_some_and(|last| Arc::ptr_eq(last, source))
-                        {
-                            self.from.push(source.clone());
-                        }
-                        Found::Session(self.from.len() as u32 - 1)
+                        from(&mut self.from, source)
                     }));
                 }
             }
@@ -2360,30 +2361,34 @@ impl Worker {
         };
         let at = HEADER + offload::VNET;
         let packets = self.packets.iter().zip(lengths);
-        let sources: Vec<Option<Arc<SessionSource>>> = {
+        self.found.clear();
+        self.from.clear();
+        {
             let tables = view(&self.tables);
             let network = tables.sessions.network(tun);
             if !queue.port.network() && network.is_none() {
                 return false;
             }
-            packets
-                .map(|(room, length)| {
-                    let packet = &room[at..at + length];
-                    network?.source_of(packet, queue.frames).cloned()
-                })
-                .collect()
-        };
+            for (room, length) in packets {
+                let packet = &room[at..at + length];
+                let source = network.and_then(|n| n.source_of(packet, queue.frames));
+                self.found.push(from(&mut self.from, source));
+            }
+        }
         let ways = Threads {
             sockets: &self.sockets,
             hosts: &self.hosts,
             tuns: &self.tuns,
             events: &self.events,
         };
-        for ((room, length), source) in self.packets.iter().zip(lengths).zip(&sources) {
+        for ((room, length), found) in self.packets.iter().zip(lengths).zip(&self.found) {
+            let source = match found {
+                Found::Session(index) => Some(&*self.from[*index as usize]),
+                _ => None,
+            };
             let vnet = offload::Vnet::read(&room[HEADER..at]);
             let packet = &room[at..at + length];
-            self.forwarder
-                .packet(source.as_deref(), vnet, packet, &ways);
+            self.forwarder.packet(source, vnet, packet, &ways);
         }
         self.forwarder
             .finish(&ways, buffers, &mut self.waits, &self.counters);
