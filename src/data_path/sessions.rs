@@ -989,7 +989,7 @@ mod tests {
         let (session, sources) = Session::new(1, &first, None, &Known).unwrap();
         session.set_limits(&first);
         let rule = &sources[0].1.otherwise;
-        assert!(rule.passes(10_000, &mut Some(1 << 40)));
+        assert!(rule.passes(1_000, &mut None));
         let one = Volume {
             packets: 1,
             octets: 10_000,

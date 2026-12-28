@@ -2983,6 +2983,9 @@ mod tests {
     fn namespace(script: &str) {
         // SAFETY: unshare only changes this thread's namespace.
         assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0);
+        // The namespace starts with the host's setting. With it on, Linux itself answers
+        // the packets that a test sends to N6.
+        std::fs::write("/proc/sys/net/ipv4/ip_forward", "0").unwrap();
         run_ip(script);
     }
 
