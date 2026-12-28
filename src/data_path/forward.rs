@@ -107,8 +107,10 @@ impl DataPath {
     /// takes the former rules, call [`settled`](Self::settled).
     ///
     /// Create the network devices with [`create_tun`](Self::create_tun), and add
-    /// the endpoints of the tunnels with [`add_endpoint`](Self::add_endpoint). When
-    /// one of them goes, so do the rules that need it.
+    /// the endpoints of the tunnels with [`add_endpoint`](Self::add_endpoint). When a
+    /// device goes, the packets for it are [`lost`](ForwardingStats::lost). When an
+    /// endpoint goes, so do all rules for the packets from its tunnels, and the rules
+    /// that send in them. Call `forward` again once there is another one.
     ///
     /// # Errors
     ///
@@ -252,9 +254,9 @@ impl DataPath {
     /// The action can name the limits and the counters of the session. A packet
     /// that a limit refuses is dropped and counted.
     ///
-    /// To keep the order of the packets for a UE that was idle, first send those
-    /// that you hold, then change the rules with [`forward`](Self::forward), and
-    /// send those that arrived in between.
+    /// For a UE that was idle, first send the packets that you hold, then change the
+    /// rules with [`forward`](Self::forward), and send those that arrived in between.
+    /// The first packets by the new rules can overtake these.
     ///
     /// # Errors
     ///
