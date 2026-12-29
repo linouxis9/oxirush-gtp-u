@@ -17,8 +17,8 @@ pub struct ReceiveStats {
     /// Messages dropped for an unknown extension header that this node
     /// must understand (TS 29.281 §5.2.1).
     pub extension_header_drops: u64,
-    /// G-PDUs that the test UPF tried to relay but could not send, including
-    /// packets that arrived during suspension.
+    /// G-PDUs and End Markers that the test UPF tried to relay but could not
+    /// send, including those that arrived during suspension.
     pub relay_drops: u64,
     /// G-PDUs that failed the test UPF session's uplink QFI or IP source filter.
     pub uplink_filter_drops: u64,

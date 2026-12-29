@@ -93,7 +93,7 @@ helpers, without Tokio. The minimum Rust version is 1.88.
 | Keep a message | `Packet::into_owned` | |
 | Send and receive packets in your program | `Endpoint::send` and the receiver of `Endpoint::bind` | `endpoint` |
 | Test without a real UPF | `upf_sim::UpfSimulator` | `endpoint` |
-| Relay G-PDUs in the test UPF | `upf_sim::Session::relay` | `endpoint` |
+| Relay G-PDUs and End Markers in the test UPF | `upf_sim::Session::relay` | `endpoint` |
 | Connect a tunnel to a TUN, ping replies included | `Endpoint::attach_tun` | `tun` |
 | Replace the TUN of a tunnel | `Endpoint::detach_tun` | `tun` |
 | Handle the router messages and ping replies of a TUN yourself | `data_path::DataPath` | `tun` |

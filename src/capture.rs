@@ -110,7 +110,7 @@ pub enum Reason {
     MissingIe,
     /// The G-PDU did not match the test UPF session's uplink QFI or IP source.
     UplinkFilter,
-    /// A relay could not send the packet, for example while suspended.
+    /// A relay could not send the message, for example while suspended.
     RelaySend,
     /// Writing the packet to the TUN failed.
     TunWrite,
@@ -133,7 +133,7 @@ impl fmt::Display for Reason {
             Self::IesOutOfOrder => "information elements out of order",
             Self::MissingIe => "missing information element",
             Self::UplinkFilter => "uplink QFI or IP source outside the session filter",
-            Self::RelaySend => "cannot relay the G-PDU",
+            Self::RelaySend => "cannot relay the message",
             Self::TunWrite => "cannot write the packet to the TUN",
             Self::NotEcnCapable => "Congestion Experienced on a packet that does not support ECN",
             Self::OtherFamily => "IP version that the session does not carry",

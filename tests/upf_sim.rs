@@ -1482,6 +1482,56 @@ async fn a_relay_forwards_both_directions_without_echoing() {
     upf.shutdown().await.unwrap();
 }
 
+/// The End Marker of a relayed stream follows its last G-PDU, with its
+/// extension headers (TS 29.281 §7.3.2). That of another session ends there.
+#[tokio::test]
+async fn a_relay_forwards_an_end_marker_after_the_last_packet() {
+    use oxirush_gtp_u::capture::{Disposition, Reason};
+
+    let (upf, _observed) = UpfSimulator::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let mut capture = upf.capture();
+    let to = upf.local_addr().unwrap();
+    let left = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let right = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer = right.local_addr().unwrap();
+    let relay = Session::relay(10, RemoteTunnel::new(peer, 20));
+    let anchor = Session::s1_u(30, RemoteTunnel::new(peer, 40));
+    upf.set_session(relay).unwrap();
+    upf.set_session(anchor).unwrap();
+    let marker = |teid| {
+        let mut marker = Packet::end_marker(teid);
+        marker.extension_headers = Packet::downlink(teid, 9, &[][..]).extension_headers;
+        marker
+    };
+    for packet in [
+        marker(30),
+        Packet::downlink(10, 9, udp(b"last")),
+        marker(10),
+    ] {
+        left.send_to(&packet.encode().unwrap(), to).await.unwrap();
+    }
+    assert_eq!(reply(&right).await, Packet::downlink(20, 9, udp(b"last")));
+    assert_eq!(reply(&right).await, marker(20));
+    for session in [anchor, relay] {
+        let captured = next(&mut capture).await;
+        assert_eq!(captured.tunnel, Some(session));
+        assert_eq!(captured.disposition, Disposition::Tunnel);
+    }
+    assert_eq!(upf.stats().ignored_messages, 1);
+
+    upf.suspend_downlink(10).unwrap();
+    left.send_to(&marker(10).encode().unwrap(), to)
+        .await
+        .unwrap();
+    assert_eq!(
+        next(&mut capture).await.disposition,
+        Disposition::Discarded(Reason::RelaySend)
+    );
+    assert_eq!(upf.stats().relay_drops, 1);
+}
+
 /// Include spare octets in known headers. Decoding the values and encoding
 /// them again would lose those octets.
 #[tokio::test]
@@ -1535,10 +1585,10 @@ async fn a_relay_keeps_the_extension_bytes_for_the_next_peer() {
     assert_eq!(&buffer[..size], outgoing);
     assert!(observed.try_recv().is_err());
 
-    // The test UPF captures a received End Marker. It does not forward
-    // signalling. The next G-PDU must be the next packet at the peer.
+    // The test UPF captures a received End Marker and forwards it.
     let marker = Packet::end_marker(1).encode().unwrap();
     left.send_to(&marker, to).await.unwrap();
+    assert_eq!(reply(&right).await, Packet::end_marker(2));
     let seen = next(&mut capture).await;
     assert_eq!(seen.tunnel, Some(route));
     assert_eq!(seen.octets, marker);

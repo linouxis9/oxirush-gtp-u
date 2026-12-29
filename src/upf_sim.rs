@@ -2,8 +2,8 @@
 //!
 //! [`UpfSimulator`] is the other end of your tunnels. You give it each session
 //! with [`set_session`](UpfSimulator::set_session). It answers these uplink
-//! packets itself. A [`Session::relay`] forwards G-PDUs to another tunnel
-//! instead.
+//! packets itself. A [`Session::relay`] forwards G-PDUs and End Markers to
+//! another tunnel instead.
 //!
 //! The optional uplink QFI and source filters on [`Session`] run before
 //! delivery. A rejected packet counts in [`ReceiveStats::uplink_filter_drops`]
@@ -162,7 +162,7 @@ impl Session {
         }
     }
 
-    /// Relays G-PDUs received on `local_teid` to `peer`.
+    /// Relays G-PDUs and End Markers received on `local_teid` to `peer`.
     ///
     /// Install one session for each direction. The test UPF forwards the
     /// payload, sequence number and N-PDU number. It preserves extension
@@ -173,8 +173,8 @@ impl Session {
     /// default the payload can be opaque. If you select one IP family, the
     /// relay forwards only packets of that family.
     ///
-    /// The relay only forwards G-PDUs. A received End Marker appears in an
-    /// open capture, and the caller handles any onward signalling.
+    /// An End Marker goes on after the last G-PDU (TS 29.281 §7.3.2). It also
+    /// appears in an open capture.
     ///
     /// A relay cannot have a configured QFI, a router prefix, Ethernet or
     /// a TUN. To move one direction, use
@@ -206,7 +206,7 @@ impl Session {
         }
     }
 
-    /// Whether this session forwards G-PDUs to another peer.
+    /// Whether this session forwards messages to another peer.
     pub fn is_relay(&self) -> bool {
         self.relay
     }
@@ -1298,6 +1298,14 @@ async fn receive(
             }
         };
         let discarded = |reason| Disposition::Discarded(reason);
+        if packet.message_type == MessageType::END_MARKER
+            && let Ok((session, installation)) = sessions.lookup(packet.teid)
+            && session.relay
+        {
+            let disposition = relay_on(&sessions, &socket, &packet, installation).await;
+            give(Some(session), disposition);
+            continue;
+        }
         match packet.message_type {
             MessageType::G_PDU => {}
             MessageType::ERROR_INDICATION => {
@@ -1412,22 +1420,7 @@ async fn receive(
                 );
             }
         } else if session.relay {
-            let sent = sessions
-                .send_gpdu(&socket, packet.teid, true, Some(installation), |peer| {
-                    let mut forwarded = packet.clone();
-                    forwarded.teid = peer.remote.teid;
-                    forwarded.extension_headers.retain_for_relay();
-                    forwarded
-                })
-                .await;
-            if let Err(error) = sent {
-                counters.relay_drops.fetch_add(1, Ordering::Relaxed);
-                debug!(
-                    "UPF relay on local TEID {:#010x} failed: {error}",
-                    packet.teid
-                );
-                disposition = discarded(Reason::RelaySend);
-            }
+            disposition = relay_on(&sessions, &socket, &packet, installation).await;
         } else {
             let written = write_to_tun(&sessions, packet.teid, &packet.payload).await;
             if let Some(Err(_)) = written {
@@ -1464,6 +1457,32 @@ async fn receive(
             packet: packet.into_owned(),
         });
     }
+}
+
+// Sends a message of a relay to its peer.
+async fn relay_on(
+    sessions: &Sessions,
+    socket: &DatagramSocket,
+    packet: &Packet<'_>,
+    installation: u64,
+) -> Disposition {
+    let sent = sessions
+        .send_gpdu(socket, packet.teid, true, Some(installation), |peer| {
+            let mut forwarded = packet.clone();
+            forwarded.teid = peer.remote.teid;
+            forwarded.extension_headers.retain_for_relay();
+            forwarded
+        })
+        .await;
+    let Err(error) = sent else {
+        return Disposition::Tunnel;
+    };
+    (socket.counters().relay_drops).fetch_add(1, Ordering::Relaxed);
+    debug!(
+        "UPF relay on local TEID {:#010x} failed: {error}",
+        packet.teid
+    );
+    Disposition::Discarded(Reason::RelaySend)
 }
 
 // The router of an IPv6 session. `None` for a packet that is not Neighbor
