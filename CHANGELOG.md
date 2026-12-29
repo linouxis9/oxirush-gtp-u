@@ -136,6 +136,7 @@ Test UPF:
 
 ### Fixed
 
+- The crate compiles for musl targets, such as `x86_64-unknown-linux-musl`.
 - Echo supervision distinguishes ports on the same address. An Echo Response without a valid Recovery IE reports invalid data.
 - If Linux interrupts a list of the IPv6 addresses, a TUN keeps its addresses and the list is read again.
 - The test UPF rejects local TEID zero.
