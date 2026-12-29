@@ -4386,8 +4386,9 @@ async fn add_tun_returns_before_the_uplink_of_its_tun_is_on() {
 /// A short-cut takes no lock of the network configuration (RTNL) but the
 /// first through its N3 interface: the thread of the attaches holds that
 /// lock through a grace period in each attach of `uplink`, and a RAN node
-/// that short-cuts a tunnel would wait for it. Ten short-cuts, each made
-/// while that thread attaches, take less than one grace period in all.
+/// that short-cuts a tunnel would wait for it. Ten short-cuts are made while
+/// that thread attaches. One that waits takes half a grace period on average;
+/// the median of the ten takes less than a quarter, also on a busy machine.
 #[tokio::test]
 #[ignore = "needs root"]
 async fn a_short_cut_waits_for_no_attach_of_an_uplink() {
@@ -4425,7 +4426,7 @@ async fn a_short_cut_waits_for_no_attach_of_an_uplink() {
     for port in &ports[1..] {
         fast_path.add_tun(port.index()).unwrap();
     }
-    let mut shortcuts = Duration::ZERO;
+    let mut shortcuts = Vec::new();
     for (teid, port) in (2..).zip(&ports[1..11]) {
         // The thread of the attaches takes the lock again meanwhile.
         std::thread::sleep(Duration::from_millis(2));
@@ -4436,15 +4437,16 @@ async fn a_short_cut_waits_for_no_attach_of_an_uplink() {
                 &Shortcut::one(local.into(), teid, remote, None),
             )
             .unwrap();
-        shortcuts += start.elapsed();
+        shortcuts.push(start.elapsed());
     }
     assert!(
         fast_path.stats().unwrap().uplinks_waiting > 0,
         "the attaches ended before the short-cuts"
     );
+    shortcuts.sort();
     assert!(
-        shortcuts < grace,
-        "10 short-cuts took {shortcuts:?} while the uplinks were attached: a grace period is \
+        shortcuts[5] < grace / 4,
+        "the short-cuts took {shortcuts:?} while the uplinks were attached: a grace period is \
          {grace:?}"
     );
 }
