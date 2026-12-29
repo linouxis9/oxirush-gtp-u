@@ -213,6 +213,10 @@ async fn nothing_follows_the_end_marker_of_a_path_switch() {
         let (new, old) = (round % 2, (round + 1) % 2);
         upf.data_path.forward(SESSION, &sessions[new]).unwrap();
         upf.data_path.settled().await;
+        // On a busy machine the buffer can be full, with no room for the marker.
+        peers[old].set_nonblocking(true).unwrap();
+        while peers[old].recv_from(&mut [0; 2048]).is_ok() {}
+        peers[old].set_nonblocking(false).unwrap();
         let marker = Packet::end_marker(tunnels[old].teid);
         upf.n3.send_to(&marker, tunnels[old].address).await.unwrap();
         while receive(&peers[old]).0.message_type != MessageType::END_MARKER {}
