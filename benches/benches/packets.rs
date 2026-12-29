@@ -121,8 +121,12 @@ fn endpoint(criterion: &mut Criterion) {
         let teid = gnb
             .install(1, 5, remote, Some(QFI), Payload::Ip)
             .expect("the tunnel");
-        upf.set_session(Session::new(0x1001, RemoteTunnel::new(gnb.local_addr().unwrap(), teid), QFI))
-            .unwrap();
+        upf.set_session(Session::new(
+            0x1001,
+            RemoteTunnel::new(gnb.local_addr().unwrap(), teid),
+            QFI,
+        ))
+        .unwrap();
         (gnb, received, upf, observed)
     });
 
