@@ -2584,12 +2584,15 @@ fn send(
     // also read its downlink.
     let mut waited = false;
     while next < count {
-        // SAFETY: the messages point to buffers that outlive the call.
+        // The system call itself: the `sendmmsg` of musl sends the messages one by one.
+        // SAFETY: the messages point to buffers that outlive the call, and the
+        // padding that musl has in the headers is zero, as the kernel needs it.
         let sent = unsafe {
-            libc::sendmmsg(
+            libc::syscall(
+                libc::SYS_sendmmsg,
                 socket,
                 headers[next..].as_mut_ptr(),
-                (count - next) as u32,
+                (count - next) as libc::c_uint,
                 0,
             )
         };
