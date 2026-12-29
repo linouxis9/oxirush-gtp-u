@@ -274,7 +274,7 @@ mod linux {
             header.msg_iov = &raw mut parts[index];
             header.msg_iovlen = 1;
             header.msg_control = controls[index].as_mut_ptr().cast();
-            header.msg_controllen = size_of::<Control>();
+            header.msg_controllen = size_of::<Control>() as _;
         }
         // SAFETY: the messages point to buffers that outlive the call.
         let count = unsafe {
@@ -282,7 +282,7 @@ mod linux {
                 fd,
                 messages.as_mut_ptr(),
                 DATAGRAMS as libc::c_uint,
-                libc::MSG_DONTWAIT,
+                libc::MSG_DONTWAIT as _,
                 std::ptr::null_mut(),
             )
         };

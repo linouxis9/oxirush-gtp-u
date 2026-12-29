@@ -2198,7 +2198,7 @@ fn has_frames(name: &str) -> io::Result<bool> {
     // SAFETY: ifreq is plain data, for which all zeros is valid.
     let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
     // SAFETY: SIOCGIFHWADDR writes the address of the request's union.
-    unsafe { interface_ioctl(name, libc::SIOCGIFHWADDR, &mut request) }?;
+    unsafe { interface_ioctl(name, libc::SIOCGIFHWADDR as _, &mut request) }?;
     // SAFETY: the call wrote the hardware address.
     let family = unsafe { request.ifr_ifru.ifru_hwaddr.sa_family };
     Ok(family == libc::ARPHRD_ETHER)

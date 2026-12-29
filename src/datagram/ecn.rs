@@ -150,7 +150,7 @@ mod linux {
                 message.msg_iov = &raw mut part;
                 message.msg_iovlen = 1;
                 message.msg_control = control.as_mut_ptr().cast();
-                message.msg_controllen = size_of::<Control>();
+                message.msg_controllen = size_of::<Control>() as _;
                 // SAFETY: the message points to buffers that outlive the call.
                 let size = unsafe { libc::recvmsg(socket.as_raw_fd(), &raw mut message, 0) };
                 if size < 0 {
@@ -263,11 +263,11 @@ mod linux {
                 // the control buffer has, filled as the macros lay it out.
                 unsafe {
                     let space = libc::CMSG_SPACE(size_of::<libc::c_int>() as u32);
-                    message.msg_controllen = space as usize;
+                    message.msg_controllen = space as _;
                     let header = libc::CMSG_FIRSTHDR(&raw const message);
                     (*header).cmsg_level = level;
                     (*header).cmsg_type = kind;
-                    (*header).cmsg_len = libc::CMSG_LEN(size_of::<libc::c_int>() as u32) as usize;
+                    (*header).cmsg_len = libc::CMSG_LEN(size_of::<libc::c_int>() as u32) as _;
                     libc::CMSG_DATA(header)
                         .cast::<libc::c_int>()
                         .write_unaligned(value);

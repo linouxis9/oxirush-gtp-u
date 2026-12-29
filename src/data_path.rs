@@ -2550,7 +2550,7 @@ fn send(
         // The macros read the length of the next message, which must be 0.
         controls[index] = [0; 8];
         header.msg_control = controls[index].as_mut_ptr().cast();
-        header.msg_controllen = size_of::<[u64; 8]>();
+        header.msg_controllen = size_of::<[u64; 8]>() as _;
         // SAFETY: at most two control messages, of an int and of a u16,
         // which the control buffer has room for, filled as the macros lay
         // them out.
@@ -2560,7 +2560,7 @@ fn send(
             if message.class != 0 {
                 (*control).cmsg_level = level;
                 (*control).cmsg_type = kind;
-                (*control).cmsg_len = libc::CMSG_LEN(size_of::<libc::c_int>() as u32) as usize;
+                (*control).cmsg_len = libc::CMSG_LEN(size_of::<libc::c_int>() as u32) as _;
                 libc::CMSG_DATA(control)
                     .cast::<libc::c_int>()
                     .write_unaligned(libc::c_int::from(message.class));
@@ -2570,13 +2570,13 @@ fn send(
             if message.segment != 0 {
                 (*control).cmsg_level = libc::SOL_UDP;
                 (*control).cmsg_type = libc::UDP_SEGMENT;
-                (*control).cmsg_len = libc::CMSG_LEN(size_of::<u16>() as u32) as usize;
+                (*control).cmsg_len = libc::CMSG_LEN(size_of::<u16>() as u32) as _;
                 libc::CMSG_DATA(control)
                     .cast::<u16>()
                     .write_unaligned(message.segment);
                 used += libc::CMSG_SPACE(size_of::<u16>() as u32) as usize;
             }
-            header.msg_controllen = used;
+            header.msg_controllen = used as _;
         }
     }
     let (mut next, mut went, mut lost) = (0, 0, 0);
@@ -2668,8 +2668,7 @@ fn apart(socket: RawFd, header: &mut libc::msghdr, segment: usize, class: bool) 
     // The Traffic Class alone, without UDP_SEGMENT, which comes after it.
     if class {
         // SAFETY: a size computation.
-        header.msg_controllen =
-            unsafe { libc::CMSG_SPACE(size_of::<libc::c_int>() as u32) } as usize;
+        header.msg_controllen = unsafe { libc::CMSG_SPACE(size_of::<libc::c_int>() as u32) } as _;
     } else {
         header.msg_control = std::ptr::null_mut();
         header.msg_controllen = 0;
