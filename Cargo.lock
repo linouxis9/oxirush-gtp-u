@@ -279,7 +279,7 @@ dependencies = [
 [[package]]
 name = "oxirush-utils"
 version = "0.6.0"
-source = "git+https://github.com/linouxis9/oxirush-utils?rev=d0721b88897bc57fc1ab5811db0ad6d5043b37d0#d0721b88897bc57fc1ab5811db0ad6d5043b37d0"
+source = "git+https://github.com/linouxis9/oxirush-utils?rev=b1949a154e8e8bce3fc3a94a6b8ea8b7b0f001fa#b1949a154e8e8bce3fc3a94a6b8ea8b7b0f001fa"
 dependencies = [
  "serde_core",
  "serde_json",
